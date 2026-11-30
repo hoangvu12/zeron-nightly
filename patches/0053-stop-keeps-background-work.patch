@@ -1,0 +1,669 @@
+From 014aeb8bcaacf816052ffd78ab06ad9ef536e9c5 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Tue, 1 Dec 2026 03:29:15 +0700
+Subject: [PATCH] engine+zgx: Stop ends the turn and keeps the work it left
+ running; a Stop after it ends that
+
+---
+ apps/zgx/src/chat.rs                     |  19 +++
+ apps/zgx/ui/chat_fixture.luau            |   5 +-
+ apps/zgx/ui/ds/composer.luau             |   4 +-
+ apps/zgx/ui/screens/chat/composer.luau   |  13 ++
+ apps/zgx/ui/screens/chat/lane_tab.luau   |   9 +-
+ apps/zgx/ui/screens/chat/store.luau      |   3 +-
+ apps/zgx/ui/tests/chat_actions.test.luau |  28 ++++
+ crates/engine/src/doc_host.rs            |  42 +++++-
+ crates/engine/src/managed.rs             |   5 +-
+ crates/engine/src/sessions.rs            |  15 +--
+ crates/engine/tests/delegation.rs        |  23 ++++
+ crates/engine/tests/runtime_survival.rs  | 165 +++++++++++------------
+ 12 files changed, 223 insertions(+), 108 deletions(-)
+
+diff --git a/apps/zgx/src/chat.rs b/apps/zgx/src/chat.rs
+index 0890a505b..b2b372d35 100644
+--- a/apps/zgx/src/chat.rs
++++ b/apps/zgx/src/chat.rs
+@@ -7151,6 +7151,7 @@ fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
+     let session = chats.sessions.borrow().get(&open.id).cloned().unwrap_or(Json::Null);
+     let live = chats.running(&open.id);
+     let tasks = background_tasks(&session);
++    let background_running = !tasks.is_empty() || subagents_running(&session);
+     let queue: Vec<Value> = open
+         .queue
+         .iter()
+@@ -7206,6 +7207,7 @@ fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
+         ("access", Value::from(access)),
+         ("plan", Value::Bool(config["plan"].as_bool() == Some(true))),
+         ("running", Value::Bool(live)),
++        ("background_running", Value::Bool(background_running)),
+         // Its agent takes a word mid-turn (a queued row's action is Steer,
+         // else Send now, which stops the turn).
+         ("steers", Value::Bool(chats.steers(harness))),
+@@ -7231,6 +7233,10 @@ fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
+     Value::record(fields)
+ }
+ 
++fn subagents_running(session: &Json) -> bool {
++    !stale(&session["updatedAt"]) && session["runningSubagents"].as_u64().is_some_and(|n| n > 0)
++}
++
+ /// The processes the chat's agent left running in the background, oldest
+ /// first: listed while its session row is fresh, whatever the turn does
+ /// (the shipping app's `view::background_tasks`). They outlive the turn
+@@ -9607,6 +9613,19 @@ mod tests {
+         assert!(background_tasks(&serde_json::Value::Null).is_empty());
+     }
+ 
++    #[test]
++    fn subagents_run_past_the_turn_while_their_row_is_fresh() {
++        use super::{now_seconds, subagents_running};
++        let fresh = (now_seconds() * 1000) as f64;
++        let row = |running: u32, updated: f64| {
++            serde_json::json!({ "chatId": "c1", "status": "idle", "updatedAt": updated, "runningSubagents": running })
++        };
++        assert!(subagents_running(&row(2, fresh)));
++        assert!(!subagents_running(&row(0, fresh)));
++        assert!(!subagents_running(&row(2, fresh - 120_000.)));
++        assert!(!subagents_running(&serde_json::Value::Null));
++    }
++
+     /// A view holding a chat's whole rows (another view's, just let go; or its
+     /// own, the model's name moved) while the engine's whole copy is on its
+     /// way: the turn being written goes on showing, its thought's words and a
+diff --git a/apps/zgx/ui/chat_fixture.luau b/apps/zgx/ui/chat_fixture.luau
+index a3aec75b8..ee82b6969 100644
+--- a/apps/zgx/ui/chat_fixture.luau
++++ b/apps/zgx/ui/chat_fixture.luau
+@@ -126,7 +126,10 @@ ui.command {
+ 	run = function()
+ 		local s = store.session:peek()
+ 		if s and s.id then
+-			publish(s.id, { tasks = { { id = "bg1", kind = "process", name = "npm run dev", detail = ":5173", since = os.time() } } })
++			publish(s.id, {
++				tasks = { { id = "bg1", kind = "process", name = "npm run dev", detail = ":5173", since = os.time() } },
++				background_running = true,
++			})
+ 		end
+ 	end,
+ }
+diff --git a/apps/zgx/ui/ds/composer.luau b/apps/zgx/ui/ds/composer.luau
+index 565108cef..f062a0094 100644
+--- a/apps/zgx/ui/ds/composer.luau
++++ b/apps/zgx/ui/ds/composer.luau
+@@ -138,6 +138,7 @@ export type Props = {
+ 	-- A turn is running: Send becomes Stop while the draft is empty, and
+ 	-- queues what is typed.
+ 	running: State<boolean>?,
++	background_running: State<boolean>?,
+ 	-- What the agent may do unasked: "supervised", "edits", "auto" or
+ 	-- "full"; and plan mode (explore and propose before changing anything).
+ 	access: State<string?>?,
+@@ -1261,7 +1262,8 @@ return ui.component(function(props: Props): Node
+ 		spoken.send = send
+ 	end
+ 	local function stopping(): boolean
+-		return running ~= nil and running:get() and not has_text() and not has_cargo() and not asking() and not dictating()
++		local working = (running ~= nil and running:get()) or (props.background_running ~= nil and props.background_running:get())
++		return working and not has_text() and not has_cargo() and not asking() and not dictating()
+ 	end
+ 
+ 	-- Mentions at the caret.
+diff --git a/apps/zgx/ui/screens/chat/composer.luau b/apps/zgx/ui/screens/chat/composer.luau
+index 9bfc2defa..27508a184 100644
+--- a/apps/zgx/ui/screens/chat/composer.luau
++++ b/apps/zgx/ui/screens/chat/composer.luau
+@@ -653,6 +653,18 @@ local function Composer(): Node
+ 		end
+ 		return out
+ 	end)
++	local background_running = ui.computed(function(): boolean
++		local s = open()
++		if s ~= nil and s.background_running == true then
++			return true
++		end
++		for _, t in tasks:get() do
++			if t.stops then
++				return true
++			end
++		end
++		return false
++	end)
+ 	-- Its own goes as the chat changes (kept: a reload isn't a change).
+ 	local notice_for = ui.state("chat_notice_for", "?")
+ 	ui.effect(function()
+@@ -1383,6 +1395,7 @@ local function Composer(): Node
+ 			snap = snap,
+ 			menus_below = shown_new,
+ 			running = running,
++			background_running = background_running,
+ 			access = access,
+ 			access_auto = function(): boolean
+ 				return store.offers_auto(model:get())
+diff --git a/apps/zgx/ui/screens/chat/lane_tab.luau b/apps/zgx/ui/screens/chat/lane_tab.luau
+index 3e667cb96..0cbd300a8 100644
+--- a/apps/zgx/ui/screens/chat/lane_tab.luau
++++ b/apps/zgx/ui/screens/chat/lane_tab.luau
+@@ -395,6 +395,10 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
+ 		local s = session:get()
+ 		return s ~= nil and s.running == true
+ 	end)
++	local background_running = ui.computed(function(): boolean
++		local s = session:get()
++		return s ~= nil and s.background_running == true
++	end)
+ 	-- (Kept by the chat, outside the view: a pick stays across a switch of
+ 	-- tabs and a reload.)
+ 	local model = ui.state(`chat_lane_model_{chat}`, nil :: string?)
+@@ -749,6 +753,7 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
+ 		-- (A split's pane is a chat of its own: the chat page's words.)
+ 		placeholder = locale.s(if split then "chat.composer.placeholder" else "chat.lane_tab.placeholder"),
+ 		running = running,
++		background_running = background_running,
+ 		access = access,
+ 		access_auto = function(): boolean
+ 			return store.offers_auto(model:get())
+@@ -764,7 +769,7 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
+ 			return prefs.send_with:get()
+ 		end,
+ 		on_escape = function(): boolean
+-			return store.escape_chat(chat, running:peek())
++			return store.escape_chat(chat, running:peek() or background_running:peek())
+ 		end,
+ 		disabled = function(): boolean
+ 			local s = session:get()
+@@ -1377,7 +1382,7 @@ M.Tab = ui.component(function(props: { tab: any }): Node
+ 				body.on_key = function(e: any): boolean
+ 					if e.key == "Escape" and not e.shift and not e.cmd and not e.alt then
+ 						local s = view.session:peek()
+-						return store.escape_chat(chat, s ~= nil and s.running == true)
++						return store.escape_chat(chat, s ~= nil and (s.running == true or s.background_running == true))
+ 					end
+ 					return false
+ 				end
+diff --git a/apps/zgx/ui/screens/chat/store.luau b/apps/zgx/ui/screens/chat/store.luau
+index 2df6fd22c..068f202dc 100644
+--- a/apps/zgx/ui/screens/chat/store.luau
++++ b/apps/zgx/ui/screens/chat/store.luau
+@@ -71,6 +71,7 @@ export type Session = {
+ 	plan: boolean?,
+ 	-- A turn is running.
+ 	running: boolean?,
++	background_running: boolean?,
+ 	-- How much of the model's context is used, 0 to 1; and what it holds,
+ 	-- as the agent reports it (tokens in it, the window's size).
+ 	context: number?,
+@@ -378,7 +379,7 @@ function M.escape(): boolean
+ 	end
+ 	local now = route.current:peek()
+ 	local s = M.session:peek()
+-	if now.name ~= "session" or not s or s.id ~= now.session or not s.running then
++	if now.name ~= "session" or not s or s.id ~= now.session or not (s.running or s.background_running) then
+ 		return false
+ 	end
+ 	M.interrupt(s.id)
+diff --git a/apps/zgx/ui/tests/chat_actions.test.luau b/apps/zgx/ui/tests/chat_actions.test.luau
+index d6da19112..a0665155c 100644
+--- a/apps/zgx/ui/tests/chat_actions.test.luau
++++ b/apps/zgx/ui/tests/chat_actions.test.luau
+@@ -178,6 +178,34 @@ test("Stop interrupts the running turn", function()
+ 	expect(app:state("calls")).to_contain("interrupt:s1")
+ end)
+ 
++test("Stop stays past the turn while work it left runs, and stops that", function()
++	local app = mount("chat_fixture.luau")
++	app:resize(900, 700)
++	open(app, "s2")
++	app:command("start_reply")
++	settle(app)
++	app:command("end_reply")
++	settle(app)
++	expect(app:has('role:button "Stop"')).to_be(false)
++	app:command("task_running")
++	settle(app)
++	app:click('role:button "Stop"')
++	settle(app)
++	expect(app:state("calls")).to_contain("interrupt:s2")
++end)
++
++test("Stop stays while a chat it delegated works", function()
++	local app = mount("chat_fixture.luau")
++	app:resize(900, 700)
++	open(app, "s2")
++	expect(app:has('role:button "Stop"')).to_be(false)
++	app:command("delegated")
++	settle(app)
++	app:click('role:button "Stop"')
++	settle(app)
++	expect(app:state("calls")).to_contain("interrupt:s2")
++end)
++
+ test("words inserted from elsewhere land in the draft, with the keys", function()
+ 	local app = mount("chat_fixture.luau")
+ 	app:resize(900, 700)
+diff --git a/crates/engine/src/doc_host.rs b/crates/engine/src/doc_host.rs
+index 9ccfd6c18..cfc9b8016 100644
+--- a/crates/engine/src/doc_host.rs
++++ b/crates/engine/src/doc_host.rs
+@@ -386,6 +386,7 @@ struct DocHostInner {
+     /// Pending entry no retry could ever reach (2026-08-19 swallowed-send).
+     executing: Mutex<HashSet<String>>,
+     outcomes_awaiting_row: Mutex<HashMap<String, RelayedOutcome>>,
++    chats_to_stop_whole: Mutex<HashSet<String>>,
+     /// The roads to other devices (engine assembly, edge runtimes only):
+     /// the direct link when a host serves one and it's up, else the relay
+     /// (crate::direct_rpc::Roads). Carries queued attachment bytes and the
+@@ -536,6 +537,12 @@ enum GraceKey<'a> {
+     Chat(&'a str),
+ }
+ 
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum StopScope {
++    TurnIfRunning,
++    Whole,
++}
++
+ struct RelayedOutcome {
+     status: SessionCommandStatus,
+     resolution: Option<String>,
+@@ -1514,6 +1521,7 @@ impl DocHost {
+                 connectivity_grace: Mutex::new(DegradeGrace::default()),
+                 executing: Mutex::new(HashSet::new()),
+                 outcomes_awaiting_row: Mutex::new(HashMap::new()),
++                chats_to_stop_whole: Mutex::new(HashSet::new()),
+                 roads: std::sync::RwLock::new(None),
+                 http: reqwest::Client::builder()
+                     .pool_max_idle_per_host(2)
+@@ -4634,6 +4642,13 @@ impl DocHost {
+         self.queue_command_with_transfers(chat_id, payload, Vec::new())
+     }
+ 
++    /// A Stop that ends the chat's background work and delegated chats with
++    /// its turn, as a Stop with no turn running does.
++    pub fn queue_whole_stop(&self, chat_id: &str) -> Result<String, EngineError> {
++        lock(&self.inner.chats_to_stop_whole).insert(chat_id.to_owned());
++        self.queue_command(chat_id, SessionCommandPayload::Interrupt {})
++    }
++
+     /// [`Self::queue_command`] plus queued-attachment transfers: the command's
+     /// `pending://` refs name bytes already committed to THIS device's uploads
+     /// dir; when another device hosts the chat, a background task pushes them
+@@ -5634,17 +5649,20 @@ impl DocHost {
+     /// Stop the active turn without treating the resulting Idle transition as
+     /// permission to release the next queued message. The same lock used by
+     /// drains closes the race between clicking Cancel and the status watcher.
+-    /// A parked runtime still running background work is stopped too: the
+-    /// idle reaper spares it, so Stop is what ends that work.
+     async fn interrupt_and_pause_queue(
+         &self,
+         sessions: &SessionsEngine,
+         handle: &Arc<ChatDocHandle>,
++        scope: StopScope,
+     ) -> Result<bool, EngineError> {
+         let _drain = handle.drain_lock.lock().await;
+-        // What it delegated stops with it, here and on other devices, whether
+-        // its turn runs or ended into waiting on it.
+-        let delegated = sessions.stop_delegated(&handle.chat_id);
++        let turn_only =
++            scope == StopScope::TurnIfRunning && sessions.turn_in_flight(&handle.chat_id);
++        let delegated = if turn_only {
++            Vec::new()
++        } else {
++            sessions.stop_delegated(&handle.chat_id)
++        };
+         for child in &delegated {
+             crate::delegation::interrupt(self, child);
+         }
+@@ -5656,7 +5674,12 @@ impl DocHost {
+         handle.queue_frozen_by_recovery.store(false, Ordering::Release);
+         handle.queue_paused.store(true, Ordering::Release);
+         self.cancel_held_sends(handle);
+-        match sessions.interrupt(&handle.chat_id).await {
++        let stopped = if turn_only {
++            sessions.stop_turn(&handle.chat_id).await
++        } else {
++            sessions.interrupt(&handle.chat_id).await
++        };
++        match stopped {
+             Ok(true) => Ok(true),
+             Ok(false) => {
+                 handle.queue_paused.store(false, Ordering::Release);
+@@ -7293,7 +7316,12 @@ impl DocHost {
+                         .collect();
+                     sessions.cancel_sent_messages(&handle.chat_id, earlier);
+                 }
+-                self.interrupt_and_pause_queue(sessions, handle).await?;
++                let scope = if lock(&self.inner.chats_to_stop_whole).remove(&handle.chat_id) {
++                    StopScope::Whole
++                } else {
++                    StopScope::TurnIfRunning
++                };
++                self.interrupt_and_pause_queue(sessions, handle, scope).await?;
+                 Ok((SessionCommandStatus::Applied, None))
+             }
+             SessionCommandPayload::RespondInput {
+diff --git a/crates/engine/src/managed.rs b/crates/engine/src/managed.rs
+index e1c2ac905..89d0a0b5f 100644
+--- a/crates/engine/src/managed.rs
++++ b/crates/engine/src/managed.rs
+@@ -134,10 +134,7 @@ impl RpcService for ManagedRpc {
+                 {
+                     // The person's own Stop, on each chat still working.
+                     for chat in sessions.chats_with_work() {
+-                        match doc_host.queue_command(
+-                            &chat,
+-                            zeron_doc::SessionCommandPayload::Interrupt {},
+-                        ) {
++                        match doc_host.queue_whole_stop(&chat) {
+                             Ok(_) => stopped += 1,
+                             Err(err) => tracing::warn!(chat, error = %err, "couldn't stop a chat as the app quit"),
+                         }
+diff --git a/crates/engine/src/sessions.rs b/crates/engine/src/sessions.rs
+index 783ae851d..5c7e26d2f 100644
+--- a/crates/engine/src/sessions.rs
++++ b/crates/engine/src/sessions.rs
+@@ -2424,10 +2424,10 @@ impl SessionsEngine {
+             .extend(message_ids);
+     }
+ 
+-    /// The user's Stop: a hard boundary. The in-flight turn ends `aborted`
+-    /// and the runtime goes with it — background subagents, background
+-    /// shells, everything the agent runs. The next message resumes the
+-    /// conversation in a fresh process. (Sending, steering and switching
++    /// A hard stop. The in-flight turn ends `aborted` and the runtime goes
++    /// with it — background subagents, background shells, everything the
++    /// agent runs. The next message resumes the conversation in a fresh
++    /// process. (Sending, steering and switching
+     /// models never come here: they keep the runtime and its work.)
+     pub async fn interrupt(&self, chat_id: &str) -> Result<bool, EngineError> {
+         self.note_user_stop(chat_id);
+@@ -2457,10 +2457,9 @@ impl SessionsEngine {
+         }
+     }
+ 
+-    /// End the in-flight turn so another prompt can take its place ("send
+-    /// now"), keeping the runtime and its background work. Its streaming
+-    /// entry is stamped `aborted`; this waits (bounded) for that settlement
+-    /// so callers observe a consistent doc. Returns whether there was a turn
++    /// End the in-flight turn, keeping the runtime and its background work.
++    /// Its streaming entry is stamped `aborted`; this waits (bounded) for
++    /// that settlement so callers observe a consistent doc. Returns whether there was a turn
+     /// (or runtime) to stop.
+     ///
+     /// A driver that [`Harness::stops_turn_in_place`] ends only the turn: the
+diff --git a/crates/engine/tests/delegation.rs b/crates/engine/tests/delegation.rs
+index 40a699ff7..ab9a7dda2 100644
+--- a/crates/engine/tests/delegation.rs
++++ b/crates/engine/tests/delegation.rs
+@@ -551,6 +551,29 @@ async fn settled_only_waits_for_its_whole_cohort() {
+     rig.core.shutdown().await;
+ }
+ 
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_stop_mid_turn_leaves_the_children_working_and_the_next_stops_them() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path(), true);
++    rig.child("a", HarnessId::Codex, &rig.core.device_id);
++    rig.parent_working().await;
++    rig.delegate("a", HarnessId::Codex, "hold a", "always").await;
++    rig.until("a works", |r| r.status_of("a") == Some(SessionStatus::Working)).await;
++    rig.core
++        .doc_host
++        .queue_command("parent", SessionCommandPayload::Interrupt {})
++        .unwrap();
++    rig.until("the parent's turn stops", |r| r.row().status != SessionStatus::Working).await;
++    tokio::time::sleep(Duration::from_millis(300)).await;
++    assert_eq!(rig.status_of("a"), Some(SessionStatus::Working));
++    rig.core
++        .doc_host
++        .queue_command("parent", SessionCommandPayload::Interrupt {})
++        .unwrap();
++    rig.until("a is stopped", |r| r.status_of("a") == Some(SessionStatus::Idle)).await;
++    rig.core.shutdown().await;
++}
++
+ /// A Stop on a waiting parent stops what it delegated, and nothing of it
+ /// comes back: the parent reads stopped, never finished.
+ #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+diff --git a/crates/engine/tests/runtime_survival.rs b/crates/engine/tests/runtime_survival.rs
+index e8e7d2408..f081314a7 100644
+--- a/crates/engine/tests/runtime_survival.rs
++++ b/crates/engine/tests/runtime_survival.rs
+@@ -18,7 +18,7 @@ use futures::StreamExt;
+ use futures::stream::BoxStream;
+ use tokio::sync::mpsc;
+ 
+-use zeron_doc::{MessageStatus, SessionCommandPayload};
++use zeron_doc::{MessageStatus, SessionCommandPayload, SessionCommandStatus};
+ use zeron_engine::{EngineCore, HarnessRegistry};
+ use zeron_harness::{Harness, HarnessError, RunControls, TurnControl};
+ use zeron_proto::{
+@@ -268,6 +268,40 @@ async fn wait_for(mut predicate: impl FnMut() -> bool, what: &str) {
+     }
+ }
+ 
++fn turn_stopped(rig: &Rig) -> bool {
++    status(&rig.core) == Some(SessionStatus::Idle)
++        && rig
++            .core
++            .doc_host
++            .open(CHAT)
++            .unwrap()
++            .doc()
++            .read_entries()
++            .unwrap()
++            .iter()
++            .any(|entry| entry.status == Some(MessageStatus::Aborted))
++}
++
++async fn stop_and_settle(rig: &Rig) {
++    let stop = rig
++        .core
++        .doc_host
++        .queue_command(CHAT, SessionCommandPayload::Interrupt {})
++        .unwrap();
++    let doc = rig.core.doc_host.open(CHAT).unwrap();
++    wait_for(
++        || {
++            doc.doc()
++                .read_commands()
++                .unwrap()
++                .iter()
++                .any(|c| c.id == stop && c.status != SessionCommandStatus::Pending)
++        },
++        "the Stop to be done",
++    )
++    .await;
++}
++
+ async fn settle(rig: &Rig, prompts: usize) {
+     wait_for(
+         || {
+@@ -599,11 +633,7 @@ async fn stop_cancels_sends_held_for_the_stopped_turn() {
+         .queue_command(CHAT, SessionCommandPayload::Interrupt {})
+         .unwrap();
+     wait_for(
+-        || {
+-            rig.ledger.kills.load(Ordering::SeqCst) == 1
+-                && status(&rig.core) == Some(SessionStatus::Idle)
+-                && queued(&rig).is_empty()
+-        },
++        || turn_stopped(&rig) && queued(&rig).is_empty(),
+         "the stop to cancel the held send",
+     )
+     .await;
+@@ -698,11 +728,8 @@ async fn a_message_the_stop_cancelled_never_reaches_a_fresh_runtime() {
+     rig.core.sessions.shutdown().await;
+ }
+ 
+-/// "Send now" replaces the in-flight turn but keeps the runtime and its
+-/// background work; the user's Stop is a hard boundary that tears all of it
+-/// down, and the next message starts a fresh process.
+ #[tokio::test]
+-async fn send_now_keeps_the_runtime_and_stop_tears_it_down() {
++async fn a_turn_stop_keeps_the_runtime_and_a_stop_after_it_tears_it_down() {
+     let rig = rig();
+     rig.core
+         .sessions
+@@ -755,16 +782,13 @@ async fn send_now_keeps_the_runtime_and_stop_tears_it_down() {
+     assert_eq!(rig.ledger.spawns.load(Ordering::SeqCst), 1, "one process");
+     assert!(turn.background_live());
+ 
+-    // Stop (the Cancel command): the runtime and its work are gone.
+-    rig.core
+-        .doc_host
+-        .queue_command(CHAT, SessionCommandPayload::Interrupt {})
+-        .unwrap();
+-    wait_for(
+-        || status(&rig.core) == Some(SessionStatus::Idle),
+-        "stop to settle",
+-    )
+-    .await;
++    stop_and_settle(&rig).await;
++    assert_eq!(status(&rig.core), Some(SessionStatus::Idle));
++    assert_eq!(rig.ledger.kills.load(Ordering::SeqCst), 0, "no teardown");
++    assert!(rig.core.sessions.live_run_steerable(CHAT));
++    assert!(turn.background_live());
++
++    stop_and_settle(&rig).await;
+     wait_for(
+         || rig.ledger.kills.load(Ordering::SeqCst) == 1,
+         "the runtime to be torn down",
+@@ -803,16 +827,7 @@ async fn a_stop_right_after_send_stops_that_turn() {
+         .doc_host
+         .queue_command(CHAT, SessionCommandPayload::Interrupt {})
+         .unwrap();
+-    wait_for(
+-        || rig.ledger.kills.load(Ordering::SeqCst) == 1,
+-        "the Stop to tear the turn down",
+-    )
+-    .await;
+-    wait_for(
+-        || status(&rig.core) == Some(SessionStatus::Idle),
+-        "the stopped chat to settle",
+-    )
+-    .await;
++    wait_for(|| turn_stopped(&rig), "the Stop to end the turn").await;
+     assert_eq!(rig.ledger.prompts.lock().unwrap().len(), 1);
+     rig.core.sessions.shutdown().await;
+ }
+@@ -821,7 +836,7 @@ async fn a_stop_right_after_send_stops_that_turn() {
+ /// runtime the Stop was tearing down, and an interrupted run re-dispatches
+ /// nothing — the message showed as sent and never ran.
+ #[tokio::test]
+-async fn a_send_right_after_stop_runs_in_a_fresh_runtime() {
++async fn a_send_right_after_stop_runs_in_the_kept_runtime() {
+     let rig = rig();
+     rig.core
+         .sessions
+@@ -860,12 +875,8 @@ async fn a_send_right_after_stop_runs_in_a_fresh_runtime() {
+     )
+     .await;
+     settle(&rig, 2).await;
+-    assert_eq!(rig.ledger.kills.load(Ordering::SeqCst), 1);
+-    assert_eq!(
+-        rig.ledger.spawns.load(Ordering::SeqCst),
+-        2,
+-        "a fresh runtime"
+-    );
++    assert_eq!(rig.ledger.kills.load(Ordering::SeqCst), 0);
++    assert_eq!(rig.ledger.spawns.load(Ordering::SeqCst), 1);
+     rig.core.sessions.shutdown().await;
+ }
+ 
+@@ -915,53 +926,6 @@ async fn a_send_accepted_by_a_stopping_runtime_is_redispatched() {
+     rig.core.sessions.shutdown().await;
+ }
+ 
+-/// A steer sent before Stop is cancelled with the turn: it must never run
+-/// later in the fresh runtime as if it were the user's next message.
+-#[tokio::test]
+-async fn a_steer_sent_before_stop_is_cancelled_with_it() {
+-    let rig = rig();
+-    rig.core
+-        .sessions
+-        .dispatch(CHAT, HarnessId::Mock, request("hold: working"), None)
+-        .await
+-        .unwrap();
+-    wait_for(
+-        || rig.ledger.prompts.lock().unwrap().len() == 1,
+-        "the agent to be running the turn",
+-    )
+-    .await;
+-    rig.core
+-        .doc_host
+-        .queue_command(
+-            CHAT,
+-            SessionCommandPayload::Run {
+-                request: request("hold: steer before stop"),
+-                message_id: "m-steer".into(),
+-            },
+-        )
+-        .unwrap();
+-    rig.core
+-        .doc_host
+-        .queue_command(CHAT, SessionCommandPayload::Interrupt {})
+-        .unwrap();
+-    wait_for(
+-        || {
+-            rig.ledger.kills.load(Ordering::SeqCst) == 1
+-                && status(&rig.core) == Some(SessionStatus::Idle)
+-        },
+-        "the stop to settle",
+-    )
+-    .await;
+-    tokio::time::sleep(Duration::from_millis(500)).await;
+-    assert_eq!(
+-        rig.ledger.spawns.load(Ordering::SeqCst),
+-        1,
+-        "nothing re-ran"
+-    );
+-    assert_eq!(status(&rig.core), Some(SessionStatus::Idle));
+-    rig.core.sessions.shutdown().await;
+-}
+-
+ /// The idle reaper spares a parked runtime holding background work, so the
+ /// user's Stop must reach it and end that work.
+ #[tokio::test]
+@@ -1001,6 +965,39 @@ async fn stop_ends_a_parked_runtime_holding_background_work() {
+     rig.core.sessions.shutdown().await;
+ }
+ 
++#[tokio::test]
++async fn a_whole_stop_tears_a_running_turn_down_with_its_background_work() {
++    let rig = rig();
++    rig.core
++        .sessions
++        .dispatch(CHAT, HarnessId::Mock, request("hold: build it"), None)
++        .await
++        .unwrap();
++    wait_for(
++        || {
++            status(&rig.core) == Some(SessionStatus::Working)
++                && rig.ledger.turn.lock().unwrap().is_some()
++        },
++        "the turn to run",
++    )
++    .await;
++    rig.ledger
++        .turn
++        .lock()
++        .unwrap()
++        .clone()
++        .unwrap()
++        .set_background(1);
++    rig.core.doc_host.queue_whole_stop(CHAT).unwrap();
++    wait_for(
++        || rig.ledger.kills.load(Ordering::SeqCst) == 1,
++        "the runtime to be torn down",
++    )
++    .await;
++    assert!(!rig.core.sessions.live_run_steerable(CHAT));
++    rig.core.sessions.shutdown().await;
++}
++
+ #[tokio::test(start_paused = true)]
+ async fn the_idle_reaper_spares_a_runtime_holding_background_work() {
+     let rig = rig();
+-- 
+2.55.0.windows.2
+
