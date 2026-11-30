@@ -1,0 +1,212 @@
+From fec66d9863dd6a85dc22e9080e52b49f7499dfa9 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Mon, 30 Nov 2026 14:50:06 +0700
+Subject: [PATCH] =?UTF-8?q?zgx:=20a=20send=20lost=20on=20its=20way=20shows?=
+ =?UTF-8?q?=20failed,=20with=20Retry,=20not=20"Sending=E2=80=A6"=20forever?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A prompt sent from here shows as sending until its copy reaches the
+transcript. One that never would (2026-11-30: the Laptop held a send
+from the PC for the turn's end and dropped it unsent) stayed "Sending…"
+for good, at the bottom of the transcript, under every message after it,
+until the app restarted.
+
+Now a send the engine has listed on its way (WatchWaitingMessages, or a
+queued row in WatchQueue) and lists no more, with no copy in the
+transcript three seconds on, shows failed, with Retry (the send again,
+under the same message id) and Discard, as one the host refused does.
+One the engine hasn't listed yet, held in this device's outbox, or that
+reached the transcript is left as it is; an engine without
+WatchWaitingMessages lists nothing, so nothing changes there.
+apps/zgx/src/chat.rs only. Test: chat::tests::
+a_send_let_go_without_reaching_the_transcript_is_lost, which fails when
+the sends listed aren't noted.
+---
+ apps/zgx/src/chat.rs | 106 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 106 insertions(+)
+
+diff --git a/apps/zgx/src/chat.rs b/apps/zgx/src/chat.rs
+index 27d06eaaa..0890a505b 100644
+--- a/apps/zgx/src/chat.rs
++++ b/apps/zgx/src/chat.rs
+@@ -909,6 +909,7 @@ struct Pending {
+     failure: Option<Outcome>,
+     /// Its id in the engine's outbox while it's held there, to take it out.
+     item: Option<String>,
++    seen_in_engine_lists: bool,
+ }
+ 
+ impl Pending {
+@@ -1343,6 +1344,7 @@ pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
+             request: None,
+             failure: None,
+             item: None,
++            seen_in_engine_lists: false,
+         });
+     });
+     let c = chats.clone();
+@@ -2738,6 +2740,7 @@ impl View {
+                 if let Some(open) = view.open.borrow_mut().as_mut() {
+                     open.queue = item["items"].as_array().cloned().unwrap_or_default();
+                 }
++                view.fail_lost_sends_after_settle();
+                 view.publish_session();
+             }
+         });
+@@ -2750,6 +2753,7 @@ impl View {
+                 if let Some(open) = view.open.borrow_mut().as_mut() {
+                     open.waiting = item["items"].as_array().cloned().unwrap_or_default();
+                 }
++                view.fail_lost_sends_after_settle();
+                 view.publish_session();
+             }
+         });
+@@ -3253,6 +3257,7 @@ impl View {
+             request: Some(with_fields(req.clone(), [("message_id", Value::from(message_id.as_str()))])),
+             failure: None,
+             item: None,
++            seen_in_engine_lists: false,
+         });
+         drop(pending);
+         if !fresh && !chats.running(&id) {
+@@ -3547,6 +3552,7 @@ impl View {
+                             request: None,
+                             failure: None,
+                             item,
++                            seen_in_engine_lists: false,
+                         });
+                         changed = true;
+                     }
+@@ -3572,6 +3578,45 @@ impl View {
+         self.publish_messages();
+     }
+ 
++    fn mark_listed_sends(&self) {
++        let open = self.open.borrow();
++        let Some(open) = open.as_ref() else { return };
++        let mut pending = self.pending.borrow_mut();
++        let Some(prompts) = pending.get_mut(&open.id) else { return };
++        for p in prompts.iter_mut().filter(|p| is_listed(open, &p.id)) {
++            p.seen_in_engine_lists = true;
++        }
++    }
++
++    fn lost_sends(&self) -> Vec<String> {
++        let open = self.open.borrow();
++        let Some(open) = open.as_ref() else { return Vec::new() };
++        let pending = self.pending.borrow();
++        let Some(prompts) = pending.get(&open.id) else { return Vec::new() };
++        prompts
++            .iter()
++            .filter(|p| !p.held && p.waiting == "sending" && p.seen_in_engine_lists)
++            .filter(|p| !is_listed(open, &p.id) && !open.entries.iter().any(|e| *e.id == *p.id))
++            .map(|p| p.id.clone())
++            .collect()
++    }
++
++    fn fail_lost_sends_after_settle(self: &Rc<Self>) {
++        self.mark_listed_sends();
++        let lost = self.lost_sends();
++        if lost.is_empty() {
++            return;
++        }
++        let me = self.clone();
++        engine::get().spawn(async move {
++            zgx::timer::sleep(LOST_SEND_SETTLE).await;
++            let Some(id) = me.open_id() else { return };
++            for message in me.lost_sends().into_iter().filter(|m| lost.contains(m)) {
++                me.mark_failed(&id, &message, None, None);
++            }
++        });
++    }
++
+     fn forget_pending(&self, id: &str, message_id: &str) {
+         let mut pending = self.pending.borrow_mut();
+         if let Some(prompts) = pending.get_mut(id) {
+@@ -7253,6 +7298,13 @@ fn todos(open: &Open) -> Value {
+ /// the shipping app's grace before it calls a send undelivered.
+ const SEND_GRACE_SECONDS: f64 = 60.;
+ 
++fn is_listed(open: &Open, message_id: &str) -> bool {
++    open.waiting.iter().any(|w| w["messageId"].as_str() == Some(message_id))
++        || open.queue.iter().any(|q| q["id"].as_str() == Some(message_id))
++}
++
++const LOST_SEND_SETTLE: std::time::Duration = std::time::Duration::from_secs(3);
++
+ /// Whether a chat (its row) runs on Cloud: made there, or on a Cloud machine.
+ fn on_cloud(chat: &Json) -> bool {
+     chat["cloud"].as_bool() == Some(true) || chat["deviceId"].as_str().is_some_and(|d| zeron_proto::is_cloud_device(d, ""))
+@@ -9858,6 +9910,59 @@ mod tests {
+         assert_eq!(sums, engine.iter().map(super::sum_of).collect::<Vec<_>>(), "the engine's entries, as they are");
+     }
+ 
++    #[test]
++    fn a_send_let_go_without_reaching_the_transcript_is_lost() {
++        use super::{Entry, Open, Pending, View, draft_value};
++        use serde_json::json;
++        use std::cell::{Cell, RefCell};
++        use std::rc::Rc;
++        use zgx_script::{ScriptHost, Value, testing::TestApp};
++        let app = TestApp::new(|runtime| ScriptHost::inline(runtime, "app", "return ui.text { \"x\" }"));
++        let view = Rc::new(View {
++            session: app.host.shared("t.session", Value::Nil),
++            messages: app.host.shared("t.messages", Value::List(Rc::from([]))),
++            subagents: app.host.shared("t.subagents", Value::List(Rc::from([]))),
++            draft: app.host.shared("t.draft", draft_value("", "")),
++            rpc: RefCell::default(),
++            open: RefCell::new(Some(Open { id: "c".into(), heard: true, has_whole: true, ..Open::default() })),
++            pending: RefCell::default(),
++            generation: Cell::new(0),
++            link_kept: Cell::new(0),
++            snapshot: Cell::new(false),
++        });
++        let sent = |id: &str| Pending {
++            id: id.into(),
++            words: "]".into(),
++            paths: Vec::new(),
++            waiting: "sending",
++            retry: None,
++            at: None,
++            held: false,
++            row: false,
++            transfers: Vec::new(),
++            request: None,
++            failure: None,
++            item: None,
++            seen_in_engine_lists: false,
++        };
++        view.pending.borrow_mut().insert("c".into(), vec![sent("waits"), sent("queued"), sent("lands"), sent("unlisted")]);
++        let set = |waiting: serde_json::Value, queue: serde_json::Value| {
++            let mut open = view.open.borrow_mut();
++            let open = open.as_mut().unwrap();
++            open.waiting = waiting.as_array().cloned().unwrap();
++            open.queue = queue.as_array().cloned().unwrap();
++        };
++
++        set(json!([{ "messageId": "waits" }, { "messageId": "lands" }]), json!([{ "id": "queued" }]));
++        view.mark_listed_sends();
++        assert!(view.lost_sends().is_empty(), "all on their way, or not yet listed");
++
++        set(json!([]), json!([]));
++        view.open.borrow_mut().as_mut().unwrap().entries =
++            vec![Entry::new(json!({ "id": "lands", "role": "user", "parts": [], "createdAt": 1_762_000_000_000_i64 }))];
++        assert_eq!(view.lost_sends(), ["waits", "queued"]);
++    }
++
+     /// A prompt sent from here that a reopened chat's opening tail brings
+     /// shows once: the engine's copy, the one pending here let go. Shown twice
+     /// it was two rows with one id, and zgx's virtual list panicked
+@@ -9901,6 +10006,7 @@ mod tests {
+                 request: None,
+                 failure: None,
+                 item: None,
++                seen_in_engine_lists: false,
+             }],
+         );
+         let ids = || -> Vec<String> {
+-- 
+2.55.0.windows.2
+

@@ -1,0 +1,203 @@
+From 59f56057647916d5b04afc8a10922a4acf4cd8ce Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Mon, 30 Nov 2026 14:50:06 +0700
+Subject: [PATCH] engine: a send that reaches its host over the direct link
+ keeps its outcome
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A message sent to a chat on another of the person's computers goes
+straight to its host over the direct link when one is up
+(RELAY_COMMAND, DocHost::ingest_relayed_command), and its command row
+follows through the chat's sync. The host ran it but wrote no outcome:
+the row, when it synced in, read as Pending and already consumed, which
+the drain's dead-command sweep takes for a crash, and stamped it
+Rejected, "interrupted before completion — retry to send again". The
+message had gone out and been answered. Three sends from the PC to a
+chat on the Laptop read so on 2026-11-30.
+
+The relayed command's outcome (executed with its status and resolution,
+rejected with its error, expired, superseded) is now written on its row
+when the row is already here, and otherwise kept for it: the sweep that
+finds the row consumed and unresolved writes the kept outcome instead of
+rejecting it. One file, crates/engine/src/doc_host.rs. Test: e2e's
+a_relayed_send_keeps_its_outcome_when_its_row_syncs_in, which fails
+without the change (the row reads Rejected).
+---
+ crates/engine/src/doc_host.rs | 56 +++++++++++++++++++++++++++++------
+ crates/engine/tests/e2e.rs    | 47 +++++++++++++++++++++++++++++
+ 2 files changed, 94 insertions(+), 9 deletions(-)
+
+diff --git a/crates/engine/src/doc_host.rs b/crates/engine/src/doc_host.rs
+index 5740584c5..9ccfd6c18 100644
+--- a/crates/engine/src/doc_host.rs
++++ b/crates/engine/src/doc_host.rs
+@@ -385,6 +385,7 @@ struct DocHostInner {
+     /// terminalizes the latter as Rejected instead of leaving a forever-
+     /// Pending entry no retry could ever reach (2026-08-19 swallowed-send).
+     executing: Mutex<HashSet<String>>,
++    outcomes_awaiting_row: Mutex<HashMap<String, RelayedOutcome>>,
+     /// The roads to other devices (engine assembly, edge runtimes only):
+     /// the direct link when a host serves one and it's up, else the relay
+     /// (crate::direct_rpc::Roads). Carries queued attachment bytes and the
+@@ -535,6 +536,11 @@ enum GraceKey<'a> {
+     Chat(&'a str),
+ }
+ 
++struct RelayedOutcome {
++    status: SessionCommandStatus,
++    resolution: Option<String>,
++}
++
+ /// Show-slow / hide-fast hysteresis over raw connectivity signals. Pure over
+ /// injected `Instant`s so the grace window is unit-testable.
+ #[derive(Default)]
+@@ -1507,6 +1513,7 @@ impl DocHost {
+                 store_looks: Mutex::new(HashMap::new()),
+                 connectivity_grace: Mutex::new(DegradeGrace::default()),
+                 executing: Mutex::new(HashSet::new()),
++                outcomes_awaiting_row: Mutex::new(HashMap::new()),
+                 roads: std::sync::RwLock::new(None),
+                 http: reqwest::Client::builder()
+                     .pool_max_idle_per_host(2)
+@@ -6285,23 +6292,49 @@ impl DocHost {
+             Ok(false) => Ok("duplicate"),
+             Ok(true) => match disposition {
+                 CommandDisposition::Skip => Ok("duplicate"),
+-                CommandDisposition::Expired => Ok("expired"),
+-                CommandDisposition::Superseded => Ok("superseded"),
+-                CommandDisposition::Execute => match {
++                CommandDisposition::Expired => {
++                    self.write_or_hold_relayed_outcome(&handle, &entry.id, SessionCommandStatus::Expired, None);
++                    Ok("expired")
++                }
++                CommandDisposition::Superseded => {
++                    self.write_or_hold_relayed_outcome(&handle, &entry.id, SessionCommandStatus::Superseded, None);
++                    Ok("superseded")
++                }
++                CommandDisposition::Execute => {
+                     if _prompt_guard.is_some() {
+                         self.await_earlier_controls(&handle, &entry.id).await;
+                     }
+-                    self.execute(&sessions, &handle, &entry).await
+-                } {
+-                    Ok(_) => Ok("executed"),
+-                    Err(err) => Err(err),
+-                },
++                    let executed = self.execute(&sessions, &handle, &entry).await;
++                    let (status, resolution) = match &executed {
++                        Ok((status, resolution)) => (*status, resolution.clone()),
++                        Err(err) => (SessionCommandStatus::Rejected, Some(err.to_string())),
++                    };
++                    self.write_or_hold_relayed_outcome(&handle, &entry.id, status, resolution);
++                    executed.map(|_| "executed")
++                }
+             },
+         };
+         lock(&self.inner.executing).remove(&entry.id);
+         result
+     }
+ 
++    fn write_or_hold_relayed_outcome(
++        &self,
++        handle: &ChatDocHandle,
++        command_id: &str,
++        status: SessionCommandStatus,
++        resolution: Option<String>,
++    ) {
++        if handle
++            .doc
++            .set_command_status(command_id, status, resolution.as_deref())
++            .is_err()
++        {
++            lock(&self.inner.outcomes_awaiting_row)
++                .insert(command_id.to_owned(), RelayedOutcome { status, resolution });
++        }
++    }
++
+     /// One transfer attempt: chunked `UploadChunk` + `UploadCommit` straight
+     /// over the peer link (same wire the UI's legacy path used, so old and
+     /// new engines interoperate). The road is picked again each time the
+@@ -6665,6 +6698,12 @@ impl DocHost {
+                     && !lock(&self.inner.executing).contains(&c.id)
+                     && still_pending(&c.id)
+                 {
++                    skipped.insert(c.id.clone());
++                    let relayed = lock(&self.inner.outcomes_awaiting_row).remove(&c.id);
++                    if let Some(RelayedOutcome { status, resolution }) = relayed {
++                        self.resolve_command(handle, &c.id, status, resolution.as_deref());
++                        continue;
++                    }
+                     tracing::warn!(chat = %handle.chat_id, command = %c.id,
+                         "command consumed but never resolved (crash mid-execute?); rejecting");
+                     self.resolve_command(
+@@ -6673,7 +6712,6 @@ impl DocHost {
+                         SessionCommandStatus::Rejected,
+                         Some("interrupted before completion — retry to send again"),
+                     );
+-                    skipped.insert(c.id.clone());
+                 }
+             }
+             let Some(entry) = commands
+diff --git a/crates/engine/tests/e2e.rs b/crates/engine/tests/e2e.rs
+index 2518461a0..076ee5f4d 100644
+--- a/crates/engine/tests/e2e.rs
++++ b/crates/engine/tests/e2e.rs
+@@ -1157,6 +1157,53 @@ async fn processed_commands_are_skipped_on_redelivery() {
+     assert_eq!(verdict, zeron_doc::CommandDisposition::Skip);
+ }
+ 
++#[tokio::test]
++async fn a_relayed_send_keeps_its_outcome_when_its_row_syncs_in() {
++    let dir = tempfile::tempdir().unwrap();
++    let core = assemble(
++        dir.path(),
++        Arc::new(MockHarness {
++            script: mock_script(),
++        }),
++    );
++    let handle = core.doc_host.open(CHAT).unwrap();
++    let entry = SessionCommandEntry {
++        id: "cmd-relayed".into(),
++        payload: SessionCommandPayload::Run {
++            request: run_request("hello"),
++            message_id: "m-relayed".into(),
++        },
++        issued_by: VIEWER.into(),
++        issued_at: chrono::Utc::now().timestamp_millis(),
++        based_on: None,
++        expires_at: None,
++        status: SessionCommandStatus::Pending,
++        resolution: None,
++    };
++    assert_eq!(
++        core.doc_host
++            .ingest_relayed_command(CHAT, entry.clone())
++            .await
++            .unwrap(),
++        "executed"
++    );
++    handle.doc().queue_command(&entry).unwrap();
++
++    wait_for(
++        || {
++            command_status(&core, "cmd-relayed")
++                .is_some_and(|(status, _)| status != SessionCommandStatus::Pending)
++        },
++        "the relayed send's row resolved",
++    )
++    .await;
++    assert_eq!(
++        command_status(&core, "cmd-relayed"),
++        Some((SessionCommandStatus::Applied, None))
++    );
++    assert!(entries(&core).iter().any(|e| e.id == "m-relayed"));
++}
++
+ /// The v0.2.12 field report: a send whose command was consumed by the ledger
+ /// but never executed (crash between mark and resolve) was invisible to
+ /// every retry — the drain filters processed ids, so the session was dead
+-- 
+2.55.0.windows.2
+
