@@ -1,4 +1,4 @@
-From dfae2a5a3754def5e83489d22d1639a755b425b0 Mon Sep 17 00:00:00 2001
+From 8c3c343953c6fc25f443f06a125203eb93c197f7 Mon Sep 17 00:00:00 2001
 From: hoangvu12 <hggaming91@gmail.com>
 Date: Sat, 28 Nov 2026 14:47:27 +0700
 Subject: [PATCH] engine: a message sent while Claude works goes in after the
@@ -16,31 +16,49 @@ Now, while a Claude Code turn runs, the chat host's queue hands a message
 sent meanwhile to the turn at once, marked after_tools (SteerMessage, new
 field), which the Claude driver writes as priority "next": nothing is
 stopped or moved, and a turn that ends first takes it as its next prompt.
-It shows in the transcript as a sent message, and the reply splits where
-Claude reads it, as a steer's does. What still waits for the turn's end,
-as before: a command (/name, which Claude Code also runs after the
-turn), a row sent with another model or effort, a row whose images are
-still on their way, anything after a Stop (the queue stays paused), and
-everything while the context compacts, while Claude waits on a question,
-or while an agent update is pending; and every row of any other agent.
-A row that can't go in goes back to the head of the queue. The queue's
-Steer and Send now buttons are unchanged.
+What still waits for the turn's end, as before: a command (/name, which
+Claude Code also runs after the turn), a row sent with another model or
+effort, a row whose images are still on their way, anything after a Stop
+(the queue stays paused), and everything while the context compacts,
+while Claude waits on a question, or while an agent update is pending;
+and every row of any other agent. The queue's Steer and Send now buttons
+are unchanged.
+
+A handed-over row stays in the queue until Claude reads it: its delivery
+gate becomes HandedToAgent (zeron-doc), so nothing sends it again, and
+rows behind it are handed over in order. The app shows it as "Claude
+reads it after the running tool", with no Send, Edit or Remove; the host
+refuses edits and removal too, since Claude Code can't take back one
+message alone. It reaches the transcript only when the CLI confirms
+reading it (Steered, also when the turn ended first and it started the
+next one): written where the reply splits, and out of the queue in the
+same step. Until then the run's steer ledger holds it; a row the run no
+longer holds (a Stop cancelled it, the run died or reclaimed it, the
+engine restarted) is an ordinary queued row again at the next drain, never
+re-sent from the ledger and never in the transcript twice.
 
 crates/harness (SteerMessage::after_tools; the Claude driver's
-message_priority; every SteerMessage literal gets the field) and
-crates/engine (sessions: takes_after_tools, steer_after_tools; doc_host:
-QueueSend::AfterTools in drain_queue and dispatch_queued). Tests:
-claude's a_message_sent_mid_turn_waits_for_the_open_tools, engine's
-a_message_sent_mid_turn_goes_in_after_the_open_tools (a command at the
-head holds the queue; once it's gone the message reaches the agent
-mid-turn marked after_tools, and the queue empties).
+message_priority; every SteerMessage literal gets the field), crates/doc
+(QueueDeliveryGate::HandedToAgent), crates/engine (sessions:
+takes_after_tools, steer_after_tools, the ledger's queued entries written
+on Steered; doc_host: QueueSend::AfterTools, the gate, return_unread_rows,
+agent_read_queued), crates/client (the gate maps to no client gate) and
+apps/zgx (the row's waiting words). Tests: claude's
+a_message_sent_mid_turn_waits_for_the_open_tools, engine's
+a_message_sent_mid_turn_goes_in_after_the_open_tools,
+a_handed_message_stays_queued_until_the_agent_reads_it and
+a_stop_before_the_agent_reads_a_handed_message_puts_it_back_in_the_queue;
+zgx's a_row_handed_to_claude_says_when_it_reads_it_and_has_no_remove.
 ---
- crates/engine/src/doc_host.rs                 |  58 +++++++-
- crates/engine/src/sessions.rs                 | 129 ++++++++++++++++++
+ apps/zgx/src/chat.rs                          |  35 ++-
+ crates/client/src/session/mod.rs              |  11 +-
+ crates/doc/src/queue.rs                       |   4 +
+ crates/engine/src/doc_host.rs                 | 127 +++++++-
+ crates/engine/src/sessions.rs                 | 287 +++++++++++++++++-
  .../examples/cursor_stability_probe.rs        |   5 +-
  .../harness/examples/cursor_steering_probe.rs |   1 +
  crates/harness/examples/steering_probe.rs     |   2 +-
- crates/harness/src/claude/mod.rs              |  41 +++++-
+ crates/harness/src/claude/mod.rs              |  41 ++-
  crates/harness/src/lib.rs                     |   7 +
  crates/harness/src/opencode/tests.rs          |   3 +
  crates/harness/tests/acp.rs                   |   4 +
@@ -52,10 +70,111 @@ mid-turn marked after_tools, and the queue empties).
  crates/harness/tests/pi_live.rs               |   2 +
  crates/harness/tests/pi_rpc.rs                |   5 +
  crates/harness/tests/real_acp_lifecycle.rs    |   2 +-
- 17 files changed, 277 insertions(+), 6 deletions(-)
+ 20 files changed, 529 insertions(+), 31 deletions(-)
 
+diff --git a/apps/zgx/src/chat.rs b/apps/zgx/src/chat.rs
+index 90eeaabd47c5d5461a7945c026d63b8964d9d7bc..27d06eaaa7c18e6a85d48e15e0d0e5067d05f1d5 100644
+--- a/apps/zgx/src/chat.rs
++++ b/apps/zgx/src/chat.rs
+@@ -7121,11 +7121,18 @@ fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
+                 fields.push(("editing", Value::Bool(true)));
+             }
+             let gate = &q["deliveryGate"];
+-            if gate["kind"].as_str() == Some("editing") && !mine {
+-                let who = gate["ownerDeviceId"].as_str().unwrap_or_default();
+-                if held_elsewhere(chats.here.borrow().as_deref(), who) {
+-                    fields.push(("locked", Value::from("Being edited on another device")));
++            match gate["kind"].as_str() {
++                Some("editing") if !mine => {
++                    let who = gate["ownerDeviceId"].as_str().unwrap_or_default();
++                    if held_elsewhere(chats.here.borrow().as_deref(), who) {
++                        fields.push(("locked", Value::from("Being edited on another device")));
++                    }
++                }
++                Some("handedToAgent") => {
++                    fields.push(("waiting", Value::from("Claude reads it after the running tool")));
++                    fields.push(("removable", Value::Bool(false)));
+                 }
++                _ => {}
+             }
+             if !q["config"].is_null() && runs_otherwise(&config, &q["config"]) {
+                 fields.push(("reconfigures", Value::Bool(true)));
+@@ -8379,6 +8386,26 @@ mod tests {
+         assert!(matches!(session_value(&chats, &open, false).field("model"), None | Some(Value::Nil)));
+     }
+ 
++    #[test]
++    fn a_row_handed_to_claude_says_when_it_reads_it_and_has_no_remove() {
++        let chats = Chats::default();
++        let open = Open {
++            id: "c".into(),
++            queue: vec![
++                json!({ "id": "q1", "text": "also check the tests", "deliveryGate": { "kind": "handedToAgent" } }),
++                json!({ "id": "q2", "text": "then the docs" }),
++            ],
++            ..Open::default()
++        };
++        let session = session_value(&chats, &open, false);
++        let Some(Value::List(rows)) = session.field("queue") else { panic!("a queue") };
++        let rows: Vec<&Value> = rows.iter().collect();
++        assert_eq!(text_of(rows[0], "waiting"), "Claude reads it after the running tool");
++        assert!(matches!(rows[0].field("removable"), Some(Value::Bool(false))));
++        assert!(rows[1].field("waiting").is_none());
++        assert!(rows[1].field("removable").is_none());
++    }
++
+     /// A new chat shows the agent and model it was sent with from its first
+     /// frame: on Cloud its row has no config until Cloud has made it and
+     /// the first send's config lands, and was shown meanwhile as Claude Code
+diff --git a/crates/client/src/session/mod.rs b/crates/client/src/session/mod.rs
+index 2ab095af76e37e24964ab68b488b23261d6ed70a..d75e9d520737ac9304ab7caa2d62e39738959297 100644
+--- a/crates/client/src/session/mod.rs
++++ b/crates/client/src/session/mod.rs
+@@ -886,21 +886,22 @@ fn queue_item(item: &QueuedMessage, device_id: &str, pending: &HashSet<String>)
+         from_this_device: item.issued_by == device_id,
+         issued_at_ms: item.issued_at,
+         edited_at_ms: item.edited_at,
+-        gate: item.delivery_gate.as_ref().map(|gate| match gate {
++        gate: item.delivery_gate.as_ref().and_then(|gate| match gate {
+             QueueDeliveryGate::Editing {
+                 owner_device_id,
+                 expires_at_ms,
+                 ..
+-            } => QueueGate::Editing {
++            } => Some(QueueGate::Editing {
+                 owner_device_id: owner_device_id.clone(),
+                 expires_at_ms: *expires_at_ms,
+                 mine: owner_device_id == device_id,
+-            },
++            }),
+             QueueDeliveryGate::ReviewRequired {
+                 owner_device_id, ..
+-            } => QueueGate::ReviewRequired {
++            } => Some(QueueGate::ReviewRequired {
+                 owner_device_id: owner_device_id.clone(),
+-            },
++            }),
++            QueueDeliveryGate::HandedToAgent => None,
+         }),
+         action_pending: pending.contains(&item.id),
+     }
+diff --git a/crates/doc/src/queue.rs b/crates/doc/src/queue.rs
+index 93cf30e083cb88eb135d8bca9a37c116598f579b..8d08cb7c8d5b6b95a71e014098f015744c75da11 100644
+--- a/crates/doc/src/queue.rs
++++ b/crates/doc/src/queue.rs
+@@ -81,6 +81,10 @@ pub enum QueueDeliveryGate {
+         since_ms: i64,
+         base_text_hash: String,
+     },
++    /// Handed to the agent's running turn, which reads it once its open tool
++    /// calls return. The row leaves the queue when the agent reads it, or
++    /// becomes an ordinary row again if the agent never does.
++    HandedToAgent,
+ }
+ 
+ fn is_false(value: &bool) -> bool {
 diff --git a/crates/engine/src/doc_host.rs b/crates/engine/src/doc_host.rs
-index e14122782f80fa3b92a332117f2e788cf3739afb..0653d33021e60f51f6664d8d23c0af0bf8421b80 100644
+index e14122782f80fa3b92a332117f2e788cf3739afb..5740584c539b202cca14ba951c00aeb32c856c70 100644
 --- a/crates/engine/src/doc_host.rs
 +++ b/crates/engine/src/doc_host.rs
 @@ -636,6 +636,11 @@ enum QueueSend {
@@ -70,7 +189,95 @@ index e14122782f80fa3b92a332117f2e788cf3739afb..0653d33021e60f51f6664d8d23c0af0b
      /// The user said now: stop what is running first.
      Interrupt,
  }
-@@ -5386,7 +5391,36 @@ impl DocHost {
+@@ -683,6 +688,22 @@ fn queue_text_hash(text: &str) -> String {
+     format!("{:x}", Sha256::digest(text.as_bytes()))
+ }
+ 
++fn is_handed_to_agent(row: &QueuedMessage) -> bool {
++    row.delivery_gate == Some(QueueDeliveryGate::HandedToAgent)
++}
++
++/// The agent already holds a row handed to it, and Claude Code can't take
++/// back one message alone: what it reads is what was sent.
++fn refuse_handed_to_agent(handle: &ChatDocHandle, id: &str) -> Result<(), EngineError> {
++    let queue = handle.doc.read_queue()?;
++    if queue.iter().any(|row| row.id == id && is_handed_to_agent(row)) {
++        return Err(EngineError::Other(
++            "the agent already has this message; it reads it after the running tool".into(),
++        ));
++    }
++    Ok(())
++}
++
+ #[derive(Debug, Clone, Serialize)]
+ #[serde(
+     tag = "outcome",
+@@ -4798,6 +4819,7 @@ impl DocHost {
+         text: &str,
+     ) -> Result<bool, EngineError> {
+         let handle = self.open(chat_id)?;
++        refuse_handed_to_agent(&handle, id)?;
+         let changed = handle.doc.set_queued_text(id, text, now_ms())?;
+         if changed {
+             handle.publish_queue();
+@@ -4836,6 +4858,7 @@ impl DocHost {
+         }
+         let handle = self.open(chat_id)?;
+         let _drain = handle.drain_lock.lock().await;
++        refuse_handed_to_agent(&handle, id)?;
+         let removed = handle.doc.remove_queued(id)?;
+         if removed {
+             handle.publish_queue();
+@@ -4870,6 +4893,7 @@ impl DocHost {
+         else {
+             return Ok(BeginQueueEditOutcome::Missing);
+         };
++        refuse_handed_to_agent(&handle, id)?;
+         // The same editor asking again (its Acquired reply was lost to a
+         // dropped app socket, or it reopened the chat) takes its own lease
+         // over: refusing it locked a person out of their own message for a
+@@ -5059,7 +5083,9 @@ impl DocHost {
+                     base_text_hash,
+                     ..
+                 }) => (previous_lease_id, base_text_hash),
+-                None => return Ok(FinishQueueEditOutcome::Lost),
++                Some(QueueDeliveryGate::HandedToAgent) | None => {
++                    return Ok(FinishQueueEditOutcome::Lost);
++                }
+             };
+             if current_lease != lease_id {
+                 return Ok(FinishQueueEditOutcome::Lost);
+@@ -5344,11 +5370,20 @@ impl DocHost {
+         // unnecessary while it waited simply finds nothing to do.
+         let _drain = handle.drain_lock.lock().await;
+         self.thaw_recovered_queue(handle, &sessions);
++        Self::return_unread_rows(handle, &sessions);
+         if handle.queue_paused.load(Ordering::Acquire) {
+             return;
+         }
+         loop {
+-            let Ok(Some(head)) = handle.doc.read_queue().map(|q| q.into_iter().next()) else {
++            let Ok(queue) = handle.doc.read_queue() else {
++                return;
++            };
++            let Some((behind_a_handed_row, head)) = queue
++                .into_iter()
++                .enumerate()
++                .find(|(_, row)| !is_handed_to_agent(row))
++                .map(|(at, row)| (at > 0, row))
++            else {
+                 return;
+             };
+             match &head.delivery_gate {
+@@ -5379,14 +5414,47 @@ impl DocHost {
+                     return;
+                 }
+                 Some(QueueDeliveryGate::ReviewRequired { .. }) => return,
+-                None => {}
++                Some(QueueDeliveryGate::HandedToAgent) | None => {}
+             }
+             // In flight, not just Working: an agent parked on a question owns
+             // the turn too, and the composer queues on the same reading. Taking
              // `AwaitingInput` for idle would send the follow-up as a fresh turn
              // and abandon the question.
              if sessions.turn_in_flight(&handle.chat_id) {
@@ -89,26 +296,66 @@ index e14122782f80fa3b92a332117f2e788cf3739afb..0653d33021e60f51f6664d8d23c0af0b
 +                        .as_ref()
 +                        .is_none_or(|cfg| sessions.live_run_matches_config(&handle.chat_id, cfg))
 +                    && sessions.takes_after_tools(&handle.chat_id, &head.text);
-+                if !takes {
++                if !takes
++                    || !handle
++                        .doc
++                        .set_queued_delivery_gate(&head.id, Some(&QueueDeliveryGate::HandedToAgent))
++                        .unwrap_or(false)
++                {
 +                    return;
 +                }
-+                let Ok(Some(item)) = handle.doc.take_queued(&head.id) else {
-+                    return;
-+                };
-+                lock(&handle.steered_rows).retain(|row| row != &item.id);
++                lock(&handle.steered_rows).retain(|row| row != &head.id);
 +                handle.publish_queue();
-+                if let Err(err) = self.dispatch_queued(handle, &item, QueueSend::AfterTools).await {
-+                    // Back where it was: it goes at the turn's end instead.
++                if let Err(err) = self.dispatch_queued(handle, &head, QueueSend::AfterTools).await {
 +                    tracing::info!(chat = %handle.chat_id, error = %err, "a message sent mid-turn waits for the turn's end");
-+                    let _ = handle.doc.insert_queued(0, &item);
++                    let _ = handle.doc.set_queued_delivery_gate(&head.id, None);
 +                    handle.publish_queue();
 +                    return;
 +                }
 +                continue;
++            }
++            if behind_a_handed_row {
++                return;
              }
              // A row from another device names its images by `pending://` ref
              // while the bytes chase it over the peer link. Hold it (in order)
-@@ -5608,6 +5642,28 @@ impl DocHost {
+@@ -5424,6 +5492,35 @@ impl DocHost {
+         }
+     }
+ 
++    fn return_unread_rows(handle: &ChatDocHandle, sessions: &SessionsEngine) {
++        let Ok(queue) = handle.doc.read_queue() else {
++            return;
++        };
++        let mut returned = false;
++        for row in queue.iter().filter(|row| is_handed_to_agent(row)) {
++            if !sessions.holds_unread(&handle.chat_id, &row.id) {
++                returned |= handle.doc.set_queued_delivery_gate(&row.id, None).unwrap_or(false);
++            }
++        }
++        if returned {
++            handle.publish_queue();
++        }
++    }
++
++    pub(crate) fn agent_read_queued(
++        &self,
++        chat_id: &str,
++        message_id: &str,
++        text: &str,
++    ) -> Result<(), EngineError> {
++        let handle = self.open(chat_id)?;
++        handle.write_user_message(message_id, text, now_ms())?;
++        if handle.doc.remove_queued(message_id)? {
++            handle.publish_queue();
++        }
++        Ok(())
++    }
++
+     /// Start `chat_id`'s next turn with a wake Zeron wrote
+     /// ([`crate::delegation`]). `false` when a turn is in flight (or nothing
+     /// may start now): it's sent once that's over. Never queued as a row: a
+@@ -5608,6 +5705,28 @@ impl DocHost {
              queued_message_prompt(&item.text, &attachments)
          };
          self.resolve_attachment_refs(&mut prompt, &mut attachments);
@@ -138,10 +385,18 @@ index e14122782f80fa3b92a332117f2e788cf3739afb..0653d33021e60f51f6664d8d23c0af0b
              && item
                  .config
 diff --git a/crates/engine/src/sessions.rs b/crates/engine/src/sessions.rs
-index a0368973f7f87bd283ff7ef795244fb72061ba46..d92687e0b8840040062104f2a379d25224067875 100644
+index a0368973f7f87bd283ff7ef795244fb72061ba46..783ae851d5c937b7171b2978b912ebc938d7200f 100644
 --- a/crates/engine/src/sessions.rs
 +++ b/crates/engine/src/sessions.rs
-@@ -1525,6 +1525,7 @@ impl SessionsEngine {
+@@ -257,6 +257,7 @@ struct RoutedSteer {
+     /// Accepted after the user's Stop began tearing the runtime down: the
+     /// Stop did not cancel it, so the message still runs.
+     after_stop: bool,
++    queued: bool,
+     /// The run configuration it was sent with, images included: an orphan
+     /// re-dispatches exactly this, not whatever the chat's latest request
+     /// became. `None` when the chat had no recorded request.
+@@ -1525,6 +1526,7 @@ impl SessionsEngine {
                      // A changed model/effort/option the live process adopts
                      // in place: replacing it killed its background work.
                      config: reconfigure.then(|| Box::new(request.clone())),
@@ -149,7 +404,15 @@ index a0368973f7f87bd283ff7ef795244fb72061ba46..d92687e0b8840040062104f2a379d252
                  };
                  if let Ok(permit) = steer_tx.reserve().await {
                      // Commit the reserved slot atomically with the update
-@@ -2127,6 +2128,58 @@ impl SessionsEngine {
+@@ -1539,6 +1541,7 @@ impl SessionsEngine {
+                                 message_id: user_id.clone(),
+                                 fork_history: bootstrap.is_some(),
+                                 after_stop: retiring.load(std::sync::atomic::Ordering::Acquire),
++                                queued: false,
+                                 request: Some(Box::new(request.clone())),
+                             });
+                             permit.send(message);
+@@ -2127,6 +2130,66 @@ impl SessionsEngine {
          attachments: Vec<String>,
          message_id: Option<String>,
          issued_at: i64,
@@ -197,6 +460,14 @@ index a0368973f7f87bd283ff7ef795244fb72061ba46..d92687e0b8840040062104f2a379d252
 +            .await
 +    }
 +
++    pub(crate) fn holds_unread(&self, chat_id: &str, message_id: &str) -> bool {
++        lock(&self.inner.runs).get(chat_id).is_some_and(|h| {
++            lock(&h.routed_steers)
++                .iter()
++                .any(|s| s.queued && s.message_id == message_id)
++        })
++    }
++
 +    async fn steer_into(
 +        &self,
 +        chat_id: &str,
@@ -208,7 +479,7 @@ index a0368973f7f87bd283ff7ef795244fb72061ba46..d92687e0b8840040062104f2a379d252
      ) -> Result<SteerOutcome, EngineError> {
          let target = lock(&self.inner.runs)
              .get(chat_id)
-@@ -2165,6 +2218,7 @@ impl SessionsEngine {
+@@ -2165,6 +2228,7 @@ impl SessionsEngine {
              message_id: Some(user_id.clone()),
              attachments,
              config: None,
@@ -216,7 +487,132 @@ index a0368973f7f87bd283ff7ef795244fb72061ba46..d92687e0b8840040062104f2a379d252
          };
          // Saturation is backpressure, not a dead runtime. Waiting for room
          // preserves the live process and every accepted message in a burst.
-@@ -8895,6 +8949,9 @@ mod tests {
+@@ -2182,6 +2246,7 @@ impl SessionsEngine {
+                 message_id: user_id.clone(),
+                 fork_history: bootstrap.is_some(),
+                 after_stop: retiring.load(std::sync::atomic::Ordering::Acquire),
++                queued: after_tools,
+                 request: sent_with,
+             });
+             permit.send(message);
+@@ -2189,8 +2254,10 @@ impl SessionsEngine {
+         if accepted.is_none() {
+             return Ok(SteerOutcome::DeferredByUpdate);
+         }
+-        let handle = self.doc_handle(chat_id)?;
+-        handle.write_user_message(&user_id, prompt, issued_at.min(now_ms()))?;
++        if !after_tools {
++            let handle = self.doc_handle(chat_id)?;
++            handle.write_user_message(&user_id, prompt, issued_at.min(now_ms()))?;
++        }
+         // A routed steer is a turn too. Fired here (not only on the confirmed
+         // path) — a reclaim falls back to dispatch, which just re-snapshots.
+         if let Some(request) = self.last_request(chat_id) {
+@@ -2201,7 +2268,9 @@ impl SessionsEngine {
+                 history_sent.store(true, std::sync::atomic::Ordering::Release);
+             }
+             self.set_status(chat_id, SessionStatus::Working, false);
+-            self.inner.note_message(chat_id, prompt);
++            if !after_tools {
++                self.inner.note_message(chat_id, prompt);
++            }
+             return Ok(SteerOutcome::Accepted);
+         }
+         // The run died around the send. Exit drain claimed the entry → its
+@@ -2217,7 +2286,9 @@ impl SessionsEngine {
+         if reclaimed {
+             return Ok(SteerOutcome::NotSteerable);
+         }
+-        self.inner.note_message(chat_id, prompt);
++        if !after_tools {
++            self.inner.note_message(chat_id, prompt);
++        }
+         Ok(SteerOutcome::Accepted)
+     }
+ 
+@@ -5207,6 +5278,23 @@ fn render_parts(parts: &[MessagePart]) -> Vec<MessagePart> {
+         .collect()
+ }
+ 
++fn confirm_oldest_steer(
++    inner: &Inner,
++    chat_id: &str,
++    ledger: &Mutex<std::collections::VecDeque<RoutedSteer>>,
++) -> Option<RoutedSteer> {
++    let oldest = lock(ledger).front().cloned()?;
++    if oldest.queued {
++        if let Some(host) = inner.doc_host()
++            && let Err(err) = host.agent_read_queued(chat_id, &oldest.message_id, &oldest.prompt)
++        {
++            tracing::warn!(chat = %chat_id, error = %err, "a message the agent read didn't reach the transcript");
++        }
++        inner.note_message(chat_id, &oldest.prompt);
++    }
++    lock(ledger).pop_front()
++}
++
+ /// The persisted assistant text of a folded segment (workspace preview source).
+ fn folded_text(parts: &[MessagePart]) -> String {
+     parts
+@@ -7130,6 +7218,13 @@ async fn drive_run(
+             let text = folded_text(&folded);
+             inner.keep_reply_images(&chat_id, &run_cwd, &text);
+             inner.note_message(&chat_id, &text);
++            // The boundary confirms delivery of the oldest accepted steer —
++            // retire its at-least-once ledger entry.
++            let confirmed = lock(&inner.runs)
++                .get(&chat_id)
++                .filter(|h| h.run_id == run_id)
++                .map(|h| h.routed_steers.clone())
++                .and_then(|ledger| confirm_oldest_steer(&inner, &chat_id, &ledger));
+             folded.clear();
+             dirty = false;
+             entry_id = next_assistant_message_id.clone().unwrap_or_else(new_id);
+@@ -7138,12 +7233,6 @@ async fn drive_run(
+             // steer boundary restarts it (matches the parked-resume path and
+             // the composer's optimistic overlay, which already reads 0:00).
+             inner.set_status(&chat_id, SessionStatus::Working, true);
+-            // The boundary confirms delivery of the oldest accepted steer —
+-            // retire its at-least-once ledger entry.
+-            let confirmed = lock(&inner.runs)
+-                .get(&chat_id)
+-                .filter(|h| h.run_id == run_id)
+-                .and_then(|h| lock(&h.routed_steers).pop_front());
+             // Consumed: a steer carrying the fork history delivered it to
+             // this runtime's provider session.
+             if confirmed.is_some_and(|steer| steer.fork_history)
+@@ -7312,7 +7401,7 @@ async fn drive_run(
+             {
+                 let cancelled: Vec<RoutedSteer> = lock(&ledger).drain(..).collect();
+                 if redeliver_on_stop.swap(false, std::sync::atomic::Ordering::AcqRel) {
+-                    lock(&redeliver).extend(cancelled);
++                    lock(&redeliver).extend(cancelled.into_iter().filter(|s| !s.queued));
+                 }
+             }
+             // An accepted steer awaiting its boundary owns the continuation:
+@@ -7443,8 +7532,11 @@ async fn drive_run(
+     let orphans: Vec<RoutedSteer> = lock(&inner.runs)
+         .get(&chat_id)
+         .filter(|h| h.run_id == run_id)
+-        .map(|h| std::mem::take(&mut *lock(&h.routed_steers)).into())
+-        .unwrap_or_default();
++        .map(|h| std::mem::take(&mut *lock(&h.routed_steers)))
++        .unwrap_or_default()
++        .into_iter()
++        .filter(|s| !s.queued)
++        .collect();
+     inner.remove_run(&chat_id, &run_id);
+     inner.set_status_with_completion(
+         &chat_id,
+@@ -7517,6 +7609,7 @@ async fn drive_run(
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use zeron_doc::QueueDeliveryGate;
+ 
+     fn session_at(status: SessionStatus, updated_at: chrono::DateTime<Utc>) -> Session {
+         Session {
+@@ -8895,6 +8988,9 @@ mod tests {
          id: HarnessId,
          feed: Mutex<Option<mpsc::UnboundedReceiver<AgentEvent>>>,
          turn: Arc<Mutex<Option<TurnControl>>>,
@@ -226,7 +622,7 @@ index a0368973f7f87bd283ff7ef795244fb72061ba46..d92687e0b8840040062104f2a379d252
      }
  
      #[async_trait::async_trait]
-@@ -8926,6 +8983,9 @@ mod tests {
+@@ -8926,6 +9022,9 @@ mod tests {
              zeron_harness::HarnessError,
          > {
              *self.turn.lock().unwrap() = Some(controls.turn.clone());
@@ -236,7 +632,7 @@ index a0368973f7f87bd283ff7ef795244fb72061ba46..d92687e0b8840040062104f2a379d252
              let mut feed = self
                  .feed
                  .lock()
-@@ -8957,6 +9017,7 @@ mod tests {
+@@ -8957,6 +9056,7 @@ mod tests {
              id: HarnessId::Mock,
              feed: Mutex::new(Some(rx)),
              turn: turn_slot.clone(),
@@ -244,7 +640,7 @@ index a0368973f7f87bd283ff7ef795244fb72061ba46..d92687e0b8840040062104f2a379d252
          }));
          let dir = tempfile::tempdir().unwrap();
          let core =
-@@ -9091,6 +9152,7 @@ mod tests {
+@@ -9091,6 +9191,7 @@ mod tests {
              id: HarnessId::ClaudeCode,
              feed: Mutex::new(Some(rx)),
              turn: turn_slot.clone(),
@@ -252,7 +648,7 @@ index a0368973f7f87bd283ff7ef795244fb72061ba46..d92687e0b8840040062104f2a379d252
          }));
          let dir = tempfile::tempdir().unwrap();
          let core = crate::EngineCore::assemble(
-@@ -9156,6 +9218,73 @@ mod tests {
+@@ -9156,6 +9257,166 @@ mod tests {
          core.sessions.shutdown().await;
      }
  
@@ -262,15 +658,81 @@ index a0368973f7f87bd283ff7ef795244fb72061ba46..d92687e0b8840040062104f2a379d252
 +    /// turn's end; a command waits for the end, and holds the rows behind it.
 +    #[tokio::test]
 +    async fn a_message_sent_mid_turn_goes_in_after_the_open_tools() {
-+        let chat = "chat-after-tools";
++        let mut turn = claude_turn("chat-after-tools").await;
++        let (core, chat) = (&turn.core, turn.chat);
++        let command = core.doc_host.queue_message(chat, "/review", vec![]).unwrap();
++        core.doc_host
++            .queue_message(chat, "also check the tests", vec![])
++            .unwrap();
++        core.doc_host.drain_queue(&turn.handle).await;
++        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
++        assert!(turn.steering.try_recv().is_err(), "a command waits for the turn's end");
++        assert_eq!(turn.handle.doc().read_queue().unwrap().len(), 2);
++
++        assert!(core.doc_host.remove_queued_message(chat, &command).await.unwrap());
++        core.doc_host.drain_queue(&turn.handle).await;
++        let message = turn.received().await;
++        assert!(message.after_tools, "read once the open tools return");
++        assert!(message.prompt.ends_with("also check the tests"), "{}", message.prompt);
++        turn.core.sessions.shutdown().await;
++    }
++
++    #[tokio::test]
++    async fn a_handed_message_stays_queued_until_the_agent_reads_it() {
++        let mut turn = claude_turn("chat-read-later").await;
++        let id = turn.hand_over("also check the tests").await;
++        assert_eq!(turn.queue(), [(id.clone(), Some(QueueDeliveryGate::HandedToAgent))]);
++        assert!(!turn.transcript().contains(&(MessageRole::User, "also check the tests".into())));
++        assert!(turn.core.doc_host.remove_queued_message(turn.chat, &id).await.is_err());
++
++        turn.feed
++            .send(AgentEvent::Steered {
++                assistant_message_id: None,
++                next_assistant_message_id: None,
++            })
++            .unwrap();
++        until(|| turn.queue().is_empty()).await;
++        assert!(
++            turn.transcript().ends_with(&[
++                (MessageRole::Assistant, "on it".into()),
++                (MessageRole::User, "also check the tests".into()),
++            ]),
++            "{:?}",
++            turn.transcript()
++        );
++        turn.core.sessions.shutdown().await;
++    }
++
++    #[tokio::test]
++    async fn a_stop_before_the_agent_reads_a_handed_message_puts_it_back_in_the_queue() {
++        let mut turn = claude_turn("chat-read-stopped").await;
++        let id = turn.hand_over("also check the tests").await;
++        turn.core
++            .doc_host
++            .queue_command(turn.chat, zeron_doc::SessionCommandPayload::Interrupt {})
++            .unwrap();
++        until(|| turn.queue() == [(id.clone(), None)]).await;
++        assert!(!turn.transcript().contains(&(MessageRole::User, "also check the tests".into())));
++        turn.core.sessions.shutdown().await;
++    }
++
++    struct ClaudeTurn {
++        core: crate::EngineCore,
++        feed: mpsc::UnboundedSender<AgentEvent>,
++        steering: mpsc::Receiver<SteerMessage>,
++        handle: Arc<ChatDocHandle>,
++        chat: &'static str,
++        _dir: tempfile::TempDir,
++    }
++
++    async fn claude_turn(chat: &'static str) -> ClaudeTurn {
 +        let (feed, rx) = mpsc::unbounded_channel();
-+        let turn_slot = Arc::new(Mutex::new(None));
 +        let steers = Arc::new(Mutex::new(None));
 +        let registry = HarnessRegistry::new();
 +        registry.register(Arc::new(WakeHarness {
 +            id: HarnessId::ClaudeCode,
 +            feed: Mutex::new(Some(rx)),
-+            turn: turn_slot.clone(),
++            turn: Arc::new(Mutex::new(None)),
 +            steers: Some(steers.clone()),
 +        }));
 +        let dir = tempfile::tempdir().unwrap();
@@ -292,7 +754,7 @@ index a0368973f7f87bd283ff7ef795244fb72061ba46..d92687e0b8840040062104f2a379d252
 +            .await
 +            .unwrap();
 +        feed.send(started()).unwrap();
-+        let mut steering = loop {
++        let steering = loop {
 +            if let Some(rx) = steers.lock().unwrap().take() {
 +                break rx;
 +            }
@@ -300,27 +762,54 @@ index a0368973f7f87bd283ff7ef795244fb72061ba46..d92687e0b8840040062104f2a379d252
 +        };
 +        feed.send(AgentEvent::TextDelta { text: "on it".into() }).unwrap();
 +        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-+
-+        let command = core.doc_host.queue_message(chat, "/review", vec![]).unwrap();
-+        core.doc_host
-+            .queue_message(chat, "also check the tests", vec![])
-+            .unwrap();
 +        let handle = core.doc_host.open(chat).unwrap();
-+        core.doc_host.drain_queue(&handle).await;
-+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-+        assert!(steering.try_recv().is_err(), "a command waits for the turn's end");
-+        assert_eq!(handle.doc().read_queue().unwrap().len(), 2);
++        ClaudeTurn { core, feed, steering, handle, chat, _dir: dir }
++    }
 +
-+        assert!(core.doc_host.remove_queued_message(chat, &command).await.unwrap());
-+        core.doc_host.drain_queue(&handle).await;
-+        let message = tokio::time::timeout(std::time::Duration::from_secs(2), steering.recv())
-+            .await
-+            .expect("the message reaches the agent mid-turn")
-+            .unwrap();
-+        assert!(message.after_tools, "read once the open tools return");
-+        assert!(message.prompt.ends_with("also check the tests"), "{}", message.prompt);
-+        assert!(handle.doc().read_queue().unwrap().is_empty());
-+        core.sessions.shutdown().await;
++    impl ClaudeTurn {
++        async fn received(&mut self) -> SteerMessage {
++            tokio::time::timeout(std::time::Duration::from_secs(2), self.steering.recv())
++                .await
++                .expect("the message reaches the agent mid-turn")
++                .unwrap()
++        }
++
++        async fn hand_over(&mut self, text: &str) -> String {
++            let id = self.core.doc_host.queue_message(self.chat, text, vec![]).unwrap();
++            self.core.doc_host.drain_queue(&self.handle).await;
++            assert_eq!(self.received().await.message_id.as_deref(), Some(id.as_str()));
++            id
++        }
++
++        fn queue(&self) -> Vec<(String, Option<QueueDeliveryGate>)> {
++            self.handle
++                .doc()
++                .read_queue()
++                .unwrap()
++                .into_iter()
++                .map(|row| (row.id, row.delivery_gate))
++                .collect()
++        }
++
++        fn transcript(&self) -> Vec<(MessageRole, String)> {
++            self.handle
++                .doc()
++                .read_entries()
++                .unwrap()
++                .into_iter()
++                .map(|entry| (entry.role, folded_text(&entry.parts)))
++                .collect()
++        }
++    }
++
++    async fn until(done: impl Fn() -> bool) {
++        tokio::time::timeout(std::time::Duration::from_secs(10), async {
++            while !done() {
++                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
++            }
++        })
++        .await
++        .expect("in time");
 +    }
 +
      #[tokio::test]
