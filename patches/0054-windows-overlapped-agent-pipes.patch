@@ -1,0 +1,449 @@
+From 2356a9f200f812c8eefd165017b45f828bfce8af Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Fri, 4 Dec 2026 13:22:45 +0000
+Subject: [PATCH] harness: Windows agent pipes are overlapped named pipes, read
+ by the I/O driver
+
+Agent stdio was an anonymous pipe read and written with blocking calls on
+Tokio's blocking pool. A thread blocked in such a read holds up every
+NtCancelIoFileEx aimed at an overlapped request it issued earlier through
+a handle no completion port owns (an AFD socket poll in the hanging
+engine's kernel dump), until the silent agent next writes:
+golang/go#64482. The parent's end is now a named pipe served by the I/O
+driver; the child still gets a plain synchronous handle.
+---
+ crates/harness/Cargo.toml                   |   2 +-
+ crates/harness/src/process/windows/mod.rs   |  17 +-
+ crates/harness/src/process/windows/stdio.rs |  81 +++++---
+ crates/harness/src/process/windows/tests.rs | 208 ++++++++++++++++++++
+ 4 files changed, 274 insertions(+), 34 deletions(-)
+
+diff --git a/crates/harness/Cargo.toml b/crates/harness/Cargo.toml
+index 5188212bb93523287a5a2709ca3f1f1035fc1e99..258578f715fa3862c0008874afa3bfc720a675ed 100644
+--- a/crates/harness/Cargo.toml
++++ b/crates/harness/Cargo.toml
+@@ -53,7 +53,7 @@ bzip2 = "0.6"
+ libc.workspace = true
+ 
+ [target.'cfg(windows)'.dependencies]
+-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Security_WinTrust", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
++windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Security_WinTrust", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+ 
+ [dev-dependencies]
+ tokio = { workspace = true, features = ["test-util"] }
+diff --git a/crates/harness/src/process/windows/mod.rs b/crates/harness/src/process/windows/mod.rs
+index 71f3d9775b754a2904a43f1ec07e8c110d953983..fa50a7b215c4c000514212f8954e05fc1d9e8398 100644
+--- a/crates/harness/src/process/windows/mod.rs
++++ b/crates/harness/src/process/windows/mod.rs
+@@ -8,14 +8,14 @@ mod stdio;
+ mod tests;
+ pub use command::Command;
+ pub use stdio::Stdio;
+-pub type ChildStdout = tokio::fs::File;
++pub type ChildStdout = tokio::net::windows::named_pipe::NamedPipeServer;
+ 
+ /// The parent's end of a child's stdin pipe. Dropping it is the EOF an agent
+ /// waiting on its input exits on; the [`Child`] learns of that through
+ /// `_open` (its receiver sees the sender go).
+ #[derive(Debug)]
+ pub struct ChildStdin {
+-    file: tokio::fs::File,
++    pipe: tokio::net::windows::named_pipe::NamedPipeServer,
+     _open: tokio::sync::watch::Sender<()>,
+ }
+ 
+@@ -25,19 +25,19 @@ impl tokio::io::AsyncWrite for ChildStdin {
+         cx: &mut std::task::Context<'_>,
+         buf: &[u8],
+     ) -> std::task::Poll<io::Result<usize>> {
+-        std::pin::Pin::new(&mut self.get_mut().file).poll_write(cx, buf)
++        std::pin::Pin::new(&mut self.get_mut().pipe).poll_write(cx, buf)
+     }
+     fn poll_flush(
+         self: std::pin::Pin<&mut Self>,
+         cx: &mut std::task::Context<'_>,
+     ) -> std::task::Poll<io::Result<()>> {
+-        std::pin::Pin::new(&mut self.get_mut().file).poll_flush(cx)
++        std::pin::Pin::new(&mut self.get_mut().pipe).poll_flush(cx)
+     }
+     fn poll_shutdown(
+         self: std::pin::Pin<&mut Self>,
+         cx: &mut std::task::Context<'_>,
+     ) -> std::task::Poll<io::Result<()>> {
+-        std::pin::Pin::new(&mut self.get_mut().file).poll_shutdown(cx)
++        std::pin::Pin::new(&mut self.get_mut().pipe).poll_shutdown(cx)
+     }
+ }
+ 
+@@ -70,7 +70,7 @@ pub struct Child {
+     escrow: escrow::Escrow,
+     pub stdin: Option<ChildStdin>,
+     pub stdout: Option<ChildStdout>,
+-    pub stderr: Option<tokio::fs::File>,
++    pub stderr: Option<ChildStdout>,
+     /// Open while the stdin pipe's [`ChildStdin`] lives; `None` without a pipe.
+     stdin_open: Option<tokio::sync::watch::Receiver<()>>,
+     /// The agent does not exit on stdin EOF (see [`Child::ignore_stdin_eof`]).
+@@ -269,9 +269,9 @@ fn launch(
+     let thread = unsafe { OwnedHandle::from_raw_handle(info.hThread) };
+     let (done, exited) = tokio::sync::oneshot::channel();
+     let (stdin, stdin_open) = match stdin {
+-        Some(file) => {
++        Some(pipe) => {
+             let (open, watched) = tokio::sync::watch::channel(());
+-            (Some(ChildStdin { file, _open: open }), Some(watched))
++            (Some(ChildStdin { pipe, _open: open }), Some(watched))
+         }
+         None => (None, None),
+     };
+@@ -292,7 +292,6 @@ fn launch(
+     after_create(&child)?;
+     let process = child.process.try_clone()?;
+     let cleanup_job = child.job.clone();
+-    // Do not consume Tokio blocking capacity needed by the child's own pipes.
+     std::thread::Builder::new()
+         .name("agent-exit".into())
+         .spawn(move || {
+diff --git a/crates/harness/src/process/windows/stdio.rs b/crates/harness/src/process/windows/stdio.rs
+index 642f427a0af437812d186c95f7f1c1d2e0c248d9..d307266f3429d960c085b883f98d5c83b7f32a56 100644
+--- a/crates/harness/src/process/windows/stdio.rs
++++ b/crates/harness/src/process/windows/stdio.rs
+@@ -1,14 +1,19 @@
+-//! Synchronous pipe handles adapted by Tokio's blocking file I/O. These are not
+-//! std::process::ChildStdout handles, whose public conversion requires overlapped
+-//! handles. All local handles stay non-inheritable, including during launch.
+-use std::fs::{File, OpenOptions};
++//! A synchronous pipe read parked on a runtime thread hangs every
++//! `NtCancelIoFileEx` aimed at an overlapped request that thread issued
++//! earlier through a handle no completion port owns, until the child next
++//! writes: https://github.com/golang/go/issues/64482
++use std::fs::OpenOptions;
++use std::hash::{BuildHasher, RandomState};
+ use std::io;
+-use std::os::windows::io::{BorrowedHandle, FromRawHandle, OwnedHandle};
+-use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
++use std::os::windows::fs::OpenOptionsExt;
++use std::os::windows::io::{BorrowedHandle, OwnedHandle};
++use std::sync::atomic::{AtomicU64, Ordering};
++use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
++use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
++use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES};
+ use windows_sys::Win32::System::Console::{
+     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+ };
+-use windows_sys::Win32::System::Pipes::CreatePipe;
+ 
+ #[derive(Clone, Copy, Debug)]
+ pub struct Stdio(Mode);
+@@ -29,7 +34,7 @@ impl Stdio {
+         Self(Mode::Pipe)
+     }
+ 
+-    pub(super) fn open(self, index: usize) -> io::Result<(OwnedHandle, Option<tokio::fs::File>)> {
++    pub(super) fn open(self, index: usize) -> io::Result<(OwnedHandle, Option<NamedPipeServer>)> {
+         let input = index == 0;
+         let null = || -> io::Result<OwnedHandle> {
+             Ok(OpenOptions::new()
+@@ -38,7 +43,7 @@ impl Stdio {
+                 .open("NUL")?
+                 .into())
+         };
+-        let (child, parent) = match self.0 {
++        Ok(match self.0 {
+             Mode::Null => (null()?, None),
+             Mode::Inherit => {
+                 let handle = unsafe {
+@@ -52,21 +57,49 @@ impl Stdio {
+                 (owned, None)
+             }
+             Mode::Pipe => {
+-                let (mut read, mut write) = (std::ptr::null_mut(), std::ptr::null_mut());
+-                if unsafe { CreatePipe(&mut read, &mut write, std::ptr::null(), 0) } == 0 {
+-                    return Err(io::Error::last_os_error());
+-                }
+-                // SAFETY: successful CreatePipe returns two newly owned handles.
+-                let (read, write) = unsafe {
+-                    (
+-                        OwnedHandle::from_raw_handle(read),
+-                        OwnedHandle::from_raw_handle(write),
+-                    )
+-                };
+-                let (child, parent) = if input { (read, write) } else { (write, read) };
+-                (child, Some(tokio::fs::File::from_std(File::from(parent))))
++                let (child, parent) = pipe(input)?;
++                (child, Some(parent))
+             }
+-        };
+-        Ok((child, parent))
++        })
++    }
++}
++
++fn pipe(child_reads: bool) -> io::Result<(OwnedHandle, NamedPipeServer)> {
++    static NEXT: AtomicU64 = AtomicU64::new(0);
++    let name = format!(
++        r"\\.\pipe\zeron-agent-{}-{}-{:016x}",
++        std::process::id(),
++        NEXT.fetch_add(1, Ordering::Relaxed),
++        RandomState::new().hash_one(0u8),
++    );
++    let parent = ServerOptions::new()
++        .first_pipe_instance(true)
++        .max_instances(1)
++        .reject_remote_clients(true)
++        .pipe_mode(PipeMode::Byte)
++        .access_inbound(!child_reads)
++        .access_outbound(child_reads)
++        .create(&name)?;
++    // The access `CreatePipe` gives its two ends: Node (libuv) queries and
++    // sets the mode of the pipes it is handed.
++    let access = if child_reads {
++        GENERIC_READ | FILE_WRITE_ATTRIBUTES
++    } else {
++        GENERIC_WRITE | FILE_READ_ATTRIBUTES
++    };
++    let child = OpenOptions::new()
++        .access_mode(access)
++        .share_mode(0)
++        .open(&name)?;
++    // mio starts reading a server pipe only once `connect` sees its client;
++    // with the client already open, the first poll finishes it.
++    let connected = std::pin::pin!(parent.connect())
++        .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
++    match connected {
++        std::task::Poll::Ready(result) => result?,
++        std::task::Poll::Pending => {
++            return Err(io::Error::other("an agent pipe's client end is not connected"));
++        }
+     }
++    Ok((child.into(), parent))
+ }
+diff --git a/crates/harness/src/process/windows/tests.rs b/crates/harness/src/process/windows/tests.rs
+index 238613657d6905f78d01d7b55d6927284ddb4d2e..0b124142f4f3da4752e8a2d1f093efcb819d2764 100644
+--- a/crates/harness/src/process/windows/tests.rs
++++ b/crates/harness/src/process/windows/tests.rs
+@@ -123,6 +123,212 @@ async fn teardown_waits_on_stdin_eof_only_when_one_is_coming() {
+     );
+ }
+ 
++/// A socket poll started on a thread through an AFD handle that no
++/// completion port owns stays queued to that thread, and cancelling it
++/// waits for the thread to run a kernel APC: never while it sits in a
++/// synchronous read (golang/go#64482). Polls through mio's own AFD handles,
++/// which are bound to its completion port, are not queued to a thread and
++/// did not hang on Windows Server 2025, so this starts one directly.
++mod unbound_afd_poll {
++    use std::ffi::c_void;
++    use std::os::windows::io::AsRawSocket;
++    use std::ptr::null_mut;
++
++    #[repr(C)]
++    struct UnicodeString {
++        length: u16,
++        max: u16,
++        buffer: *const u16,
++    }
++    #[repr(C)]
++    struct ObjectAttributes {
++        length: u32,
++        root: *mut c_void,
++        name: *const UnicodeString,
++        attributes: u32,
++        security: *mut c_void,
++        quality: *mut c_void,
++    }
++    #[repr(C)]
++    struct IoStatusBlock {
++        status: isize,
++        information: usize,
++    }
++    #[repr(C)]
++    struct PollInfo {
++        timeout: i64,
++        count: u32,
++        exclusive: u32,
++        socket: usize,
++        events: u32,
++        status: i32,
++    }
++    #[link(name = "ntdll")]
++    unsafe extern "system" {
++        fn NtCreateFile(
++            handle: *mut *mut c_void,
++            access: u32,
++            attributes: *const ObjectAttributes,
++            status: *mut IoStatusBlock,
++            allocation: *mut i64,
++            file_attributes: u32,
++            share: u32,
++            disposition: u32,
++            options: u32,
++            ea: *mut c_void,
++            ea_length: u32,
++        ) -> i32;
++        fn NtDeviceIoControlFile(
++            handle: *mut c_void,
++            event: *mut c_void,
++            routine: *mut c_void,
++            context: *mut c_void,
++            status: *mut IoStatusBlock,
++            code: u32,
++            input: *mut c_void,
++            input_length: u32,
++            output: *mut c_void,
++            output_length: u32,
++        ) -> i32;
++        fn NtCancelIoFileEx(
++            handle: *mut c_void,
++            request: *mut IoStatusBlock,
++            status: *mut IoStatusBlock,
++        ) -> i32;
++    }
++    const STATUS_PENDING: i32 = 0x103;
++    const SYNCHRONIZE: u32 = 0x0010_0000;
++    const FILE_SHARE_READ_WRITE: u32 = 0x1 | 0x2;
++    const FILE_OPEN: u32 = 1;
++    const IOCTL_AFD_POLL: u32 = 0x0001_2024;
++    const AFD_POLL_RECEIVE: u32 = 0x1;
++    const AFD_POLL_LOCAL_CLOSE: u32 = 0x20;
++    const AFD_POLL_ACCEPT: u32 = 0x80;
++
++    pub(super) struct Poll {
++        afd: std::fs::File,
++        _listener: std::net::TcpListener,
++        status: Box<IoStatusBlock>,
++        _info: Box<PollInfo>,
++    }
++    impl Poll {
++        pub(super) fn start() -> Self {
++            use std::os::windows::io::FromRawHandle;
++            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++            let name: Vec<u16> = r"\Device\Afd\ZeronTest".encode_utf16().collect();
++            let name = UnicodeString {
++                length: (name.len() * 2) as u16,
++                max: (name.len() * 2) as u16,
++                buffer: name.as_ptr(),
++            };
++            let attributes = ObjectAttributes {
++                length: std::mem::size_of::<ObjectAttributes>() as u32,
++                root: null_mut(),
++                name: &name,
++                attributes: 0,
++                security: null_mut(),
++                quality: null_mut(),
++            };
++            let mut afd = null_mut();
++            let mut opened = IoStatusBlock { status: 0, information: 0 };
++            let created = unsafe {
++                NtCreateFile(
++                    &mut afd,
++                    SYNCHRONIZE,
++                    &attributes,
++                    &mut opened,
++                    null_mut(),
++                    0,
++                    FILE_SHARE_READ_WRITE,
++                    FILE_OPEN,
++                    0,
++                    null_mut(),
++                    0,
++                )
++            };
++            assert_eq!(created, 0, "\\Device\\Afd opened");
++            let afd = unsafe { std::fs::File::from_raw_handle(afd) };
++            let mut info = Box::new(PollInfo {
++                timeout: i64::MAX,
++                count: 1,
++                exclusive: 0,
++                socket: listener.as_raw_socket() as usize,
++                events: AFD_POLL_RECEIVE | AFD_POLL_ACCEPT | AFD_POLL_LOCAL_CLOSE,
++                status: 0,
++            });
++            let mut status = Box::new(IoStatusBlock { status: STATUS_PENDING as isize, information: 0 });
++            let size = std::mem::size_of::<PollInfo>() as u32;
++            let info_ptr = (&mut *info as *mut PollInfo).cast();
++            let started = unsafe {
++                use std::os::windows::io::AsRawHandle;
++                NtDeviceIoControlFile(
++                    afd.as_raw_handle(),
++                    null_mut(),
++                    null_mut(),
++                    (&mut *status as *mut IoStatusBlock).cast(),
++                    &mut *status,
++                    IOCTL_AFD_POLL,
++                    info_ptr,
++                    size,
++                    info_ptr,
++                    size,
++                )
++            };
++            assert_eq!(started, STATUS_PENDING, "the poll waits for a connection");
++            Self { afd, _listener: listener, status, _info: info }
++        }
++
++        pub(super) fn cancel(mut self) {
++            use std::os::windows::io::AsRawHandle;
++            let mut cancelled = IoStatusBlock { status: 0, information: 0 };
++            unsafe { NtCancelIoFileEx(self.afd.as_raw_handle(), &mut *self.status, &mut cancelled) };
++            self.wait_until_complete();
++        }
++
++        fn wait_until_complete(&self) {
++            while unsafe { std::ptr::read_volatile(&self.status.status) } == STATUS_PENDING as isize {
++                std::thread::yield_now();
++            }
++        }
++    }
++}
++
++#[test]
++fn a_poll_started_on_a_runtime_thread_cancels_while_a_silent_agent_is_read() {
++    let runtime = tokio::runtime::Builder::new_multi_thread()
++        .worker_threads(1)
++        .max_blocking_threads(1)
++        .enable_all()
++        .build()
++        .unwrap();
++    let mut silent = parked_command();
++    silent
++        .env("ZERON_TEST_PARKED_CHILD", "1")
++        .stdout(Stdio::piped());
++    let mut child = runtime.block_on(async { silent.spawn() }).unwrap();
++    let mut stdout = child.stdout.take().unwrap();
++    let poll = runtime
++        .block_on(async { tokio::task::spawn_blocking(unbound_afd_poll::Poll::start).await })
++        .unwrap();
++    let reader = runtime.spawn(async move { stdout.read_to_end(&mut Vec::new()).await });
++    let header_read_and_child_silent = Duration::from_secs(1);
++    std::thread::sleep(header_read_and_child_silent);
++    let (cancelled, done) = std::sync::mpsc::channel();
++    let canceller = std::thread::spawn(move || {
++        poll.cancel();
++        let _ = cancelled.send(());
++    });
++    let in_time = done.recv_timeout(Duration::from_secs(5)).is_ok();
++    child.start_kill().unwrap();
++    canceller.join().unwrap();
++    let read = runtime.block_on(reader).unwrap();
++    assert!(
++        in_time,
++        "cancelling a poll waited on a silent agent's stdout"
++    );
++    read.unwrap();
++}
++
+ #[tokio::test]
+ async fn unrelated_inheritable_handles_are_not_passed_to_agents() {
+     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+@@ -182,6 +388,8 @@ fn creation_is_already_in_job_and_setup_failure_rolls_back() {
+ #[test]
+ fn ordinary_subprocess_cannot_keep_agent_pipes_open() {
+     use std::io::Read;
++    let runtime = tokio::runtime::Runtime::new().unwrap();
++    let _runtime = runtime.enter();
+     let mut command = parked_command();
+     command.stdout(Stdio::piped());
+     let mut outsider = None;
+-- 
+2.50.1
+
