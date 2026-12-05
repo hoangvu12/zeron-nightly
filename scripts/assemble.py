@@ -169,7 +169,7 @@ def main() -> None:
     if branches:
         git(src, "fetch", "--no-tags", "--quiet", nightly_url, *branches)
 
-    base = out(src, "rev-parse", "refs/nightly/upstream")
+    base = out(src, "rev-parse", upstream.get("pin") or "refs/nightly/upstream")
     git(src, "checkout", "-q", "-f", "-B", "nightly", base)
     git(src, "clean", "-fdq")
     run = Run(inputs=[f"upstream {base}"])
