@@ -1,4 +1,4 @@
-From 014aeb8bcaacf816052ffd78ab06ad9ef536e9c5 Mon Sep 17 00:00:00 2001
+From c46730292e62476681e99a60d5454afae3e617f6 Mon Sep 17 00:00:00 2001
 From: hoangvu12 <hggaming91@gmail.com>
 Date: Tue, 1 Dec 2026 03:29:15 +0700
 Subject: [PATCH] engine+zgx: Stop ends the turn and keeps the work it left
@@ -20,10 +20,10 @@ Subject: [PATCH] engine+zgx: Stop ends the turn and keeps the work it left
  12 files changed, 223 insertions(+), 108 deletions(-)
 
 diff --git a/apps/zgx/src/chat.rs b/apps/zgx/src/chat.rs
-index 0890a505b..b2b372d35 100644
+index 87694bbc0f61f8b419968cc473784872cc4f938c..0d25c7bab94b2d7789b9846154ca7780cbc6d3af 100644
 --- a/apps/zgx/src/chat.rs
 +++ b/apps/zgx/src/chat.rs
-@@ -7151,6 +7151,7 @@ fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
+@@ -7156,6 +7156,7 @@ fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
      let session = chats.sessions.borrow().get(&open.id).cloned().unwrap_or(Json::Null);
      let live = chats.running(&open.id);
      let tasks = background_tasks(&session);
@@ -31,15 +31,15 @@ index 0890a505b..b2b372d35 100644
      let queue: Vec<Value> = open
          .queue
          .iter()
-@@ -7206,6 +7207,7 @@ fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
+@@ -7207,6 +7208,7 @@ fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
          ("access", Value::from(access)),
          ("plan", Value::Bool(config["plan"].as_bool() == Some(true))),
          ("running", Value::Bool(live)),
 +        ("background_running", Value::Bool(background_running)),
-         // Its agent takes a word mid-turn (a queued row's action is Steer,
-         // else Send now, which stops the turn).
-         ("steers", Value::Bool(chats.steers(harness))),
-@@ -7231,6 +7233,10 @@ fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
+         ("steers_at_tool_boundary", Value::Bool(chats.takes_at_tool_boundary(harness))),
+         ("context", open.context.map(Value::Num).unwrap_or(Value::Nil)),
+         ("context_tokens", open.context_usage.0.map(Value::Num).unwrap_or(Value::Nil)),
+@@ -7230,6 +7232,10 @@ fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
      Value::record(fields)
  }
  
@@ -50,7 +50,7 @@ index 0890a505b..b2b372d35 100644
  /// The processes the chat's agent left running in the background, oldest
  /// first: listed while its session row is fresh, whatever the turn does
  /// (the shipping app's `view::background_tasks`). They outlive the turn
-@@ -9607,6 +9613,19 @@ mod tests {
+@@ -9613,6 +9619,19 @@ mod tests {
          assert!(background_tasks(&serde_json::Value::Null).is_empty());
      }
  
@@ -71,7 +71,7 @@ index 0890a505b..b2b372d35 100644
      /// own, the model's name moved) while the engine's whole copy is on its
      /// way: the turn being written goes on showing, its thought's words and a
 diff --git a/apps/zgx/ui/chat_fixture.luau b/apps/zgx/ui/chat_fixture.luau
-index a3aec75b8..ee82b6969 100644
+index 0d3604ecce92d25966f412f6b6c0a9b44f174e99..d6d99356cbe70048b640ec16e8a4e733fd7c0817 100644
 --- a/apps/zgx/ui/chat_fixture.luau
 +++ b/apps/zgx/ui/chat_fixture.luau
 @@ -126,7 +126,10 @@ ui.command {
@@ -87,7 +87,7 @@ index a3aec75b8..ee82b6969 100644
  	end,
  }
 diff --git a/apps/zgx/ui/ds/composer.luau b/apps/zgx/ui/ds/composer.luau
-index 565108cef..f062a0094 100644
+index e48d5486c2fa08daa95a0319347ec7c1b5afb47a..5b1f169e1195c4cea350e8a221e8e9847d77fc15 100644
 --- a/apps/zgx/ui/ds/composer.luau
 +++ b/apps/zgx/ui/ds/composer.luau
 @@ -138,6 +138,7 @@ export type Props = {
@@ -109,7 +109,7 @@ index 565108cef..f062a0094 100644
  
  	-- Mentions at the caret.
 diff --git a/apps/zgx/ui/screens/chat/composer.luau b/apps/zgx/ui/screens/chat/composer.luau
-index 9bfc2defa..27508a184 100644
+index 2e20a2d248f1edc04e36d03ea27d3c7ad90d5b64..96cd33d357849b1b6250a3428edb756ff1cffa0e 100644
 --- a/apps/zgx/ui/screens/chat/composer.luau
 +++ b/apps/zgx/ui/screens/chat/composer.luau
 @@ -653,6 +653,18 @@ local function Composer(): Node
@@ -131,7 +131,7 @@ index 9bfc2defa..27508a184 100644
  	-- Its own goes as the chat changes (kept: a reload isn't a change).
  	local notice_for = ui.state("chat_notice_for", "?")
  	ui.effect(function()
-@@ -1383,6 +1395,7 @@ local function Composer(): Node
+@@ -1384,6 +1396,7 @@ local function Composer(): Node
  			snap = snap,
  			menus_below = shown_new,
  			running = running,
@@ -140,7 +140,7 @@ index 9bfc2defa..27508a184 100644
  			access_auto = function(): boolean
  				return store.offers_auto(model:get())
 diff --git a/apps/zgx/ui/screens/chat/lane_tab.luau b/apps/zgx/ui/screens/chat/lane_tab.luau
-index 3e667cb96..0cbd300a8 100644
+index 5e8b7a4245b94a6d8382c584461d512c6dd271a6..80bd569670ba8186d7c810b4f4ebeb67b5c167e8 100644
 --- a/apps/zgx/ui/screens/chat/lane_tab.luau
 +++ b/apps/zgx/ui/screens/chat/lane_tab.luau
 @@ -395,6 +395,10 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
@@ -181,7 +181,7 @@ index 3e667cb96..0cbd300a8 100644
  					return false
  				end
 diff --git a/apps/zgx/ui/screens/chat/store.luau b/apps/zgx/ui/screens/chat/store.luau
-index 2df6fd22c..068f202dc 100644
+index 436ba02f0448851ff3c130af94faa7072091ab3f..f8e4f5dbd4b248392ab43d3d1e5fe73c7c069782 100644
 --- a/apps/zgx/ui/screens/chat/store.luau
 +++ b/apps/zgx/ui/screens/chat/store.luau
 @@ -71,6 +71,7 @@ export type Session = {
@@ -192,7 +192,7 @@ index 2df6fd22c..068f202dc 100644
  	-- How much of the model's context is used, 0 to 1; and what it holds,
  	-- as the agent reports it (tokens in it, the window's size).
  	context: number?,
-@@ -378,7 +379,7 @@ function M.escape(): boolean
+@@ -379,7 +380,7 @@ function M.escape(): boolean
  	end
  	local now = route.current:peek()
  	local s = M.session:peek()
@@ -202,7 +202,7 @@ index 2df6fd22c..068f202dc 100644
  	end
  	M.interrupt(s.id)
 diff --git a/apps/zgx/ui/tests/chat_actions.test.luau b/apps/zgx/ui/tests/chat_actions.test.luau
-index d6da19112..a0665155c 100644
+index d6da191123779c828c78ddd64a0744840ee6c853..a0665155c6082a25ea3c363ce516bdd44cf31adb 100644
 --- a/apps/zgx/ui/tests/chat_actions.test.luau
 +++ b/apps/zgx/ui/tests/chat_actions.test.luau
 @@ -178,6 +178,34 @@ test("Stop interrupts the running turn", function()
@@ -241,7 +241,7 @@ index d6da19112..a0665155c 100644
  	local app = mount("chat_fixture.luau")
  	app:resize(900, 700)
 diff --git a/crates/engine/src/doc_host.rs b/crates/engine/src/doc_host.rs
-index 9ccfd6c18..cfc9b8016 100644
+index 880932d828e8fdccc85a9a82a2a7cedc0fc475e3..e110e67b92098962135686d3106c544a5069f7b3 100644
 --- a/crates/engine/src/doc_host.rs
 +++ b/crates/engine/src/doc_host.rs
 @@ -386,6 +386,7 @@ struct DocHostInner {
@@ -265,7 +265,7 @@ index 9ccfd6c18..cfc9b8016 100644
  struct RelayedOutcome {
      status: SessionCommandStatus,
      resolution: Option<String>,
-@@ -1514,6 +1521,7 @@ impl DocHost {
+@@ -1507,6 +1514,7 @@ impl DocHost {
                  connectivity_grace: Mutex::new(DegradeGrace::default()),
                  executing: Mutex::new(HashSet::new()),
                  outcomes_awaiting_row: Mutex::new(HashMap::new()),
@@ -273,7 +273,7 @@ index 9ccfd6c18..cfc9b8016 100644
                  roads: std::sync::RwLock::new(None),
                  http: reqwest::Client::builder()
                      .pool_max_idle_per_host(2)
-@@ -4634,6 +4642,13 @@ impl DocHost {
+@@ -4628,6 +4636,13 @@ impl DocHost {
          self.queue_command_with_transfers(chat_id, payload, Vec::new())
      }
  
@@ -287,7 +287,7 @@ index 9ccfd6c18..cfc9b8016 100644
      /// [`Self::queue_command`] plus queued-attachment transfers: the command's
      /// `pending://` refs name bytes already committed to THIS device's uploads
      /// dir; when another device hosts the chat, a background task pushes them
-@@ -5634,17 +5649,20 @@ impl DocHost {
+@@ -5692,17 +5707,20 @@ impl DocHost {
      /// Stop the active turn without treating the resulting Idle transition as
      /// permission to release the next queued message. The same lock used by
      /// drains closes the race between clicking Cancel and the status watcher.
@@ -313,7 +313,7 @@ index 9ccfd6c18..cfc9b8016 100644
          for child in &delegated {
              crate::delegation::interrupt(self, child);
          }
-@@ -5656,7 +5674,12 @@ impl DocHost {
+@@ -5714,7 +5732,12 @@ impl DocHost {
          handle.queue_frozen_by_recovery.store(false, Ordering::Release);
          handle.queue_paused.store(true, Ordering::Release);
          self.cancel_held_sends(handle);
@@ -327,7 +327,7 @@ index 9ccfd6c18..cfc9b8016 100644
              Ok(true) => Ok(true),
              Ok(false) => {
                  handle.queue_paused.store(false, Ordering::Release);
-@@ -7293,7 +7316,12 @@ impl DocHost {
+@@ -7341,7 +7364,12 @@ impl DocHost {
                          .collect();
                      sessions.cancel_sent_messages(&handle.chat_id, earlier);
                  }
@@ -342,7 +342,7 @@ index 9ccfd6c18..cfc9b8016 100644
              }
              SessionCommandPayload::RespondInput {
 diff --git a/crates/engine/src/managed.rs b/crates/engine/src/managed.rs
-index e1c2ac905..89d0a0b5f 100644
+index e1c2ac905ec2bdb9956053e929836e5b50cb2381..89d0a0b5fdee3704f3e4a3aa220bfaf5fcdaca39 100644
 --- a/crates/engine/src/managed.rs
 +++ b/crates/engine/src/managed.rs
 @@ -134,10 +134,7 @@ impl RpcService for ManagedRpc {
@@ -358,10 +358,10 @@ index e1c2ac905..89d0a0b5f 100644
                              Err(err) => tracing::warn!(chat, error = %err, "couldn't stop a chat as the app quit"),
                          }
 diff --git a/crates/engine/src/sessions.rs b/crates/engine/src/sessions.rs
-index 783ae851d..5c7e26d2f 100644
+index 9916c1e37a36d0b83197c2b48379e0fc30112439..39226b92e63b6a78d1864018820653084e383fa4 100644
 --- a/crates/engine/src/sessions.rs
 +++ b/crates/engine/src/sessions.rs
-@@ -2424,10 +2424,10 @@ impl SessionsEngine {
+@@ -2446,10 +2446,10 @@ impl SessionsEngine {
              .extend(message_ids);
      }
  
@@ -376,7 +376,7 @@ index 783ae851d..5c7e26d2f 100644
      /// models never come here: they keep the runtime and its work.)
      pub async fn interrupt(&self, chat_id: &str) -> Result<bool, EngineError> {
          self.note_user_stop(chat_id);
-@@ -2457,10 +2457,9 @@ impl SessionsEngine {
+@@ -2479,10 +2479,9 @@ impl SessionsEngine {
          }
      }
  
@@ -391,7 +391,7 @@ index 783ae851d..5c7e26d2f 100644
      ///
      /// A driver that [`Harness::stops_turn_in_place`] ends only the turn: the
 diff --git a/crates/engine/tests/delegation.rs b/crates/engine/tests/delegation.rs
-index 40a699ff7..ab9a7dda2 100644
+index 40a699ff73b0f6a1842c889dd56467274c59a4e3..ab9a7dda28fa6527b0ea3ced4a5ca9dfe15e0f84 100644
 --- a/crates/engine/tests/delegation.rs
 +++ b/crates/engine/tests/delegation.rs
 @@ -551,6 +551,29 @@ async fn settled_only_waits_for_its_whole_cohort() {
@@ -425,7 +425,7 @@ index 40a699ff7..ab9a7dda2 100644
  /// comes back: the parent reads stopped, never finished.
  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 diff --git a/crates/engine/tests/runtime_survival.rs b/crates/engine/tests/runtime_survival.rs
-index e8e7d2408..f081314a7 100644
+index e8e7d2408502d4f276e1b9ce22e67ca9f74f1bd2..f081314a72cbd9a8eec057b8d5835ae56cab5115 100644
 --- a/crates/engine/tests/runtime_survival.rs
 +++ b/crates/engine/tests/runtime_survival.rs
 @@ -18,7 +18,7 @@ use futures::StreamExt;
@@ -665,5 +665,5 @@ index e8e7d2408..f081314a7 100644
  async fn the_idle_reaper_spares_a_runtime_holding_background_work() {
      let rig = rig();
 -- 
-2.55.0.windows.2
+2.50.1
 
