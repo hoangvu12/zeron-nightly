@@ -1,29 +1,76 @@
-From eed70e7fdcf7de0070e8486d34550f1b7ed779a9 Mon Sep 17 00:00:00 2001
+From 612a5572da0a53c2639376ace67215f672a1affe Mon Sep 17 00:00:00 2001
 From: hoangvu12 <hggaming91@gmail.com>
 Date: Sat, 5 Dec 2026 09:21:03 +0000
 Subject: [PATCH] reply images: a relative path in a scratch chat, a file: URL
  and a missing file show as they should
 
 ---
- apps/zgx/src/files.rs                         |  9 ++-
- apps/zgx/ui/ds/locale_en.luau                 |  1 +
- apps/zgx/ui/ds/reply_picture.luau             |  6 +-
- apps/zgx/ui/locales/en.json                   |  3 +-
- apps/zgx/ui/locales/zh-Hans.json              |  3 +-
- apps/zgx/ui/reply_image_forms_fixture.luau    | 70 +++++++++++++++++++
- apps/zgx/ui/screens/chat/reply_images.luau    | 41 ++++++++---
- apps/zgx/ui/tests/reply_image_forms.test.luau | 64 +++++++++++++++++
- crates/engine/src/reply_images.rs             | 66 +++++++++++++----
- crates/engine/tests/e2e.rs                    |  2 +-
- 10 files changed, 231 insertions(+), 34 deletions(-)
+ apps/zgx/src/files.rs                         |  38 ++--
+ apps/zgx/ui/ds/locale_en.luau                 |   1 +
+ apps/zgx/ui/ds/reply_picture.luau             |   7 +-
+ apps/zgx/ui/locales/en.json                   |   3 +-
+ apps/zgx/ui/locales/zh-Hans.json              |   3 +-
+ apps/zgx/ui/reply_image_forms_fixture.luau    |  72 ++++++++
+ apps/zgx/ui/screens/chat/reply_images.luau    |  59 +++----
+ apps/zgx/ui/tests/reply_image_forms.test.luau |  76 ++++++++
+ crates/engine/src/reply_images.rs             | 164 +++++++++++++-----
+ crates/engine/src/rpc.rs                      |   9 +-
+ crates/engine/tests/e2e.rs                    |   2 +-
+ crates/proto/src/file_mentions.rs             |   2 +-
+ crates/rpc/src/lib.rs                         |   2 +
+ 13 files changed, 344 insertions(+), 94 deletions(-)
  create mode 100644 apps/zgx/ui/reply_image_forms_fixture.luau
  create mode 100644 apps/zgx/ui/tests/reply_image_forms.test.luau
 
 diff --git a/apps/zgx/src/files.rs b/apps/zgx/src/files.rs
-index e9a6247eaf03bc3bb057531685fd7705f338458a..1f8ea954d91143a2f9368cd223925ef03d7c4dde 100644
+index e9a6247eaf03bc3bb057531685fd7705f338458a..68e3b899d8c9a14dcf703001ed28be89c612bad3 100644
 --- a/apps/zgx/src/files.rs
 +++ b/apps/zgx/src/files.rs
-@@ -867,6 +867,9 @@ impl Files {
+@@ -31,11 +31,12 @@
+ //!                                  nil; a target on this Mac needs `root`
+ //!   files.chat_image { target, path }
+ //!                                  a picture a reply names (`![…](path)`),
+-//!                                  read through the engine from strictly
+-//!                                  inside the chat's folder on its device
+-//!                                  (`ReadChatImageChunk`, as the shipping
+-//!                                  app's reply images): { src (a file of its
+-//!                                  bytes here, named by their hash), size }
++//!                                  read through the engine from the chat's
++//!                                  device, a relative one from the chat's
++//!                                  folder (`ReadChatImageChunk`, as the
++//!                                  shipping app's reply images): { src (a
++//!                                  file of its bytes here, named by their
++//!                                  hash), size }, or { missing = true }
+ //!   files.attachment { target, path }
+ //!                                  a picture sent with a message in a chat on
+ //!                                  another device, read from there
+@@ -853,13 +854,19 @@ impl Files {
+         Ok(Value::Nil)
+     }
+ 
+-    /// A picture a reply names: read through the engine, which reads it
+-    /// only from strictly inside the chat's folder, never through a link,
+-    /// and only a PNG, JPEG, WebP or GIF whose first bytes say so; a chunk
+-    /// at a time, at most `PICTURE_MAX`; kept here as a file named by a hash
+-    /// of its bytes (one already there is the same picture).
++    /// A picture a reply names: read through the chat's device, which joins
++    /// a relative path to the chat's folder and reads only a local PNG, JPEG,
++    /// WebP or GIF whose first bytes say so; a chunk at a time, at most
++    /// `PICTURE_MAX`; kept here as a file named by a hash of its bytes (one
++    /// already there is the same picture). `{ missing = true }` when there's
++    /// no file at its path.
+     async fn chat_image(&self, arg: Value) -> Result<Value, String> {
+-        self.picture(arg, "ReadChatImageChunk").await
++        match self.picture(arg, "ReadChatImageChunk").await {
++            Err(error) if error.contains("reply_image.not_found") => {
++                Ok(Value::record([("missing", Value::Bool(true))]))
++            }
++            read => read,
++        }
+     }
+ 
+     /// A picture sent with a message in a chat on another device: its bytes
+@@ -867,6 +874,9 @@ impl Files {
      /// transcript thumbnails: only the uploads there and the chats' folders),
      /// kept here as `chat_image`'s are.
      async fn attachment(&self, arg: Value) -> Result<Value, String> {
@@ -33,7 +80,7 @@ index e9a6247eaf03bc3bb057531685fd7705f338458a..1f8ea954d91143a2f9368cd223925ef0
          self.picture(arg, "ReadAttachmentChunk").await
      }
  
-@@ -882,11 +885,7 @@ impl Files {
+@@ -882,11 +892,7 @@ impl Files {
          if method == "ReadAttachmentChunk" {
              params.remove("chatId");
          }
@@ -47,7 +94,7 @@ index e9a6247eaf03bc3bb057531685fd7705f338458a..1f8ea954d91143a2f9368cd223925ef0
          loop {
              params.insert("offset".into(), json!(read.offset));
 diff --git a/apps/zgx/ui/ds/locale_en.luau b/apps/zgx/ui/ds/locale_en.luau
-index 2e142380d3b94e9d1cbf71cee16c0827b9ece205..911ae65a4aeb98496b1eb29225ea237176e7f607 100644
+index e4dfba12067683c2318233da5f3f8920bcbbfcba..0f4777501c951d4294f2d68852c195ffc6accebe 100644
 --- a/apps/zgx/ui/ds/locale_en.luau
 +++ b/apps/zgx/ui/ds/locale_en.luau
 @@ -644,6 +644,7 @@ return {
@@ -59,7 +106,7 @@ index 2e142380d3b94e9d1cbf71cee16c0827b9ece205..911ae65a4aeb98496b1eb29225ea2371
  	["ds.comment.reply_placeholder"] = "Reply…",
  	["ds.comment.reply"] = "Reply",
 diff --git a/apps/zgx/ui/ds/reply_picture.luau b/apps/zgx/ui/ds/reply_picture.luau
-index 4784ccba89fe1083705168ddb8d4edad67d71922..63efc80dbb9dabbd4864f3802cc89606167ae150 100644
+index 4784ccba89fe1083705168ddb8d4edad67d71922..5d3026b9a34e245d7d03749236fc97637327b80f 100644
 --- a/apps/zgx/ui/ds/reply_picture.luau
 +++ b/apps/zgx/ui/ds/reply_picture.luau
 @@ -61,6 +61,7 @@ export type Picture = {
@@ -70,7 +117,7 @@ index 4784ccba89fe1083705168ddb8d4edad67d71922..63efc80dbb9dabbd4864f3802cc89606
  	path: string?,
  	here: boolean?,
  	tries: number?,
-@@ -711,9 +712,10 @@ local Missing = ui.component(function(props: { pictures: Pictures, entry: Entry,
+@@ -711,9 +712,11 @@ local Missing = ui.component(function(props: { pictures: Pictures, entry: Entry,
  	local open = props.open_link
  	local asked = props.link_menu
  	follow(props.pictures, e.src)
@@ -78,13 +125,14 @@ index 4784ccba89fe1083705168ddb8d4edad67d71922..63efc80dbb9dabbd4864f3802cc89606
  	return M.Line {
 -		words = locale.s("ds.reply_picture.not_shown", { name = name_of(e) }),
 -		reason = M.plain(now_of(props.pictures, e.src).error),
++		icon = if now.missing then "danger-triangle" else nil,
 +		words = locale.s(if now.missing then "ds.reply_picture.not_found" else "ds.reply_picture.not_shown", { name = name_of(e) }),
 +		reason = M.plain(now.error),
  		on_click = if open
  			then function()
  				open(e.src)
 diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
-index 3db25f5c115943b624d0759de00aa24a9863db6a..313de47e82f69357cf2f59c1f56154d0f21c0859 100644
+index b4120379b0ee39b17d179e9938fe184f3433748b..964b9c5b1fb989a43146119b590321468b231901 100644
 --- a/apps/zgx/ui/locales/en.json
 +++ b/apps/zgx/ui/locales/en.json
 @@ -812,7 +812,8 @@
@@ -98,7 +146,7 @@ index 3db25f5c115943b624d0759de00aa24a9863db6a..313de47e82f69357cf2f59c1f56154d0
      "drop_overlay": {
        "drop": "Drop to attach"
 diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
-index 73f350877d91a52f413de345a0a739884485bd21..7c0ebfa0b81dfeff22ea1abc89776f5a2e3bcbd3 100644
+index 64508ebd6c0c1de154be5a1a9c2f966c4283e66d..f4f6f493a970cdd54c7866a89781bd1aaed0e742 100644
 --- a/apps/zgx/ui/locales/zh-Hans.json
 +++ b/apps/zgx/ui/locales/zh-Hans.json
 @@ -812,7 +812,8 @@
@@ -113,10 +161,10 @@ index 73f350877d91a52f413de345a0a739884485bd21..7c0ebfa0b81dfeff22ea1abc89776f5a
        "drop": "松开以附加"
 diff --git a/apps/zgx/ui/reply_image_forms_fixture.luau b/apps/zgx/ui/reply_image_forms_fixture.luau
 new file mode 100644
-index 0000000000000000000000000000000000000000..16b2eaffd308b30a7d7a00943d7245fa44d162b2
+index 0000000000000000000000000000000000000000..d6a74a967364a0fe21601db5d3177ba5a0ea734f
 --- /dev/null
 +++ b/apps/zgx/ui/reply_image_forms_fixture.luau
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,72 @@
 +ui.theme.strict("warn")
 +local ds = require("@ds")
 +ds.setup()
@@ -131,8 +179,8 @@ index 0000000000000000000000000000000000000000..16b2eaffd308b30a7d7a00943d7245fa
 +	["project|C:\\Users\\ADMIN\\shots\\win-back.png"] = true,
 +	["project|C:/Users/ADMIN/shots/win-fwd.png"] = true,
 +	["project|/home/me/shots/posix.png"] = true,
-+	["project|C:/Users/ADMIN/shots/file win.png"] = true,
-+	["project|/home/me/shots/file-posix.png"] = true,
++	["project|file:///C:/Users/ADMIN/shots/file%20win.png"] = true,
++	["project|file:///home/me/shots/file-posix.png"] = true,
 +	["project|C:/Users/ADMIN/My Shots/spaced.png"] = true,
 +	["project|/work/app/docs/project.png"] = true,
 +	["worktree|C:\\dev\\wt\\feat\\shots/tree.png"] = true,
@@ -140,13 +188,13 @@ index 0000000000000000000000000000000000000000..16b2eaffd308b30a7d7a00943d7245fa
 +
 +local function read(target: any, path: string): any
 +	local key = `{target.chat}|{path}`
-+	reads:set(reads:peek() .. key .. "\n")
++	reads:append(key .. "\n")
 +	return {
-+		after = function(_self: any, ok: (any) -> (), err: (any) -> ())
++		after = function(_self: any, ok: (any) -> (), _err: (any) -> ())
 +			if READABLE[key] then
 +				ok({ src = "assets/composer/shell.png" })
 +			else
-+				err("Image not found")
++				ok({ missing = true })
 +			end
 +		end,
 +	}
@@ -173,6 +221,8 @@ index 0000000000000000000000000000000000000000..16b2eaffd308b30a7d7a00943d7245fa
 +	"![File URL Windows](file:///C:/Users/ADMIN/shots/file%20win.png)",
 +	"![File URL POSIX](file:///home/me/shots/file-posix.png)",
 +	"![Spaces](<C:/Users/ADMIN/My Shots/spaced.png>)",
++	"![Network URL](file://host/share/net.png)",
++	"![Mixed network](/\\host\\share\\mixed.png)",
 +}, "\n\n")
 +
 +return ui.scroll {
@@ -188,7 +238,7 @@ index 0000000000000000000000000000000000000000..16b2eaffd308b30a7d7a00943d7245fa
 +	},
 +}
 diff --git a/apps/zgx/ui/screens/chat/reply_images.luau b/apps/zgx/ui/screens/chat/reply_images.luau
-index ca3452292b9280e01f97e0ee9811a79d272431fa..216b990732d85e077d4eec04f5f72e53e941c626 100644
+index ca3452292b9280e01f97e0ee9811a79d272431fa..171a919dc972e242de3f3816e0ec5e56e5696ade 100644
 --- a/apps/zgx/ui/screens/chat/reply_images.luau
 +++ b/apps/zgx/ui/screens/chat/reply_images.luau
 @@ -1,10 +1,10 @@
@@ -199,7 +249,7 @@ index ca3452292b9280e01f97e0ee9811a79d272431fa..216b990732d85e077d4eec04f5f72e53
 --- device paths are refused: those stay what the reply wrote (their alt
 --- text). The engine reads each from strictly inside the chat's folder,
 --- never through a link (`files.chat_image`), and it is kept here as a file
-+-- absolute (or a `file:` URL of one) or relative to the chat's folder, of a
++-- absolute (or a `file:///` URL of one) or relative to the chat's folder, of a
 +-- PNG, JPEG or WebP by its name. No URL is ever fetched (`http:`, `data:`…),
 +-- and `~`, network and device paths are refused: those stay what the reply
 +-- wrote (their alt text). The chat's device reads each (`files.chat_image`),
@@ -207,44 +257,66 @@ index ca3452292b9280e01f97e0ee9811a79d272431fa..216b990732d85e077d4eec04f5f72e53
  -- named by its bytes.
  --
  -- What each picture is (coming, shown, couldn't be read) is kept by chat
-@@ -30,6 +30,7 @@ export type Picture = {
- 	state: "loading" | "ready" | "failed",
- 	src: string?,
- 	error: string?,
-+	missing: boolean?,
- 	path: string?,
- 	here: boolean?,
- 	tries: number?,
-@@ -71,10 +72,27 @@ function M.whole(path: string): boolean
- 	return string.sub(path, 1, 1) == "/" or string.match(path, "^%a:[\\/]") ~= nil
+@@ -21,26 +21,12 @@
+ --   local pictures = ReplyImages.for_session(function() return store.session:get() end)
+ --   Transcript { pictures = pictures, … }
+ 
++local ReplyPicture = require("@ds/reply_picture")
++
+ local M = {}
+ 
+--- (`path`: where it is on the chat's device; `here`: whether that's this
+--- Mac, so Show in Finder can find it; `tries` and `retry`: reads that
+--- failed, and when the next is due, in `ui.now()` milliseconds.)
+-export type Picture = {
+-	state: "loading" | "ready" | "failed",
+-	src: string?,
+-	error: string?,
+-	path: string?,
+-	here: boolean?,
+-	tries: number?,
+-	retry: number?,
+-}
+-export type Pictures = {
+-	-- What `src` is in the open chat: nil when it isn't a picture to draw.
+-	resolve: (src: string) -> Picture?,
+-	-- Read it, unless it has been (or is being).
+-	fetch: (src: string) -> (),
+-}
++export type Picture = ReplyPicture.Picture
++export type Pictures = ReplyPicture.Pictures
+ type Session = { id: string, device: string?, cwd: string? }
+ 
+ -- Every picture, by `device|chat|path`.
+@@ -72,30 +58,37 @@ function M.whole(path: string): boolean
  end
  
-+local function file_url_path(src: string): string?
-+	local rest = string.match(src, "^[Ff][Ii][Ll][Ee]://(.*)$")
-+	if not rest then
-+		return nil
-+	end
-+	rest = string.gsub(rest, "^[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]/", "/")
-+	rest = string.gsub(rest, "%%(%x%x)", function(hex: string): string
-+		return string.char(tonumber(hex, 16) :: number)
-+	end)
-+	if string.match(rest, "^/%a:[\\/]") then
-+		return string.sub(rest, 2)
-+	end
-+	return rest
-+end
-+
  -- The path of a picture a reply names, in a chat whose folder is `cwd`, or
 --- nil when it isn't one to draw.
 +-- nil when it isn't one to draw. A relative one in a chat whose folder its
-+-- device names in its own words (`~/.zeron/scratch/…`) stays relative.
++-- device names in its own words (`~/.zeron/scratch/…`), and a `file:///` URL,
++-- go to the chat's device as written.
  function M.path(src: string, cwd: string?): string?
  	src = string.match(src, "^%s*(.-)%s*$") or ""
-+	src = file_url_path(src) or src
- 	if src == "" or string.sub(src, 1, 1) == "~" or has_scheme(src) then
+-	if src == "" or string.sub(src, 1, 1) == "~" or has_scheme(src) then
++	local ext = string.lower(string.match(src, "%.([%w]+)$") or "")
++	if not RASTER[ext] then
  		return nil
  	end
-@@ -89,13 +107,15 @@ function M.path(src: string, cwd: string?): string?
+-	-- (Network and device paths: `//host/x`, `\\host\x`, `\\.\x`.)
+-	if string.sub(src, 1, 2) == "//" or string.sub(src, 1, 2) == "\\\\" then
++	if string.sub(src, 1, 8) == "file:///" then
++		return src
++	end
++	if string.sub(src, 1, 1) == "~" or has_scheme(src) then
+ 		return nil
+ 	end
+-	local ext = string.lower(string.match(src, "%.([%w]+)$") or "")
+-	if not RASTER[ext] then
++	-- (Network and device paths: `//host/x`, `\\host\x`, `\\.\x`, `/\host\x`.)
++	if string.match(src, "^[\\/][\\/]") then
+ 		return nil
+ 	end
  	if M.whole(src) then
  		return src
  	end
@@ -263,22 +335,21 @@ index ca3452292b9280e01f97e0ee9811a79d272431fa..216b990732d85e077d4eec04f5f72e53
  	return (string.gsub(cwd, "[\\/]+$", "")) .. sep .. rel
  end
  
-@@ -206,7 +226,8 @@ local function provider(session: () -> Session?, read: Read, path_of: (src: stri
+@@ -202,6 +195,8 @@ local function provider(session: () -> Session?, read: Read, path_of: (src: stri
+ 				promise:after(function(got: any)
+ 					if type(got) == "table" and type(got.src) == "string" then
+ 						done({ state = "ready", src = got.src })
++					elseif type(got) == "table" and got.missing == true then
++						done({ state = "failed", missing = true })
+ 					else
  						done({ state = "failed", error = ui.t("chat.reply_images.couldnt_read"):get() })
  					end
- 				end, function(err: any)
--					done({ state = "failed", error = tostring(err) })
-+					local why = tostring(err)
-+					done({ state = "failed", error = why, missing = string.find(why, "Image not found", 1, true) ~= nil })
- 				end)
- 			end)
- 			next_read()
 diff --git a/apps/zgx/ui/tests/reply_image_forms.test.luau b/apps/zgx/ui/tests/reply_image_forms.test.luau
 new file mode 100644
-index 0000000000000000000000000000000000000000..fa1a05999f427ccfa50b98908a739a1095f8143e
+index 0000000000000000000000000000000000000000..a329bfed35b62049e32da13a56eb8c35065d1905
 --- /dev/null
 +++ b/apps/zgx/ui/tests/reply_image_forms.test.luau
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,76 @@
 +local function open(): any
 +	local app = mount("reply_image_forms_fixture.luau")
 +	app:resize(800, 9000)
@@ -317,12 +388,12 @@ index 0000000000000000000000000000000000000000..fa1a05999f427ccfa50b98908a739a10
 +	shows("POSIX", "project|/home/me/shots/posix.png")
 +end)
 +
-+test("reply image form: a file URL to a Windows path is read as its decoded path and shown", function()
-+	shows("File URL Windows", "project|C:/Users/ADMIN/shots/file win.png")
++test("reply image form: a file URL to a Windows path is read by the chat's device and shown", function()
++	shows("File URL Windows", "project|file:///C:/Users/ADMIN/shots/file%20win.png")
 +end)
 +
-+test("reply image form: a file URL to a POSIX path is read as its path and shown", function()
-+	shows("File URL POSIX", "project|/home/me/shots/file-posix.png")
++test("reply image form: a file URL to a POSIX path is read by the chat's device and shown", function()
++	shows("File URL POSIX", "project|file:///home/me/shots/file-posix.png")
 +end)
 +
 +test("reply image form: a path with spaces in angle brackets is shown", function()
@@ -343,29 +414,119 @@ index 0000000000000000000000000000000000000000..fa1a05999f427ccfa50b98908a739a10
 +	expect(app:has('"Vencord message logger: image not found"')).to_be(true)
 +	expect(app:has('"Open Vencord message logger"')).to_be(false)
 +end)
++
++test("reply image form: a file URL naming another host is never read", function()
++	local app = open()
++	expect(string.find(read_paths(app), "net.png", 1, true)).to_be_nil()
++	expect(app:has('"Open Network URL"')).to_be(false)
++end)
++
++test("reply image form: a network path written with mixed slashes is never read", function()
++	local app = open()
++	expect(string.find(read_paths(app), "mixed.png", 1, true)).to_be_nil()
++	expect(app:has('"Open Mixed network"')).to_be(false)
++end)
 diff --git a/crates/engine/src/reply_images.rs b/crates/engine/src/reply_images.rs
-index b66dfd94d15995abbf791a887601650d086103a7..5950dbd33392eb5eaef81435086e8ff13921c131 100644
+index b66dfd94d15995abbf791a887601650d086103a7..a1b0b7ee3da2c51831af04bc75a48c334468d933 100644
 --- a/crates/engine/src/reply_images.rs
 +++ b/crates/engine/src/reply_images.rs
-@@ -119,22 +119,39 @@ fn split_anchor(mut parts: Vec<OsString>) -> (PathBuf, Vec<OsString>) {
+@@ -9,11 +9,12 @@
+ //! otherwise. Keeping runs once per finished segment and always writes the
+ //! same name, so a replay or a restart rewrites a copy rather than adding one.
+ //!
+-//! Any local path is allowed: absolute, `~/…`, or relative to the chat's
+-//! folder. Still refused: URLs, network (UNC) and device paths, and links
+-//! that lead to one, since merely opening `\\host\share\…` sends the user's
+-//! credentials to that host. Only a PNG, JPEG, WebP, or GIF by its extension
+-//! AND its first bytes, of at most [`zeron_proto::IMAGE_MAX_BYTES`].
++//! Any local path is allowed: absolute, `~/…`, a `file:///` URL of one, or
++//! relative to the chat's folder. Still refused: other URLs, network (UNC)
++//! and device paths, and links that lead to one, since merely opening
++//! `\\host\share\…` sends the user's credentials to that host. Only a PNG,
++//! JPEG, WebP, or GIF by its extension AND its first bytes, of at most
++//! [`zeron_proto::IMAGE_MAX_BYTES`].
+ 
+ use std::collections::VecDeque;
+ use std::ffi::OsString;
+@@ -81,13 +82,17 @@ pub(crate) fn sources(text: &str) -> Vec<String> {
+ }
+ 
+ /// Where `source` points on this host, lexically (no filesystem call):
+-/// absolute, `~/…`, or relative to the chat's `folder`. `None` for a URL, a
+-/// network or device path, or a relative path with no folder to join.
++/// absolute, `~/…`, a local `file:///` URL, or relative to the chat's
++/// `folder`. `None` for another URL, a network or device path, or a relative
++/// path with no folder to join.
+ pub(crate) fn resolve(source: &str, folder: Option<&Path>) -> Option<PathBuf> {
+     let source = source.trim();
+-    if has_scheme(source) {
+-        return None;
+-    }
++    let from_url = file_url_path(source);
++    let source = match &from_url {
++        Some(path) => path.as_str(),
++        None if has_scheme(source) => return None,
++        None => source,
++    };
+     let path = match source.strip_prefix('~') {
+         Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+             crate::repos::session_home_dir()
+@@ -101,6 +106,18 @@ pub(crate) fn resolve(source: &str, folder: Option<&Path>) -> Option<PathBuf> {
+     Some(lexical_components(&path)?.into_iter().collect())
+ }
+ 
++fn file_url_path(source: &str) -> Option<String> {
++    let path = zeron_proto::file_mentions::percent_decode_path(source.strip_prefix("file:///")?)?;
++    let bytes = path.as_bytes();
++    Some(
++        if bytes.len() > 1 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
++            path
++        } else {
++            format!("/{path}")
++        },
++    )
++}
++
+ /// `http:`, `file:`, `data:`…; a drive letter (`C:\`) is not one.
+ fn has_scheme(source: &str) -> bool {
+     source.split_once(':').is_some_and(|(scheme, _)| {
+@@ -119,38 +136,69 @@ fn split_anchor(mut parts: Vec<OsString>) -> (PathBuf, Vec<OsString>) {
      (parts.into_iter().collect(), names)
  }
  
-+enum Unreachable {
++pub(crate) enum ImageError {
 +    NotFound,
-+    Refused,
++    Failed(EngineError),
 +}
 +
-+impl Unreachable {
-+    fn error(self) -> EngineError {
-+        EngineError::Other(
-+            match self {
-+                Self::NotFound => "Image not found",
-+                Self::Refused => "Image is behind a network or device path",
-+            }
-+            .into(),
-+        )
++impl From<EngineError> for ImageError {
++    fn from(error: EngineError) -> Self {
++        Self::Failed(error)
 +    }
++}
++
++impl From<std::io::Error> for ImageError {
++    fn from(error: std::io::Error) -> Self {
++        match error.kind() {
++            std::io::ErrorKind::NotFound => Self::NotFound,
++            _ => Self::Failed(error.into()),
++        }
++    }
++}
++
++impl From<ImageError> for EngineError {
++    fn from(error: ImageError) -> Self {
++        match error {
++            ImageError::NotFound => EngineError::Other("Image not found".into()),
++            ImageError::Failed(error) => error,
++        }
++    }
++}
++
++fn behind_network() -> ImageError {
++    ImageError::Failed(EngineError::Other(
++        "Image is behind a network or device path".into(),
++    ))
 +}
 +
  /// `path` with each link on it followed, `lstat`ing every component before
@@ -374,38 +535,36 @@ index b66dfd94d15995abbf791a887601650d086103a7..5950dbd33392eb5eaef81435086e8ff1
 -/// `None` when part of it doesn't exist.
 -fn local_target(path: &Path) -> Option<PathBuf> {
 -    let (mut walked, names) = split_anchor(lexical_components(path)?);
-+fn local_target(path: &Path) -> Result<PathBuf, Unreachable> {
-+    let (mut walked, names) =
-+        split_anchor(lexical_components(path).ok_or(Unreachable::Refused)?);
++fn local_target(path: &Path) -> Result<PathBuf, ImageError> {
++    let (mut walked, names) = split_anchor(lexical_components(path).ok_or_else(behind_network)?);
      let mut pending: VecDeque<OsString> = names.into();
      let mut links = 0;
      while let Some(name) = pending.pop_front() {
          #[cfg(windows)]
          if crate::uploads::is_windows_device_name(&name) {
 -            return None;
-+            return Err(Unreachable::Refused);
++            return Err(behind_network());
          }
          walked.push(&name);
-         if !std::fs::symlink_metadata(&walked)
+-        if !std::fs::symlink_metadata(&walked)
 -            .ok()?
-+            .map_err(|_| Unreachable::NotFound)?
-             .file_type()
-             .is_symlink()
-         {
-@@ -142,15 +159,17 @@ fn local_target(path: &Path) -> Option<PathBuf> {
+-            .file_type()
+-            .is_symlink()
+-        {
++        if !std::fs::symlink_metadata(&walked)?.file_type().is_symlink() {
+             continue;
          }
          links += 1;
          if links > MAX_LINKS {
 -            return None;
-+            return Err(Unreachable::Refused);
++            return Err(behind_network());
          }
 -        let target = std::fs::read_link(&walked).ok()?;
-+        let target = std::fs::read_link(&walked).map_err(|_| Unreachable::NotFound)?;
++        let target = std::fs::read_link(&walked)?;
          walked.pop();
 -        let (anchor, names) = split_anchor(lexical_components(&walked.join(target))?);
-+        let (anchor, names) = split_anchor(
-+            lexical_components(&walked.join(target)).ok_or(Unreachable::Refused)?,
-+        );
++        let (anchor, names) =
++            split_anchor(lexical_components(&walked.join(target)).ok_or_else(behind_network)?);
          walked = anchor;
          pending = names.into_iter().chain(pending).collect();
      }
@@ -414,26 +573,90 @@ index b66dfd94d15995abbf791a887601650d086103a7..5950dbd33392eb5eaef81435086e8ff1
  }
  
  /// The type of the image at `file` (a path with no links left on it), when
-@@ -204,7 +223,7 @@ fn keep_one(uploads_dir: &Path, chat_id: &str, path: &Path) -> Result<(), Engine
+@@ -204,7 +252,7 @@ fn keep_one(uploads_dir: &Path, chat_id: &str, path: &Path) -> Result<(), Engine
      let refused = |why: &str| EngineError::Other(why.into());
      let destination =
          kept(uploads_dir, chat_id, path).ok_or_else(|| refused("Image has no extension"))?;
 -    let file = local_target(path).ok_or_else(|| refused("Image is not a local file"))?;
-+    let file = local_target(path).map_err(Unreachable::error)?;
++    let file = local_target(path)?;
      let mime = checked(&file)?;
      let mut bytes = Vec::new();
      std::fs::File::open(&file)?
-@@ -240,8 +259,7 @@ pub(crate) fn read_chunk(
-         .ok_or_else(|| refused("Image is not a local path on the chat's device"))?;
+@@ -234,14 +282,13 @@ pub(crate) fn read_chunk(
+     folder: Option<&Path>,
+     source: &str,
+     offset: u64,
+-) -> Result<AttachmentChunk, EngineError> {
+-    let refused = |why: &str| EngineError::Other(why.into());
+-    let path = resolve(source, folder)
+-        .ok_or_else(|| refused("Image is not a local path on the chat's device"))?;
++) -> Result<AttachmentChunk, ImageError> {
++    let path = resolve(source, folder).ok_or_else(|| {
++        EngineError::Other("Image is not a local path on the chat's device".into())
++    })?;
      let file = match kept(uploads_dir, chat_id, &path).filter(|kept| kept.is_file()) {
          Some(kept) => kept,
 -        None => local_target(&path)
 -            .ok_or_else(|| refused("Image is missing, or behind a network or device path"))?,
-+        None => local_target(&path).map_err(Unreachable::error)?,
++        None => local_target(&path)?,
      };
      let mime_type = checked(&file)?;
      let mut handle = std::fs::File::open(&file)?;
-@@ -381,12 +399,12 @@ mod tests {
+@@ -274,7 +321,7 @@ mod tests {
+         let (mut offset, mut out) = (0, Vec::new());
+         loop {
+             let chunk = read_chunk(uploads, chat, folder, source, offset)
+-                .unwrap_or_else(|e| panic!("{source}: {e}"));
++                .unwrap_or_else(|e| panic!("{source}: {}", EngineError::from(e)));
+             out.extend(BASE64.decode(&chunk.data).unwrap());
+             if chunk.done {
+                 return out;
+@@ -304,9 +351,15 @@ mod tests {
+         );
+         assert!(resolve("a.png", None).is_none());
+         assert!(resolve("~/a.png", None).is_some());
++        let (url, path) = if cfg!(windows) {
++            ("file:///C:/shots/a%20b.png", r"C:\shots\a b.png")
++        } else {
++            ("file:///shots/a%20b.png", "/shots/a b.png")
++        };
++        assert_eq!(resolve(url, Some(&folder)), resolve(path, None));
+         let mut refused = vec![
+             "https://example.com/a.png",
+-            "file:///tmp/a.png",
++            "file://host/share/a.png",
+             "data:image/png;base64,iVBORw0KGgo=",
+             "~someone/a.png",
+         ];
+@@ -350,13 +403,25 @@ mod tests {
+         );
+ 
+         // Kept, it outlives its file, for that chat only.
+-        let reply = format!("![one](<{outside_text}>) ![two](here.png)");
++        let by_url = elsewhere.path().join("by url.png");
++        std::fs::write(&by_url, PNG).unwrap();
++        let url = format!(
++            "file:///{}",
++            by_url
++                .to_string_lossy()
++                .replace('\\', "/")
++                .trim_start_matches('/')
++                .replace(' ', "%20")
++        );
++        let reply = format!("![one](<{outside_text}>) ![two](here.png) ![three]({url})");
+         keep(uploads.path(), "c", folder.path(), &reply);
+         keep(uploads.path(), "c", folder.path(), &reply);
+         let kept_dir = uploads.path().join(KEPT_DIR);
+-        assert_eq!(std::fs::read_dir(&kept_dir).unwrap().count(), 2);
++        assert_eq!(std::fs::read_dir(&kept_dir).unwrap().count(), 3);
+         std::fs::remove_file(&outside).unwrap();
++        std::fs::remove_file(&by_url).unwrap();
+         assert_eq!(read_all(uploads.path(), "c", None, &outside_text), PNG);
++        assert_eq!(read_all(uploads.path(), "c", None, &url), PNG);
+         assert!(read_chunk(uploads.path(), "other", None, &outside_text, 0).is_err());
+     }
+ 
+@@ -381,17 +446,18 @@ mod tests {
              ("fake.png", "doesn't match its name"),
              ("photo.png", "doesn't match its name"),
              ("big.png", "too large"),
@@ -447,8 +670,17 @@ index b66dfd94d15995abbf791a887601650d086103a7..5950dbd33392eb5eaef81435086e8ff1
 +            ("nul.png", "network or device path"),
          ]);
          for (name, why) in refused {
-             let error = read_chunk(uploads.path(), "c", Some(folder.path()), name, 0)
-@@ -403,6 +421,26 @@ mod tests {
+-            let error = read_chunk(uploads.path(), "c", Some(folder.path()), name, 0)
+-                .expect_err(name)
+-                .to_string();
++            let error = EngineError::from(
++                read_chunk(uploads.path(), "c", Some(folder.path()), name, 0).expect_err(name),
++            )
++            .to_string();
+             assert!(error.contains(why), "{name}: {error}");
+         }
+         keep(
+@@ -403,6 +469,26 @@ mod tests {
          assert!(!uploads.path().join(KEPT_DIR).exists());
      }
  
@@ -475,8 +707,28 @@ index b66dfd94d15995abbf791a887601650d086103a7..5950dbd33392eb5eaef81435086e8ff1
      #[cfg(unix)]
      #[test]
      fn links_are_followed_only_to_local_paths() {
+diff --git a/crates/engine/src/rpc.rs b/crates/engine/src/rpc.rs
+index 33a0dfbabc5ec7194d3916e769a370da660f26bf..a6942d09d76aa7480f52f2d48fd9330d58a93e48 100644
+--- a/crates/engine/src/rpc.rs
++++ b/crates/engine/src/rpc.rs
+@@ -6530,7 +6530,14 @@ impl RpcService for EngineRpc {
+                 })
+                 .await
+                 .map_err(|e| RpcError::Failed(e.to_string()))?
+-                .map_err(|e| RpcError::BadParams(e.to_string()))?;
++                .map_err(|e| match e {
++                    crate::reply_images::ImageError::NotFound => RpcError::Capability(
++                        capability_errors::REPLY_IMAGE_NOT_FOUND.into(),
++                    ),
++                    crate::reply_images::ImageError::Failed(e) => {
++                        RpcError::BadParams(e.to_string())
++                    }
++                })?;
+                 RpcReply::value(&chunk)
+             }
+             methods::READ_TOOL_OUTPUT => {
 diff --git a/crates/engine/tests/e2e.rs b/crates/engine/tests/e2e.rs
-index 076ee5f4dbce897217c43b845e0632aa685a15d5..dc9589641c371e75de9d71499ea5ec4bcbc41aac 100644
+index 076ee5f4dbce897217c43b845e0632aa685a15d5..842ea8f4ad066d6d2071459b2ae71a7e4d3c4cf7 100644
 --- a/crates/engine/tests/e2e.rs
 +++ b/crates/engine/tests/e2e.rs
 @@ -3967,7 +3967,7 @@ async fn chat_images_come_from_any_folder_of_their_chats_host() {
@@ -484,10 +736,36 @@ index 076ee5f4dbce897217c43b845e0632aa685a15d5..dc9589641c371e75de9d71499ea5ec4b
      let scratch = dir.path().join("scratch").join("2026-10-25-a1b2c3d4");
      let refused = read("scratch", "x.png".into()).await.unwrap_err();
 -    assert!(refused.to_string().contains("missing"), "{refused}");
-+    assert!(refused.to_string().contains("Image not found"), "{refused}");
++    assert!(refused.to_string().contains("reply_image.not_found"), "{refused}");
      assert!(!scratch.exists());
      std::fs::create_dir_all(&scratch).unwrap();
      std::fs::write(scratch.join("x.png"), &png).unwrap();
+diff --git a/crates/proto/src/file_mentions.rs b/crates/proto/src/file_mentions.rs
+index 990cdf4712902cf551e2fc711686caa639e18aa5..3ead7a0a4e675ab7d942c4ffbead4834988995a4 100644
+--- a/crates/proto/src/file_mentions.rs
++++ b/crates/proto/src/file_mentions.rs
+@@ -22,7 +22,7 @@ fn percent_encode_path(path: &str) -> String {
+     out
+ }
+ 
+-fn percent_decode_path(encoded: &str) -> Option<String> {
++pub fn percent_decode_path(encoded: &str) -> Option<String> {
+     let mut bytes = Vec::with_capacity(encoded.len());
+     let raw = encoded.as_bytes();
+     let mut at = 0;
+diff --git a/crates/rpc/src/lib.rs b/crates/rpc/src/lib.rs
+index ed266798981284570002ce95acab4a00634acab6..3d85564b8bf6867574c8f9bec61f8a0ad506398e 100644
+--- a/crates/rpc/src/lib.rs
++++ b/crates/rpc/src/lib.rs
+@@ -1036,6 +1036,8 @@ pub mod capability_errors {
+     pub const TOOL_OUTPUT_UNAVAILABLE: &str = "tool_output.unavailable";
+     /// `ReadToolOutput`: the command has no result yet.
+     pub const TOOL_OUTPUT_NOT_FINISHED: &str = "tool_output.not_finished";
++    /// `ReadChatImageChunk`: no file at the path a reply's image names.
++    pub const REPLY_IMAGE_NOT_FOUND: &str = "reply_image.not_found";
+ }
+ 
+ #[derive(Debug, thiserror::Error)]
 -- 
 2.50.1
 
