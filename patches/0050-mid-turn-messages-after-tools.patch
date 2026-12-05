@@ -1,6 +1,6 @@
-From 37e590fbe97c083cc83df4ccae2cc0735967e921 Mon Sep 17 00:00:00 2001
+From 39e5b3bfd41093dfdee3f5466e06b645ed077052 Mon Sep 17 00:00:00 2001
 From: hoangvu12 <hggaming91@gmail.com>
-Date: Sat, 5 Dec 2026 10:45:49 +0000
+Date: Sat, 5 Dec 2026 12:42:16 +0000
 Subject: [PATCH] engine+zgx: Steer on a queued message sends it after the
  running tool, in the same turn, as in Claude Code's terminal
 
@@ -44,8 +44,8 @@ zgx: a marked row's Steer reads "Steering" with a spinner, in the info
 tone; Cmd/Ctrl+Enter while a turn runs queues the message marked (under
 the "enter" send setting; under "mod_enter" it is the plain send).
 ---
- apps/zgx/src/chat.rs                          |  63 ++-
- apps/zgx/ui/chat_fixture.luau                 |  54 ++-
+ apps/zgx/src/chat.rs                          |  70 ++-
+ apps/zgx/ui/chat_fixture.luau                 |  51 +-
  apps/zgx/ui/ds/composer.luau                  |  12 +-
  apps/zgx/ui/ds/composer_dock.luau             | 140 ++++--
  apps/zgx/ui/ds/locale_en.luau                 |   4 +-
@@ -58,25 +58,25 @@ the "enter" send setting; under "mod_enter" it is the plain send).
  .../zeron-v2/screens/chat/composer.luau       |   5 +-
  .../zeron-v2/screens/chat/lane_tab.luau       |   6 +-
  apps/zgx/ui/tests/queue_attachments.test.luau |   2 +-
- apps/zgx/ui/tests/queue_steer.test.luau       |  75 +++
+ apps/zgx/ui/tests/queue_steer.test.luau       |  69 +++
  crates/client/src/session/mod.rs              |  11 +-
  crates/doc/src/queue.rs                       |  46 ++
  crates/doc/src/schema.rs                      |   1 +
  crates/engine/src/doc_host.rs                 | 174 ++++++-
- crates/engine/src/registry.rs                 |  19 +
+ crates/engine/src/registry.rs                 |  37 ++
  crates/engine/src/rpc.rs                      |  20 +
- crates/engine/src/sessions.rs                 | 452 +++++++++++++++++-
+ crates/engine/src/sessions.rs                 | 451 +++++++++++++++++-
  crates/engine/tests/message_queue.rs          |   3 +
  crates/engine/tests/tool_boundary_live.rs     | 195 ++++++++
  .../examples/cursor_stability_probe.rs        |   5 +-
  .../harness/examples/cursor_steering_probe.rs |   1 +
  crates/harness/examples/steering_probe.rs     |   2 +-
- crates/harness/src/claude/mod.rs              | 151 +++---
+ crates/harness/src/claude/mod.rs              | 142 +++---
  crates/harness/src/claude/wire.rs             |  14 +-
- crates/harness/src/lib.rs                     |  36 ++
+ crates/harness/src/lib.rs                     |  58 +++
  crates/harness/src/opencode/tests.rs          |   3 +
  crates/harness/src/pi/boundary.mjs            |  10 +
- crates/harness/src/pi/mod.rs                  |  77 ++-
+ crates/harness/src/pi/mod.rs                  |  69 ++-
  crates/harness/tests/acp.rs                   |   4 +
  crates/harness/tests/acp_quiet.rs             |   4 +
  crates/harness/tests/claude.rs                |  42 ++
@@ -89,13 +89,13 @@ the "enter" send setting; under "mod_enter" it is the plain send).
  crates/harness/tests/pi_rpc.rs                |  53 ++
  crates/harness/tests/real_acp_lifecycle.rs    |   2 +-
  crates/rpc/src/lib.rs                         |   5 +-
- 45 files changed, 1595 insertions(+), 176 deletions(-)
+ 45 files changed, 1612 insertions(+), 179 deletions(-)
  create mode 100644 apps/zgx/ui/tests/queue_steer.test.luau
  create mode 100644 crates/engine/tests/tool_boundary_live.rs
  create mode 100644 crates/harness/src/pi/boundary.mjs
 
 diff --git a/apps/zgx/src/chat.rs b/apps/zgx/src/chat.rs
-index 90eeaabd47c5d5461a7945c026d63b8964d9d7bc..dcd673b03d3de0f2f5cf789037780a6fe93f893d 100644
+index 90eeaabd47c5d5461a7945c026d63b8964d9d7bc..c589417a3888e43f029d807089aeab609bf9c152 100644
 --- a/apps/zgx/src/chat.rs
 +++ b/apps/zgx/src/chat.rs
 @@ -2340,15 +2340,10 @@ impl Chats {
@@ -126,17 +126,22 @@ index 90eeaabd47c5d5461a7945c026d63b8964d9d7bc..dcd673b03d3de0f2f5cf789037780a6f
              if !paths.is_empty() {
                  params["attachments"] = json!(paths);
              }
-@@ -3953,13 +3951,20 @@ impl View {
+@@ -3946,20 +3944,22 @@ impl View {
+         let (method, params) = match args.field("op").map(text).as_deref() {
+             Some("remove") => ("RemoveQueuedMessage", routed(params)),
+             Some("send") => {
+-                let row_reconfigures = self
++                let row = self
+                     .open
+                     .borrow()
+                     .as_ref()
                      .filter(|o| o.id == id)
-                     .and_then(|o| o.queue.iter().find(|q| q["id"].as_str() == Some(item.as_str())))
-                     .is_some_and(|q| !q["config"].is_null() && runs_otherwise(&chat["config"], &q["config"]));
-+                let marked = self
-+                    .open
-+                    .borrow()
-+                    .as_ref()
-+                    .filter(|o| o.id == id)
-+                    .and_then(|o| o.queue.iter().find(|q| q["id"].as_str() == Some(item.as_str())))
-+                    .is_some_and(|q| q["steerAtToolBoundary"].as_bool() == Some(true));
+-                    .and_then(|o| o.queue.iter().find(|q| q["id"].as_str() == Some(item.as_str())))
+-                    .is_some_and(|q| !q["config"].is_null() && runs_otherwise(&chat["config"], &q["config"]));
++                    .and_then(|o| o.queue.iter().find(|q| q["id"].as_str() == Some(item.as_str())).cloned())
++                    .unwrap_or_default();
++                let row_reconfigures = !row["config"].is_null() && runs_otherwise(&chat["config"], &row["config"]);
++                let marked = row["steerAtToolBoundary"].as_bool() == Some(true);
                  let harness = chat["config"]["harness"].as_str().unwrap_or_default();
 -                let method = if chats.running(&id) && chats.steers(harness) && !row_reconfigures {
 -                    "SteerQueuedMessageNow"
@@ -152,7 +157,13 @@ index 90eeaabd47c5d5461a7945c026d63b8964d9d7bc..dcd673b03d3de0f2f5cf789037780a6f
              }
              Some("move") => {
                  let to = args.field("to").and_then(Value::as_f64).unwrap_or(1.);
-@@ -7130,6 +7135,9 @@ fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
+@@ -7127,9 +7127,15 @@ fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
+                     fields.push(("locked", Value::from("Being edited on another device")));
+                 }
+             }
++            if gate["kind"].as_str() == Some("delivering") {
++                fields.push(("locked", Value::from("The agent is reading it")));
++            }
              if !q["config"].is_null() && runs_otherwise(&config, &q["config"]) {
                  fields.push(("reconfigures", Value::Bool(true)));
              }
@@ -162,7 +173,7 @@ index 90eeaabd47c5d5461a7945c026d63b8964d9d7bc..dcd673b03d3de0f2f5cf789037780a6f
              Value::record(fields)
          })
          .collect();
-@@ -7154,9 +7162,7 @@ fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
+@@ -7154,9 +7160,7 @@ fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
          ("access", Value::from(access)),
          ("plan", Value::Bool(config["plan"].as_bool() == Some(true))),
          ("running", Value::Bool(live)),
@@ -173,12 +184,12 @@ index 90eeaabd47c5d5461a7945c026d63b8964d9d7bc..dcd673b03d3de0f2f5cf789037780a6f
          ("context", open.context.map(Value::Num).unwrap_or(Value::Nil)),
          ("context_tokens", open.context_usage.0.map(Value::Num).unwrap_or(Value::Nil)),
          ("context_window", open.context_usage.1.map(Value::Num).unwrap_or(Value::Nil)),
-@@ -8338,6 +8344,33 @@ mod tests {
+@@ -8338,6 +8342,36 @@ mod tests {
  
      /// A chat on another device names its model before (or without) that
      /// device's catalog: its id, then the catalog's name once one has it.
 +    #[test]
-+    fn rows_steer_only_on_agents_that_take_them_at_a_tool_boundary_and_a_marked_row_says_so() {
++    fn rows_steer_only_on_agents_that_take_them_at_a_tool_boundary_and_say_when_marked_or_being_read() {
 +        let chats = Chats::default();
 +        *chats.harnesses.borrow_mut() = vec![
 +            json!({ "id": "pi", "supportsSteering": true, "steeringMode": "step-boundary", "deliversAtToolBoundary": true }),
@@ -193,6 +204,7 @@ index 90eeaabd47c5d5461a7945c026d63b8964d9d7bc..dcd673b03d3de0f2f5cf789037780a6f
 +        let queue = vec![
 +            json!({ "id": "marked", "text": "check the docs", "steerAtToolBoundary": true }),
 +            json!({ "id": "unmarked", "text": "then the tests" }),
++            json!({ "id": "reading", "text": "and the lint", "steerAtToolBoundary": true, "deliveryGate": { "kind": "delivering" } }),
 +        ];
 +        let open = |id: &str| Open { id: id.into(), queue: queue.clone(), ..Open::default() };
 +        let steers = |id: &str| session_value(&chats, &open(id), false).field("steers_at_tool_boundary").is_some_and(Value::truthy);
@@ -201,17 +213,19 @@ index 90eeaabd47c5d5461a7945c026d63b8964d9d7bc..dcd673b03d3de0f2f5cf789037780a6f
 +        let session = session_value(&chats, &open("p"), false);
 +        let rows = session.field("queue").map(Value::list).unwrap_or_default();
 +        let steering: Vec<bool> = rows.iter().map(|r| r.field("steering").is_some_and(Value::truthy)).collect();
-+        assert_eq!(steering, [true, false]);
++        assert_eq!(steering, [true, false, true]);
++        let locked: Vec<bool> = rows.iter().map(|r| r.field("locked").is_some()).collect();
++        assert_eq!(locked, [false, false, true]);
 +    }
 +
      #[test]
      fn a_sessions_model_is_named_without_its_devices_catalog() {
          let chats = Chats::default();
 diff --git a/apps/zgx/ui/chat_fixture.luau b/apps/zgx/ui/chat_fixture.luau
-index d023edd9b0a25046c2ea813cc07db740311e37a6..0d3604ecce92d25966f412f6b6c0a9b44f174e99 100644
+index d023edd9b0a25046c2ea813cc07db740311e37a6..3052ba3b172cd8810b16fa6fa595829d056cf0cf 100644
 --- a/apps/zgx/ui/chat_fixture.luau
 +++ b/apps/zgx/ui/chat_fixture.luau
-@@ -105,11 +105,11 @@ local function publish(id: string, patch: { [string]: any }?)
+@@ -105,11 +105,8 @@ local function publish(id: string, patch: { [string]: any }?)
  	local s = table.clone(META[id] or {})
  	s.id = id
  	s.state = if META[id] then "ready" else "missing"
@@ -220,15 +234,12 @@ index d023edd9b0a25046c2ea813cc07db740311e37a6..0d3604ecce92d25966f412f6b6c0a9b4
 -	-- false`.)
 -	if s.steers == nil then
 -		s.steers = true
-+	-- (Its agent takes a word at a tool boundary, as Claude Code's does: a
-+	-- queued row's action is Steer. A test of one that doesn't says
-+	-- `steers_at_tool_boundary = false`.)
 +	if s.steers_at_tool_boundary == nil then
 +		s.steers_at_tool_boundary = true
  	end
  	for k, v in patch or {} do
  		s[k] = v
-@@ -493,6 +493,9 @@ stub.warm_taken = function(id: string)
+@@ -493,6 +490,9 @@ stub.warm_taken = function(id: string)
  end
  stub.send = function(req: any)
  	note(`send:{req.session or "new"}:{req.text}`)
@@ -238,7 +249,7 @@ index d023edd9b0a25046c2ea813cc07db740311e37a6..0d3604ecce92d25966f412f6b6c0a9b4
  	-- A send carries no time of its own: the host starts its clock when it
  	-- gets it (a message held back goes with its week starting then).
  	if req.at or req.issued_at or req.sent_at or req.expires_at then
-@@ -803,12 +806,51 @@ ui.command {
+@@ -803,12 +803,51 @@ ui.command {
  		if opened then
  			publish(opened, {
  				running = true,
@@ -771,16 +782,10 @@ index c1dc84191ae8b438850acbbf339fe11c97f395e9..ea28a1c17f248bfc0ad1d69923b6ca87
  	settle(app)
 diff --git a/apps/zgx/ui/tests/queue_steer.test.luau b/apps/zgx/ui/tests/queue_steer.test.luau
 new file mode 100644
-index 0000000000000000000000000000000000000000..b0e5e949b0ebddb45c84a46d5e6b900be02218cb
+index 0000000000000000000000000000000000000000..5c011003475d7ff41c7f39fa88f7a10b35a3a45e
 --- /dev/null
 +++ b/apps/zgx/ui/tests/queue_steer.test.luau
-@@ -0,0 +1,75 @@
-+-- Steer on a queued row (ui/chat_fixture.luau, the host stubbed): a row
-+-- marked to go in after the running tool reads "Steering", an agent with no
-+-- way in mid-turn shows no Steer, ⌘↩ queues a message marked while ↩
-+-- queues it plain, and a row's words and actions hold their place as it's
-+-- hovered or marked.
-+
+@@ -0,0 +1,69 @@
 +local function settle(app: any)
 +	app:frames(30)
 +end
@@ -994,7 +999,7 @@ index fc19b99f2dc26b1ac33b812bc4a4116f5488dd31..e296b29c722835652726e0fc90666b08
              issued_at: 1,
              edited_at: None,
 diff --git a/crates/engine/src/doc_host.rs b/crates/engine/src/doc_host.rs
-index e14122782f80fa3b92a332117f2e788cf3739afb..83a5e6c70cb4627d6da7b01a58c661169d056601 100644
+index e14122782f80fa3b92a332117f2e788cf3739afb..9a3302f30522d22785f7efeb819d067e3921ce24 100644
 --- a/crates/engine/src/doc_host.rs
 +++ b/crates/engine/src/doc_host.rs
 @@ -636,6 +636,7 @@ enum QueueSend {
@@ -1068,7 +1073,7 @@ index e14122782f80fa3b92a332117f2e788cf3739afb..83a5e6c70cb4627d6da7b01a58c66116
          text: &str,
      ) -> Result<bool, EngineError> {
          let handle = self.open(chat_id)?;
-+        let _text = lock(&handle.retyping_or_reading_for_delivery);
++        let _retyping_or_reading = lock(&handle.retyping_or_reading_for_delivery);
 +        refuse_delivering(&handle, id)?;
          let changed = handle.doc.set_queued_text(id, text, now_ms())?;
          if changed {
@@ -1086,7 +1091,7 @@ index e14122782f80fa3b92a332117f2e788cf3739afb..83a5e6c70cb4627d6da7b01a58c66116
 +        steer: bool,
 +    ) -> Result<bool, EngineError> {
 +        let handle = self.open(chat_id)?;
-+        let _text = lock(&handle.retyping_or_reading_for_delivery);
++        let _retyping_or_reading = lock(&handle.retyping_or_reading_for_delivery);
 +        refuse_delivering(&handle, id)?;
 +        let changed = handle.doc.set_queued_steer(id, steer)?;
 +        if changed {
@@ -1214,7 +1219,7 @@ index e14122782f80fa3b92a332117f2e788cf3739afb..83a5e6c70cb4627d6da7b01a58c66116
 +        handle: &Arc<ChatDocHandle>,
 +        sessions: &SessionsEngine,
 +    ) -> Option<QueuedMessage> {
-+        let _text = lock(&handle.retyping_or_reading_for_delivery);
++        let _retyping_or_reading = lock(&handle.retyping_or_reading_for_delivery);
 +        let row = handle
 +            .doc
 +            .read_queue()
@@ -1309,7 +1314,7 @@ index e14122782f80fa3b92a332117f2e788cf3739afb..83a5e6c70cb4627d6da7b01a58c66116
          if handle.doc.read_queue()?.iter().any(|row| row.id == item.id) {
              return Ok(()); // a redelivered command: already held
 diff --git a/crates/engine/src/registry.rs b/crates/engine/src/registry.rs
-index 592911bc1b5307235317494767e9cc1981a913aa..532d6f90794d5ee6210e07f8f8699cace5b8d91b 100644
+index 592911bc1b5307235317494767e9cc1981a913aa..f66fc3105c7dda261be9d54a5b9a04e0bd230ffd 100644
 --- a/crates/engine/src/registry.rs
 +++ b/crates/engine/src/registry.rs
 @@ -48,6 +48,9 @@ pub struct HarnessDescriptor {
@@ -1334,7 +1339,7 @@ index 592911bc1b5307235317494767e9cc1981a913aa..532d6f90794d5ee6210e07f8f8699cac
              enabled: None,
              access_modes: AccessMode::WITH_AUTO.to_vec(),
              supports_plan: true,
-+            delivers_at_tool_boundary: false,
++            delivers_at_tool_boundary: true,
          },
          Box::new(|| zeron_harness::ClaudeHarness::new().installed()),
          Box::new(|| Ok(Arc::new(zeron_harness::ClaudeHarness::new()) as Arc<dyn Harness>)),
@@ -1390,7 +1395,7 @@ index 592911bc1b5307235317494767e9cc1981a913aa..532d6f90794d5ee6210e07f8f8699cac
              enabled: None,
              access_modes: vec![AccessMode::FullAccess],
              supports_plan: false,
-+            delivers_at_tool_boundary: false,
++            delivers_at_tool_boundary: true,
          },
          Box::new(|| zeron_harness::PiHarness::new().installed()),
          Box::new(|| Ok(Arc::new(zeron_harness::PiHarness::new()) as Arc<dyn Harness>)),
@@ -1450,6 +1455,31 @@ index 592911bc1b5307235317494767e9cc1981a913aa..532d6f90794d5ee6210e07f8f8699cac
              },
              Box::new(move || probe.load(Ordering::SeqCst)),
              Box::new(|| Err(HarnessError::NotInstalled("test slot".into()))),
+@@ -1925,6 +1944,24 @@ mod tests {
+     /// (KNOWN GAP, predates this slot: the claude-code descriptor advertises
+     /// `[Ultrathink]` while the resolved adapter reports `[Low..Max]` — left
+     /// as-is here; flagged for its own pass.)
++    #[test]
++    fn harnesses_list_a_tool_boundary_before_their_first_run_as_after_it() {
++        let registry = default_registry();
++        let before = registry.descriptors();
++        let mut boundary = Vec::new();
++        for listed in &before {
++            if registry.resolve(listed.id).is_err() {
++                continue;
++            }
++            let after = registry.descriptors().into_iter().find(|d| d.id == listed.id).unwrap();
++            assert_eq!(listed.delivers_at_tool_boundary, after.delivers_at_tool_boundary, "{:?}", listed.id);
++            if listed.delivers_at_tool_boundary {
++                boundary.push(listed.id);
++            }
++        }
++        assert_eq!(boundary, [HarnessId::ClaudeCode, HarnessId::Pi]);
++    }
++
+     #[test]
+     fn codex_lazy_descriptor_matches_resolved_harness() {
+         let registry = default_registry();
 diff --git a/crates/engine/src/rpc.rs b/crates/engine/src/rpc.rs
 index 7d6ef9232a97473b036b3c3740179e14c142a60f..33a0dfbabc5ec7194d3916e769a370da660f26bf 100644
 --- a/crates/engine/src/rpc.rs
@@ -1510,7 +1540,7 @@ index 7d6ef9232a97473b036b3c3740179e14c142a60f..33a0dfbabc5ec7194d3916e769a370da
                  let p: BeginQueuedMessageEditParams = parse_params(params)?;
                  let outcome = self
 diff --git a/crates/engine/src/sessions.rs b/crates/engine/src/sessions.rs
-index a0368973f7f87bd283ff7ef795244fb72061ba46..9916c1e37a36d0b83197c2b48379e0fc30112439 100644
+index a0368973f7f87bd283ff7ef795244fb72061ba46..965db0bb9877f827bf58070384cae978d592a88a 100644
 --- a/crates/engine/src/sessions.rs
 +++ b/crates/engine/src/sessions.rs
 @@ -257,6 +257,7 @@ struct RoutedSteer {
@@ -1831,7 +1861,7 @@ index a0368973f7f87bd283ff7ef795244fb72061ba46..9916c1e37a36d0b83197c2b48379e0fc
          }));
          let dir = tempfile::tempdir().unwrap();
          let core = crate::EngineCore::assemble(
-@@ -9156,6 +9288,296 @@ mod tests {
+@@ -9156,6 +9288,295 @@ mod tests {
          core.sessions.shutdown().await;
      }
  
@@ -1841,7 +1871,6 @@ index a0368973f7f87bd283ff7ef795244fb72061ba46..9916c1e37a36d0b83197c2b48379e0fc
 +        turn.tool_starts("t1");
 +        let id = turn.core.doc_host.queue_message(turn.chat, "check the tests", vec![]).unwrap();
 +        turn.core.doc_host.drain_queue(&turn.handle).await;
-+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 +        assert!(turn.steering.try_recv().is_err(), "nothing reaches the agent while its tool runs");
 +        assert_eq!(turn.queue(), [(id.clone(), None)]);
 +        assert!(turn.core.doc_host.update_queued_message(turn.chat, &id, "check the docs").unwrap());
@@ -1964,7 +1993,6 @@ index a0368973f7f87bd283ff7ef795244fb72061ba46..9916c1e37a36d0b83197c2b48379e0fc
 +        turn.queue_marked("first marked");
 +        turn.queue_marked("second marked");
 +        turn.core.doc_host.drain_queue(&turn.handle).await;
-+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 +        assert!(turn.steering.try_recv().is_err());
 +
 +        turn.feed.send(done(DoneStatus::Completed)).unwrap();
@@ -2043,9 +2071,10 @@ index a0368973f7f87bd283ff7ef795244fb72061ba46..9916c1e37a36d0b83197c2b48379e0fc
 +        };
 +        let control = control.lock().unwrap().clone().expect("the run's controls");
 +        feed.send(AgentEvent::TextDelta { text: "on it".into() }).unwrap();
-+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 +        let handle = core.doc_host.open(chat).unwrap();
-+        AgentTurn { core, feed, steering, control, seen, handle, chat, _dir: dir }
++        let turn = AgentTurn { core, feed, steering, control, seen, handle, chat, _dir: dir };
++        until(|| turn.transcript().contains(&(MessageRole::Assistant, "on it".into()))).await;
++        turn
 +    }
 +
 +    impl AgentTurn {
@@ -2413,7 +2442,7 @@ index e3d3cae4d85a24d16e0713542336fb4784b21e4e..03a7ce27f42a8df41bb54529219e7b62
                          injected = true;
                          println!("{name}: injected 3 steers while shell was running");
 diff --git a/crates/harness/src/claude/mod.rs b/crates/harness/src/claude/mod.rs
-index 3eedd701cfdaa01ff3a478a1f131c6f3d33f4a0c..1325bd96f92aea556913b8854eb9327ec12088a1 100644
+index 3eedd701cfdaa01ff3a478a1f131c6f3d33f4a0c..c738f8bacf8fb82eb353a42bcc3dfb40a2180f1a 100644
 --- a/crates/harness/src/claude/mod.rs
 +++ b/crates/harness/src/claude/mod.rs
 @@ -218,6 +218,8 @@ fn steer_priority(moves_tools: bool, from_another_chat: bool, tools_open: bool)
@@ -2517,7 +2546,7 @@ index 3eedd701cfdaa01ff3a478a1f131c6f3d33f4a0c..1325bd96f92aea556913b8854eb9327e
          let control_deadline = pending_controls.values().map(|(_, _, at)| *at).min();
          match norm.fork_to_follow() {
              Some(fork) if tail.as_ref().is_none_or(|t| t.chip != fork.0) => {
-@@ -1988,6 +2061,26 @@ async fn run_session(session: Session) {
+@@ -1988,6 +2061,17 @@ async fn run_session(session: Session) {
                          }
                      }
                      if let Frame::ControlRequest(req) = frame {
@@ -2526,17 +2555,8 @@ index 3eedd701cfdaa01ff3a478a1f131c6f3d33f4a0c..1325bd96f92aea556913b8854eb9327e
 +                                && !interrupted
 +                                && stopping.is_none()
 +                            {
-+                                let taken = tokio::time::timeout(BOUNDARY_WAIT, turn.reached_tool_boundary())
-+                                    .await
-+                                    .unwrap_or(0);
-+                                let mut received = 0;
-+                                while received < taken {
-+                                    let Ok(Some(msg)) = tokio::time::timeout(BOUNDARY_WAIT, steering.recv()).await else {
-+                                        break;
-+                                    };
-+                                    received += usize::from(msg.at_tool_boundary);
-+                                    inbox.push_back(msg);
-+                                }
++                                let deadline = tokio::time::Instant::now() + BOUNDARY_WAIT;
++                                inbox.extend(turn.take_at_tool_boundary(&mut steering, deadline).await);
 +                            }
 +                            held_batch = Some(req.request_id);
 +                            continue;
@@ -2544,7 +2564,7 @@ index 3eedd701cfdaa01ff3a478a1f131c6f3d33f4a0c..1325bd96f92aea556913b8854eb9327e
                          handle_control_request(req, title_only, &config, &request_input, &stdin.tx);
                          continue;
                      }
-@@ -2152,63 +2245,7 @@ async fn run_session(session: Session) {
+@@ -2152,63 +2236,7 @@ async fn run_session(session: Session) {
              },
  
              steer = steering.recv(), if steering_open && !interrupted => match steer {
@@ -2650,7 +2670,7 @@ index aff66ea9f25674a43b2eb3e29f6fd48f1a0d0a3d..a8dbbc9b4785424c22e9217366cfb88e
  pub(crate) fn set_model_request_line(request_id: &str, model: Option<&str>) -> String {
      json!({
 diff --git a/crates/harness/src/lib.rs b/crates/harness/src/lib.rs
-index 352f7798284272c6d7d97ed97073df42865d859c..68af39d864c0356d6c919ae749358a4f4eea1ebf 100644
+index 352f7798284272c6d7d97ed97073df42865d859c..d1634886a46df27eb77a934112382f61183b64c3 100644
 --- a/crates/harness/src/lib.rs
 +++ b/crates/harness/src/lib.rs
 @@ -56,6 +56,20 @@ pub struct SteerMessage {
@@ -2682,7 +2702,7 @@ index 352f7798284272c6d7d97ed97073df42865d859c..68af39d864c0356d6c919ae749358a4f
          }
      }
  }
-@@ -88,9 +103,25 @@ pub struct TurnControl {
+@@ -88,9 +103,47 @@ pub struct TurnControl {
      /// a driver ONLY when resuming `RunRequest::resume` fails as unrestorable
      /// and it falls back to a fresh session in-place.
      recovery_prompt: std::sync::Arc<std::sync::Mutex<Option<String>>>,
@@ -2705,10 +2725,32 @@ index 352f7798284272c6d7d97ed97073df42865d859c..68af39d864c0356d6c919ae749358a4f
 +        }
 +    }
 +
++    /// Driver: [`Self::reached_tool_boundary`], then the messages the host put
++    /// in the mailbox for it, all by `deadline`.
++    pub async fn take_at_tool_boundary(
++        &self,
++        steering: &mut mpsc::Receiver<SteerMessage>,
++        deadline: tokio::time::Instant,
++    ) -> Vec<SteerMessage> {
++        let taken = tokio::time::timeout_at(deadline, self.reached_tool_boundary())
++            .await
++            .unwrap_or(0);
++        let mut messages = Vec::new();
++        let mut received = 0;
++        while received < taken {
++            let Ok(Some(message)) = tokio::time::timeout_at(deadline, steering.recv()).await else {
++                break;
++            };
++            received += usize::from(message.at_tool_boundary);
++            messages.push(message);
++        }
++        messages
++    }
++
      /// Host: end the in-flight turn, keeping the runtime and its background work.
      pub fn stop_turn(&self) {
          self.stop.notify_one();
-@@ -408,6 +439,11 @@ pub trait Harness: Send + Sync {
+@@ -408,6 +461,11 @@ pub trait Harness: Send + Sync {
      fn supports_plan(&self) -> bool {
          false
      }
@@ -2765,7 +2807,7 @@ index 0000000000000000000000000000000000000000..f8e34d8ed58b2c31de7559ddc0b8fa62
 +  });
 +}
 diff --git a/crates/harness/src/pi/mod.rs b/crates/harness/src/pi/mod.rs
-index afe9316a35066031fb73122a5c8c8bcbde866ceb..a2ef3ba4522a9273c0b52db4b128309c2d73072f 100644
+index afe9316a35066031fb73122a5c8c8bcbde866ceb..1ae51058194ea12eff12ae8dbc26a677045a1509 100644
 --- a/crates/harness/src/pi/mod.rs
 +++ b/crates/harness/src/pi/mod.rs
 @@ -186,6 +186,10 @@ impl PiHarness {
@@ -2852,7 +2894,7 @@ index afe9316a35066031fb73122a5c8c8bcbde866ceb..a2ef3ba4522a9273c0b52db4b128309c
      extension_commands: HashSet<String>,
      auto_compaction: bool,
      interrupted: bool,
-@@ -774,6 +795,22 @@ impl Runner {
+@@ -774,6 +795,14 @@ impl Runner {
          self.prompt(self.request.prompt.clone(), images)?;
          let mut open = true;
          loop {
@@ -2860,22 +2902,14 @@ index afe9316a35066031fb73122a5c8c8bcbde866ceb..a2ef3ba4522a9273c0b52db4b128309c
 +                && !held.host_asked
 +            {
 +                held.host_asked = true;
-+                let taken = tokio::time::timeout(BOUNDARY_WAIT, self.turn.reached_tool_boundary())
-+                    .await
-+                    .unwrap_or(0);
-+                let mut received = 0;
-+                while received < taken {
-+                    let Ok(Some(steer)) = tokio::time::timeout(BOUNDARY_WAIT, steering.recv()).await else {
-+                        break;
-+                    };
-+                    received += usize::from(steer.at_tool_boundary);
-+                    self.queued.push_back(steer);
-+                }
++                let deadline = held.release_at;
++                let taken = self.turn.take_at_tool_boundary(steering, deadline).await;
++                self.queued.extend(taken);
 +            }
              if self.deliveries.iter().all(|delivery| delivery.queued)
                  && !self.initial_pending
                  && !self.pending.values().any(|p| {
-@@ -836,9 +873,19 @@ impl Runner {
+@@ -836,9 +865,19 @@ impl Runner {
                      }
                  }
              }
@@ -2895,7 +2929,7 @@ index afe9316a35066031fb73122a5c8c8bcbde866ceb..a2ef3ba4522a9273c0b52db4b128309c
              if !self.pending.values().any(|p| {
                  matches!(
                      p,
-@@ -860,6 +907,8 @@ impl Runner {
+@@ -860,6 +899,8 @@ impl Runner {
                          STATE_QUERY_TIMEOUT.as_secs()
                      )));
                  }
@@ -2904,7 +2938,7 @@ index afe9316a35066031fb73122a5c8c8bcbde866ceb..a2ef3ba4522a9273c0b52db4b128309c
                  _ = tokio::time::sleep_until(idle_poll.unwrap_or_else(tokio::time::Instant::now)),
                      if idle_poll.is_some() =>
                  {
-@@ -871,6 +920,15 @@ impl Runner {
+@@ -871,6 +912,15 @@ impl Runner {
              }
          }
      }
@@ -2920,7 +2954,7 @@ index afe9316a35066031fb73122a5c8c8bcbde866ceb..a2ef3ba4522a9273c0b52db4b128309c
      async fn confirm_delivery(&mut self) -> Result<(), HarnessError> {
          if self.deliveries.pop_front().is_some() {
              let old = std::mem::replace(&mut self.assistant, uuid::Uuid::new_v4().to_string());
-@@ -1065,6 +1123,19 @@ impl Runner {
+@@ -1065,6 +1115,19 @@ impl Runner {
              self.native_queue = queue;
              return Ok(());
          }
