@@ -10,18 +10,21 @@ this repo's releases.
 Each release has `zeron-<version>-linux-x86_64.tar.gz` and `-aarch64.tar.gz`,
 upstream's layout (`zeron`, `zeron-engine`, `ui/`, `plugins-builtin/`,
 `install.sh`). Docker sandboxes install the x86_64 one's engine (patches/0024).
-On a server, unpack and run `install.sh`, then run `zeron headless`. To
-follow the nightly instead of upstream's releases, set in the engine's
-environment (a systemd unit's `EnvironmentFile`):
+On a server, unpack and run `install.sh`, then run `zeron headless`.
+`zeron update` and the engine's updater follow this repo's `v3-latest`
+feed (patches/0056; builds before it followed upstream's releases unless
+`ZERON_RELEASES_URL` named the feed). To update on its own, set in the
+engine's environment (a systemd unit's `EnvironmentFile`):
 
 ```
-ZERON_RELEASES_URL=https://github.com/hoangvu12/zeron-nightly/releases/download/v3-latest
 ZERON_AUTO_UPDATE=1
 ```
 
-Without `ZERON_RELEASES_URL`, the updater follows the edge, and upstream's
-next stable release (0.3.9 > 0.3.9-v3.N) replaces the nightly. The builds
-link glibc 2.39 (Ubuntu 24.04's).
+The builds link glibc 2.39 (Ubuntu 24.04's). On an older host, a launcher
+at `~/.local/bin/zeron` may run patchelf'd copies of each version from
+`~/.zeron/patched/<version>/`; the updater counts those as the install in
+`~/.zeron/app`, unpacks the release there, moves `current` and restarts
+the service, and the launcher patches the new version as it starts.
 
 Upstream merged its `zeron/zgx` branch into `main` (0.3.0) and has shipped
 the zgx app from `main` since, so the nightly follows `main`; `zeron/zgx` is

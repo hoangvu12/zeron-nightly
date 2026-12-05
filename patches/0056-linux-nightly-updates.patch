@@ -1,0 +1,194 @@
+From 1440d5917462c60fd14b6b2af8139dfc2667a0e3 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Sat, 5 Dec 2026 15:38:58 +0000
+Subject: [PATCH] Linux updates: a nightly follows its own feed, and a
+ launcher's patched copy updates its install
+
+A Linux nightly's `zeron update` read upstream's releases (0.3.24 over
+0.3.22-v3.202611302056 on Linux US and Linux SG, 2026-12-05): only an
+engine started with ZERON_RELEASES_URL followed the nightly's feed, and
+applying upstream's build would drop every patch. A build now names its
+feed at build time (ZERON_BUILD_RELEASES_URL; the nightly's Linux job sets
+v3-latest); ZERON_RELEASES_URL at run time still wins, and a build without
+it follows the edge as before.
+
+On those hosts (glibc 2.31) ~/.local/bin/zeron is a launcher that runs
+patchelf'd copies of each version from ~/.zeron/patched/<version>/, made
+from ~/.zeron/app/current, so the updater found its binary outside
+~/.zeron/app and refused: 'not update-managed'. A binary in
+~/.zeron/patched/<version>/ whose ~/.zeron/app/<version>/zeron exists is
+now the managed install in ~/.zeron/app. A release there can't run until
+the launcher patches it, so the updater doesn't run the staged binary's
+--version (the feed's checksum still holds it) or try it beside the old one
+(the trial would exec it unpatched): it unpacks it, moves current and
+restarts the service, as done by hand until now, and the launcher patches
+it as it starts. `zeron update` and the engine's updater both; the
+engine moves current only once it's idle, where it would have started a
+trial. The
+launcher is left alone (the updater never runs the release's install.sh).
+
+Tests: zeron-update's a_build_with_its_own_feed_follows_it_and_others_follow_the_edge,
+a_nightly_manifest_names_the_tarball_a_linux_install_downloads,
+a_launcher_s_patched_copy_of_an_installed_version_is_the_managed_install.
+---
+ crates/cli/src/update_cli.rs |  2 +-
+ crates/update/src/lib.rs     | 95 ++++++++++++++++++++++++++++++++++--
+ 2 files changed, 93 insertions(+), 4 deletions(-)
+
+diff --git a/crates/cli/src/update_cli.rs b/crates/cli/src/update_cli.rs
+index 13156f1c4762960ea5755a901d1acae3a9e8f292..a9733c3598fce437eec993ce94b470b591605e7b 100644
+--- a/crates/cli/src/update_cli.rs
++++ b/crates/cli/src/update_cli.rs
+@@ -47,7 +47,7 @@ pub async fn update(edge_url: &str, check_only: bool) -> anyhow::Result<()> {
+         bail!("{blocker}");
+     }
+     match install {
+-        InstallKind::Managed { app_root } if service_running() => {
++        InstallKind::Managed { app_root } if service_running() && !zeron_update::runs_patched_copy() => {
+             println!(
+                 "downloading {}…",
+                 zeron_update::headless_artifact(&manifest.version)
+diff --git a/crates/update/src/lib.rs b/crates/update/src/lib.rs
+index 9c0a885a456fcbd1fb1dc286229ad085e9da4a5d..baa942aab18a572adde44e25b9e2d26db3f459f4 100644
+--- a/crates/update/src/lib.rs
++++ b/crates/update/src/lib.rs
+@@ -559,7 +559,14 @@ fn release_base(edge_url: &str) -> anyhow::Result<String> {
+     if let Some(url) = windows::release_url()? {
+         return Ok(url.trim_end_matches('/').to_owned());
+     }
+-    Ok(format!("{}/releases", edge_url.trim_end_matches('/')))
++    build_or_edge_base(option_env!("ZERON_BUILD_RELEASES_URL"), edge_url)
++}
++
++fn build_or_edge_base(build_feed: Option<&str>, edge_url: &str) -> anyhow::Result<String> {
++    match build_feed.filter(|url| !url.trim().is_empty()) {
++        Some(url) => validate_release_override(url),
++        None => Ok(format!("{}/releases", edge_url.trim_end_matches('/'))),
++    }
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -960,7 +967,7 @@ fn detect_install_from_for_os(exe: &Path, home: Option<&Path>, os: &str) -> Inst
+     if let Some(home) = home {
+         // `current_exe` resolves the `current` symlink to the versioned dir.
+         let app_root = home.join(".zeron").join("app");
+-        if exe.starts_with(&app_root) {
++        if exe.starts_with(&app_root) || is_patched_copy(exe, home) {
+             return InstallKind::Managed { app_root };
+         }
+     }
+@@ -976,6 +983,28 @@ fn detect_install_from_for_os(exe: &Path, home: Option<&Path>, os: &str) -> Inst
+     InstallKind::Unmanaged
+ }
+ 
++/// Whether this process runs from a launcher's patched copy of a managed
++/// install's version, `~/.zeron/patched/<version>/`: hosts whose glibc is older
++/// than the release's run each version through such a copy, which the launcher
++/// makes from `current`. A release there can be installed, but can't start
++/// until it's `current` and the launcher has patched it.
++pub fn runs_patched_copy() -> bool {
++    let (Ok(exe), Some(home)) = (std::env::current_exe(), std::env::var_os("HOME")) else {
++        return false;
++    };
++    is_patched_copy(&exe, Path::new(&home))
++}
++
++fn is_patched_copy(exe: &Path, home: &Path) -> bool {
++    let zeron = home.join(".zeron");
++    exe.parent().is_some_and(|dir| {
++        dir.parent() == Some(zeron.join("patched").as_path())
++            && dir
++                .file_name()
++                .is_some_and(|version| zeron.join("app").join(version).join("zeron").is_file())
++    })
++}
++
+ /// The version currently installed on disk for `kind`, read without executing
+ /// anything. A long-running process compares it with its own version to notice
+ /// that something else (the desktop app, `zeron update`, a re-run installer)
+@@ -1185,7 +1214,9 @@ async fn stage_headless_on(
+         if !unpacked.join("zeron").is_file() {
+             bail!("tarball {file} did not contain a zeron binary");
+         }
+-        verify_staged_binary(&unpacked.join("zeron"), version).await?;
++        if !runs_patched_copy() {
++            verify_staged_binary(&unpacked.join("zeron"), version).await?;
++        }
+         if cloud {
+             strip_cloud_unused(&unpacked);
+         }
+@@ -2506,6 +2537,10 @@ impl Updater {
+         // restart into.
+         let update_id = match prepared.layout {
+             None => None,
++            Some(transaction::Layout::Versioned { app_root }) if runs_patched_copy() => {
++                apply_headless(&app_root, &manifest.version)?;
++                None
++            }
+             Some(layout) => {
+                 let requested = transaction::request(
+                     &data_dir,
+@@ -3521,6 +3556,60 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn a_build_with_its_own_feed_follows_it_and_others_follow_the_edge() {
++        let nightly = "https://github.com/hoangvu12/zeron-nightly/releases/download/v3-latest/";
++        assert_eq!(
++            build_or_edge_base(Some(nightly), "https://zeron.sh").unwrap(),
++            nightly.trim_end_matches('/')
++        );
++        assert_eq!(build_or_edge_base(None, "https://zeron.sh/").unwrap(), "https://zeron.sh/releases");
++        assert_eq!(build_or_edge_base(Some(""), "https://zeron.sh").unwrap(), "https://zeron.sh/releases");
++        assert!(build_or_edge_base(Some("http://example.com/feed"), "https://zeron.sh").is_err());
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn a_nightly_manifest_names_the_tarball_a_linux_install_downloads() {
++        let manifest: Manifest = serde_json::from_str(
++            r#"{"version":"0.3.24-v3.202612051406","files":{
++                "zeron-0.3.24-v3.202612051406-windows-x86_64-setup.exe":{"sha256":"aa"},
++                "zeron-0.3.24-v3.202612051406-linux-aarch64.tar.gz":{"sha256":"bb"},
++                "zeron-0.3.24-v3.202612051406-linux-x86_64.tar.gz":{"sha256":"cc"}}}"#,
++        )
++        .unwrap();
++        let file = headless_artifact(&manifest.version);
++        let expected = match std::env::consts::ARCH {
++            "aarch64" => "bb",
++            _ => "cc",
++        };
++        assert_eq!(manifest.files[&file].sha256.as_deref(), Some(expected), "{file}");
++        assert!(version_newer(&manifest.version, "0.3.22-v3.202611302056"));
++    }
++
++    #[test]
++    fn a_launcher_s_patched_copy_of_an_installed_version_is_the_managed_install() {
++        let home = tempfile::tempdir().unwrap();
++        let zeron = home.path().join(".zeron");
++        std::fs::create_dir_all(zeron.join("app/0.3.22-v3.202611302056")).unwrap();
++        std::fs::write(zeron.join("app/0.3.22-v3.202611302056/zeron"), "").unwrap();
++        let managed = InstallKind::Managed { app_root: zeron.join("app") };
++        for name in ["zeron", "zeron-engine"] {
++            let exe = zeron.join("patched/0.3.22-v3.202611302056").join(name);
++            assert_eq!(detect_install_from_for_os(&exe, Some(home.path()), "linux"), managed);
++        }
++        let not_installed = zeron.join("patched/0.3.21-v3.202611270636/zeron");
++        assert_eq!(
++            detect_install_from_for_os(&not_installed, Some(home.path()), "linux"),
++            InstallKind::Unmanaged
++        );
++        let elsewhere = home.path().join("patched/0.3.22-v3.202611302056/zeron");
++        assert_eq!(
++            detect_install_from_for_os(&elsewhere, Some(home.path()), "linux"),
++            InstallKind::Unmanaged
++        );
++    }
++
+     #[test]
+     fn version_compare() {
+         assert!(version_newer("0.1.1", "0.1.0"));
+-- 
+2.50.1
+
