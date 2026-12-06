@@ -1,0 +1,941 @@
+From ac0e76f7dea87267dafb0af807b82b914f3b311d Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Sun, 6 Dec 2026 08:58:51 +0000
+Subject: [PATCH] Tool rows say what a tool was called with: a preview in the
+ doc, the whole input from its host
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Rows for MCP tools (run_command, winuse's) and for Claude Code's
+PowerShell tool showed only the tool's name: sanitize_tool_call dropped
+an MCP or other tool's input before the doc, and PowerShell decoded to
+ToolCall::Unknown. Bash rows showed the whole command.
+
+PowerShell now decodes to ToolCall::Exec { command } as Bash does (its
+input's `command`), so its row is a command's: the command as its line,
+its output and exit code, its background runs and its approval.
+
+An MCP or other tool keeps a preview of its input in the doc
+(zeron_proto::input_preview): its string fields, device, command, url,
+query, path and pattern first, prose (prompt, message, content, text,
+description, ...) and secret-named keys (token, pass, auth, _key, ...)
+left out, 200 characters across them, the last value cut with an
+ellipsis. Previewing a preview gives the same preview. Spawns keep their
+spawn badge and delegating calls their delegation badge. The row's line
+reads `Used zeron.run_command · Box57 · uname -sm`.
+
+Opening the row asks the chat's host for the whole input from its run
+journal (ReadToolInput {chatId, toolId} -> {text, trimmed}, redacted as
+a command's output is, its first 48 KB; relay-forwardable, so over a
+direct link when one is up) and shows it pretty-printed in place of the
+preview. Offline, too old, or a journal without it: the preview stays
+with a line saying why.
+---
+ apps/zgx/src/chat.rs                    | 27 +++++++++--
+ apps/zgx/src/tool_details.rs            | 41 +++++++++++++----
+ apps/zgx/ui/ds/activity.luau            | 25 +++++++++-
+ apps/zgx/ui/ds/locale_en.luau           |  4 ++
+ apps/zgx/ui/ds/tool_detail.luau         | 45 ++++++++++++++++++
+ apps/zgx/ui/locales/en.json             |  6 ++-
+ apps/zgx/ui/locales/zh-Hans.json        |  6 ++-
+ apps/zgx/ui/tests/tool_detail.test.luau | 18 ++++++++
+ apps/zgx/ui/tool_detail_fixture.luau    | 35 ++++++++++++--
+ crates/doc/src/parts.rs                 | 60 +++++++++++++++++++++---
+ crates/engine/src/rpc.rs                | 61 +++++++++++++++----------
+ crates/engine/src/sessions.rs           | 18 ++++++++
+ crates/engine/src/tool_output.rs        | 52 +++++++++++++++++++++
+ crates/harness/src/claude/background.rs |  2 +-
+ crates/harness/src/claude/mod.rs        |  2 +-
+ crates/harness/src/claude/normalize.rs  | 13 ++++--
+ crates/proto/src/agent.rs               | 55 ++++++++++++++++++++++
+ crates/rpc/src/lib.rs                   |  9 +++-
+ 18 files changed, 423 insertions(+), 56 deletions(-)
+
+diff --git a/apps/zgx/src/chat.rs b/apps/zgx/src/chat.rs
+index b5fc8666a..ad86fc4bf 100644
+--- a/apps/zgx/src/chat.rs
++++ b/apps/zgx/src/chat.rs
+@@ -4981,6 +4981,13 @@ pub(crate) fn built_entry(
+     device: Option<&str>,
+     model: Option<&str>,
+ ) -> Option<Value> {
++    BUILDING_DOC.set(Some(Rc::from(doc)));
++    let row = entry_row(entry, doc, device, model);
++    BUILDING_DOC.set(None);
++    row
++}
++
++fn entry_row(entry: &Json, doc: &str, device: Option<&str>, model: Option<&str>) -> Option<Value> {
+     // (One still being written is built again with its next change.)
+     let settled = entry["status"].as_str() != Some("streaming");
+     if settled {
+@@ -5349,6 +5356,7 @@ struct Seen {
+ const COMMON_LEN: usize = 16;
+ const COMMON_MOST: usize = 4096;
+ thread_local! {
++    static BUILDING_DOC: RefCell<Option<Rc<str>>> = const { RefCell::new(None) };
+     static COMMON: RefCell<std::collections::HashSet<Rc<str>>> = RefCell::default();
+     /// The settled row being built (`built_entry`): its tools so far, by the
+     /// part each is of, each built once however many of its layouts show it.
+@@ -6809,7 +6817,7 @@ fn tool_row(part: &Json, live: bool) -> Option<Value> {
+                     if tool == "Agent" || tool.starts_with("Agent: ") {
+                         ("agent", "Ran a subagent".into(), tool.strip_prefix("Agent: ").map(Into::into))
+                     } else {
+-                        ("exec", "Used".into(), Some(format!("{}.{tool}", s("server").unwrap_or_default())))
++                        ("exec", "Used".into(), Some(with_input_preview(format!("{}.{tool}", s("server").unwrap_or_default()), call)))
+                     }
+                 }
+                 _ => {
+@@ -6817,7 +6825,7 @@ fn tool_row(part: &Json, live: bool) -> Option<Value> {
+                     if name == "Agent" || name.starts_with("Agent: ") {
+                         ("agent", "Ran a subagent".into(), name.strip_prefix("Agent: ").map(Into::into))
+                     } else {
+-                        ("exec", "Used".into(), Some(name))
++                        ("exec", "Used".into(), Some(with_input_preview(name, call)))
+                     }
+                 }
+             }
+@@ -6874,6 +6882,13 @@ fn tool_row(part: &Json, live: bool) -> Option<Value> {
+             ]),
+         ));
+     }
++    if kind == "exec"
++        && matches!(part["call"]["kind"].as_str(), Some("mcp" | "unknown"))
++        && let Some(doc) = BUILDING_DOC.with_borrow(Option::clone)
++    {
++        fields.push(("input_is_preview", Value::Bool(true)));
++        fields.push(("chat", Value::from(&*doc)));
++    }
+     // What its row opens to (src/tool_details.rs).
+     fields.extend(crate::tool_details::tool_fields(part));
+     let stats = part["diffStats"].as_array();
+@@ -6885,6 +6900,12 @@ fn tool_row(part: &Json, live: bool) -> Option<Value> {
+     Some(Value::record(fields))
+ }
+ 
++fn with_input_preview(head: String, call: &Json) -> String {
++    zeron_proto::input_preview(&call["input"])
++        .into_iter()
++        .fold(head, |line, (_, value)| format!("{line} · {value}"))
++}
++
+ /// How many lines of a call the opened row shows, and how long a line may
+ /// run (a minified megabyte isn't shaped whole).
+ const CALL_MAX_LINES: usize = 200;
+@@ -9112,7 +9133,7 @@ mod tests {
+         assert_eq!(str_of(&search, "target").as_deref(), Some("fn a\\("));
+         assert_eq!(str_of(&search, "call").as_deref(), Some("fn a\\(\n in src"));
+         let mcp = tool(&part(json!({ "kind": "mcp", "server": "gh", "tool": "issues", "input": { "q": "plugin" } }))).expect("a tool");
+-        assert_eq!(str_of(&mcp, "target").as_deref(), Some("gh.issues"));
++        assert_eq!(str_of(&mcp, "target").as_deref(), Some("gh.issues · plugin"));
+         assert_eq!(str_of(&mcp, "call").as_deref(), Some("gh · issues\n{\n  \"q\": \"plugin\"\n}"));
+         // An edit names its file; its strings never reach its line.
+         let edit = tool(&part(json!({ "kind": "editFile", "path": "src/a.rs", "old_string": "x\ny", "new_string": "z" }))).expect("a tool");
+diff --git a/apps/zgx/src/tool_details.rs b/apps/zgx/src/tool_details.rs
+index c18978ab9..9f2e985d2 100644
+--- a/apps/zgx/src/tool_details.rs
++++ b/apps/zgx/src/tool_details.rs
+@@ -18,11 +18,18 @@
+ //!                             `offline`, `update` (that device's engine is
+ //!                             too old), `unavailable` (not kept), `running`,
+ //!                             `failed`
++//!   chat.tool_input { chat, id }
++//!                             an MCP or other tool's whole input, as JSON,
++//!                             from the device that ran it (`ReadToolInput`,
++//!                             redacted there): { text, trimmed }; failing,
++//!                             one word as `chat.tool_output`'s
+ //!
+ //! The doc keeps a command's last ten lines (`outputTruncated` when there
+ //! were more, with `outputLines`, the whole output's count, and its
+ //! `exitCode`); its transcript row names the doc it is in (`chat`, stamped
+-//! by src/chat.rs) so "Show all N lines" can ask that doc's host.
++//! by src/chat.rs) so "Show all N lines" can ask that doc's host. An MCP or
++//! other tool's row names it too (`input_is_preview`): the doc keeps a preview of
++//! its input, and the opened row asks the host for the whole.
+ //!
+ //! A diff's lines are the changes pane's: hunks with three lines of context
+ //! round each change, each line its kind (" ", "+", "-", "hunk"), its old
+@@ -46,15 +53,8 @@ const OUTPUT_MAX_CHUNKS: usize = 64;
+ 
+ pub fn install(host: &ScriptHost) {
+     host.async_action("chat.tool_output", |arg| async move {
+-        let doc = arg.field("chat").map(crate::auth::text).unwrap_or_default();
+-        let id = arg.field("id").map(crate::auth::text).unwrap_or_default();
+-        if doc.is_empty() || id.is_empty() {
+-            return Err("failed".into());
+-        }
+-        let mut params = json!({ "chatId": doc, "toolId": id, "offset": 0 });
+-        if let Some(device) = crate::chat::host_of(&doc) {
+-            params["targetDeviceId"] = Json::String(device);
+-        }
++        let mut params = tool_params(&arg)?;
++        params["offset"] = json!(0);
+         let mut text = String::new();
+         for _ in 0..OUTPUT_MAX_CHUNKS {
+             let chunk = engine::get().call("ReadToolOutput", params.clone()).await.map_err(|e| output_error(&e))?;
+@@ -71,6 +71,14 @@ pub fn install(host: &ScriptHost) {
+         Err("failed".into())
+     });
+ 
++    host.async_action("chat.tool_input", |arg| async move {
++        let reply = engine::get().call("ReadToolInput", tool_params(&arg)?).await.map_err(|e| output_error(&e))?;
++        Ok(Value::record([
++            ("text", Value::from(reply["text"].as_str().unwrap_or_default())),
++            ("trimmed", Value::Bool(reply["trimmed"].as_bool() == Some(true))),
++        ]))
++    });
++
+     host.async_action("chat.tool_blob", |arg| async move {
+         let blob = arg.field("ref").map(crate::auth::text).unwrap_or_default();
+         if blob.is_empty() {
+@@ -82,6 +90,19 @@ pub fn install(host: &ScriptHost) {
+     });
+ }
+ 
++fn tool_params(arg: &Value) -> Result<Json, String> {
++    let doc = arg.field("chat").map(crate::auth::text).unwrap_or_default();
++    let id = arg.field("id").map(crate::auth::text).unwrap_or_default();
++    if doc.is_empty() || id.is_empty() {
++        return Err("failed".into());
++    }
++    let mut params = json!({ "chatId": doc, "toolId": id });
++    if let Some(device) = crate::chat::host_of(&doc) {
++        params["targetDeviceId"] = Json::String(device);
++    }
++    Ok(params)
++}
++
+ /// A whole output read from its host, as the row shows it (its text, made
+ /// clean by ds/tool_detail as the doc's is).
+ fn whole_output_value(text: &str, last: &Json) -> Value {
+diff --git a/apps/zgx/ui/ds/activity.luau b/apps/zgx/ui/ds/activity.luau
+index 3f2b44060..777dfbcb6 100644
+--- a/apps/zgx/ui/ds/activity.luau
++++ b/apps/zgx/ui/ds/activity.luau
+@@ -68,6 +68,8 @@ export type Tool = {
+ 	diff_ref: string?,
+ 	stats: { ToolDetail.Stat }?,
+ 	diff: ToolDetail.Diff?,
++	input_is_preview: boolean?,
++	chat: string?,
+ 	-- The pictures its result carried (a Read of a screenshot), as the
+ 	-- engine keeps them: copies on the chat's host, which the row opens to
+ 	-- (Zeron's chip previews, crates/ui tool_images.rs).
+@@ -221,7 +223,7 @@ local function call_block(now: () -> Tool): Node
+ 		bg = "$zeron.code.wash",
+ 		ui.text {
+ 			function(): string
+-				return now().call or ""
++				return ToolDetail.call_of(now() :: any) or ""
+ 			end,
+ 			literal = true,
+ 			wrap = true,
+@@ -265,11 +267,32 @@ end
+ local Opened = ui.component(function(props: { now: () -> Tool, pictures: ReplyPicture.Pictures? }): Node
+ 	local now = props.now
+ 	local pictures = props.pictures
++	local first_run = true
++	ui.effect(function()
++		ToolDetail.request_input(now() :: any, first_run)
++		first_run = false
++	end)
+ 	return ui.column {
+ 		w_full = true,
+ 		ui.show(function(): boolean
+ 			return now().call ~= nil
+ 		end, call_block(now)),
++		ui.show(
++			function(): boolean
++				return ToolDetail.input_note(now() :: any) ~= nil
++			end,
++			ui.text {
++				function(): string
++					return ToolDetail.input_note(now() :: any) or ""
++				end,
++				class = "tool-input-trouble",
++				ml = ui.raw(GUTTER, "under the line's words, past the tree's gutter"),
++				mb = "$space.1",
++				text_size = "$font.size.xs",
++				line_height = "$font.line.xs",
++				color = "$text.tertiary",
++			}
++		),
+ 		if pictures
+ 			then ui.show(
+ 				function(): boolean
+diff --git a/apps/zgx/ui/ds/locale_en.luau b/apps/zgx/ui/ds/locale_en.luau
+index 0f4777501..892db7c56 100644
+--- a/apps/zgx/ui/ds/locale_en.luau
++++ b/apps/zgx/ui/ds/locale_en.luau
+@@ -558,6 +558,10 @@ return {
+ 	["ds.tool_detail.whole_unavailable"] = "The rest of this output wasn't kept.",
+ 	["ds.tool_detail.whole_running"] = "This command hasn't finished yet.",
+ 	["ds.tool_detail.whole_failed"] = "Couldn't load the rest of this output. Try again.",
++	["ds.tool_detail.input_offline"] = "The device that ran this tool is offline, so this is a preview of its input. Open it again when that device is back.",
++	["ds.tool_detail.input_update"] = "Update Zeron on the device that ran this tool to see its whole input.",
++	["ds.tool_detail.input_unavailable"] = "Only this preview of its input was kept.",
++	["ds.tool_detail.input_failed"] = "Couldn't load the whole input; this is a preview. Open it again to retry.",
+ 	["ds.activity.phrase.thought"] = "{n, plural, one {thought} other {thought # times}}",
+ 	["ds.activity.phrase.search"] = "{n, plural, one {searched once} other {searched # times}}",
+ 	["ds.activity.phrase.glob"] = "{n, plural, one {listed files} other {listed files # times}}",
+diff --git a/apps/zgx/ui/ds/tool_detail.luau b/apps/zgx/ui/ds/tool_detail.luau
+index 612c789e0..4a3864a46 100644
+--- a/apps/zgx/ui/ds/tool_detail.luau
++++ b/apps/zgx/ui/ds/tool_detail.luau
+@@ -65,6 +65,8 @@ export type Tool = {
+ 	diff_ref: string?,
+ 	stats: { Stat }?,
+ 	diff: Diff?,
++	input_is_preview: boolean?,
++	call: string?,
+ }
+ -- An output as it shows: its lines, whether earlier ones were let go, and
+ -- the exit code its text led with (Claude Code's "Exit code 1").
+@@ -105,6 +107,10 @@ M.fetch_output = function(chat: string, id: string): any
+ 	return ui.call("chat.tool_output", { chat = chat, id = id })
+ end
+ 
++M.fetch_input = function(chat: string, id: string): any
++	return ui.call("chat.tool_input", { chat = chat, id = id })
++end
++
+ local function put(blob_ref: string, blob: Blob)
+ 	local now = table.clone(BLOBS:peek())
+ 	now[blob_ref] = blob
+@@ -762,6 +768,45 @@ M.ToolDetail = ui.component(function(props: { tool: () -> Tool }): Node
+ 	}
+ end)
+ 
++local function input_key(t: Tool): string?
++	return if t.input_is_preview and t.chat then `input:{t.chat}/{t.id}` else nil
++end
++
++local INPUT_WHY = {
++	offline = "ds.tool_detail.input_offline",
++	update = "ds.tool_detail.input_update",
++	unavailable = "ds.tool_detail.input_unavailable",
++}
++
++function M.request_input(t: Tool, retry_failed: boolean)
++	local k = input_key(t)
++	local b = k and BLOBS:peek()[k]
++	if k and t.chat and (b == nil or (retry_failed and b.state == "failed")) then
++		local chat, id = t.chat, t.id
++		request(k, function(): any
++			return M.fetch_input(chat, id)
++		end)
++	end
++end
++
++function M.call_of(t: Tool): string?
++	local k = input_key(t)
++	local b = k and BLOBS:get()[k]
++	if b and b.state == "ready" and type(b.value) == "table" and b.value.text and b.value.text ~= "null" then
++		return if b.value.trimmed then `{b.value.text}\n…` else b.value.text
++	end
++	return t.call
++end
++
++function M.input_note(t: Tool): string?
++	local k = input_key(t)
++	local b = k and BLOBS:get()[k]
++	if not b or b.state ~= "failed" then
++		return nil
++	end
++	return locale.s(INPUT_WHY[b.error or ""] or "ds.tool_detail.input_failed")
++end
++
+ -- Whether a tool has anything for its row to open to beyond its call.
+ function M.has(t: Tool): boolean
+ 	return has_output(t) or t.diff ~= nil or t.output_ref ~= nil or t.diff_ref ~= nil or (t.stats ~= nil and #t.stats > 0)
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 964b9c5b1..44e1724c7 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -710,7 +710,11 @@
+       "whole_update": "Update Zeron on the device that ran this command to see all of its output.",
+       "whole_unavailable": "The rest of this output wasn't kept.",
+       "whole_running": "This command hasn't finished yet.",
+-      "whole_failed": "Couldn't load the rest of this output. Try again."
++      "whole_failed": "Couldn't load the rest of this output. Try again.",
++      "input_offline": "The device that ran this tool is offline, so this is a preview of its input. Open it again when that device is back.",
++      "input_update": "Update Zeron on the device that ran this tool to see its whole input.",
++      "input_unavailable": "Only this preview of its input was kept.",
++      "input_failed": "Couldn't load the whole input; this is a preview. Open it again to retry."
+     },
+     "activity": {
+       "phrase": {
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index f4f6f493a..adf6d8015 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -710,7 +710,11 @@
+       "whole_update": "请在运行此命令的设备上更新 Zeron，以查看全部输出。",
+       "whole_unavailable": "此输出的其余部分未被保留。",
+       "whole_running": "此命令尚未完成。",
+-      "whole_failed": "无法加载此输出的其余部分。请重试。"
++      "whole_failed": "无法加载此输出的其余部分。请重试。",
++      "input_offline": "运行此工具的设备已离线，这里只是其输入的预览。等该设备重新上线后再打开。",
++      "input_update": "请在运行此工具的设备上更新 Zeron，以查看其完整输入。",
++      "input_unavailable": "只保留了其输入的这段预览。",
++      "input_failed": "无法加载完整输入，这里是预览。重新打开以重试。"
+     },
+     "activity": {
+       "phrase": {
+diff --git a/apps/zgx/ui/tests/tool_detail.test.luau b/apps/zgx/ui/tests/tool_detail.test.luau
+index 7133ecee0..9ccb90271 100644
+--- a/apps/zgx/ui/tests/tool_detail.test.luau
++++ b/apps/zgx/ui/tests/tool_detail.test.luau
+@@ -220,3 +220,21 @@ test("a whole output that can't come says why, keeps the ten lines, and is asked
+ 	expect(app:has('.tool-output-text >> ~"case 1 ok"')).to_be(true)
+ 	expect(app:has(".tool-output-trouble")).to_be(false)
+ end)
++
++test("an MCP call opens to its whole input from its host, or its preview and why", function()
++	local app = work()
++	app:set_state("test_tool_input", "offline")
++	app:click('role:button "Ran 1 command"')
++	app:frames(30)
++	app:click('role:button "Used zeron.run_command · Linux US · systemctl --user restart zeron"')
++	app:frames(20)
++	expect(app:has('~"the whole prompt"')).to_be(false)
++	expect(app:has('.tool-input-trouble >> ~"The device that ran this tool is offline, so this is a preview of its input. Open it again when that device is back."')).to_be(true)
++	app:set_state("test_tool_input", "ok")
++	app:click('role:button "Used zeron.run_command · Linux US · systemctl --user restart zeron"')
++	app:frames(20)
++	app:click('role:button "Used zeron.run_command · Linux US · systemctl --user restart zeron"')
++	app:frames(20)
++	expect(app:has('~"the whole prompt"')).to_be(true)
++	expect(app:has(".tool-input-trouble")).to_be(false)
++end)
+diff --git a/apps/zgx/ui/tool_detail_fixture.luau b/apps/zgx/ui/tool_detail_fixture.luau
+index 24f22ffaf..80ff9248f 100644
+--- a/apps/zgx/ui/tool_detail_fixture.luau
++++ b/apps/zgx/ui/tool_detail_fixture.luau
+@@ -27,6 +27,7 @@ local generation = ui.state("test_tool_generation", 1)
+ local stream = ui.state("test_tool_stream", "Compiling zeron\n")
+ local whole = ui.state("test_tool_whole", "ok")
+ local release = ui.state("test_tool_release", 0)
++local input = ui.state("test_tool_input", "ok")
+ 
+ local function settled(value: any, err: any?): any
+ 	return {
+@@ -106,6 +107,15 @@ ToolDetail.fetch_output = function(chat: string, id: string): any
+ 	return settled(value)
+ end
+ 
++ToolDetail.fetch_input = function(chat: string, id: string): any
++	fetches:append(`input:{chat}/{id}\n`)
++	local how = input:peek()
++	if how ~= "ok" then
++		return settled(nil, how)
++	end
++	return settled({ text = '{\n  "command": "systemctl --user restart zeron",\n  "device": "Linux US",\n  "prompt": "the whole prompt"\n}', trimmed = false })
++end
++
+ local HUGE = {}
+ for i = 1, 5000 do
+ 	table.insert(HUGE, `row {i}`)
+@@ -162,9 +172,28 @@ return ui.column {
+ 		return ui.scroll {
+ 			w_full = true,
+ 			h_full = true,
+-			Activity {
+-				key = "work-1",
+-				tools = tools,
++			ui.column {
++				w_full = true,
++				Activity {
++					key = "work-1",
++					tools = tools,
++				},
++				Activity {
++					key = "work-2",
++					tools = function(): { any }
++						return {
++							{
++								id = "m1",
++								kind = "exec",
++								verb = "Used",
++								target = "zeron.run_command · Linux US · systemctl --user restart zeron",
++								call = 'zeron · run_command\n{\n  "command": "systemctl --user restart zeron",\n  "device": "Linux US"\n}',
++								input_is_preview = true,
++								chat = "c1",
++							},
++						}
++					end,
++				},
+ 			},
+ 		}
+ 	end),
+diff --git a/crates/doc/src/parts.rs b/crates/doc/src/parts.rs
+index b1f3651a9..b8bcbd507 100644
+--- a/crates/doc/src/parts.rs
++++ b/crates/doc/src/parts.rs
+@@ -968,16 +968,35 @@ pub fn sanitize_tool_call(call: &ToolCall) -> ToolCall {
+         ToolCall::Mcp { server, tool, .. } => ToolCall::Mcp {
+             server: server.clone(),
+             tool: tool.clone(),
+-            input: spawn_badge(call).or_else(|| zeron_proto::delegation::badge(call)),
++            input: kept_input(call),
+         },
+         ToolCall::Unknown { name, .. } => ToolCall::Unknown {
+             name: name.clone(),
+-            input: spawn_badge(call).or_else(|| zeron_proto::delegation::badge(call)),
++            input: kept_input(call),
+         },
+         other => other.clone(),
+     }
+ }
+ 
++fn kept_input(call: &ToolCall) -> Option<serde_json::Value> {
++    if call.is_subagent_spawn() {
++        return spawn_badge(call);
++    }
++    zeron_proto::delegation::badge(call).or_else(|| input_preview(call))
++}
++
++fn input_preview(call: &ToolCall) -> Option<serde_json::Value> {
++    let input = match call {
++        ToolCall::Unknown { input, .. } | ToolCall::Mcp { input, .. } => input.as_ref()?,
++        _ => return None,
++    };
++    let kept: serde_json::Map<String, serde_json::Value> = zeron_proto::input_preview(input)
++        .into_iter()
++        .map(|(key, value)| (key.to_owned(), serde_json::Value::from(value)))
++        .collect();
++    (!kept.is_empty()).then_some(serde_json::Value::Object(kept))
++}
++
+ /// The slice of a harness's own spawn allowed into the doc: its
+ /// [`SUBAGENT_INPUT_KEEP`] keys, so the chip can say WHICH model the child
+ /// runs on (`Agent · haiku`) without the reader opening the subagent tab.
+@@ -1502,13 +1521,42 @@ mod tests {
+         assert_eq!(sanitize_tool_call(&clean), clean);
+     }
+ 
+-    /// An ordinary tool's input still goes, even when it happens to carry a
+-    /// `model` argument — the badge is gated on the spawn genus, not the key.
+     #[test]
+-    fn sanitize_still_strips_a_non_spawn_carrying_a_model_argument() {
++    fn sanitize_keeps_a_tools_input_preview_without_its_prose() {
++        let call = ToolCall::Mcp {
++            server: "zeron".into(),
++            tool: "run_command".into(),
++            input: Some(serde_json::json!({
++                "background": true,
++                "command": "systemctl --user restart zeron",
++                "device": "Linux US",
++                "prompt": "a very long private prompt",
++                "api_token": "abc123",
++                "timeout": 60,
++                "zone": "x".repeat(zeron_proto::INPUT_PREVIEW_MAX_CHARS),
++            })),
++        };
++        let clean = sanitize_tool_call(&call);
++        let ToolCall::Mcp { input: Some(input), .. } = &clean else {
++            panic!("no preview: {clean:?}");
++        };
++        assert_eq!(input["device"], "Linux US");
++        assert_eq!(input["command"], "systemctl --user restart zeron");
++        let zone = input["zone"].as_str().unwrap();
++        assert!(zone.ends_with('…'), "{zone}");
++        let kept: usize = input.as_object().unwrap().values().map(|v| v.as_str().unwrap().chars().count()).sum();
++        assert_eq!(kept, zeron_proto::INPUT_PREVIEW_MAX_CHARS);
++        for gone in ["prompt", "api_token", "timeout", "background"] {
++            assert!(input.get(gone).is_none(), "{gone} kept: {input}");
++        }
++        assert_eq!(sanitize_tool_call(&clean), clean);
++    }
++
++    #[test]
++    fn sanitize_drops_an_input_with_nothing_to_preview() {
+         let call = ToolCall::Unknown {
+             name: "SomeTool".into(),
+-            input: Some(serde_json::json!({ "model": "haiku", "prompt": "secret" })),
++            input: Some(serde_json::json!({ "prompt": "secret", "n": 3 })),
+         };
+         assert_eq!(
+             sanitize_tool_call(&call),
+diff --git a/crates/engine/src/rpc.rs b/crates/engine/src/rpc.rs
+index a6942d09d..051bf3ff1 100644
+--- a/crates/engine/src/rpc.rs
++++ b/crates/engine/src/rpc.rs
+@@ -47,6 +47,8 @@
+ //!   ([`crate::tool_output`]). Answered only by the chat's host; a command it
+ //!   has no record of fails `tool_output.unavailable`, one still running
+ //!   `tool_output.not_finished` (capability error codes).
++//!   `ReadToolInput {chatId, toolId}` → `{text, trimmed}`: an MCP or other
++//!   tool's whole input, as JSON, the same way; the doc keeps a preview.
+ //!
+ //! ## Device-addressed routing (`targetDeviceId`, feature-inventory §2.1)
+ //!
+@@ -684,6 +686,16 @@ struct ReadToolOutputParams {
+     offset: u64,
+ }
+ 
++fn tool_output_error(e: crate::tool_output::ToolOutputError) -> RpcError {
++    use crate::tool_output::ToolOutputError as E;
++    match e {
++        E::NotACommand | E::NoInput | E::BadOffset => RpcError::BadParams(e.to_string()),
++        E::NotAvailable => RpcError::Capability(capability_errors::TOOL_OUTPUT_UNAVAILABLE.into()),
++        E::NotFinished => RpcError::Capability(capability_errors::TOOL_OUTPUT_NOT_FINISHED.into()),
++        E::Journal(err) => RpcError::Failed(err.to_string()),
++    }
++}
++
+ #[derive(Debug, Deserialize)]
+ #[serde(rename_all = "camelCase")]
+ struct ReadChatImageChunkParams {
+@@ -1677,6 +1689,18 @@ impl EngineRpc {
+         ))
+     }
+ 
++    fn journal_host(&self, doc_id: &str) -> Result<(), RpcError> {
++        let chat = self
++            .workspace
++            .chat(crate::tool_output::journal_chat(doc_id))
++            .map_err(|e| RpcError::Failed(e.to_string()))?
++            .ok_or_else(|| RpcError::BadParams("chat not found".into()))?;
++        if chat.device_id != self.doc_host.device_id() {
++            return Err(RpcError::BadParams("chat belongs to another device".into()));
++        }
++        Ok(())
++    }
++
+     /// Accept only a checkout already named by a local chat or contained in a
+     /// local space. Remote clients must not turn this RPC into an arbitrary path probe.
+     ///
+@@ -2984,6 +3008,7 @@ fn forwardable(method: &str) -> bool {
+             | methods::READ_CHAT_IMAGE_CHUNK
+             // A command's whole output lives in its host's run journal.
+             | methods::READ_TOOL_OUTPUT
++            | methods::READ_TOOL_INPUT
+             // Updates report/apply on the device whose binary they concern.
+             | methods::UPDATE_STATUS
+             | methods::APPLY_UPDATE
+@@ -6542,36 +6567,24 @@ impl RpcService for EngineRpc {
+             }
+             methods::READ_TOOL_OUTPUT => {
+                 let p: ReadToolOutputParams = parse_params(params)?;
+-                // Only the host has the journal; the same chat check as a
+-                // reply's pictures (`reply_image_folder`). A subagent's doc is
+-                // its root chat's.
+-                let chat_id = crate::tool_output::journal_chat(&p.chat_id);
+-                let chat = self
+-                    .workspace
+-                    .chat(chat_id)
+-                    .map_err(|e| RpcError::Failed(e.to_string()))?
+-                    .ok_or_else(|| RpcError::BadParams("chat not found".into()))?;
+-                if chat.device_id != self.doc_host.device_id() {
+-                    return Err(RpcError::BadParams("chat belongs to another device".into()));
+-                }
+-                use crate::tool_output::ToolOutputError as E;
++                self.journal_host(&p.chat_id)?;
+                 let chunk = self
+                     .sessions
+                     .read_tool_output(&p.chat_id, &p.tool_id, p.offset)
+                     .await
+-                    .map_err(|e| match e {
+-                        E::NotACommand | E::BadOffset => RpcError::BadParams(e.to_string()),
+-                        // Stable codes: a client words these for its reader.
+-                        E::NotAvailable => RpcError::Capability(
+-                            capability_errors::TOOL_OUTPUT_UNAVAILABLE.into(),
+-                        ),
+-                        E::NotFinished => RpcError::Capability(
+-                            capability_errors::TOOL_OUTPUT_NOT_FINISHED.into(),
+-                        ),
+-                        E::Journal(err) => RpcError::Failed(err.to_string()),
+-                    })?;
++                    .map_err(tool_output_error)?;
+                 RpcReply::value(&chunk)
+             }
++            methods::READ_TOOL_INPUT => {
++                let p: ReadToolOutputParams = parse_params(params)?;
++                self.journal_host(&p.chat_id)?;
++                let (text, trimmed) = self
++                    .sessions
++                    .read_tool_input(&p.chat_id, &p.tool_id)
++                    .await
++                    .map_err(tool_output_error)?;
++                RpcReply::value(&serde_json::json!({ "text": text, "trimmed": trimmed }))
++            }
+             methods::PUBLISH_VISUAL => {
+                 let p: PublishVisualParams = parse_params(params)?;
+                 let title: String = p
+diff --git a/crates/engine/src/sessions.rs b/crates/engine/src/sessions.rs
+index 62a7af298..46734c72e 100644
+--- a/crates/engine/src/sessions.rs
++++ b/crates/engine/src/sessions.rs
+@@ -1093,6 +1093,24 @@ impl SessionsEngine {
+         })?
+     }
+ 
++    /// An MCP or other tool's whole input, read from this host's run journal
++    /// and redacted (`ReadToolInput`, [`crate::tool_output::read_input`]).
++    pub async fn read_tool_input(
++        &self,
++        doc_id: &str,
++        tool_id: &str,
++    ) -> Result<(String, bool), crate::tool_output::ToolOutputError> {
++        let journal = self.inner.journal.clone();
++        let (doc_id, tool_id) = (doc_id.to_owned(), tool_id.to_owned());
++        tokio::task::spawn_blocking(move || crate::tool_output::read_input(&journal, &doc_id, &tool_id))
++            .await
++            .map_err(|e| {
++                crate::tool_output::ToolOutputError::Journal(crate::run_journal::JournalError::Io(
++                    std::io::Error::other(e.to_string()),
++                ))
++            })?
++    }
++
+     /// What this engine's runs are doing, for the Cloud runner heartbeat:
+     /// turns in flight, those parked on a question, and runs whose turn ended
+     /// with background work still live. A runaway subagent can't hold the
+diff --git a/crates/engine/src/tool_output.rs b/crates/engine/src/tool_output.rs
+index 3ac9e714c..d6e6942d5 100644
+--- a/crates/engine/src/tool_output.rs
++++ b/crates/engine/src/tool_output.rs
+@@ -28,6 +28,8 @@ use crate::run_journal::{JournalError, RunJournal};
+ pub enum ToolOutputError {
+     #[error("Only a command's output can be shown in full.")]
+     NotACommand,
++    #[error("Only an MCP or other tool's input is read from its host.")]
++    NoInput,
+     #[error("This command has no output yet.")]
+     NotFinished,
+     #[error("This command's whole output isn't kept on the device that ran it.")]
+@@ -88,6 +90,30 @@ pub fn read(
+     })
+ }
+ 
++/// The whole input of MCP or other tool `tool_id` in `doc_id`, as JSON,
++/// redacted as a command's output is, its first [`TOOL_OUTPUT_CHUNK_BYTES`]
++/// (and whether more was let go). The doc keeps only a preview of it
++/// ([`zeron_doc::sanitize_tool_call`]).
++pub fn read_input(journal: &RunJournal, doc_id: &str, tool_id: &str) -> Result<(String, bool), ToolOutputError> {
++    let exchange = journal
++        .tool_exchange(journal_chat(doc_id), tool_id)?
++        .ok_or(ToolOutputError::NotAvailable)?;
++    let (ToolCall::Mcp { input, .. } | ToolCall::Unknown { input, .. }) = &exchange.call else {
++        return Err(ToolOutputError::NoInput);
++    };
++    let json = serde_json::to_string_pretty(input.as_ref().unwrap_or(&serde_json::Value::Null)).map_err(JournalError::Json)?;
++    let mut text = zeron_proto::redact::redact_command_output(&json);
++    let trimmed = text.len() > TOOL_OUTPUT_CHUNK_BYTES;
++    if trimmed {
++        let mut end = TOOL_OUTPUT_CHUNK_BYTES;
++        while !text.is_char_boundary(end) {
++            end -= 1;
++        }
++        text.truncate(end);
++    }
++    Ok((text, trimmed))
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -305,6 +331,32 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn an_mcp_tools_whole_input_comes_from_the_journal_redacted() {
++        let input = serde_json::json!({
++            "device": "Linux US",
++            "command": "curl -H 'Authorization: Bearer sk-ant-api03-abcdefghijklmnop' https://x.dev",
++            "prompt": "the whole prompt",
++        });
++        let (_dir, journal) = journal(&[
++            call(
++                "m1",
++                ToolCall::Mcp {
++                    server: "zeron".into(),
++                    tool: "run_command".into(),
++                    input: Some(input),
++                },
++            ),
++            exec("t1", "ls"),
++        ]);
++        let (text, trimmed) = read_input(&journal, "chat-1", "m1").unwrap();
++        assert!(!trimmed);
++        assert!(text.contains("\"device\": \"Linux US\"") && text.contains("the whole prompt"), "{text}");
++        assert!(!text.contains("sk-ant-api03"), "{text}");
++        assert!(matches!(read_input(&journal, "chat-1", "t1"), Err(ToolOutputError::NoInput)));
++        assert!(matches!(read_input(&journal, "chat-1", "m9"), Err(ToolOutputError::NotAvailable)));
++    }
++
+     #[test]
+     fn a_command_that_printed_nothing_answers_empty_and_done() {
+         let (_dir, journal) = journal(&[exec("t1", "true"), result("t1", "  \n", Some(0))]);
+diff --git a/crates/harness/src/claude/background.rs b/crates/harness/src/claude/background.rs
+index e9fdbbbe8..f3f307b72 100644
+--- a/crates/harness/src/claude/background.rs
++++ b/crates/harness/src/claude/background.rs
+@@ -102,7 +102,7 @@ impl BackgroundShells {
+ 
+     fn remember_commands(&mut self, message: &MessageFrame) {
+         for block in message.message.blocks() {
+-            if block.kind != "tool_use" || !matches!(block.name.as_str(), "Bash" | "Monitor") {
++            if block.kind != "tool_use" || !matches!(block.name.as_str(), "Bash" | "PowerShell" | "Monitor") {
+                 continue;
+             }
+             let Some(command) = block.input.get("command").and_then(Value::as_str) else {
+diff --git a/crates/harness/src/claude/mod.rs b/crates/harness/src/claude/mod.rs
+index c738f8bac..22006fa4b 100644
+--- a/crates/harness/src/claude/mod.rs
++++ b/crates/harness/src/claude/mod.rs
+@@ -506,7 +506,7 @@ fn approval_question(
+         return None;
+     }
+     let field = |key: &str| input.get(key).and_then(Value::as_str);
+-    Some(if tool == "Bash" {
++    Some(if matches!(tool, "Bash" | "PowerShell") {
+         approval::command("Claude", field("command").unwrap_or_default())
+     } else if edit {
+         let paths: Vec<&str> = field("file_path")
+diff --git a/crates/harness/src/claude/normalize.rs b/crates/harness/src/claude/normalize.rs
+index 5dcd733fe..2c547971b 100644
+--- a/crates/harness/src/claude/normalize.rs
++++ b/crates/harness/src/claude/normalize.rs
+@@ -155,7 +155,7 @@ fn opt_str_field(input: &Value, key: &str) -> Option<String> {
+ /// Decode a Claude `tool_use` block (name + input) into a typed [`ToolCall`].
+ pub(crate) fn decode_tool_use(name: &str, input: &Value) -> ToolCall {
+     match name {
+-        "Bash" => ToolCall::Exec {
++        "Bash" | "PowerShell" => ToolCall::Exec {
+             command: str_field(input, "command"),
+         },
+         "Read" => ToolCall::ReadFile {
+@@ -341,10 +341,11 @@ fn empty_tool_result(id: impl Into<String>, is_error: bool) -> AgentEvent {
+     }
+ }
+ 
+-/// Records `f`'s Bash calls, so their results carry the command's output.
++/// Records `f`'s Bash and PowerShell calls, so their results carry the
++/// command's output.
+ fn note_commands(f: &MessageFrame, commands: &mut std::collections::HashMap<String, bool>) {
+     for b in f.message.blocks() {
+-        if b.kind == "tool_use" && b.name == "Bash" {
++        if b.kind == "tool_use" && matches!(b.name.as_str(), "Bash" | "PowerShell") {
+             let background = b
+                 .input
+                 .get("run_in_background")
+@@ -1777,6 +1778,12 @@ mod tests {
+                 command: "ls -la".into()
+             }
+         );
++        assert_eq!(
++            decode_tool_use("PowerShell", &json!({"command": "Get-ChildItem"})),
++            ToolCall::Exec {
++                command: "Get-ChildItem".into()
++            }
++        );
+         assert_eq!(
+             decode_tool_use(
+                 "Edit",
+diff --git a/crates/proto/src/agent.rs b/crates/proto/src/agent.rs
+index 5876c35ca..638786da5 100644
+--- a/crates/proto/src/agent.rs
++++ b/crates/proto/src/agent.rs
+@@ -1021,6 +1021,61 @@ pub const SUBAGENT_INPUT_KEEP: [&str; 5] = [
+     "subagent_type",
+ ];
+ 
++/// Characters of an MCP or other tool's input a chat's doc keeps, across
++/// its [`input_preview`] values.
++pub const INPUT_PREVIEW_MAX_CHARS: usize = 200;
++
++const PREVIEW_FIRST: [&str; 6] = ["device", "command", "url", "query", "path", "pattern"];
++const PREVIEW_PROSE: [&str; 9] = [
++    "prompt",
++    "message",
++    "messages",
++    "content",
++    "body",
++    "text",
++    "instructions",
++    "description",
++    "system_prompt",
++];
++const PREVIEW_SECRET: [&str; 8] = ["pass", "token", "secret", "auth", "cookie", "credential", "apikey", "_key"];
++
++/// What a tool's row says it was called with: `input`'s string fields,
++/// [`PREVIEW_FIRST`] keys first, prose and secret-named keys left out, cut to
++/// [`INPUT_PREVIEW_MAX_CHARS`] together. A fixpoint: a preview made into an
++/// input previews to itself.
++pub fn input_preview(input: &serde_json::Value) -> Vec<(&str, String)> {
++    let Some(input) = input.as_object() else {
++        return Vec::new();
++    };
++    let shown = |key: &str| {
++        let key = key.to_ascii_lowercase();
++        !PREVIEW_PROSE.contains(&key.as_str()) && !PREVIEW_SECRET.iter().any(|s| key.contains(s))
++    };
++    let first = PREVIEW_FIRST.iter().copied().filter(|k| input.contains_key(*k));
++    let rest = input.keys().map(String::as_str).filter(|k| !PREVIEW_FIRST.contains(k));
++    let mut room = INPUT_PREVIEW_MAX_CHARS;
++    let mut kept = Vec::new();
++    for key in first.chain(rest).filter(|k| shown(k)) {
++        if room == 0 {
++            break;
++        }
++        let Some(value) = input[key].as_str().map(str::trim).filter(|v| !v.is_empty()) else {
++            continue;
++        };
++        let length = value.chars().count();
++        let value = if length <= room {
++            room -= length;
++            value.to_owned()
++        } else {
++            let cut: String = value.chars().take(room - 1).collect();
++            room = 0;
++            format!("{cut}…")
++        };
++        kept.push((key, value));
++    }
++    kept
++}
++
+ /// Bounds on an agent's inline visual ([`AgentEvent::Visual`]): a Luau
+ /// script Zeron runs in a sandbox and renders natively.
+ pub const VISUAL_MAX_BYTES: usize = 256 * 1024;
+diff --git a/crates/rpc/src/lib.rs b/crates/rpc/src/lib.rs
+index 3d85564b8..b60a836ae 100644
+--- a/crates/rpc/src/lib.rs
++++ b/crates/rpc/src/lib.rs
+@@ -358,6 +358,10 @@ pub mod methods {
+     /// output, from the run journal of the device that ran it, redacted;
+     /// relay-forwardable (target the chat's host).
+     pub const READ_TOOL_OUTPUT: &str = "ReadToolOutput";
++    /// `{chatId, toolId}` → `{text, trimmed}`: an MCP or other tool's whole
++    /// input as JSON, from the run journal of the device that ran it,
++    /// redacted; relay-forwardable (target the chat's host).
++    pub const READ_TOOL_INPUT: &str = "ReadToolInput";
+     // Terminals (ControlRpc, relay-forwardable; SubscribeTerminal streams).
+     pub const OPEN_TERMINAL: &str = "OpenTerminal";
+     pub const SUBSCRIBE_TERMINAL: &str = "SubscribeTerminal";
+@@ -1031,8 +1035,8 @@ pub mod capability_errors {
+     pub const PULL_REQUESTS_TIMEOUT: &str = "pull_requests.timeout";
+     pub const PULL_REQUESTS_DECODE: &str = "pull_requests.decode";
+     pub const PULL_REQUESTS_COMMAND_FAILED: &str = "pull_requests.command_failed";
+-    /// `ReadToolOutput`: the host's journal doesn't hold that command (an
+-    /// old chat, or one whose journal is gone).
++    /// `ReadToolOutput`, `ReadToolInput`: the host's journal doesn't hold
++    /// that tool (an old chat, or one whose journal is gone).
+     pub const TOOL_OUTPUT_UNAVAILABLE: &str = "tool_output.unavailable";
+     /// `ReadToolOutput`: the command has no result yet.
+     pub const TOOL_OUTPUT_NOT_FINISHED: &str = "tool_output.not_finished";
+@@ -1664,6 +1668,7 @@ mod tests {
+             // The window's own watch of the theme files.
+             methods::WATCH_THEMES,
+             methods::READ_TOOL_OUTPUT,
++            methods::READ_TOOL_INPUT,
+         ] {
+             assert!(!agent_allowed(method), "{method}");
+             match agent.call(method, serde_json::json!({})).await {
+-- 
+2.50.1
+
