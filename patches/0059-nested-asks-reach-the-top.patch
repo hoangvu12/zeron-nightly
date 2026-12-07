@@ -1,0 +1,624 @@
+From 4bbfc57e35c8a567971ea1a8013a368260e4cbed Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Mon, 7 Dec 2026 12:00:05 +0000
+Subject: [PATCH] What a nested chat needs reaches its top-level chat
+
+A question or approval from a chat at any depth under a session shows in
+the session's tray ("Under <chat>" past the first level) and is answered
+there; its sidebar row rolls up the most urgent state below it (an ask,
+a side chat of the person's own failed, one at work), the transcript's
+delegated block counts asks below its chats, and a nested ask chimes and
+banners once, on the top-level chat, saying where it is from.
+---
+ apps/zgx/ui/chat_fixture.luau              |  36 ++++++
+ apps/zgx/ui/screens/chat/lanes.luau        |  51 ++++++--
+ apps/zgx/ui/screens/chat/shared.luau       |  17 ++-
+ apps/zgx/ui/screens/settings/chimes.luau   |  15 +++
+ apps/zgx/ui/screens/shell/sidebar.luau     |  54 ++++++---
+ apps/zgx/ui/shell_fixture.luau             |  18 +++
+ apps/zgx/ui/tests/chat_tasks.test.luau     |  25 ++++
+ apps/zgx/ui/tests/chimes.test.luau         |  29 ++++-
+ apps/zgx/ui/tests/sidebar_nested.test.luau |  22 ++++
+ crates/engine/src/desktop_notify.rs        | 130 +++++++++++++++++++--
+ 10 files changed, 354 insertions(+), 43 deletions(-)
+ create mode 100644 apps/zgx/ui/tests/sidebar_nested.test.luau
+
+diff --git a/apps/zgx/ui/chat_fixture.luau b/apps/zgx/ui/chat_fixture.luau
+index 53820ba3..36f42997 100644
+--- a/apps/zgx/ui/chat_fixture.luau
++++ b/apps/zgx/ui/chat_fixture.luau
+@@ -184,6 +184,42 @@ do
+ 			ui.shared("chat.asks", {} :: { [string]: string }):set({ k1 = "approval" })
+ 		end,
+ 	}
++	ui.command {
++		id = "delegated_deep",
++		title = "A subagent of s2's side chat asks for approval",
++		run = function()
++			local now = table.clone(sessions.now:peek() :: any)
++			local children = table.clone(now.children or {})
++			children.s2 = {
++				{ id = "k4", parent = "s2", title = "Review the parser", device = "mac", status = "waiting", updated = 20, created = 10, child_kind = "side" },
++			}
++			children.k4 = {
++				{ id = "k5", parent = "k4", title = "Run the fuzzer", device = "mac", status = "input", updated = 20, created = 20, child_kind = "subagent", harness_name = "Pi" },
++			}
++			now.children = children
++			sessions.now:set(now)
++			ui.shared("chat.ask_details", {} :: { [string]: any }):set({
++				k5 = { request = "r5", kind = "approval", command = "cargo fuzz run parse" },
++			})
++			ui.shared("chat.asks", {} :: { [string]: string }):set({ k5 = "approval" })
++		end,
++	}
++	ui.command {
++		id = "delegated_below",
++		title = "A subagent under k2 asks for approval",
++		run = function()
++			local now = table.clone(sessions.now:peek() :: any)
++			local children = table.clone(now.children or {})
++			children.k2 = {
++				{ id = "k6", parent = "k2", title = "Check the links", device = "mac", status = "input", updated = 20, created = 30, child_kind = "subagent" },
++			}
++			now.children = children
++			sessions.now:set(now)
++			local asks = table.clone(ui.shared("chat.asks", {} :: { [string]: string }):peek())
++			asks.k6 = "approval"
++			ui.shared("chat.asks", {} :: { [string]: string }):set(asks)
++		end,
++	}
+ 	ui.command {
+ 		id = "delegated_question",
+ 		title = "The asking child asks a question instead",
+diff --git a/apps/zgx/ui/screens/chat/lanes.luau b/apps/zgx/ui/screens/chat/lanes.luau
+index e9f9e5b2..e8d2dc41 100644
+--- a/apps/zgx/ui/screens/chat/lanes.luau
++++ b/apps/zgx/ui/screens/chat/lanes.luau
+@@ -172,6 +172,39 @@ local function ask_of(child: string): any
+ 	table.insert(answers, { id = "open", label = locale.s(if picks then "chat.delegates.other" else "chat.delegates.answer"), primary = not picks })
+ 	return { id = ask.request, words = ask.detail, options = picks, answers = answers }
+ end
++local function opens_into(c: any): boolean
++	return c.child_kind ~= "subagent"
++end
++
++local function shows_in_tray(c: any): boolean
++	local started_by_an_agent = c.child_kind ~= nil
++	return started_by_an_agent or c.status == "input"
++end
++
++type Under = { chat: any, above: any? }
++
++local function chats_under(session: string?): { Under }
++	local out = {}
++	local seen = {}
++	local function add(under: string?, above: any?)
++		local children = table.clone(sessions.children(under))
++		table.sort(children, function(a: any, b: any): boolean
++			return (a.created or 0) < (b.created or 0)
++		end)
++		for _, c in children do
++			if not seen[c.id] then
++				seen[c.id] = true
++				table.insert(out, { chat = c, above = above })
++				if opens_into(c) then
++					add(c.id, c)
++				end
++			end
++		end
++	end
++	add(session, nil)
++	return out
++end
++
+ function M.tasks(session: string?, children_only: boolean?): { any }
+ 	local asking, active, finished = {}, {}, {}
+ 	for _, s in if children_only then {} else subagents:get() do
+@@ -184,19 +217,16 @@ function M.tasks(session: string?, children_only: boolean?): { any }
+ 			table.insert(active, task)
+ 		end
+ 	end
+-	-- (Oldest first, as subagents are spawned; at work, running; else how
+-	-- it ended, a chat at rest done.)
+-	local children = table.clone(sessions.children(session))
+-	table.sort(children, function(a: any, b: any): boolean
+-		return (a.created or 0) < (b.created or 0)
+-	end)
+-	for _, c in children do
+-		if c.child_kind ~= nil then
++	for _, d in chats_under(session) do
++		local c = d.chat
++		if shows_in_tray(c) then
++			local ran = sessions.ran_on(c)
++			local under = if d.above then locale.s("panel.home.under", { title = d.above.title }) else nil
+ 			local task: any = {
+ 				id = CHILD .. c.id,
+ 				kind = "agent",
+ 				name = c.title,
+-				detail = sessions.ran_on(c),
++				detail = if under and ran then `{under} · {ran}` else under or ran,
+ 			}
+ 			local st = c.status
+ 			if st == "working" or st == "waiting" or st == "input" then
+@@ -227,7 +257,8 @@ end
+ function M.open_task(session: string, ref: string)
+ 	if string.sub(ref, 1, #CHILD) == CHILD then
+ 		local id = string.sub(ref, #CHILD + 1)
+-		for _, c in sessions.children(session) do
++		for _, d in chats_under(session) do
++			local c = d.chat
+ 			if c.id == id then
+ 				M.open(session, { kind = "side_chat", id = c.id, title = c.title })
+ 				return
+diff --git a/apps/zgx/ui/screens/chat/shared.luau b/apps/zgx/ui/screens/chat/shared.luau
+index e69d8956..fab0f85f 100644
+--- a/apps/zgx/ui/screens/chat/shared.luau
++++ b/apps/zgx/ui/screens/chat/shared.luau
+@@ -872,7 +872,22 @@ function M.chat_of(id: string): { title: string, mark: string?, status: string?,
+ 	end
+ 	local title = string.match(string.gsub(found.title or "", "%s+", " "), "^%s*(.-)%s*$") or ""
+ 	local status = found.status
+-	if status == "input" and chat_asks:get()[id] == "approval" then
++	local asked = chat_asks:get()
++	local walk, seen, i = { id }, { [id] = true }, 1
++	while walk[i] do
++		for _, c in sessions.children(walk[i]) do
++			local ask = asked[c.id]
++			if ask == "approval" or (ask and status ~= "approval") then
++				status = if ask == "approval" then "approval" else "input"
++			end
++			if c.child_kind ~= "subagent" and not seen[c.id] then
++				seen[c.id] = true
++				table.insert(walk, c.id)
++			end
++		end
++		i += 1
++	end
++	if status == "input" and asked[id] == "approval" then
+ 		status = "approval"
+ 	elseif status == nil and found.parent ~= nil and (found.updated or 0) <= (found.created or 0) then
+ 		-- (A child made, whose first turn hasn't been heard of.)
+diff --git a/apps/zgx/ui/screens/settings/chimes.luau b/apps/zgx/ui/screens/settings/chimes.luau
+index 6b844737..28dfc4aa 100644
+--- a/apps/zgx/ui/screens/settings/chimes.luau
++++ b/apps/zgx/ui/screens/settings/chimes.luau
+@@ -50,6 +50,11 @@ local function busy(status: string): boolean
+ 	return status == "working" or status == "waiting" or status == "input" or status == "failed"
+ end
+ 
++local function rings_below(c: any, status: string): boolean
++	local persons_own = c.child_kind == nil
++	return status == "input" or (status == "failed" and persons_own)
++end
++
+ -- One chime for many at once: the most urgent.
+ local function louder(ring: string?, sound: string): string
+ 	if ring == nil or sound == "attention" or (sound == "request" and ring == "done") then
+@@ -94,6 +99,16 @@ ui.effect(function()
+ 			end
+ 		end
+ 	end
++	for _, list in now.children or {} do
++		for _, c in list do
++			local status = c.status or ""
++			local was = before[c.id]
++			after[c.id] = { status = status }
++			if was ~= nil and was.status ~= status and rings_below(c, status) then
++				ring = louder(ring, SOUND[status])
++			end
++		end
++	end
+ 	-- (A chat gone takes its finish with it.)
+ 	for id in waits do
+ 		if after[id] == nil then
+diff --git a/apps/zgx/ui/screens/shell/sidebar.luau b/apps/zgx/ui/screens/shell/sidebar.luau
+index 97dcc3e2..3c112d9b 100644
+--- a/apps/zgx/ui/screens/shell/sidebar.luau
++++ b/apps/zgx/ui/screens/shell/sidebar.luau
+@@ -298,29 +298,41 @@ local NO_PROJECT = "none"
+ -- question.
+ local asks = ui.shared("chat.asks", {} :: { [string]: string })
+ local ASKED: { [string]: string } = { approval = "approval", question = "input" }
+--- A chat whose subagent asks to be allowed something: that's the person's to
+--- give, and the subagent's own chat isn't listed, so its parent says so. So
+--- does one at rest for a question (at work, it answers what it can itself).
+-local function asked_under(c: sessions.Chat, asked: { [string]: string }): string?
+-	if next(asked) == nil then
+-		return nil
+-	end
++local function persons_own(c: any): boolean
++	return c.child_kind == nil
++end
++
++local function outranks(held: string?, status: string?): boolean
++	return held == "approval"
++		or (held == "input" and status ~= "approval")
++		or (held == "failed" and (status == nil or status == "done"))
++		or (held == "working" and status == nil)
++end
++
++local function held_below(c: sessions.Chat, asked: { [string]: string }): string?
++	local rank: { [string]: number } = { approval = 4, input = 3, failed = 2, working = 1 }
+ 	local found: string? = nil
+-	local under = { c.id }
++	local function note(state: string)
++		if rank[state] > (if found then rank[found] else 0) then
++			found = state
++		end
++	end
++	local walk = { c.id }
+ 	local seen = { [c.id] = true }
+ 	local i = 1
+-	while under[i] do
+-		for _, child in sessions.children(under[i]) do
++	while walk[i] do
++		for _, child in sessions.children(walk[i]) do
+ 			local ask = asked[child.id]
+-			if child.child_kind == "subagent" and ask then
+-				if ask == "approval" then
+-					return "approval"
+-				elseif c.status == nil or c.status == "done" or c.status == "waiting" then
+-					found = "input"
+-				end
+-			elseif child.child_kind ~= "subagent" and not seen[child.id] then
++			if ask then
++				note(if ask == "approval" then "approval" else "input")
++			elseif child.status == "failed" and persons_own(child) then
++				note("failed")
++			elseif child.status == "working" or child.status == "waiting" then
++				note("working")
++			end
++			if child.child_kind ~= "subagent" and not seen[child.id] then
+ 				seen[child.id] = true
+-				table.insert(under, child.id)
++				table.insert(walk, child.id)
+ 			end
+ 		end
+ 		i += 1
+@@ -569,7 +581,11 @@ local projects = ui.computed(function(): { ds.SidebarProject }
+ 		end
+ 		local group = (c.project and by[c.project]) or loose
+ 		-- (Waiting on you beats working: an approval, then a question.)
+-		local status = ASKED[asked[c.id] or ""] or asked_under(c, asked) or c.status
++		local status = ASKED[asked[c.id] or ""] or c.status
++		local held = held_below(c, asked)
++		if outranks(held, status) then
++			status = held
++		end
+ 		-- (The Activity view's: woken from sleep and not looked at since, the
+ 		-- alarm, unless it's asking for you or under way. Which shelf it's
+ 		-- on, and its place; asleep, its corner says when it wakes. Off, none
+diff --git a/apps/zgx/ui/shell_fixture.luau b/apps/zgx/ui/shell_fixture.luau
+index 54715a1a..45cb7361 100644
+--- a/apps/zgx/ui/shell_fixture.luau
++++ b/apps/zgx/ui/shell_fixture.luau
+@@ -1462,6 +1462,24 @@ ui.command {
+ 		publish()
+ 	end,
+ }
++ui.command {
++	id = "deep_asks",
++	title = "A side chat's side chat asks",
++	run = function()
++		(model :: any).children.t1[1].status = "input"
++		publish()
++		ui.shared("chat.asks", {} :: { [string]: string }):set({ t4 = "question" })
++	end,
++}
++ui.command {
++	id = "deep_fails",
++	title = "A side chat's side chat fails",
++	run = function()
++		(model :: any).children.t1[1].status = "failed"
++		publish()
++		ui.shared("chat.asks", {} :: { [string]: string }):set({})
++	end,
++}
+ -- Atlas crowded: six more sessions under its three, older than them
+ -- ("Atlas 1" the newest), so it shows its first five and "Show 4 more".
+ ui.command {
+diff --git a/apps/zgx/ui/tests/chat_tasks.test.luau b/apps/zgx/ui/tests/chat_tasks.test.luau
+index af90e170..7db2e51f 100644
+--- a/apps/zgx/ui/tests/chat_tasks.test.luau
++++ b/apps/zgx/ui/tests/chat_tasks.test.luau
+@@ -245,6 +245,9 @@ test("work handed to subagents is a row each: connecting as it's handed over, th
+ 	app:frames(60)
+ 	expect(app:tree()).to_contain("Delegated to 2 subagents · 1 needs you")
+ 	expect(app:tree()).to_contain("Needs approval")
++	app:command("delegated_below")
++	app:frames(30)
++	expect(app:tree()).to_contain("Delegated to 2 subagents · 2 need you")
+ 	expect(app:tree()).never.to_contain("create_chats")
+ 	local tree = app:tree("#transcript")
+ 	expect(tree).to_contain("Draft the release notes")
+@@ -253,3 +256,25 @@ test("work handed to subagents is a row each: connecting as it's handed over, th
+ 	expect(app:state("calls")).to_contain("k1")
+ 	expect(app:error()).to_be(nil)
+ end)
++
++test("what a chat under a side chat asks is in the session's tray, saying where it's from, and answered there", function()
++	local app = mount("chat_fixture.luau")
++	app:resize(900, 700)
++	app:command("go_s2")
++	app:frames(30)
++	app:command("delegated_deep")
++	app:frames(30)
++	app:click('role:button "Open Subagents"')
++	app:frames(40)
++	local tree = app:tree()
++	expect(tree).to_contain("Run the fuzzer")
++	expect(tree).to_contain("Under Review the parser")
++	expect(tree).to_contain("cargo fuzz run parse")
++	app:click('role:button "Allow once"')
++	app:frames(5)
++	expect(app:state("calls")).to_contain("respond_child:k5:r5:once")
++	app:click('role:button "Open Run the fuzzer"')
++	app:frames(5)
++	expect(app:state("calls")).to_contain("open_lane:s2:side_chat:k5")
++	expect(app:error()).to_be(nil)
++end)
+diff --git a/apps/zgx/ui/tests/chimes.test.luau b/apps/zgx/ui/tests/chimes.test.luau
+index 2b4716ac..78426b0f 100644
+--- a/apps/zgx/ui/tests/chimes.test.luau
++++ b/apps/zgx/ui/tests/chimes.test.luau
+@@ -16,12 +16,13 @@ local function chat(id: string, status: string?, turn: string?, fresh: boolean?)
+ 	}
+ end
+ 
+-local function publish(app: any, chats: { any })
++local function publish(app: any, chats: { any }, children: { [string]: { any } }?)
+ 	app:set_state("sessions", {
+ 		state = "ready",
+ 		devices = {},
+ 		projects = {},
+ 		chats = chats,
++		children = children,
+ 		archived = {},
+ 		places = { pinned = {}, sections = {} },
+ 		places_ready = true,
+@@ -112,3 +113,29 @@ test("chimes: Task completed off keeps done quiet, the rest still ring", functio
+ 	publish(app, { chat("a", "input", "t2") })
+ 	expect(table.concat(played(app), ",")).to_be("request")
+ end)
++
++test("chimes: a chat under a session rings once as it asks, at any depth; a side chat of the person's own failing too, an agent's chat not", function()
++	local function under(side: string?, sub: string?): { [string]: { any } }
++		return {
++			a = { { id = "side", parent = "a", title = "side", device = "here", status = "working", child_kind = "side", updated = 0, created = 0 } },
++			side = { { id = "side2", parent = "side", title = "side2", device = "here", status = side, updated = 0, created = 0 } },
++			side2 = { { id = "sub", parent = "side2", title = "sub", device = "here", status = sub, child_kind = "subagent", updated = 0, created = 0 } },
++		}
++	end
++	local top = { chat("a", "working", "t1") }
++	local app = open(top)
++	publish(app, top, under("waiting", "working"))
++	expect(#played(app)).to_be(0)
++	publish(app, top, under("waiting", "input"))
++	publish(app, top, under("waiting", "input"))
++	expect(table.concat(played(app), ",")).to_be("request")
++	publish(app, top, under("waiting", "failed"))
++	expect(table.concat(played(app), ",")).to_be("request")
++	local agents = under("waiting", "failed")
++	agents.a[1].status = "failed"
++	publish(app, top, agents)
++	expect(table.concat(played(app), ",")).to_be("request")
++	publish(app, top, under("waiting", "failed"))
++	publish(app, top, under("failed", "failed"))
++	expect(table.concat(played(app), ",")).to_be("request,attention")
++end)
+diff --git a/apps/zgx/ui/tests/sidebar_nested.test.luau b/apps/zgx/ui/tests/sidebar_nested.test.luau
+new file mode 100644
+index 00000000..e3ff97cc
+--- /dev/null
++++ b/apps/zgx/ui/tests/sidebar_nested.test.luau
+@@ -0,0 +1,22 @@
++local ROW = '#shell-sidebar >> role:button "Tidy the tests"'
++
++local function shows(app: any, state: string): boolean
++	return app:tree(ROW):find(`"{state}"`, 1, true) ~= nil
++end
++
++test("a session's row says what a side chat's side chat needs: a question, else a failure", function()
++	local app = mount("shell_fixture.luau")
++	app:resize(1200, 900)
++	app:frames(30)
++	app:command("tidy_side_chats")
++	app:frames(20)
++	expect(shows(app, "Awaiting Input")).to_be(false)
++	app:command("deep_asks")
++	app:frames(20)
++	expect(shows(app, "Awaiting Input")).to_be(true)
++	app:command("deep_fails")
++	app:frames(20)
++	expect(shows(app, "Awaiting Input")).to_be(false)
++	expect(shows(app, "Failed")).to_be(true)
++	expect(app:error()).to_be(nil)
++end)
+diff --git a/crates/engine/src/desktop_notify.rs b/crates/engine/src/desktop_notify.rs
+index e27315b9..331d2d15 100644
+--- a/crates/engine/src/desktop_notify.rs
++++ b/crates/engine/src/desktop_notify.rs
+@@ -8,7 +8,9 @@
+ //!
+ //! - one baseline per session; a row's first appearance seeds it silently,
+ //!   so a boot or replay never rings;
+-//! - side chats keep their baselines current but never ring;
++//! - a chat under another rings only as it asks for the person, or as a
++//!   side chat of the person's own fails: on its top-level chat, saying
++//!   where it is from;
+ //! - preferences come from the app's `ui-settings.json` (read when a banner
+ //!   is due, so changes apply at once): `notificationsEnabled`,
+ //!   `notificationsBackgroundOnly`, `agentUpdateNotifications`;
+@@ -338,6 +340,47 @@ fn update_key(device: &str, status: &HarnessUpdateStatus) -> Option<String> {
+ 
+ type Post = Box<dyn Fn(&str, &str, Option<&str>) + Send>;
+ 
++fn body(ping: Ping) -> &'static str {
++    match ping {
++        Ping::Done => "Run finished",
++        Ping::Request => "Waiting on your input",
++        Ping::Attention => "Run failed",
++    }
++}
++
++fn top_level_of<'a>(chat: &'a Chat, chats: &'a [Chat]) -> &'a Chat {
++    let parent_of = |c: &Chat| {
++        let id = c.parent_chat_id.as_deref()?;
++        chats.iter().find(|p| p.id == id)
++    };
++    let mut top = chat;
++    for _ in 0..=zeron_proto::MAX_CHILD_DEPTH {
++        match parent_of(top) {
++            Some(above) => top = above,
++            None => break,
++        }
++    }
++    top
++}
++
++fn nested_banner(chat: &Chat, chats: &[Chat], ping: Ping) -> (String, String, String) {
++    let name = |c: &Chat| c.title.clone().unwrap_or_else(|| "New session".into());
++    let parent = chat
++        .parent_chat_id
++        .as_deref()
++        .and_then(|id| chats.iter().find(|c| c.id == id));
++    let top = top_level_of(chat, chats);
++    let from = match parent.filter(|p| p.id != top.id) {
++        Some(parent) => format!("{} under {}", name(chat), name(parent)),
++        None => name(chat),
++    };
++    (
++        name(top),
++        format!("{}, from {from}", body(ping)),
++        top.id.clone(),
++    )
++}
++
+ /// The decision state, separate from the watches so it can be driven by tests.
+ struct Notifier {
+     data_dir: PathBuf,
+@@ -385,7 +428,18 @@ impl Notifier {
+             let prev = self
+                 .baselines
+                 .insert(session.chat_id.clone(), status.clone());
+-            // Side chats keep their baselines current but never ring.
++            if let Some(chat) = chat
++                && chat.parent_chat_id.is_some()
++            {
++                if let Some(prev) = prev
++                    && let Some(ping) = status.ping_since(&prev, false)
++                    && (ping == Ping::Request
++                        || (ping == Ping::Attention && chat.child_kind.is_none()))
++                {
++                    due.push(nested_banner(chat, chats, ping));
++                }
++                continue;
++            }
+             if !chat.is_some_and(Chat::is_top_level) {
+                 continue;
+             }
+@@ -408,7 +462,7 @@ impl Notifier {
+                         self.settling
+                             .insert(session.chat_id.clone(), (title, now + DONE_SETTLE));
+                     }
+-                    _ => due.push((title, ping, session.chat_id.clone())),
++                    _ => due.push((title, body(ping).to_owned(), session.chat_id.clone())),
+                 }
+             }
+         }
+@@ -432,24 +486,19 @@ impl Notifier {
+             .into_iter()
+             .filter_map(|chat| {
+                 let (title, _) = self.settling.remove(&chat)?;
+-                Some((title, Ping::Done, chat))
++                Some((title, body(Ping::Done).to_owned(), chat))
+             })
+             .collect();
+         self.post_due(due);
+     }
+ 
+-    fn post_due(&mut self, due: Vec<(String, Ping, String)>) {
++    fn post_due(&mut self, due: Vec<(String, String, String)>) {
+         if due.is_empty() || self.allowed().is_none() {
+             return;
+         }
+-        for (title, ping, chat_id) in due {
+-            let body = match ping {
+-                Ping::Done => "Run finished",
+-                Ping::Request => "Waiting on your input",
+-                Ping::Attention => "Run failed",
+-            };
++        for (title, body, chat_id) in due {
+             tracing::info!(chat = %chat_id, body, "desktop banner");
+-            (self.post)(&title, body, Some(&chat_id));
++            (self.post)(&title, &body, Some(&chat_id));
+         }
+     }
+ 
+@@ -970,6 +1019,63 @@ mod tests {
+         assert_eq!(posted.lock().unwrap()[0].1, "Waiting on your input");
+     }
+ 
++    #[test]
++    fn a_nested_chat_asking_banners_once_on_its_top_level_chat() {
++        let dir = tempfile::tempdir().unwrap();
++        let (mut notifier, posted, _) = notifier(dir.path());
++        let mut sub = chat("sub", "Run the tests", Some("side2"));
++        sub.child_kind = Some(zeron_proto::ChildKind::Subagent);
++        let chats = [
++            chat("a", "Fix the build", None),
++            chat("side", "Review", Some("a")),
++            chat("side2", "Check docs", Some("side")),
++            sub,
++        ];
++        let now = chrono::Utc::now();
++        let rows = |asking: &[&str], failed: &[&str]| -> Vec<Session> {
++            ["a", "side", "side2", "sub"]
++                .into_iter()
++                .map(|id| {
++                    let mut row = working(id, Some("t1"), now);
++                    if asking.contains(&id) {
++                        row.status = zeron_proto::SessionStatus::AwaitingInput;
++                    }
++                    if failed.contains(&id) {
++                        row.status = zeron_proto::SessionStatus::Errored;
++                    }
++                    row
++                })
++                .collect()
++        };
++        notifier.sessions(&rows(&[], &[]), &chats, now);
++        notifier.sessions(&rows(&["sub"], &[]), &chats, now);
++        notifier.sessions(&rows(&["sub"], &[]), &chats, now);
++        notifier.sessions(&rows(&["side"], &[]), &chats, now);
++        notifier.sessions(&rows(&[], &["sub"]), &chats, now);
++        notifier.sessions(&rows(&[], &["side2"]), &chats, now);
++        notifier.flush(now + DONE_SETTLE);
++        assert_eq!(
++            *posted.lock().unwrap(),
++            vec![
++                (
++                    "Fix the build".into(),
++                    "Waiting on your input, from Run the tests under Check docs".into(),
++                    Some("a".into())
++                ),
++                (
++                    "Fix the build".into(),
++                    "Waiting on your input, from Review".into(),
++                    Some("a".into())
++                ),
++                (
++                    "Fix the build".into(),
++                    "Run failed, from Check docs under Review".into(),
++                    Some("a".into())
++                ),
++            ]
++        );
++    }
++
+     #[test]
+     fn agent_updates_banner_once_per_release() {
+         let dir = tempfile::tempdir().unwrap();
+-- 
+2.50.1
+
