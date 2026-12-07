@@ -1,0 +1,913 @@
+From 737e323ee71507108bd03665033435495d729b95 Mon Sep 17 00:00:00 2001
+From: zeron-nightly <zeron-nightly@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 07:40:44 +0000
+Subject: [PATCH] Side chats create chats, down to 3 levels below a top-level
+ chat
+
+A side chat on any harness creates subagents and side chats, is woken by
+their results and waits on them like a top-level chat. Side chats nest
+down to zeron_proto::MAX_CHILD_DEPTH (3) below a top-level chat; the
+engine refuses a deeper chat, a chat under a subagent, or a loop.
+Subagents still create no chats. Archiving a chat stops the delegated
+tasks of its descendants. The panel home lists nested side chats, each
+"Under <parent>".
+---
+ apps/zgx/ui/account/sessions.luau             |  9 ++
+ apps/zgx/ui/locales/en.json                   |  1 +
+ apps/zgx/ui/locales/zh-Hans.json              |  1 +
+ apps/zgx/ui/screens/chat/lane_tab.luau        | 42 +++++++-
+ apps/zgx/ui/screens/chat/lanes.luau           |  4 +-
+ apps/zgx/ui/screens/panel/home.luau           | 34 ++++---
+ apps/zgx/ui/screens/shell/sidebar.luau        | 23 +++--
+ apps/zgx/ui/tests/panel_home_nested.test.luau | 15 +++
+ crates/client/src/client.rs                   | 27 +++---
+ crates/engine/src/delegation.rs               | 18 +++-
+ crates/engine/src/rpc.rs                      | 95 ++++++++++++++++---
+ crates/engine/src/sessions.rs                 | 27 +++---
+ crates/engine/tests/side_chats.rs             | 41 +++++---
+ crates/harness/tests/fixtures/fake-claude.sh  |  7 +-
+ crates/mcp/src/tools.rs                       | 84 ++++++++--------
+ crates/mcp/src/tools/delegation.rs            |  2 +-
+ crates/proto/src/entities.rs                  | 71 ++++++++++++++
+ docs/mcp.md                                   |  8 +-
+ 18 files changed, 389 insertions(+), 120 deletions(-)
+ create mode 100644 apps/zgx/ui/tests/panel_home_nested.test.luau
+
+diff --git a/apps/zgx/ui/account/sessions.luau b/apps/zgx/ui/account/sessions.luau
+index 20f705367..06d26be73 100644
+--- a/apps/zgx/ui/account/sessions.luau
++++ b/apps/zgx/ui/account/sessions.luau
+@@ -207,6 +207,15 @@ function M.ran_on(c: { [string]: any }): string?
+ 				break
+ 			end
+ 		end
++		if not home then
++			for _, list in now.children or {} do
++				for _, p in list do
++					if p.id == c.parent then
++						home = p.device
++					end
++				end
++			end
++		end
+ 	end
+ 	local said: { string } = {}
+ 	if c.harness_name and c.harness_name ~= "" then
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 44e1724c7..271210d3d 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -3565,6 +3565,7 @@
+       "subagents": "Subagents",
+       "open_side": "Open side chat {title}",
+       "open_subagent": "Open subagent {title}",
++      "under": "Under {title}",
+       "working_first": "Working first",
+       "mark_all_read": "Mark all done as read",
+       "new_side_in": "New side chat in {name}",
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index adf6d8015..1d8a2948e 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -3565,6 +3565,7 @@
+       "subagents": "子代理",
+       "open_side": "打开侧边对话 {title}",
+       "open_subagent": "打开子代理 {title}",
++      "under": "位于 {title} 之下",
+       "working_first": "进行中的优先",
+       "mark_all_read": "将已完成的全部标为已读",
+       "new_side_in": "在 {name} 中新建侧边对话",
+diff --git a/apps/zgx/ui/screens/chat/lane_tab.luau b/apps/zgx/ui/screens/chat/lane_tab.luau
+index 80bd56967..dc6ec0db0 100644
+--- a/apps/zgx/ui/screens/chat/lane_tab.luau
++++ b/apps/zgx/ui/screens/chat/lane_tab.luau
+@@ -329,6 +329,14 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
+ 		end,
+ 	}
+ 	local tray = ui.state(`chat_split_tray_{chat}`, nil :: any)
++	local function open_child(ref: string)
++		local child = lanes.child_of(ref)
++		local home = if split then chat else route.session:peek() and route.session:peek().id
++		local row = row_of(child)
++		if row and home then
++			lanes.open(home, { kind = "side_chat", id = row.id, title = row.title })
++		end
++	end
+ 	local session = view.session
+ 	-- Its Cloud machine, on a chat that has one (a side chat shares its
+ 	-- parent's).
+@@ -973,10 +981,38 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
+ 		on_queue_remove = asks.on_queue_remove,
+ 		on_queue_reorder = asks.on_queue_reorder,
+ 		todos = asks.todos,
+-		tasks = asks.tasks,
++		tasks = ui.computed(function(): { any }
++			local out = lanes.tasks(chat, true)
++			local at = #out + 1
++			for i, t in out do
++				if t.ended then
++					at = i
++					break
++				end
++			end
++			for _, t in asks.tasks:get() do
++				table.insert(out, at, t)
++				at += 1
++			end
++			return out
++		end),
++		on_open_task = function(ref: string)
++			open_child(ref)
++		end,
++		on_answer_task = function(ref: string, answer: string)
++			if answer == "open" then
++				open_child(ref)
++				return
++			end
++			lanes.answer_task(chat, ref, answer, function()
++				notice:set({ tone = "danger", text = locale.s("chat.delegates.failed"), dismissable = true })
++			end)
++		end,
+ 		on_stop_task = function(task: string)
+-			store.stop_task(chat, task):after(function() end, function()
+-				notice:set({ tone = "danger", text = locale.s("chat.composer.couldnt_stop_task"), dismissable = true })
++			local child = lanes.child_of(task)
++			local stopped = if child then sessions.stop(child) else store.stop_task(chat, task)
++			stopped:after(function() end, function()
++				notice:set({ tone = "danger", text = locale.s(if child then "chat.delegates.stop_failed" else "chat.composer.couldnt_stop_task"), dismissable = true })
+ 			end)
+ 		end,
+ 		tray = tray,
+diff --git a/apps/zgx/ui/screens/chat/lanes.luau b/apps/zgx/ui/screens/chat/lanes.luau
+index ac8d8f3ef..e9f9e5b2c 100644
+--- a/apps/zgx/ui/screens/chat/lanes.luau
++++ b/apps/zgx/ui/screens/chat/lanes.luau
+@@ -172,9 +172,9 @@ local function ask_of(child: string): any
+ 	table.insert(answers, { id = "open", label = locale.s(if picks then "chat.delegates.other" else "chat.delegates.answer"), primary = not picks })
+ 	return { id = ask.request, words = ask.detail, options = picks, answers = answers }
+ end
+-function M.tasks(session: string?): { any }
++function M.tasks(session: string?, children_only: boolean?): { any }
+ 	local asking, active, finished = {}, {}, {}
+-	for _, s in subagents:get() do
++	for _, s in if children_only then {} else subagents:get() do
+ 		local task = { id = s.ref, kind = "agent", name = s.title }
+ 		if s.status == "done" or s.status == "failed" then
+ 			task.ended = s.status
+diff --git a/apps/zgx/ui/screens/panel/home.luau b/apps/zgx/ui/screens/panel/home.luau
+index 0231bda78..563c6177e 100644
+--- a/apps/zgx/ui/screens/panel/home.luau
++++ b/apps/zgx/ui/screens/panel/home.luau
+@@ -862,21 +862,27 @@ local function lanes(props: Props, sid: string): Node
+ 	local side = ui.computed(function(): { any }
+ 		local out = {}
+ 		local parent = chat_of(sid)
+-		local project = if parent then parent.project else nil
+-		for _, c in (if props.side then props.side(sid) else {}) do
+-			table.insert(out, {
+-				id = c.id,
+-				title = c.title,
+-				status = showing(c.id, c.status, c.updated),
+-				agent = c.agent,
+-				at = c.updated,
+-				created = c.created,
+-				child = c,
+-				-- (A side chat is its session's project's, on its own device.)
+-				project = project_data(project),
+-				device = device_data(c.device),
+-			})
++		local session_project = if parent then parent.project else nil
++		local function add(under: string, above: any)
++			for _, c in (if props.side then props.side(under) else {}) do
++				table.insert(out, {
++					id = c.id,
++					title = c.title,
++					status = showing(c.id, c.status, c.updated),
++					agent = c.agent,
++					at = c.updated,
++					created = c.created,
++					child = c,
++					detail = if above then locale.s("panel.home.under", { title = above.title }) else nil,
++					project = project_data(session_project),
++					device = device_data(c.device),
++				})
++				if c.child_kind ~= "subagent" then
++					add(c.id, c)
++				end
++			end
+ 		end
++		add(sid, nil)
+ 		return out
+ 	end)
+ 	-- Subagents, as the view sorts sessions (by when each was spawned).
+diff --git a/apps/zgx/ui/screens/shell/sidebar.luau b/apps/zgx/ui/screens/shell/sidebar.luau
+index c450fd283..97dcc3e24 100644
+--- a/apps/zgx/ui/screens/shell/sidebar.luau
++++ b/apps/zgx/ui/screens/shell/sidebar.luau
+@@ -306,15 +306,24 @@ local function asked_under(c: sessions.Chat, asked: { [string]: string }): strin
+ 		return nil
+ 	end
+ 	local found: string? = nil
+-	for _, child in sessions.children(c.id) do
+-		local ask = asked[child.id]
+-		if child.child_kind == "subagent" and ask then
+-			if ask == "approval" then
+-				return "approval"
+-			elseif c.status == nil or c.status == "done" or c.status == "waiting" then
+-				found = "input"
++	local under = { c.id }
++	local seen = { [c.id] = true }
++	local i = 1
++	while under[i] do
++		for _, child in sessions.children(under[i]) do
++			local ask = asked[child.id]
++			if child.child_kind == "subagent" and ask then
++				if ask == "approval" then
++					return "approval"
++				elseif c.status == nil or c.status == "done" or c.status == "waiting" then
++					found = "input"
++				end
++			elseif child.child_kind ~= "subagent" and not seen[child.id] then
++				seen[child.id] = true
++				table.insert(under, child.id)
+ 			end
+ 		end
++		i += 1
+ 	end
+ 	return found
+ end
+diff --git a/apps/zgx/ui/tests/panel_home_nested.test.luau b/apps/zgx/ui/tests/panel_home_nested.test.luau
+new file mode 100644
+index 000000000..7be446d3e
+--- /dev/null
++++ b/apps/zgx/ui/tests/panel_home_nested.test.luau
+@@ -0,0 +1,15 @@
++test("a side chat's side chat is listed, under its parent", function()
++	local app = mount("shell_fixture.luau")
++	app:resize(1200, 900)
++	app:frames(30)
++	app:command("tidy_side_chats")
++	app:frames(10)
++	app:click('#shell-sidebar >> role:button "Tidy the tests"')
++	app:frames(20)
++	app:click('#titlebar >> role:button "Panel"')
++	expect(app:wait("#panel-empty", { timeout_ms = 15000 })).to_be(true)
++	app:frames(30)
++	expect(app:wait('#panel-home-side-list >> "Split the slow suite"', { timeout_ms = 15000 })).to_be(true)
++	expect(app:has('#panel-home-side-list >> "Time each test"')).to_be(true)
++	expect(app:has('#panel-home-side-list >> "Under Split the slow suite"')).to_be(true)
++end)
+diff --git a/crates/client/src/client.rs b/crates/client/src/client.rs
+index b5dfff3af..bcf12fd2f 100644
+--- a/crates/client/src/client.rs
++++ b/crates/client/src/client.rs
+@@ -1161,20 +1161,23 @@ impl Client {
+         // A Cloud chat's children on Cloud go with it: its delegates (each on
+         // a machine of its own, which would otherwise outlive the parent) and
+         // its side chats (on its machine, now gone).
+-        let children: Vec<String> = if on_cloud {
++        let mut children: Vec<String> = Vec::new();
++        if on_cloud {
+             let (state, _) = self.inner.workspace.state();
+-            state
+-                .chats
+-                .iter()
+-                .filter(|chat| {
+-                    chat.parent_chat_id.as_deref() == Some(chat_id)
++            let mut under = vec![chat_id.to_owned()];
++            while let Some(parent) = under.pop() {
++                for chat in &state.chats {
++                    if chat.parent_chat_id.as_deref() == Some(parent.as_str())
+                         && zeron_proto::is_cloud_device(&chat.device_id, "")
+-                })
+-                .map(|chat| chat.id.clone())
+-                .collect()
+-        } else {
+-            Vec::new()
+-        };
++                        && chat.id != chat_id
++                        && !children.contains(&chat.id)
++                    {
++                        children.push(chat.id.clone());
++                        under.push(chat.id.clone());
++                    }
++                }
++            }
++        }
+         self.chat_write(chat_id, |doc| doc.delete_chat(chat_id))?;
+         for child in &children {
+             if let Err(err) = self.chat_write(child, |doc| doc.delete_chat(child)) {
+diff --git a/crates/engine/src/delegation.rs b/crates/engine/src/delegation.rs
+index dd589d090..4f65338cb 100644
+--- a/crates/engine/src/delegation.rs
++++ b/crates/engine/src/delegation.rs
+@@ -449,6 +449,21 @@ fn prune(state: &mut State) {
+     }
+ }
+ 
++fn archived_or_under_archived(chats: &[Chat], chat: &str) -> bool {
++    let mut seen = HashSet::new();
++    let mut at = Some(chat);
++    while let Some(id) = at.filter(|id| seen.insert(*id)) {
++        let Some(row) = chats.iter().find(|c| c.id == id) else {
++            return false;
++        };
++        if row.archived {
++            return true;
++        }
++        at = row.parent_chat_id.as_deref();
++    }
++    false
++}
++
+ fn row_of<'a>(sessions: &'a [Session], task: &DelegatedTask) -> Option<&'a Session> {
+     sessions
+         .iter()
+@@ -587,8 +602,7 @@ impl Supervisor {
+         let now = Utc::now();
+         let mut next: Option<Duration> = None;
+         for parent in self.tasks.parents() {
+-            let archived = chats.iter().find(|c| c.id == parent).is_some_and(|c| c.archived);
+-            if archived || self.workspace.chat_deleted(&parent) {
++            if archived_or_under_archived(chats, &parent) || self.workspace.chat_deleted(&parent) {
+                 self.stop(&parent, None);
+             }
+         }
+diff --git a/crates/engine/src/rpc.rs b/crates/engine/src/rpc.rs
+index 051bf3ff1..2940eb15d 100644
+--- a/crates/engine/src/rpc.rs
++++ b/crates/engine/src/rpc.rs
+@@ -2358,6 +2358,31 @@ impl EngineRpc {
+                 // the user's top-level sessions rather than its side chats.
+                 let parent_chat_id = parent_chat_id
+                     .filter(|parent| !zeron_proto::voice::is_orchestrator_chat(parent));
++                let chat_of = |id: &str| self.workspace.chat(id).ok().flatten();
++                if parent_chat_id
++                    .as_deref()
++                    .and_then(chat_of)
++                    .is_some_and(|parent| parent.child_kind == Some(zeron_proto::ChildKind::Subagent))
++                {
++                    return Err(RpcError::BadParams("A subagent has no chats of its own".into()));
++                }
++                let depth = zeron_proto::chat_depth(&chat_id, parent_chat_id.clone(), |id| {
++                    chat_of(id)?.parent_chat_id
++                });
++                match depth {
++                    None => {
++                        return Err(RpcError::BadParams(
++                            "A chat can't be its own parent, or its parent's".into(),
++                        ));
++                    }
++                    Some(depth) if depth > zeron_proto::MAX_CHILD_DEPTH => {
++                        return Err(RpcError::BadParams(format!(
++                            "Chats go no deeper than {} levels below a top-level chat",
++                            zeron_proto::MAX_CHILD_DEPTH
++                        )));
++                    }
++                    Some(_) => {}
++                }
+                 self.workspace
+                     .create_chat_hosted(
+                         &chat_id,
+@@ -2422,18 +2447,25 @@ impl EngineRpc {
+                     .collect();
+                 // Their children on Cloud with no project of their own (side
+                 // chats on a deleted machine, delegates) go with them.
+-                let orphans: Vec<String> = chats
+-                    .iter()
+-                    .filter(|chat| {
+-                        chat.space_id.is_none()
+-                            && zeron_proto::is_cloud_device(&chat.device_id, "")
+-                            && chat
+-                                .parent_chat_id
+-                                .as_ref()
+-                                .is_some_and(|parent| cloud_chats.contains(parent))
+-                    })
+-                    .map(|chat| chat.id.clone())
+-                    .collect();
++                let mut orphans: Vec<String> = Vec::new();
++                loop {
++                    let found: Vec<String> = chats
++                        .iter()
++                        .filter(|chat| {
++                            chat.space_id.is_none()
++                                && zeron_proto::is_cloud_device(&chat.device_id, "")
++                                && !orphans.contains(&chat.id)
++                                && chat.parent_chat_id.as_ref().is_some_and(|parent| {
++                                    cloud_chats.contains(parent) || orphans.contains(parent)
++                                })
++                        })
++                        .map(|chat| chat.id.clone())
++                        .collect();
++                    if found.is_empty() {
++                        break;
++                    }
++                    orphans.extend(found);
++                }
+                 let deleted = self.workspace.delete_space(&space_id).map_err(failed)?;
+                 for orphan in &orphans {
+                     if let Err(err) = self.workspace.delete_chat(orphan) {
+@@ -6902,6 +6934,45 @@ mod tests {
+         core.sessions.shutdown().await;
+     }
+ 
++    #[tokio::test]
++    async fn a_chat_goes_no_deeper_than_the_limit_and_never_under_itself() {
++        let temp = tempfile::tempdir().unwrap();
++        let core = crate::EngineCore::assemble_with_profile(
++            crate::EngineProfile::local(temp.path()).unwrap(),
++            std::sync::Arc::new(HarnessRegistry::new()),
++            HarnessId::Codex,
++            None,
++        )
++        .unwrap();
++        let rpc = core.rpc_service();
++        let create = |chat: &str, parent: Option<&str>| {
++            rpc.handle(
++                methods::MUTATE,
++                serde_json::json!({"op":"createChat", "chatId":chat, "parentChatId":parent,
++                    "deviceId":core.device_id, "config":{"harness":"codex","sandbox":"workspace-write"}}),
++            )
++        };
++        create("top", None).await.unwrap();
++        create("one", Some("top")).await.unwrap();
++        create("two", Some("one")).await.unwrap();
++        create("three", Some("two")).await.unwrap();
++        rpc.handle(
++            methods::MUTATE,
++            serde_json::json!({"op":"createChat", "chatId":"sub", "parentChatId":"one", "childKind":"subagent",
++                "deviceId":core.device_id, "config":{"harness":"codex","sandbox":"workspace-write"}}),
++        )
++        .await
++        .unwrap();
++        for (chat, parent) in [("four", "three"), ("self", "self"), ("under-sub", "sub")] {
++            assert!(create(chat, Some(parent)).await.is_err(), "{chat}");
++            assert!(core.workspace.chat(chat).unwrap().is_none(), "{chat}");
++        }
++        create("a", Some("b")).await.unwrap();
++        assert!(create("b", Some("a")).await.is_err(), "a loop");
++        assert!(core.workspace.chat("b").unwrap().is_none());
++        core.sessions.shutdown().await;
++    }
++
+     #[tokio::test]
+     async fn voice_origin_uses_normal_remote_routing() {
+         let temp = tempfile::tempdir().unwrap();
+diff --git a/crates/engine/src/sessions.rs b/crates/engine/src/sessions.rs
+index 46734c72e..8d87d7384 100644
+--- a/crates/engine/src/sessions.rs
++++ b/crates/engine/src/sessions.rs
+@@ -3712,19 +3712,21 @@ impl Inner {
+ 
+     /// Whether a run of `chat_id` launches without its provider's own
+     /// subagents (Settings → Providers), delegating through side chats
+-    /// instead. Never for a chat that has a parent: delegation is one level
+-    /// deep, so a side chat can't create chats and keeps its provider's own.
+-    /// Nor while its parent is unknown here (its run outran its row).
++    /// instead.
+     fn side_chats_only(&self, chat_id: &str, harness_id: HarnessId) -> bool {
+         !self.registry.native_subagents(harness_id)
+-            && self.workspace().is_none_or(|ws| {
+-                !ws.parent_unknown(chat_id)
+-                    && !ws
+-                        .chat(chat_id)
+-                        .ok()
+-                        .flatten()
+-                        .is_some_and(|chat| chat.parent_chat_id.is_some())
+-            })
++            && self
++                .workspace()
++                .is_none_or(|ws| !ws.parent_unknown(chat_id))
++            && self.starts_chats(chat_id)
++    }
++
++    fn starts_chats(&self, chat_id: &str) -> bool {
++        let Some(ws) = self.workspace() else {
++            return true;
++        };
++        let chat_of = |id: &str| ws.chat(id).ok().flatten();
++        chat_of(chat_id).is_none_or(|chat| chat.starts_chats(chat_of))
+     }
+ 
+     /// How a run of `chat_id` is told to delegate (Settings → General).
+@@ -3738,8 +3740,7 @@ impl Inner {
+             Some(chat) if chat.child_kind == Some(zeron_proto::ChildKind::Subagent) => {
+                 zeron_mcp::Delegation::Child
+             }
+-            // A side chat is the person's conversation, and delegates to no one.
+-            Some(chat) if chat.parent_chat_id.is_some() => zeron_mcp::Delegation::Off,
++            _ if !self.starts_chats(chat_id) => zeron_mcp::Delegation::Off,
+             _ => zeron_mcp::Delegation::Parent,
+         }
+     }
+diff --git a/crates/engine/tests/side_chats.rs b/crates/engine/tests/side_chats.rs
+index d33ca7151..cc3ddef1b 100644
+--- a/crates/engine/tests/side_chats.rs
++++ b/crates/engine/tests/side_chats.rs
+@@ -1036,13 +1036,8 @@ async fn orphaned_history_steer_still_owes_the_history() {
+     core.shutdown().await;
+ }
+ 
+-/// Native subagents off (Settings → Providers) is for top-level chats:
+-/// delegation is one level deep, so a side chat, which can't create chats,
+-/// launches with its provider's subagent tools, and its Zeron server never
+-/// tells it to delegate through side chats. So does a chat whose run reached
+-/// its host before its row: the claimed row can't say it has no parent.
+ #[tokio::test]
+-async fn a_side_chat_keeps_its_subagent_tools_when_native_subagents_are_off() {
++async fn a_chat_that_creates_chats_delegates_and_drops_native_subagents_when_they_are_off() {
+     let dir = tempfile::tempdir().unwrap();
+     let registry = Arc::new(HarnessRegistry::new());
+     registry.register(Arc::new(
+@@ -1058,25 +1053,33 @@ async fn a_side_chat_keeps_its_subagent_tools_when_native_subagents_are_off() {
+     registry
+         .set_native_subagents(HarnessId::ClaudeCode, false)
+         .unwrap();
++    core.sessions.async_delegation().set(true);
+     // Per chat: the init frame's tools, then the fake CLI's reply naming
+     // its Zeron server's mode.
+     let mut launched = Vec::new();
+     // `None`: no createChat yet, the run claims the row.
++    let side = Some(zeron_proto::ChildKind::Side);
++    let subagent = Some(zeron_proto::ChildKind::Subagent);
+     for (chat, parent) in [
+-        ("main", Some(None)),
+-        ("side", Some(Some("main"))),
++        ("main", Some((None, None))),
++        ("side", Some((Some("main"), side))),
++        ("side2", Some((Some("side"), side))),
++        ("side3", Some((Some("side2"), side))),
++        ("sub", Some((Some("side"), subagent))),
+         ("claimed", None),
+     ] {
+         match parent {
+-            Some(parent) => core
++            Some((parent, kind)) => core
+                 .workspace
+-                .create_chat_with_parent(
++                .create_chat_hosted(
+                     chat,
+                     None,
+                     Some(&core.device_id),
+                     None,
++                    None,
+                     Some("/tmp".into()),
+                     parent.map(str::to_owned),
++                    kind,
+                 )
+                 .unwrap(),
+             None => core.workspace.claim_chat(chat, Some("/tmp")).unwrap(),
+@@ -1147,17 +1150,29 @@ async fn a_side_chat_keeps_its_subagent_tools_when_native_subagents_are_off() {
+         launched.push((tools, reply));
+     }
+     let tools = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
++    let creates = || {
++        (
++            tools(&["Bash"]),
++            "side chats only, delegation parent".to_string(),
++        )
++    };
+     assert_eq!(
+         launched,
+         [
+-            (tools(&["Bash"]), "side chats only".to_string()),
++            creates(),
++            creates(),
++            creates(),
++            (
++                tools(&["Bash", "Task", "Workflow"]),
++                "native subagents, delegation off".to_string()
++            ),
+             (
+                 tools(&["Bash", "Task", "Workflow"]),
+-                "native subagents".to_string()
++                "native subagents, delegation child".to_string()
+             ),
+             (
+                 tools(&["Bash", "Task", "Workflow"]),
+-                "native subagents".to_string()
++                "native subagents, delegation parent".to_string()
+             ),
+         ]
+     );
+diff --git a/crates/harness/tests/fixtures/fake-claude.sh b/crates/harness/tests/fixtures/fake-claude.sh
+index ed4aa3026..60d91465f 100755
+--- a/crates/harness/tests/fixtures/fake-claude.sh
++++ b/crates/harness/tests/fixtures/fake-claude.sh
+@@ -64,13 +64,18 @@ case "$first" in
+ *scenario:native-subagents*)
+   # A bare `--disallowedTools` rule takes the tools out of the init frame's
+   # list, as 2.1.310 does (it lists the `Agent` tool as `Task`). The reply
+-  # says whether the inline Zeron server is side-chats-only.
++  # says whether the inline Zeron server is side-chats-only, and how it
++  # delegates.
+   tools='"Bash","Task","Workflow"'
+   server='native subagents'
++  delegation='off'
+   for arg in "$@"; do
+     [ "$arg" = "--disallowedTools=Agent,Task,Workflow" ] && tools='"Bash"'
+     case "$arg" in *'"ZERON_SIDE_CHATS_ONLY":"1"'*) server='side chats only' ;; esac
++    case "$arg" in *'"ZERON_ASYNC_DELEGATION":"parent"'*) delegation='parent' ;; esac
++    case "$arg" in *'"ZERON_ASYNC_DELEGATION":"child"'*) delegation='child' ;; esac
+   done
++  server="$server, delegation $delegation"
+   emit "{\"type\":\"system\",\"subtype\":\"init\",\"model\":\"claude-fable-5\",\"tools\":[$tools],\"cwd\":\"/tmp\",\"session_id\":\"sess-native\"}"
+   emit "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"$server\"}}}"
+   emit '{"type":"result","subtype":"success","result":"ok","usage":{"input_tokens":1,"output_tokens":1},"session_id":"sess-native"}'
+diff --git a/crates/mcp/src/tools.rs b/crates/mcp/src/tools.rs
+index 4ec0a4f8a..ca9199004 100644
+--- a/crates/mcp/src/tools.rs
++++ b/crates/mcp/src/tools.rs
+@@ -153,7 +153,7 @@ fn catalog() -> Vec<ToolDef> {
+         },
+         ToolDef {
+             name: "create_chat",
+-            description: "Create a child of your chat to delegate work to (kind subagent, the default when you speak from a chat or pass parent: listed under that chat's Subagents and in its transcript's subagent block), a side chat (kind side: only when the person should treat it as a side conversation of their own), or a standalone session (kind chat, no parent). Any connected provider works (see list_harnesses), whichever provider you run on. Delegation is one level deep: a chat that has a parent cannot create chats. With cloud, the chat runs on a Cloud machine of its own (any built-in agent), from a Cloud chat or a project with a GitHub repository. Select a project and/or device; catalogs are validated on that host. Optionally send a first prompt and wait for the reply. For parallel delegation use create_chats, or launch with wait=false and wait only after all chats have started.",
++            description: "Create a child of your chat to delegate work to (kind subagent, the default when you speak from a chat or pass parent: listed under that chat's Subagents and in its transcript's subagent block), a side chat (kind side: only when the person should treat it as a side conversation of their own), or a standalone session (kind chat, no parent). Any connected provider works (see list_harnesses), whichever provider you run on. A subagent cannot create chats; a side chat can, down to 3 levels below a top-level chat. With cloud, the chat runs on a Cloud machine of its own (any built-in agent), from a Cloud chat or a project with a GitHub repository. Select a project and/or device; catalogs are validated on that host. Optionally send a first prompt and wait for the reply. For parallel delegation use create_chats, or launch with wait=false and wait only after all chats have started.",
+             input_schema: json!({
+                 "type": "object",
+                 "properties": {
+@@ -1238,22 +1238,27 @@ impl Tools {
+             (_, true) => ChatKind::Subagent,
+         };
+ 
+-        // Delegation is one level deep: a chat that has a parent never
+-        // creates chats, and a new chat's parent is a top-level chat.
+         // The calling chat's sandbox and access cap the new one's: a
+         // supervised or sandboxed agent must not hand its work to one that
+         // asks nothing (the engine caps it again: rpc/agent_gate.rs).
+         let mut ceiling = AccessMode::FullAccess;
+         let mut sandbox_ceiling = SandboxLevel::DangerFullAccess;
+         let mut own: Option<Chat> = None;
++        let chats = self.zeron.chats().await?;
++        let chat_of = |id: &str| chats.iter().find(|c| c.id == id).cloned();
+         if let Some(origin) = self.zeron.origin().chat_id.as_deref()
+             && !zeron_proto::voice::is_orchestrator_chat(origin)
+         {
+             let origin = self.zeron.resolve_chat(origin).await?;
+             anyhow::ensure!(
+-                origin.parent_chat_id.is_none(),
++                origin.child_kind != Some(zeron_proto::ChildKind::Subagent),
+                 "A delegated chat can't create chats of its own. Do the work in this chat, or ask the chat that started you."
+             );
++            anyhow::ensure!(
++                origin.starts_chats(chat_of),
++                "This chat is {} levels below a top-level chat, as deep as chats go: it can't create chats of its own. Do the work in this chat, or ask the chat that started you.",
++                zeron_proto::MAX_CHILD_DEPTH
++            );
+             if let Some(config) = &origin.config {
+                 ceiling = config.access;
+                 sandbox_ceiling = config.sandbox;
+@@ -1262,10 +1267,15 @@ impl Tools {
+         }
+         if let Some(parent) = parent_chat_id.as_deref() {
+             let parent = self.zeron.resolve_chat(parent).await?;
++            let name = parent.title.as_deref().unwrap_or(&parent.id);
+             anyhow::ensure!(
+-                parent.parent_chat_id.is_none(),
+-                "{} is itself a delegated chat: only top-level chats have side chats.",
+-                parent.title.as_deref().unwrap_or(&parent.id)
++                parent.child_kind != Some(zeron_proto::ChildKind::Subagent),
++                "{name} is a delegated chat: it has no chats of its own."
++            );
++            anyhow::ensure!(
++                parent.starts_chats(chat_of),
++                "{name} is {} levels below a top-level chat, as deep as chats go: it has no chats of its own.",
++                zeron_proto::MAX_CHILD_DEPTH
+             );
+         }
+         let (space, device_id) = self
+@@ -3230,49 +3240,49 @@ mod tests {
+     }
+ 
+     #[tokio::test]
+-    async fn delegation_is_one_level_deep() {
++    async fn side_chats_create_chats_down_to_the_limit_and_subagents_none() {
+         let world = Arc::new(World {
+             beta_parent: Some("chat-alpha-1".into()),
+             deep: true,
++            extra_chats: vec![json!({
++                "id": "chat-sub-5", "deviceId": "dev-local", "title": "Sub", "parentChatId": "chat-alpha-1",
++                "childKind": "subagent", "archived": false, "spaceId": "space-1", "createdAt": "2026-09-04T00:00:00Z"
++            })],
+             ..Default::default()
+         });
+-        // A top-level chat delegates.
+-        let created = tools(world.clone(), origin("chat-alpha-1"))
+-            .call("create_chat", json!({}))
+-            .await
+-            .unwrap();
+-        assert_eq!(created["parentChatId"], "chat-alpha-1");
+-        // A chat that has a parent creates nothing: no side chat, no
+-        // standalone chat, no child of another chat.
+-        for (from, args) in [
+-            ("chat-beta-2", json!({})),
+-            ("chat-beta-2", json!({"kind":"chat"})),
+-            ("chat-beta-2", json!({"parent":"Alpha"})),
+-            ("chat-delta-4", json!({})),
++        for from in ["chat-alpha-1", "chat-beta-2", "chat-gamma-3"] {
++            let created = tools(world.clone(), origin(from))
++                .call("create_chat", json!({}))
++                .await
++                .unwrap_or_else(|e| panic!("{from}: {e}"));
++            assert_eq!(created["parentChatId"], from);
++            assert_eq!(created["kind"], "subagent");
++        }
++        for (from, args, refusal) in [
++            ("chat-delta-4", json!({}), "as deep as chats go"),
++            ("chat-delta-4", json!({"kind":"side"}), "as deep as chats go"),
++            ("chat-sub-5", json!({}), "A delegated chat can't create chats of its own"),
++            ("chat-sub-5", json!({"kind":"chat"}), "A delegated chat can't create chats of its own"),
+         ] {
+             let refused = tools(world.clone(), origin(from))
+                 .call("create_chat", args)
+                 .await
+                 .unwrap_err();
+-            assert!(
+-                refused.contains("can't create chats of its own"),
+-                "{refused}"
+-            );
++            assert!(refused.contains(refusal), "{from}: {refused}");
+         }
+ 
+-        // Naming a delegate as the parent is refused too, and the batch form
+-        // reports it per item.
+         let root = tools(world.clone(), Origin::default());
+-        assert!(
+-            root.call("create_chat", json!({"parent":"Beta"}))
++        for (parent, refusal) in [("Delta", "as deep as chats go"), ("Sub", "is a delegated chat")] {
++            let refused = root
++                .call("create_chat", json!({ "parent": parent }))
+                 .await
+-                .unwrap_err()
+-                .contains("itself a delegated chat")
+-        );
++                .unwrap_err();
++            assert!(refused.contains(refusal), "{parent}: {refused}");
++        }
+         let batch = root
+             .call(
+                 "create_chats",
+-                json!({"requests":[{"parent":"Beta"}, {"parent":"Alpha"}]}),
++                json!({"requests":[{"parent":"Delta"}, {"parent":"Gamma"}]}),
+             )
+             .await
+             .unwrap();
+@@ -3285,7 +3295,7 @@ mod tests {
+                 .lock()
+                 .unwrap()
+                 .iter()
+-                .all(|(_, w)| w["parentChatId"] != "chat-beta-2")
++                .all(|(_, w)| w["parentChatId"] != "chat-delta-4" && w["parentChatId"] != "chat-sub-5")
+         );
+     }
+ 
+@@ -3400,9 +3410,7 @@ mod tests {
+         assert_eq!(created["deviceId"], "dev-remote");
+         assert_eq!(created["harness"], "codex");
+         assert!(created.get("warning").is_none(), "{created}");
+-        // Delegates create nothing, whatever the kind or host; the batch
+-        // form reports it per item.
+-        for from in ["chat-beta-2", "chat-delta-4"] {
++        for from in ["chat-delta-4"] {
+             let batch = tools(world.clone(), origin(from))
+                 .call(
+                     "create_chats",
+@@ -3420,7 +3428,7 @@ mod tests {
+                     result["error"]
+                         .as_str()
+                         .unwrap()
+-                        .contains("can't create chats of its own"),
++                        .contains("as deep as chats go"),
+                     "{result}"
+                 );
+             }
+diff --git a/crates/mcp/src/tools/delegation.rs b/crates/mcp/src/tools/delegation.rs
+index feb548e18..694748caf 100644
+--- a/crates/mcp/src/tools/delegation.rs
++++ b/crates/mcp/src/tools/delegation.rs
+@@ -83,7 +83,7 @@ pub(super) fn inherited_access(ceiling: AccessMode, modes: &[AccessMode]) -> Acc
+         .unwrap_or(ceiling)
+ }
+ 
+-const CREATE_CHAT: &str = "Delegate work to a child of your chat (kind subagent, the default): any connected provider (see list_harnesses), whichever you run on, on this device or another of the person's. Put the whole task in `prompt`. It runs in the background: this returns a taskId at once, you carry on or end your turn, your chat then reads as waiting, and Zeron wakes you with the result. Don't wait or poll. `mode: \"wait\"` blocks instead: only for something short you can't go on without. For several at once use create_chats. Delegation is one level deep: a chat that has a parent cannot create chats. kind side is a side conversation for the person; kind chat is a standalone session with no parent, on any device: only when the person asks for one, or the work has to live outside this chat. With cloud, the chat runs on a Cloud machine of its own (any built-in agent), from a Cloud chat or a project with a GitHub repository. Without a project, device or cwd it works in your own folder; name a project and/or device to put it elsewhere (catalogs are validated on that host).";
++const CREATE_CHAT: &str = "Delegate work to a child of your chat (kind subagent, the default): any connected provider (see list_harnesses), whichever you run on, on this device or another of the person's. Put the whole task in `prompt`. It runs in the background: this returns a taskId at once, you carry on or end your turn, your chat then reads as waiting, and Zeron wakes you with the result. Don't wait or poll. `mode: \"wait\"` blocks instead: only for something short you can't go on without. For several at once use create_chats. A subagent cannot create chats; a side chat can, down to 3 levels below a top-level chat. kind side is a side conversation for the person; kind chat is a standalone session with no parent, on any device: only when the person asks for one, or the work has to live outside this chat. With cloud, the chat runs on a Cloud machine of its own (any built-in agent), from a Cloud chat or a project with a GitHub repository. Without a project, device or cwd it works in your own folder; name a project and/or device to put it elsewhere (catalogs are validated on that host).";
+ const CREATE_CHATS: &str = "Delegate to several children at once (create_chat's arguments per request, each with its prompt). All run together in the background and wake you as they settle (`wake: \"all\"` on each: once, when every one has). End your turn when you have nothing else to do. Results preserve request order and include per-request errors; successful requests are not rolled back.";
+ const SEND_MESSAGE: &str = "Send one of your child chats more work or a correction. Messages are attributed to your chat. A child that's idle starts a turn, one that's working reads it at its next step, and either way its result wakes you (mode async, the default: returns at once). mode 'wait' blocks for the reply instead; 'queue' holds it until the child's turn ends. Any other chat needs peer: true.";
+ const SEND_MESSAGES: &str = "Send messages to several of your child chats at once (send_message's arguments per request). Results preserve request order and include per-request errors; successful sends are not rolled back. Do not include dependent messages to the same chat.";
+diff --git a/crates/proto/src/entities.rs b/crates/proto/src/entities.rs
+index 055e11d90..9b4295e2c 100644
+--- a/crates/proto/src/entities.rs
++++ b/crates/proto/src/entities.rs
+@@ -408,6 +408,30 @@ where
+     Ok(value.as_ref().and_then(serde_json::Value::as_str).and_then(ChildKind::parse))
+ }
+ 
++/// How many levels below a top-level chat a chat may be: one this deep
++/// starts no chats of its own.
++pub const MAX_CHILD_DEPTH: usize = 3;
++
++/// [`Chat::depth`] of a chat `chat_id` under `parent`, each further parent
++/// found through `parent_of`.
++pub fn chat_depth(
++    chat_id: &str,
++    parent: Option<String>,
++    parent_of: impl Fn(&str) -> Option<String>,
++) -> Option<usize> {
++    let mut seen = std::collections::HashSet::from([chat_id.to_owned()]);
++    let mut parent = parent;
++    let mut depth = 0;
++    while let Some(id) = parent {
++        if !seen.insert(id.clone()) {
++            return None;
++        }
++        depth += 1;
++        parent = parent_of(&id);
++    }
++    Some(depth)
++}
++
+ impl Chat {
+     /// A session the user sees in chat lists: neither another chat's worker
+     /// (`parent_chat_id`) nor a hidden voice orchestrator.
+@@ -415,6 +439,22 @@ impl Chat {
+         self.parent_chat_id.is_none() && !crate::voice::is_orchestrator_chat(&self.id)
+     }
+ 
++    /// How many parents it hangs under (0: top-level), each found through
++    /// `chat_of`; a parent not found ends the count. `None` when its parents
++    /// lead back to a chat already passed.
++    pub fn depth(&self, chat_of: impl Fn(&str) -> Option<Chat>) -> Option<usize> {
++        chat_depth(&self.id, self.parent_chat_id.clone(), |id| {
++            chat_of(id).and_then(|chat| chat.parent_chat_id)
++        })
++    }
++
++    /// Whether it may create chats: a top-level chat or a side chat above
++    /// [`MAX_CHILD_DEPTH`]; never a subagent.
++    pub fn starts_chats(&self, chat_of: impl Fn(&str) -> Option<Chat>) -> bool {
++        self.child_kind != Some(ChildKind::Subagent)
++            && self.depth(chat_of).is_some_and(|depth| depth < MAX_CHILD_DEPTH)
++    }
++
+     /// True when this chat syncs over the chat2 dumb relay.
+     pub fn on_chat2(&self) -> bool {
+         self.room_gen.unwrap_or(1) >= 2
+@@ -2662,4 +2702,35 @@ mod child_kind_tests {
+             assert!(serde_json::to_value(&chat).unwrap().get("childKind").is_none());
+         }
+     }
++
++    fn tree(rows: &[(&str, Option<&str>, Option<&str>)]) -> Vec<Chat> {
++        rows.iter()
++            .map(|(id, parent, kind)| {
++                let mut chat: Chat = serde_json::from_value(row(serde_json::json!({ "id": id, "parentChatId": parent, "childKind": kind }))).unwrap();
++                chat.id = (*id).to_owned();
++                chat
++            })
++            .collect()
++    }
++
++    #[test]
++    fn side_chats_start_chats_down_to_the_limit_and_subagents_never() {
++        let chats = tree(&[
++            ("top", None, None),
++            ("side", Some("top"), Some("side")),
++            ("sideside", Some("side"), None),
++            ("deepest", Some("sideside"), Some("side")),
++            ("sub", Some("side"), Some("subagent")),
++            ("a", Some("b"), Some("side")),
++            ("b", Some("a"), Some("side")),
++        ]);
++        let chat_of = |id: &str| chats.iter().find(|c| c.id == id).cloned();
++        let starts = |id: &str| chat_of(id).unwrap().starts_chats(chat_of);
++        assert_eq!(chat_of("deepest").unwrap().depth(chat_of), Some(super::MAX_CHILD_DEPTH));
++        assert!(starts("top") && starts("side") && starts("sideside"));
++        assert!(!starts("deepest"), "at the limit");
++        assert!(!starts("sub"), "a subagent");
++        assert_eq!(chat_of("a").unwrap().depth(chat_of), None, "a loop");
++        assert!(!starts("a"));
++    }
+ }
+diff --git a/docs/mcp.md b/docs/mcp.md
+index 863c41f82..c65944771 100644
+--- a/docs/mcp.md
++++ b/docs/mcp.md
+@@ -75,8 +75,12 @@ The creation result includes the effective `kind`, `chatId`, `deviceId`,
+ 
+ Children record `Chat.parent_chat_id` (proto) ⇄ `parentChatId` on the registry
+ row (`Mutate createChat { parentChatId? }`). Any chat may delegate to any provider.
+-Delegation is one level deep: a chat that has a parent creates no chats at all,
+-and a new chat's parent (the origin, or an explicit `parent`) must be top-level.
++A subagent creates no chats at all. A top-level chat or a side chat does, while
++it is less than `MAX_CHILD_DEPTH` (3) levels below a top-level chat; the same
++holds for a new chat's parent (the origin, or an explicit `parent`), and the
++engine refuses a `createChat` deeper than that, under a subagent, or whose
++parent leads back to itself. A side chat delegates as a top-level chat does: its subagents' results
++wake it.
+ Standalone sessions have no parent.
+ 
+ `cloud: true` runs the child on a Cloud machine of its own (Codex or Claude
+-- 
+2.50.1
+
