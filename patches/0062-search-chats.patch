@@ -1,0 +1,2306 @@
+From 5ed286b430df99a9a6326729e769a2b74f75be7a Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Tue, 8 Dec 2026 11:54:48 +0000
+Subject: [PATCH] Search chats
+
+---
+ Cargo.lock                             |    3 +-
+ crates/engine/Cargo.toml               |    1 +
+ crates/engine/src/chat_search.rs       | 1126 ++++++++++++++++++++++++
+ crates/engine/src/chat_search/tests.rs |  244 +++++
+ crates/engine/src/doc_host.rs          |    9 +
+ crates/engine/src/lib.rs               |   10 +-
+ crates/engine/src/rpc.rs               |   16 +
+ crates/mcp/src/tools.rs                |   66 +-
+ crates/mcp/src/tools/search.rs         |  354 ++++++++
+ crates/proto/src/entities.rs           |   55 ++
+ crates/proto/src/workspace.rs          |    6 +
+ crates/rpc/src/lib.rs                  |    5 +
+ crates/sync/src/lib.rs                 |    2 +-
+ crates/sync/src/store.rs               |   66 +-
+ 14 files changed, 1944 insertions(+), 19 deletions(-)
+ create mode 100644 crates/engine/src/chat_search.rs
+ create mode 100644 crates/engine/src/chat_search/tests.rs
+ create mode 100644 crates/mcp/src/tools/search.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index b50827719b9f100731f4fc0d6f3436be24709806..4817617c6e74b2e9da23a9c688ff51b30398547b 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -8708,6 +8708,7 @@ dependencies = [
+  "toml 0.8.23",
+  "tracing",
+  "tracing-subscriber",
++ "unicode-normalization",
+  "uuid",
+  "windows-sys 0.61.2",
+  "zeron-doc",
+@@ -8856,7 +8857,7 @@ version = "0.3.23"
+ 
+ [[package]]
+ name = "zeron-plugin-db"
+-version = "0.3.20"
++version = "0.3.23"
+ dependencies = [
+  "rusqlite",
+  "serde_json",
+diff --git a/crates/engine/Cargo.toml b/crates/engine/Cargo.toml
+index b61ce4eed5c51e15b9db340248b75eeb71ea6a9c..08890fe2edc91a7623ef9788eccdc6dc4e1d462b 100644
+--- a/crates/engine/Cargo.toml
++++ b/crates/engine/Cargo.toml
+@@ -52,6 +52,7 @@ base64 = "0.22"
+ ring = "0.17"
+ toml = "0.8"
+ libc.workspace = true
++unicode-normalization = "0.1"
+ gethostname.workspace = true
+ tokio-util = { workspace = true, features = ["rt"] }
+ sha2.workspace = true
+diff --git a/crates/engine/src/chat_search.rs b/crates/engine/src/chat_search.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f4799f497f82c7e23b7c764dac9b6b8ad9aeff02
+--- /dev/null
++++ b/crates/engine/src/chat_search.rs
+@@ -0,0 +1,1126 @@
++use std::collections::{HashMap, HashSet};
++use std::path::{Path, PathBuf};
++use std::sync::{Arc, Condvar, Mutex, MutexGuard};
++use std::time::{Duration, Instant};
++
++use rusqlite::{Connection, OpenFlags, params};
++use tokio::sync::watch;
++use zeron_doc::{MessagePart, MessageRole, SessionDoc, SessionMessageEntry};
++use zeron_proto::{
++    Chat, ChatSearchHit, ChatSearchResult, ChatSearchSnippet, HarnessId, SearchChatsRequest,
++    Session, SessionStatus, ToolCall,
++};
++use zeron_sync::{SnapshotReader, SnapshotRevision};
++
++const INDEX_FILE: &str = "chat-search.sqlite3";
++const SCHEMA_VERSION: i32 = 1;
++const START_AFTER: Duration = Duration::from_secs(60);
++const BODY_CAP: usize = 24 * 1024;
++const TOOLS_CAP: usize = 8 * 1024;
++const EXTRA_CAP: usize = 8 * 1024;
++const REST_FACTOR: u32 = 4;
++const MIN_REST: Duration = Duration::from_millis(20);
++const OPEN_PAUSE: Duration = Duration::from_secs(2);
++const TURN_GAP: Duration = Duration::from_secs(2);
++const TURN_MAX_BYTES: usize = 1 << 20;
++const SETTLE: Duration = Duration::from_secs(3);
++const RUNNING_REINDEX: Duration = Duration::from_secs(300);
++const RECONCILE_EVERY: Duration = Duration::from_secs(600);
++const SIGNAL_GAP: Duration = Duration::from_secs(1);
++pub const SEARCH_TIMEOUT: Duration = Duration::from_secs(3);
++const SEARCH_BUDGET: Duration = Duration::from_millis(1500);
++const FTS_ROWS: i64 = 300;
++const FALLBACK_ROWS: i64 = 20_000;
++const FALLBACK_BUDGET: Duration = Duration::from_millis(250);
++const SNIPPETS_PER_CHAT: usize = 3;
++const SNIPPET_CHARS: usize = 160;
++pub const MAX_LIMIT: usize = 20;
++
++#[derive(Debug, Clone, PartialEq)]
++struct HostedChat {
++    id: String,
++    title: Option<String>,
++    archived: bool,
++    project_id: Option<String>,
++    harness: Option<HarnessId>,
++    updated_at: i64,
++}
++
++impl HostedChat {
++    fn of(chat: &Chat) -> Self {
++        Self {
++            id: chat.id.clone(),
++            title: chat.title.clone(),
++            archived: chat.archived,
++            project_id: chat.space_id.clone(),
++            harness: chat.config.as_ref().map(|c| c.harness),
++            updated_at: chat.last_message_at.unwrap_or(chat.created_at).timestamp_millis(),
++        }
++    }
++
++    fn same_filters(&self, other: &Self) -> bool {
++        self.title == other.title
++            && self.archived == other.archived
++            && self.project_id == other.project_id
++            && self.harness == other.harness
++    }
++}
++
++#[derive(Default)]
++struct Signals {
++    shutdown: bool,
++    hosted: Option<Vec<HostedChat>>,
++    elsewhere: HashSet<String>,
++    running: HashSet<String>,
++    settled: HashMap<String, Instant>,
++    opened_at: Option<Instant>,
++}
++
++#[derive(Default, Clone, Copy)]
++struct Progress {
++    checked: bool,
++    hosted: usize,
++    pending: usize,
++}
++
++struct Inner {
++    index_path: PathBuf,
++    store_root: PathBuf,
++    signals: Mutex<Signals>,
++    wake: Condvar,
++    progress: Mutex<Progress>,
++    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
++    glue: Mutex<Option<tokio::task::JoinHandle<()>>>,
++    searches: tokio::sync::Semaphore,
++}
++
++fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
++    mutex.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++#[derive(Clone)]
++pub struct ChatSearch {
++    inner: Arc<Inner>,
++}
++
++impl ChatSearch {
++    pub fn new(store_root: &Path) -> Self {
++        Self {
++            inner: Arc::new(Inner {
++                index_path: store_root.join(INDEX_FILE),
++                store_root: store_root.to_owned(),
++                signals: Mutex::new(Signals::default()),
++                wake: Condvar::new(),
++                progress: Mutex::new(Progress::default()),
++                worker: Mutex::new(None),
++                glue: Mutex::new(None),
++                searches: tokio::sync::Semaphore::new(2),
++            }),
++        }
++    }
++
++    /// Follow the registry and the sessions, and start the indexing thread
++    /// (which waits [`START_AFTER`] before its first read).
++    pub fn start(
++        &self,
++        device_id: String,
++        chats: watch::Receiver<Vec<Chat>>,
++        sessions: watch::Receiver<Vec<Session>>,
++    ) {
++        self.start_after(device_id, chats, sessions, START_AFTER);
++    }
++
++    fn start_after(
++        &self,
++        device_id: String,
++        mut chats: watch::Receiver<Vec<Chat>>,
++        mut sessions: watch::Receiver<Vec<Session>>,
++        delay: Duration,
++    ) {
++        let inner = self.inner.clone();
++        let worker = std::thread::Builder::new()
++            .name("zeron-chat-search".into())
++            .spawn(move || Worker::run(&inner, delay));
++        match worker {
++            Ok(handle) => *lock(&self.inner.worker) = Some(handle),
++            Err(error) => {
++                tracing::warn!(%error, "chat search: no indexing thread");
++                return;
++            }
++        }
++        let inner = self.inner.clone();
++        let glue = tokio::spawn(async move {
++            let (mut chats_changed, mut sessions_changed) = (true, true);
++            loop {
++                let hosted = chats_changed.then(|| hosted_here(&chats.borrow_and_update(), &device_id));
++                let running = sessions_changed.then(|| running_here(&sessions.borrow_and_update(), &device_id));
++                inner.signal(|s| {
++                    if let Some(running) = running {
++                        s.note_running(running);
++                    }
++                    if let Some((hosted, elsewhere)) = hosted {
++                        s.hosted = Some(hosted);
++                        s.elsewhere = elsewhere;
++                    }
++                });
++                tokio::time::sleep(SIGNAL_GAP).await;
++                let (Ok(c), Ok(s)) = (chats.has_changed(), sessions.has_changed()) else { return };
++                (chats_changed, sessions_changed) = (c, s);
++                if !c && !s {
++                    tokio::select! {
++                        changed = chats.changed() => { if changed.is_err() { return } chats_changed = true }
++                        changed = sessions.changed() => { if changed.is_err() { return } sessions_changed = true }
++                    }
++                }
++            }
++        });
++        *lock(&self.inner.glue) = Some(glue);
++    }
++
++    /// A chat is being opened: indexing holds back for a moment.
++    pub fn note_open(&self) {
++        let mut signals = lock(&self.inner.signals);
++        signals.opened_at = Some(Instant::now());
++    }
++
++    pub async fn search(&self, request: SearchChatsRequest) -> Result<ChatSearchResult, String> {
++        let _permit = tokio::time::timeout(SEARCH_TIMEOUT, self.inner.searches.acquire())
++            .await
++            .map_err(|_| "this device is busy with other searches".to_owned())?
++            .map_err(|_| "chat search is shutting down".to_owned())?;
++        let progress = *lock(&self.inner.progress);
++        let path = self.inner.index_path.clone();
++        let interrupt: Arc<Mutex<Option<rusqlite::InterruptHandle>>> = Arc::default();
++        let task_interrupt = interrupt.clone();
++        let task = tokio::task::spawn_blocking(move || search_index(&path, &request, &task_interrupt));
++        let found = match tokio::time::timeout(SEARCH_TIMEOUT, task).await {
++            Ok(joined) => joined.map_err(|e| format!("chat search failed: {e}"))??,
++            Err(_) => {
++                if let Some(handle) = lock(&interrupt).as_ref() {
++                    handle.interrupt();
++                }
++                return Err("this device's search took too long".into());
++            }
++        };
++        Ok(ChatSearchResult {
++            building: !progress.checked || progress.pending > 0,
++            indexed: progress.hosted.saturating_sub(progress.pending),
++            hosted: progress.hosted,
++            ..found
++        })
++    }
++
++    pub async fn shutdown(&self) {
++        if let Some(glue) = lock(&self.inner.glue).take() {
++            glue.abort();
++        }
++        self.inner.signal(|s| s.shutdown = true);
++        let worker = lock(&self.inner.worker).take();
++        if let Some(worker) = worker {
++            let _ = tokio::task::spawn_blocking(move || worker.join()).await;
++        }
++    }
++}
++
++impl Signals {
++    fn note_running(&mut self, running: HashSet<String>) {
++        let now = Instant::now();
++        for ended in self.running.difference(&running) {
++            self.settled.insert(ended.clone(), now);
++        }
++        self.running = running;
++    }
++}
++
++impl Inner {
++    fn signal(&self, change: impl FnOnce(&mut Signals)) {
++        change(&mut lock(&self.signals));
++        self.wake.notify_all();
++    }
++
++    fn rested(&self, for_: Duration) -> bool {
++        let deadline = Instant::now() + for_;
++        let mut signals = lock(&self.signals);
++        loop {
++            if signals.shutdown {
++                return false;
++            }
++            let now = Instant::now();
++            if now >= deadline {
++                return true;
++            }
++            signals = self
++                .wake
++                .wait_timeout(signals, deadline - now)
++                .unwrap_or_else(|e| e.into_inner())
++                .0;
++        }
++    }
++}
++
++fn hosted_here(chats: &[Chat], device_id: &str) -> (Vec<HostedChat>, HashSet<String>) {
++    let (here, elsewhere): (Vec<&Chat>, Vec<&Chat>) =
++        chats.iter().partition(|c| c.device_id == device_id);
++    (
++        here.into_iter().map(HostedChat::of).collect(),
++        elsewhere.into_iter().map(|c| c.id.clone()).collect(),
++    )
++}
++
++fn running_here(sessions: &[Session], device_id: &str) -> HashSet<String> {
++    sessions
++        .iter()
++        .filter(|s| s.device_id == device_id && s.status == SessionStatus::Working)
++        .map(|s| s.chat_id.clone())
++        .collect()
++}
++
++#[derive(Clone)]
++struct Indexed {
++    revision: SnapshotRevision,
++    entries: usize,
++    anchor: Option<String>,
++    at: Instant,
++}
++
++struct Worker<'a> {
++    inner: &'a Inner,
++    conn: Connection,
++    reader: SnapshotReader,
++    hosted: HashMap<String, HostedChat>,
++    indexed: HashMap<String, Indexed>,
++}
++
++enum Read {
++    Indexed,
++    HeldBack,
++}
++
++enum Next {
++    Index(String),
++    Rest(Duration),
++    WaitForTurns,
++}
++
++impl<'a> Worker<'a> {
++    fn run(inner: &'a Inner, delay: Duration) {
++        if !inner.rested(delay) {
++            return;
++        }
++        lower_thread_priority();
++        let opened = open_index(&inner.index_path).and_then(|conn| {
++            let reader = SnapshotReader::open(&inner.store_root)
++                .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))?;
++            Ok((conn, reader))
++        });
++        let (conn, reader) = match opened {
++            Ok(opened) => opened,
++            Err(error) => {
++                tracing::warn!(%error, "chat search: index unavailable");
++                return;
++            }
++        };
++        let mut worker = Worker { inner, conn, reader, hosted: HashMap::new(), indexed: HashMap::new() };
++        if let Err(error) = worker.load() {
++            tracing::warn!(%error, "chat search: index unreadable");
++            return;
++        }
++        worker.serve();
++    }
++
++    fn load(&mut self) -> rusqlite::Result<()> {
++        let mut q = self.conn.prepare(
++            "SELECT chat_id, title, archived, project_id, harness, updated_at, saved_at, last_delta, entries, anchor FROM chats",
++        )?;
++        let now = Instant::now();
++        let rows = q.query_map([], |r| {
++            let chat = HostedChat {
++                id: r.get(0)?,
++                title: r.get(1)?,
++                archived: r.get(2)?,
++                project_id: r.get(3)?,
++                harness: r.get::<_, Option<String>>(4)?.and_then(|h| harness_of(&h)),
++                updated_at: r.get(5)?,
++            };
++            let saved_at: i64 = r.get(6)?;
++            let indexed = (saved_at >= 0).then(|| -> rusqlite::Result<Indexed> {
++                Ok(Indexed {
++                    revision: SnapshotRevision { saved_at, last_delta: r.get(7)? },
++                    entries: r.get::<_, i64>(8)? as usize,
++                    anchor: r.get(9)?,
++                    at: now,
++                })
++            });
++            Ok((chat, indexed.transpose()?))
++        })?;
++        for row in rows {
++            let (chat, indexed) = row?;
++            if let Some(indexed) = indexed {
++                self.indexed.insert(chat.id.clone(), indexed);
++            }
++            self.hosted.insert(chat.id.clone(), chat);
++        }
++        Ok(())
++    }
++
++    fn serve(&mut self) {
++        let mut queue: Vec<String> = Vec::new();
++        let mut reconciled: Option<Instant> = None;
++        let mut heard_registry = false;
++        let mut held: HashSet<String> = HashSet::new();
++        let mut unflushed = false;
++        loop {
++            let (hosted, elsewhere, settled_due, wait_settle) = {
++                let mut signals = lock(&self.inner.signals);
++                if signals.shutdown {
++                    return;
++                }
++                let now = Instant::now();
++                let due: Vec<String> = signals
++                    .settled
++                    .iter()
++                    .filter(|(_, at)| now.duration_since(**at) >= SETTLE)
++                    .map(|(id, _)| id.clone())
++                    .collect();
++                for id in &due {
++                    signals.settled.remove(id);
++                }
++                let wait_settle = signals
++                    .settled
++                    .values()
++                    .map(|at| SETTLE.saturating_sub(now.duration_since(*at)))
++                    .min();
++                (signals.hosted.take(), std::mem::take(&mut signals.elsewhere), !due.is_empty(), wait_settle)
++            };
++            heard_registry |= hosted.is_some();
++            if !heard_registry {
++                self.wait_for_signal(RECONCILE_EVERY);
++                continue;
++            }
++            let registry_changed = match hosted {
++                Some(hosted) => self.took_registry_changes(hosted, &elsewhere).unwrap_or_else(|error| {
++                    tracing::warn!(%error, "chat search: registry sync failed");
++                    false
++                }),
++                None => false,
++            };
++            let stale = reconciled.is_none_or(|at| at.elapsed() >= RECONCILE_EVERY);
++            if registry_changed || settled_due || stale {
++                match self.reconcile() {
++                    Ok(pending) => {
++                        queue = pending;
++                        held.clear();
++                    }
++                    Err(error) => tracing::warn!(%error, "chat search: reading revisions failed"),
++                }
++                reconciled = Some(Instant::now());
++            }
++            unflushed |= registry_changed;
++            if queue.is_empty() {
++                if std::mem::take(&mut unflushed) {
++                    let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
++                }
++                let idle = wait_settle.unwrap_or(RECONCILE_EVERY);
++                self.wait_for_signal(idle);
++                continue;
++            }
++            match self.next(&queue) {
++                Next::Rest(for_) => {
++                    if !self.inner.rested(for_) {
++                        return;
++                    }
++                }
++                Next::WaitForTurns => self.wait_for_signal(RUNNING_REINDEX),
++                Next::Index(id) => {
++                    queue.retain(|queued| *queued != id);
++                    let started = Instant::now();
++                    match self.index_chat(&id) {
++                        Ok(Read::Indexed) => unflushed = true,
++                        Ok(Read::HeldBack) => {
++                            held.insert(id);
++                        }
++                        Err(error) => tracing::debug!(chat = %id, %error, "chat search: indexing a chat failed"),
++                    }
++                    self.set_pending(queue.len() + held.len());
++                    let mut rest = (started.elapsed() * REST_FACTOR).max(MIN_REST);
++                    if !lock(&self.inner.signals).running.is_empty() {
++                        rest = rest.max(TURN_GAP);
++                    }
++                    if !self.inner.rested(rest) {
++                        return;
++                    }
++                }
++            }
++        }
++    }
++
++    fn wait_for_signal(&self, idle: Duration) {
++        let signals = lock(&self.inner.signals);
++        let settled_due = signals.settled.values().any(|at| at.elapsed() >= SETTLE);
++        if signals.shutdown || signals.hosted.is_some() || settled_due {
++            return;
++        }
++        let _ = self.inner.wake.wait_timeout(signals, idle);
++    }
++
++    fn next(&self, queue: &[String]) -> Next {
++        let signals = lock(&self.inner.signals);
++        if let Some(opened) = signals.opened_at {
++            let since = opened.elapsed();
++            if since < OPEN_PAUSE {
++                return Next::Rest(OPEN_PAUSE - since);
++            }
++        }
++        match queue.iter().find(|id| self.due(id, &signals.running)) {
++            Some(id) => Next::Index(id.clone()),
++            None => Next::WaitForTurns,
++        }
++    }
++
++    fn due(&self, id: &str, running: &HashSet<String>) -> bool {
++        let last_read_long_ago = self.indexed.get(id).is_none_or(|i| i.at.elapsed() >= RUNNING_REINDEX);
++        !running.contains(id) || last_read_long_ago
++    }
++
++    fn set_pending(&self, pending: usize) {
++        let mut progress = lock(&self.inner.progress);
++        progress.pending = pending;
++    }
++
++    fn reconcile(&mut self) -> Result<Vec<String>, zeron_sync::StoreError> {
++        let revisions = self.reader.revisions()?;
++        let mut pending: Vec<(&HostedChat, SnapshotRevision)> = self
++            .hosted
++            .values()
++            .filter_map(|chat| revisions.get(&chat.id).map(|r| (chat, *r)))
++            .filter(|(chat, r)| self.indexed.get(&chat.id).is_none_or(|i| i.revision != *r))
++            .collect();
++        pending.sort_by_key(|(chat, _)| std::cmp::Reverse(chat.updated_at));
++        let hosted = self.hosted.keys().filter(|id| revisions.contains_key(*id)).count();
++        *lock(&self.inner.progress) = Progress { checked: true, hosted, pending: pending.len() };
++        Ok(pending.into_iter().map(|(chat, _)| chat.id.clone()).collect())
++    }
++
++    fn took_registry_changes(&mut self, hosted: Vec<HostedChat>, elsewhere: &HashSet<String>) -> rusqlite::Result<bool> {
++        let listed: HashSet<&str> = hosted.iter().map(|c| c.id.as_str()).collect();
++        let unlisted: Vec<&String> = self.hosted.keys().filter(|id| !listed.contains(id.as_str())).collect();
++        let revisions = if unlisted.iter().any(|id| !elsewhere.contains(*id)) {
++            self.reader.revisions().unwrap_or_default()
++        } else {
++            HashMap::new()
++        };
++        let gone: Vec<String> = unlisted
++            .into_iter()
++            .filter(|id| elsewhere.contains(*id) || !revisions.contains_key(*id))
++            .cloned()
++            .collect();
++        let changed: Vec<HostedChat> = hosted
++            .into_iter()
++            .filter(|chat| self.hosted.get(&chat.id).is_none_or(|known| !known.same_filters(chat)))
++            .collect();
++        if gone.is_empty() && changed.is_empty() {
++            return Ok(false);
++        }
++        let tx = self.conn.transaction()?;
++        for id in &gone {
++            tx.execute("DELETE FROM messages WHERE chat_id = ?1", params![id])?;
++            tx.execute("DELETE FROM chats WHERE chat_id = ?1", params![id])?;
++        }
++        for chat in &changed {
++            tx.execute(
++                "INSERT INTO chats (chat_id, title, archived, project_id, harness, updated_at)
++                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
++                 ON CONFLICT(chat_id) DO UPDATE SET title = excluded.title, archived = excluded.archived,
++                     project_id = excluded.project_id, harness = excluded.harness",
++                params![chat.id, chat.title, chat.archived, chat.project_id, chat.harness.map(|h| h.as_str()), chat.updated_at],
++            )?;
++            tx.execute("DELETE FROM messages WHERE chat_id = ?1 AND position = -1", params![chat.id])?;
++            if let Some(title) = chat.title.as_deref().filter(|t| !t.trim().is_empty()) {
++                tx.execute(
++                    "INSERT INTO messages (chat_id, position, role, created_at, title, extra)
++                     VALUES (?1, -1, 'title', ?2, ?3, ?4)",
++                    params![chat.id, chat.updated_at, title, extra_tokens(title)],
++                )?;
++            }
++        }
++        tx.commit()?;
++        for id in gone {
++            self.hosted.remove(&id);
++            self.indexed.remove(&id);
++        }
++        for chat in changed {
++            self.hosted.insert(chat.id.clone(), chat);
++        }
++        Ok(true)
++    }
++
++    fn index_chat(&mut self, id: &str) -> rusqlite::Result<Read> {
++        let Some((revision, parts)) = self
++            .reader
++            .read(id)
++            .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))?
++        else {
++            return Ok(Read::Indexed);
++        };
++        let turns_run = !lock(&self.inner.signals).running.is_empty();
++        if turns_run && parts.iter().map(Vec::len).sum::<usize>() > TURN_MAX_BYTES {
++            return Ok(Read::HeldBack);
++        }
++        let raw = loro::LoroDoc::new();
++        for part in &parts {
++            let _ = raw.import(part);
++        }
++        drop(parts);
++        let doc = SessionDoc::from_doc(raw);
++        let entries = doc
++            .read_entries_shared()
++            .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))?;
++        drop(doc);
++        let previous = self.indexed.get(id).cloned();
++        let keep = previous
++            .as_ref()
++            .filter(|p| p.entries >= 3 && entries.len() >= p.entries)
++            .filter(|p| entries.get(p.entries - 3).map(|e| &e.id) == p.anchor.as_ref())
++            .map_or(0, |p| p.entries - 2);
++        let updated_at = entries.last().map(|e| e.created_at);
++        let tx = self.conn.transaction()?;
++        tx.execute("DELETE FROM messages WHERE chat_id = ?1 AND position >= ?2", params![id, keep as i64])?;
++        {
++            let mut insert = tx.prepare_cached(
++                "INSERT INTO messages (chat_id, message_id, position, role, created_at, body, tools, extra)
++                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
++            )?;
++            for (position, entry) in entries.iter().enumerate().skip(keep) {
++                if let Some(message) = extract(entry) {
++                    insert.execute(params![
++                        id,
++                        entry.id,
++                        position as i64,
++                        message.role,
++                        entry.created_at,
++                        message.body,
++                        message.tools,
++                        message.extra,
++                    ])?;
++                }
++            }
++        }
++        let anchor = entries.len().checked_sub(3).map(|at| entries[at].id.clone());
++        tx.execute(
++            "UPDATE chats SET saved_at = ?2, last_delta = ?3, entries = ?4, anchor = ?5,
++                 updated_at = MAX(updated_at, COALESCE(?6, updated_at))
++             WHERE chat_id = ?1",
++            params![id, revision.saved_at, revision.last_delta, entries.len() as i64, anchor, updated_at],
++        )?;
++        tx.commit()?;
++        self.indexed.insert(
++            id.to_owned(),
++            Indexed { revision, entries: entries.len(), anchor, at: Instant::now() },
++        );
++        Ok(Read::Indexed)
++    }
++}
++
++fn harness_of(id: &str) -> Option<HarnessId> {
++    HarnessId::from_slug(id)
++}
++
++#[cfg(target_os = "linux")]
++fn lower_thread_priority() {
++    // SAFETY: gettid and setpriority only read their arguments; on Linux a
++    // thread id names just this thread.
++    unsafe {
++        let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
++        libc::setpriority(libc::PRIO_PROCESS, tid, 10);
++    }
++}
++
++#[cfg(target_os = "macos")]
++fn lower_thread_priority() {
++    // SAFETY: applies to the calling thread only.
++    unsafe {
++        libc::setpriority(libc::PRIO_DARWIN_THREAD, 0, libc::PRIO_DARWIN_BG);
++    }
++}
++
++#[cfg(windows)]
++fn lower_thread_priority() {
++    use windows_sys::Win32::System::Threading::{
++        GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
++    };
++    // SAFETY: the pseudo-handle names the calling thread; background mode
++    // lowers its CPU, disk and memory priority.
++    unsafe {
++        SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
++    }
++}
++
++#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
++fn lower_thread_priority() {}
++
++fn open_index(path: &Path) -> rusqlite::Result<Connection> {
++    match open_index_once(path) {
++        Ok(conn) => Ok(conn),
++        Err(error) => {
++            tracing::warn!(%error, "chat search: rebuilding the index");
++            remove_index(path);
++            open_index_once(path)
++        }
++    }
++}
++
++fn remove_index(path: &Path) {
++    for suffix in ["", "-wal", "-shm"] {
++        let mut file = path.as_os_str().to_owned();
++        file.push(suffix);
++        let _ = std::fs::remove_file(file);
++    }
++}
++
++fn open_index_once(path: &Path) -> rusqlite::Result<Connection> {
++    let conn = Connection::open(path)?;
++    let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
++    if version != SCHEMA_VERSION && version != 0 {
++        drop(conn);
++        remove_index(path);
++        return open_index_once(path);
++    }
++    conn.pragma_update(None, "journal_mode", "WAL")?;
++    conn.pragma_update(None, "synchronous", "NORMAL")?;
++    conn.pragma_update(None, "cache_size", -4096)?;
++    conn.busy_timeout(Duration::from_secs(1))?;
++    conn.execute_batch(
++        "CREATE TABLE IF NOT EXISTS chats (
++             chat_id TEXT PRIMARY KEY,
++             title TEXT,
++             archived INTEGER NOT NULL,
++             project_id TEXT,
++             harness TEXT,
++             updated_at INTEGER NOT NULL,
++             saved_at INTEGER NOT NULL DEFAULT -1,
++             last_delta INTEGER NOT NULL DEFAULT -1,
++             entries INTEGER NOT NULL DEFAULT 0,
++             anchor TEXT
++         );
++         CREATE TABLE IF NOT EXISTS messages (
++             id INTEGER PRIMARY KEY,
++             chat_id TEXT NOT NULL,
++             message_id TEXT,
++             position INTEGER NOT NULL,
++             role TEXT NOT NULL,
++             created_at INTEGER NOT NULL,
++             title TEXT NOT NULL DEFAULT '',
++             body TEXT NOT NULL DEFAULT '',
++             tools TEXT NOT NULL DEFAULT '',
++             extra TEXT NOT NULL DEFAULT ''
++         );
++         CREATE INDEX IF NOT EXISTS messages_chat ON messages(chat_id, position);
++         CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
++             title, body, tools, extra,
++             content='messages', content_rowid='id',
++             tokenize='unicode61 remove_diacritics 2'
++         );
++         CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
++             INSERT INTO messages_fts(rowid, title, body, tools, extra)
++             VALUES (new.id, new.title, new.body, new.tools, new.extra);
++         END;
++         CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
++             INSERT INTO messages_fts(messages_fts, rowid, title, body, tools, extra)
++             VALUES ('delete', old.id, old.title, old.body, old.tools, old.extra);
++         END;",
++    )?;
++    if version == 0 {
++        conn.execute(
++            "INSERT INTO messages_fts(messages_fts, rank) VALUES ('rank', 'bm25(10.0, 1.0, 0.6, 0.4)')",
++            [],
++        )?;
++        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
++    }
++    Ok(conn)
++}
++
++struct Extracted {
++    role: &'static str,
++    body: String,
++    tools: String,
++    extra: String,
++}
++
++fn extract(entry: &SessionMessageEntry) -> Option<Extracted> {
++    let role = match entry.role {
++        MessageRole::User => "user",
++        MessageRole::Assistant => "assistant",
++        MessageRole::System => return None,
++    };
++    let mut body = String::new();
++    let mut tools = String::new();
++    for part in &entry.parts {
++        match part {
++            MessagePart::Text { text, .. } => push_capped(&mut body, text, BODY_CAP),
++            MessagePart::Input { questions, answers, .. } => {
++                for question in questions {
++                    push_capped(&mut body, &question.question, BODY_CAP);
++                }
++                for answer in answers.iter().flatten() {
++                    for label in &answer.labels {
++                        push_capped(&mut body, label, BODY_CAP);
++                    }
++                }
++            }
++            MessagePart::Tool { call, .. } => {
++                for input in tool_inputs(call) {
++                    push_capped(&mut tools, &input, TOOLS_CAP);
++                }
++            }
++            _ => {}
++        }
++    }
++    if body.is_empty() && tools.is_empty() {
++        return None;
++    }
++    let mut extra = extra_tokens(&body);
++    let more = extra_tokens(&tools);
++    if !more.is_empty() {
++        push_capped(&mut extra, &more, EXTRA_CAP);
++    }
++    Some(Extracted { role, body, tools, extra })
++}
++
++fn tool_inputs(call: &ToolCall) -> Vec<String> {
++    match call {
++        ToolCall::Exec { command } => vec![command.clone()],
++        ToolCall::ReadFile { path } | ToolCall::WriteFile { path, .. } | ToolCall::EditFile { path, .. } => {
++            vec![path.clone()]
++        }
++        ToolCall::ApplyPatch { path } => path.iter().cloned().collect(),
++        ToolCall::Search { pattern, path } => std::iter::once(pattern.clone()).chain(path.clone()).collect(),
++        ToolCall::Glob { pattern } => vec![pattern.clone()],
++        ToolCall::WebFetch { url, .. } => vec![url.clone()],
++        ToolCall::WebSearch { query } => vec![query.clone()],
++        ToolCall::Todo { .. } => Vec::new(),
++        ToolCall::Mcp { server, tool, input } => {
++            let mut out = vec![format!("{server} {tool}")];
++            strings_in(input.as_ref(), &mut out);
++            out
++        }
++        ToolCall::Unknown { name, input } => {
++            let mut out = vec![name.clone()];
++            strings_in(input.as_ref(), &mut out);
++            out
++        }
++    }
++}
++
++fn strings_in(value: Option<&serde_json::Value>, out: &mut Vec<String>) {
++    match value {
++        Some(serde_json::Value::String(s)) => out.push(s.clone()),
++        Some(serde_json::Value::Array(items)) => items.iter().for_each(|v| strings_in(Some(v), out)),
++        Some(serde_json::Value::Object(fields)) => fields.values().for_each(|v| strings_in(Some(v), out)),
++        _ => {}
++    }
++}
++
++fn push_capped(buf: &mut String, piece: &str, cap: usize) {
++    let piece = piece.trim();
++    if piece.is_empty() || buf.len() >= cap {
++        return;
++    }
++    if !buf.is_empty() {
++        buf.push('\n');
++    }
++    let room = cap - buf.len();
++    let mut end = piece.len().min(room);
++    while !piece.is_char_boundary(end) {
++        end -= 1;
++    }
++    buf.push_str(&piece[..end]);
++}
++
++/// FTS5's unicode61 diacritic folding leaves "đ" alone.
++fn extra_tokens(text: &str) -> String {
++    let mut out = String::new();
++    let mut seen: HashSet<&str> = HashSet::new();
++    for word in text.split(|c: char| !c.is_alphanumeric()) {
++        if word.is_empty() || !seen.insert(word) || out.len() >= EXTRA_CAP {
++            continue;
++        }
++        if word.contains(['đ', 'Đ']) {
++            out.push(' ');
++            out.extend(word.chars().map(|c| if c == 'đ' || c == 'Đ' { 'd' } else { c }));
++        }
++        let parts = identifier_parts(word);
++        if parts.len() > 1 {
++            for part in parts {
++                out.push(' ');
++                out.push_str(part);
++            }
++        }
++    }
++    out.trim_start().to_owned()
++}
++
++fn identifier_parts(word: &str) -> Vec<&str> {
++    let chars: Vec<(usize, char)> = word.char_indices().collect();
++    let mut parts = Vec::new();
++    let mut start = 0;
++    for i in 1..chars.len() {
++        let (prev, cur) = (chars[i - 1].1, chars[i].1);
++        let next_lower = chars.get(i + 1).is_some_and(|(_, c)| c.is_lowercase());
++        let boundary = (prev.is_lowercase() && cur.is_uppercase())
++            || (prev.is_uppercase() && cur.is_uppercase() && next_lower)
++            || (prev.is_alphabetic() != cur.is_alphabetic());
++        if boundary {
++            parts.push(&word[start..chars[i].0]);
++            start = chars[i].0;
++        }
++    }
++    parts.push(&word[start..]);
++    parts
++}
++
++fn fts_terms(query: &str) -> Vec<String> {
++    query
++        .split(|c: char| !c.is_alphanumeric())
++        .filter(|w| !w.is_empty())
++        .map(|w| format!("\"{w}\"*"))
++        .collect()
++}
++
++struct Row {
++    chat_id: String,
++    message_id: Option<String>,
++    position: i64,
++    role: String,
++    created_at: i64,
++    text: String,
++    relevance: f64,
++    title: Option<String>,
++    archived: bool,
++    project_id: Option<String>,
++    harness: Option<String>,
++    updated_at: i64,
++}
++
++fn search_index(
++    path: &Path,
++    request: &SearchChatsRequest,
++    interrupt: &Mutex<Option<rusqlite::InterruptHandle>>,
++) -> Result<ChatSearchResult, String> {
++    let empty = ChatSearchResult { building: false, indexed: 0, hosted: 0, truncated: false, hits: Vec::new() };
++    let query = request.query.trim();
++    if query.is_empty() || !path.exists() {
++        return Ok(empty);
++    }
++    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
++        .map_err(|e| format!("chat search index: {e}"))?;
++    let version: i32 = conn
++        .pragma_query_value(None, "user_version", |r| r.get(0))
++        .map_err(|e| format!("chat search index: {e}"))?;
++    if version != SCHEMA_VERSION {
++        return Ok(empty);
++    }
++    *lock(interrupt) = Some(conn.get_interrupt_handle());
++    let started = Instant::now();
++    conn.progress_handler(10_000, Some(move || started.elapsed() > SEARCH_BUDGET));
++    let limit = request.limit.clamp(1, MAX_LIMIT);
++    let mut truncated = false;
++    let terms = fts_terms(query);
++    let mut rows = Vec::new();
++    if query.chars().count() >= 3 && !terms.is_empty() {
++        for joiner in [" ", " OR "] {
++            match fts_rows(&conn, &terms.join(joiner), request) {
++                Ok(found) => rows = found,
++                Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::OperationInterrupted => {
++                    truncated = true;
++                }
++                Err(e) => return Err(format!("chat search: {e}")),
++            }
++            if !rows.is_empty() || terms.len() == 1 || truncated {
++                break;
++            }
++        }
++    }
++    if rows.is_empty() && !truncated {
++        let (found, cut) = substring_rows(&conn, query, request).map_err(|e| format!("chat search: {e}"))?;
++        rows = found;
++        truncated |= cut;
++    }
++    Ok(ChatSearchResult { hits: group(rows, limit), truncated, ..empty })
++}
++
++const ROW_COLUMNS: &str = "m.chat_id, m.message_id, m.position, m.role, m.created_at,
++    c.title, c.archived, c.project_id, c.harness, c.updated_at";
++
++const FILTERS: &str = "(?2 OR c.archived = 0) AND (?3 IS NULL OR c.project_id = ?3) AND (?4 IS NULL OR c.harness = ?4)";
++
++fn row_of(r: &rusqlite::Row<'_>, text: String, relevance: f64) -> rusqlite::Result<Row> {
++    Ok(Row {
++        chat_id: r.get(0)?,
++        message_id: r.get(1)?,
++        position: r.get(2)?,
++        role: r.get(3)?,
++        created_at: r.get(4)?,
++        title: r.get(5)?,
++        archived: r.get(6)?,
++        project_id: r.get(7)?,
++        harness: r.get(8)?,
++        updated_at: r.get(9)?,
++        text,
++        relevance,
++    })
++}
++
++fn fts_rows(conn: &Connection, expr: &str, request: &SearchChatsRequest) -> rusqlite::Result<Vec<Row>> {
++    let sql = format!(
++        "SELECT {ROW_COLUMNS}, f.snip, f.rank
++         FROM (SELECT rowid, rank, snippet(messages_fts, -1, '**', '**', '…', 24) AS snip
++               FROM messages_fts WHERE messages_fts MATCH ?1 ORDER BY rank LIMIT ?5) f
++         JOIN messages m ON m.id = f.rowid
++         JOIN chats c ON c.chat_id = m.chat_id
++         WHERE {FILTERS}
++         ORDER BY f.rank"
++    );
++    let mut q = conn.prepare(&sql)?;
++    let rows = q
++        .query_map(
++            params![expr, request.include_archived, request.project_id, request.harness.map(|h| h.as_str()), FTS_ROWS],
++            |r| row_of(r, r.get(10)?, -r.get::<_, f64>(11)?),
++        )?
++        .collect::<rusqlite::Result<Vec<_>>>()?;
++    Ok(rows)
++}
++
++fn substring_rows(conn: &Connection, query: &str, request: &SearchChatsRequest) -> rusqlite::Result<(Vec<Row>, bool)> {
++    let needle = fold_keeping_positions(query);
++    let sql = format!(
++        "SELECT {ROW_COLUMNS}, m.title, m.body, m.tools
++         FROM messages m JOIN chats c ON c.chat_id = m.chat_id
++         WHERE {FILTERS}
++         ORDER BY m.id DESC LIMIT ?1"
++    );
++    let mut q = conn.prepare(&sql)?;
++    let mut rows = q.query(params![
++        FALLBACK_ROWS,
++        request.include_archived,
++        request.project_id,
++        request.harness.map(|h| h.as_str())
++    ])?;
++    let started = Instant::now();
++    let mut found = Vec::new();
++    let mut per_chat: HashMap<String, usize> = HashMap::new();
++    let mut scanned = 0usize;
++    loop {
++        let row = match rows.next() {
++            Ok(Some(row)) => row,
++            Ok(None) => break,
++            Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::OperationInterrupted => {
++                return Ok((found, true));
++            }
++            Err(e) => return Err(e),
++        };
++        scanned += 1;
++        if scanned.is_multiple_of(256) && started.elapsed() > FALLBACK_BUDGET {
++            return Ok((found, true));
++        }
++        let chat_id: String = row.get(0)?;
++        if per_chat.get(&chat_id).is_some_and(|n| *n >= SNIPPETS_PER_CHAT) {
++            continue;
++        }
++        let text = (10..13).find_map(|column| {
++            let text: String = row.get(column).ok()?;
++            excerpt(&text, &needle)
++        });
++        if let Some(text) = text {
++            *per_chat.entry(chat_id).or_default() += 1;
++            found.push(row_of(row, text, 0.5)?);
++        }
++    }
++    Ok((found, false))
++}
++
++fn fold_keeping_positions(text: &str) -> Vec<char> {
++    text.chars().map(fold_char).collect()
++}
++
++fn fold_char(c: char) -> char {
++    if c == 'đ' || c == 'Đ' {
++        return 'd';
++    }
++    let mut base = None;
++    unicode_normalization::char::decompose_canonical(c, |part| {
++        base.get_or_insert(part);
++    });
++    let base = base.unwrap_or(c);
++    base.to_lowercase().next().unwrap_or(base)
++}
++
++fn excerpt(text: &str, needle: &[char]) -> Option<String> {
++    let chars: Vec<char> = text.chars().collect();
++    if needle.is_empty() || needle.len() > chars.len() {
++        return None;
++    }
++    let folded: Vec<char> = chars.iter().copied().map(fold_char).collect();
++    let at = folded.windows(needle.len()).position(|w| w == needle)?;
++    let start = at.saturating_sub(SNIPPET_CHARS / 3);
++    let end = (at + needle.len() + SNIPPET_CHARS * 2 / 3).min(chars.len());
++    let mut out = String::new();
++    if start > 0 {
++        out.push('…');
++    }
++    out.extend(chars[start..at].iter());
++    out.push_str("**");
++    out.extend(chars[at..at + needle.len()].iter());
++    out.push_str("**");
++    out.extend(chars[at + needle.len()..end].iter());
++    if end < chars.len() {
++        out.push('…');
++    }
++    Some(out.split_whitespace().collect::<Vec<_>>().join(" "))
++}
++
++fn group(rows: Vec<Row>, limit: usize) -> Vec<ChatSearchHit> {
++    let now = chrono::Utc::now().timestamp_millis();
++    let mut hits: Vec<ChatSearchHit> = Vec::new();
++    let mut at: HashMap<String, usize> = HashMap::new();
++    for row in rows {
++        let index = *at.entry(row.chat_id.clone()).or_insert_with(|| {
++            let age_days = (now - row.updated_at).max(0) as f64 / 86_400_000.0;
++            let boost = recency_boost(age_days);
++            hits.push(ChatSearchHit {
++                chat_id: row.chat_id.clone(),
++                title: row.title.clone(),
++                archived: row.archived,
++                harness: row.harness.as_deref().and_then(harness_of),
++                project_id: row.project_id.clone(),
++                updated_at: row.updated_at,
++                score: row.relevance * boost,
++                snippets: Vec::new(),
++            });
++            hits.len() - 1
++        });
++        let hit = &mut hits[index];
++        if hit.snippets.len() >= SNIPPETS_PER_CHAT {
++            continue;
++        }
++        let title_row = row.position < 0;
++        hit.snippets.push(ChatSearchSnippet {
++            message_id: row.message_id.filter(|_| !title_row),
++            position: (!title_row).then_some(row.position as usize),
++            role: row.role,
++            created_at: row.created_at,
++            text: row.text.split_whitespace().collect::<Vec<_>>().join(" "),
++        });
++    }
++    hits.sort_by(|a, b| b.score.total_cmp(&a.score));
++    hits.truncate(limit);
++    hits
++}
++
++fn recency_boost(age_days: f64) -> f64 {
++    const MOST: f64 = 0.25;
++    const HALF_LIFE_DAYS: f64 = 30.0;
++    1.0 + MOST * 0.5f64.powf(age_days / HALF_LIFE_DAYS)
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/crates/engine/src/chat_search/tests.rs b/crates/engine/src/chat_search/tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..01a946585580df3a54c3c3476926eadb7011a314
+--- /dev/null
++++ b/crates/engine/src/chat_search/tests.rs
+@@ -0,0 +1,244 @@
++use std::sync::Arc;
++use std::time::Duration;
++
++use serde_json::json;
++use tokio::sync::watch;
++use zeron_doc::{MessagePart, MessageRole, SessionDoc, SessionMessageEntry};
++use zeron_proto::{Chat, ChatSearchResult, SearchChatsRequest, Session, ToolCall};
++use zeron_sync::DocsStore;
++
++use super::ChatSearch;
++
++const HERE: &str = "dev-here";
++
++fn chat(id: &str, title: &str, archived: bool) -> Chat {
++    serde_json::from_value(json!({
++        "id": id, "deviceId": HERE, "title": title, "archived": archived,
++        "cwd": null, "branch": null, "checkoutId": null, "config": null,
++        "lastMessagePreview": null, "lastMessageAt": null,
++        "createdAt": "2026-12-01T00:00:00Z",
++    }))
++    .unwrap()
++}
++
++fn session(chat_id: &str, status: &str) -> Session {
++    serde_json::from_value(json!({
++        "chatId": chat_id, "deviceId": HERE, "status": status,
++        "startedAt": null, "updatedAt": "2026-12-01T00:00:00Z",
++    }))
++    .unwrap()
++}
++
++fn text(role: MessageRole, words: &str) -> (MessageRole, Vec<MessagePart>) {
++    (role, vec![MessagePart::Text { id: "t".into(), text: words.into() }])
++}
++
++fn command(line: &str) -> (MessageRole, Vec<MessagePart>) {
++    let tool: MessagePart = serde_json::from_value(json!({
++        "kind": "tool", "id": "x", "call": ToolCall::Exec { command: line.into() },
++        "resolved": true, "output": "unrelatedoutputword",
++    }))
++    .unwrap();
++    (MessageRole::Assistant, vec![tool])
++}
++
++fn save(store: &DocsStore, chat_id: &str, messages: &[(MessageRole, Vec<MessagePart>)]) {
++    let doc = SessionDoc::init(chat_id).unwrap();
++    for (n, (role, parts)) in messages.iter().enumerate() {
++        let entry: SessionMessageEntry = serde_json::from_value(json!({
++            "id": format!("{chat_id}-m{n}"), "role": role, "parts": parts,
++            "createdAt": 1_000 + n as i64, "deviceId": HERE,
++        }))
++        .unwrap();
++        doc.push_message(&entry).unwrap();
++    }
++    store.save_snapshot(chat_id, &doc.export_snapshot().unwrap()).unwrap();
++}
++
++struct Fixture {
++    _dir: tempfile::TempDir,
++    store: Arc<DocsStore>,
++    search: ChatSearch,
++    chats: watch::Sender<Vec<Chat>>,
++    sessions: watch::Sender<Vec<Session>>,
++}
++
++impl Fixture {
++    fn new(chats: Vec<Chat>, sessions: Vec<Session>, fill: impl FnOnce(&DocsStore)) -> Self {
++        let dir = tempfile::tempdir().unwrap();
++        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
++        fill(&store);
++        let (chats, chats_rx) = watch::channel(chats);
++        let (sessions, sessions_rx) = watch::channel(sessions);
++        let search = ChatSearch::new(dir.path());
++        search.start_after(HERE.into(), chats_rx, sessions_rx, Duration::ZERO);
++        Self { _dir: dir, store, search, chats, sessions }
++    }
++
++    async fn find(&self, query: &str, include_archived: bool) -> ChatSearchResult {
++        self.search
++            .search(SearchChatsRequest {
++                query: query.into(),
++                project_id: None,
++                harness: None,
++                include_archived,
++                limit: 10,
++            })
++            .await
++            .unwrap()
++    }
++
++    async fn find_when(
++        &self,
++        query: &str,
++        include_archived: bool,
++        within: Duration,
++        done: impl Fn(&ChatSearchResult) -> bool,
++    ) -> ChatSearchResult {
++        let deadline = tokio::time::Instant::now() + within;
++        loop {
++            let found = self.find(query, include_archived).await;
++            if done(&found) || tokio::time::Instant::now() >= deadline {
++                return found;
++            }
++            tokio::time::sleep(Duration::from_millis(50)).await;
++        }
++    }
++
++    async fn indexed(&self) {
++        self.find_when("anything", true, Duration::from_secs(10), |r| !r.building).await;
++    }
++}
++
++fn paul_call() -> Vec<(MessageRole, Vec<MessagePart>)> {
++    vec![
++        text(MessageRole::User, "Notes from the call with Paul about mock data"),
++        text(MessageRole::Assistant, "We could load the fixtures into DuckDB and query them there."),
++        command("duckdb fixtures.db < seedscript.sql"),
++    ]
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn a_chat_is_found_by_its_users_words_its_agents_reply_and_a_command_it_ran() {
++    let f = Fixture::new(vec![chat("c-paul", "Sync", false), chat("c-other", "Other", false)], vec![], |store| {
++        save(store, "c-paul", &paul_call());
++        save(store, "c-other", &[text(MessageRole::User, "Nothing to see here")]);
++    });
++    f.indexed().await;
++
++    for (query, position, role) in [("Paul mock", 0, "user"), ("duckdb query", 1, "assistant"), ("seedscript", 2, "assistant")] {
++        let found = f.find(query, true).await;
++        assert_eq!(found.hits.len(), 1, "{query}: {found:?}");
++        let hit = &found.hits[0];
++        assert_eq!(hit.chat_id, "c-paul");
++        assert_eq!(hit.title.as_deref(), Some("Sync"));
++        assert_eq!(hit.snippets[0].position, Some(position), "{query}");
++        assert_eq!(hit.snippets[0].message_id.as_deref(), Some(format!("c-paul-m{position}").as_str()));
++        assert_eq!(hit.snippets[0].role, role);
++    }
++    assert!(f.find("unrelatedoutputword", true).await.hits.is_empty(), "tool output isn't indexed");
++    let by_title = f.find("Other", true).await;
++    assert_eq!(by_title.hits[0].chat_id, "c-other");
++    assert_eq!(by_title.hits[0].snippets[0].position, None);
++    f.search.shutdown().await;
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn words_without_accents_find_vietnamese_with_them() {
++    let f = Fixture::new(vec![chat("c-vi", "Thiết bị", false)], vec![], |store| {
++        save(store, "c-vi", &[text(MessageRole::User, "Tìm chỗ lưu trữ cho thiết bị, được không?")]);
++    });
++    f.indexed().await;
++    for query in ["tim cho luu tru", "duoc", "Tìm", "thiet"] {
++        let found = f.find(query, true).await;
++        assert_eq!(found.hits.len(), 1, "{query}");
++        assert_eq!(found.hits[0].chat_id, "c-vi");
++    }
++    let short = f.find("lư", true).await;
++    assert_eq!(short.hits.len(), 1, "a short query matches inside words");
++    f.search.shutdown().await;
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn a_chat_gives_three_snippets_at_most_and_leaves_room_for_others() {
++    let many: Vec<_> = (0..12).map(|n| text(MessageRole::User, &format!("kiwi number {n}"))).collect();
++    let f = Fixture::new(vec![chat("c-many", "Fruit", false), chat("c-one", "Once", false)], vec![], |store| {
++        save(store, "c-many", &many);
++        save(store, "c-one", &[text(MessageRole::User, "a single kiwi")]);
++    });
++    f.indexed().await;
++    let found = f.find("kiwi", true).await;
++    let ids: Vec<&str> = found.hits.iter().map(|h| h.chat_id.as_str()).collect();
++    assert_eq!(ids.len(), 2, "{ids:?}");
++    assert!(ids.contains(&"c-one"));
++    let many = found.hits.iter().find(|h| h.chat_id == "c-many").unwrap();
++    assert_eq!(many.snippets.len(), 3);
++    f.search.shutdown().await;
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn archived_chats_are_filtered_and_follow_the_registry_and_purged_chats_go() {
++    let f = Fixture::new(vec![chat("c-zoo", "Zoo", false)], vec![], |store| {
++        save(store, "c-zoo", &[text(MessageRole::User, "the zebra escaped")]);
++    });
++    f.indexed().await;
++    assert_eq!(f.find("zebra", false).await.hits.len(), 1);
++
++    f.chats.send_replace(vec![chat("c-zoo", "Zoo", true)]);
++    let hidden = f.find_when("zebra", false, Duration::from_secs(5), |r| r.hits.is_empty()).await;
++    assert!(hidden.hits.is_empty(), "archived chats can be left out");
++    let shown = f.find("zebra", true).await;
++    assert_eq!(shown.hits.len(), 1);
++    assert!(shown.hits[0].archived);
++
++    f.store.delete_snapshot("c-zoo").unwrap();
++    f.chats.send_replace(vec![]);
++    let gone = f.find_when("zebra", true, Duration::from_secs(5), |r| r.hits.is_empty()).await;
++    assert!(gone.hits.is_empty(), "a purged chat leaves the index");
++    f.search.shutdown().await;
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn a_finished_turn_is_searchable_soon_after_it_ends() {
++    let f = Fixture::new(vec![chat("c-live", "Live", false)], vec![], |store| {
++        save(store, "c-live", &[text(MessageRole::User, "first words")]);
++    });
++    f.indexed().await;
++    f.sessions.send_replace(vec![session("c-live", "working")]);
++    tokio::time::sleep(Duration::from_millis(1500)).await;
++    save(&f.store, "c-live", &[text(MessageRole::User, "first words"), text(MessageRole::Assistant, "the pelican answer")]);
++    f.sessions.send_replace(vec![session("c-live", "idle")]);
++    let found = f.find_when("pelican", true, Duration::from_secs(10), |r| !r.hits.is_empty()).await;
++    assert_eq!(found.hits.len(), 1);
++    assert_eq!(found.hits[0].snippets[0].position, Some(1));
++    f.search.shutdown().await;
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn indexing_holds_a_big_chat_back_while_a_turn_runs() {
++    let mut seed = 7u64;
++    let mut noise = || {
++        (0..4000)
++            .map(|_| {
++                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
++                char::from(b'a' + (seed >> 59) as u8 % 26)
++            })
++            .collect::<String>()
++    };
++    let big: Vec<_> = (0..300).map(|n| text(MessageRole::User, &format!("walrus {n} {}", noise()))).collect();
++    let f = Fixture::new(
++        vec![chat("c-busy", "Busy", false), chat("c-big", "Big", false)],
++        vec![session("c-busy", "working")],
++        |store| {
++            save(store, "c-busy", &[text(MessageRole::User, "busy")]);
++            save(store, "c-big", &big);
++        },
++    );
++    let held = f.find_when("walrus", true, Duration::from_secs(3), |r| !r.hits.is_empty()).await;
++    assert!(held.hits.is_empty(), "a big chat waits while a turn runs");
++    assert!(held.building, "and the reply says the index isn't done");
++    f.sessions.send_replace(vec![session("c-busy", "idle")]);
++    let found = f.find_when("walrus", true, Duration::from_secs(15), |r| !r.hits.is_empty()).await;
++    assert_eq!(found.hits.len(), 1, "it's read once the turn ends");
++    f.search.shutdown().await;
++}
+diff --git a/crates/engine/src/doc_host.rs b/crates/engine/src/doc_host.rs
+index 4582620999b903e04e96d385a08b03e1e5367871..05333a2acbcc9fb0533bc17deb43d256d1ab604c 100644
+--- a/crates/engine/src/doc_host.rs
++++ b/crates/engine/src/doc_host.rs
+@@ -387,6 +387,7 @@ struct DocHostInner {
+     executing: Mutex<HashSet<String>>,
+     outcomes_awaiting_row: Mutex<HashMap<String, RelayedOutcome>>,
+     chats_to_stop_whole: Mutex<HashSet<String>>,
++    chat_search: OnceLock<crate::chat_search::ChatSearch>,
+     /// The roads to other devices (engine assembly, edge runtimes only):
+     /// the direct link when a host serves one and it's up, else the relay
+     /// (crate::direct_rpc::Roads). Carries queued attachment bytes and the
+@@ -1515,6 +1516,7 @@ impl DocHost {
+                 executing: Mutex::new(HashSet::new()),
+                 outcomes_awaiting_row: Mutex::new(HashMap::new()),
+                 chats_to_stop_whole: Mutex::new(HashSet::new()),
++                chat_search: OnceLock::new(),
+                 roads: std::sync::RwLock::new(None),
+                 http: reqwest::Client::builder()
+                     .pool_max_idle_per_host(2)
+@@ -1747,6 +1749,10 @@ impl DocHost {
+     }
+ 
+     /// Wire the sessions engine (engine assembly; see `SessionsEngine::set_doc_host`).
++    pub fn set_chat_search(&self, chat_search: crate::chat_search::ChatSearch) {
++        let _ = self.inner.chat_search.set(chat_search);
++    }
++
+     pub fn set_sessions(&self, sessions: SessionsEngine) {
+         let statuses = sessions.watch_sessions();
+         {
+@@ -2143,6 +2149,9 @@ impl DocHost {
+     /// Explicit viewport navigation; automatic watch retries and MCP reads use
+     /// `open` instead. The sequence also orders focuses in the same millisecond.
+     pub fn focus_chat(&self, chat_id: &str) -> Result<(), EngineError> {
++        if let Some(chat_search) = self.inner.chat_search.get() {
++            chat_search.note_open();
++        }
+         let handle = self.open_local(chat_id)?;
+         let focus = self.inner.focus_clock.fetch_add(1, Ordering::AcqRel) + 1;
+         handle.last_focus.fetch_max(focus, Ordering::AcqRel);
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index be57283ac1980492c841f02840d30c47913c13c2..bf2e262faed2e1c0f2f0636b9a3a0d9eef08069c 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -38,6 +38,7 @@ pub fn build_id() -> &'static str {
+ pub mod auth;
+ mod change_request_store;
+ pub mod change_requests;
++pub mod chat_search;
+ mod chat2_checkpoint;
+ pub mod chat2_host;
+ mod chat_persistence;
+@@ -211,6 +212,7 @@ pub struct EngineCore {
+     pub uploads: Uploads,
+     pub agent_accounts: AgentAccounts,
+     pub scheduler: scheduled::Scheduler,
++    pub chat_search: chat_search::ChatSearch,
+     pub harness_updates: harness_updates::HarnessUpdateCoordinator,
+     pub device_id: String,
+     /// Which app windows are focused (desktop banners hold back while one is).
+@@ -560,8 +562,12 @@ impl EngineCore {
+             default_harness,
+         );
+         scheduler.clone().spawn();
++        let chat_search = chat_search::ChatSearch::new(profile.store_root());
++        chat_search.start(device_id.clone(), workspace.watch_chats(), sessions.watch_sessions());
++        doc_host.set_chat_search(chat_search.clone());
+         Ok(Self {
+             scheduler,
++            chat_search,
+             sessions,
+             doc_host,
+             workspace,
+@@ -841,7 +847,8 @@ impl EngineCore {
+         .with_viewport_focus(self.viewport_focus.clone())
+         .with_plugins(self.plugins.clone())
+         .with_mcp_servers(self.mcp_servers.clone())
+-        .with_scheduler(self.scheduler.clone());
++        .with_scheduler(self.scheduler.clone())
++        .with_chat_search(self.chat_search.clone());
+         if let Some(roads) = self.roads() {
+             rpc = rpc.with_roads(roads);
+         }
+@@ -956,6 +963,7 @@ impl EngineCore {
+         self.spaces_sync.shutdown().await;
+         self.doc_host.shutdown_workers().await;
+         self.doc_host.flush_all();
++        self.chat_search.shutdown().await;
+         self.workspace.shutdown();
+         // Last: the WAL into the database file, so a stopped engine leaves one
+         // self-contained file (a Cloud machine's disk is snapshotted next).
+diff --git a/crates/engine/src/rpc.rs b/crates/engine/src/rpc.rs
+index a6a93231326e2a4ff1ca6b134dcdca9ac49e1f59..f11868408c2fa57b4b41b7f99e9a75f354d2c099 100644
+--- a/crates/engine/src/rpc.rs
++++ b/crates/engine/src/rpc.rs
+@@ -973,6 +973,7 @@ pub struct EngineRpc {
+     /// Agents' shell commands here ([`crate::commands`]).
+     commands: crate::commands::Commands,
+     scheduler: Option<crate::scheduled::Scheduler>,
++    chat_search: Option<crate::chat_search::ChatSearch>,
+     project_actions: ProjectActionsStore,
+     previews: Option<zeron_preview::PreviewService>,
+     change_requests: CheckoutChangeRequests,
+@@ -1043,6 +1044,7 @@ impl EngineRpc {
+             remote_terminals: Default::default(),
+             commands: Default::default(),
+             scheduler: None,
++            chat_search: None,
+             project_actions,
+             previews: None,
+             change_requests,
+@@ -1122,6 +1124,11 @@ impl EngineRpc {
+         self
+     }
+ 
++    pub fn with_chat_search(mut self, chat_search: crate::chat_search::ChatSearch) -> Self {
++        self.chat_search = Some(chat_search);
++        self
++    }
++
+     pub fn with_commands(mut self, commands: crate::commands::Commands) -> Self {
+         self.commands = commands;
+         self
+@@ -3088,6 +3095,7 @@ fn forwardable(method: &str) -> bool {
+             // A command's whole output lives in its host's run journal.
+             | methods::READ_TOOL_OUTPUT
+             | methods::READ_TOOL_INPUT
++            | methods::SEARCH_CHATS
+             // Updates report/apply on the device whose binary they concern.
+             | methods::UPDATE_STATUS
+             | methods::APPLY_UPDATE
+@@ -6670,6 +6678,14 @@ impl RpcService for EngineRpc {
+                     .map_err(tool_output_error)?;
+                 RpcReply::value(&chunk)
+             }
++            methods::SEARCH_CHATS => {
++                let request: zeron_proto::SearchChatsRequest = parse_params(params)?;
++                let Some(chat_search) = self.chat_search.as_ref() else {
++                    return Err(RpcError::UnknownMethod(method.to_owned()));
++                };
++                let result = chat_search.search(request).await.map_err(RpcError::Failed)?;
++                RpcReply::value(&result)
++            }
+             methods::READ_TOOL_INPUT => {
+                 let p: ReadToolOutputParams = parse_params(params)?;
+                 self.journal_host(&p.chat_id)?;
+diff --git a/crates/mcp/src/tools.rs b/crates/mcp/src/tools.rs
+index 3c504f8bebbae63facf2d8a346857b2e86426f48..5a7867442638603bbe9ae04442a735a16029022f 100644
+--- a/crates/mcp/src/tools.rs
++++ b/crates/mcp/src/tools.rs
+@@ -20,13 +20,14 @@ use zeron_proto::{
+ };
+ 
+ use crate::transcript::{RenderOptions, RenderedMessage, render_entries};
+-use crate::zeron::{Delegation, HarnessInfo, TranscriptFollow, TurnOutcome, Zeron, session_for, short};
++use crate::zeron::{Delegation, HarnessInfo, TranscriptFollow, TranscriptView, TurnOutcome, Zeron, session_for, short};
+ 
+ mod commands;
+ mod delegation;
+ mod mcp_servers;
+ mod plugins;
+ mod scheduled;
++mod search;
+ mod themes;
+ pub use plugins::ListedTool;
+ pub(crate) use plugins::is_plugin_tool_name;
+@@ -135,7 +136,7 @@ fn catalog() -> Vec<ToolDef> {
+         },
+         ToolDef {
+             name: "list_chats",
+-            description: "Chats with project, device, harness/model, sidebar status, and last activity. Status is working, waiting (its turn ended into waiting on work that wakes it: waitingOn says what), awaitingInput (needs input), completed (unseen result), errored, or idle. statusStale marks expired live reports; terminalActivity explains OSC 7501 reports. sessionStatus is native execution state. Newest activity first.",
++            description: "Chats with project, device, harness/model, sidebar status, and last activity. Status is working, waiting (its turn ended into waiting on work that wakes it: waitingOn says what), awaitingInput (needs input), completed (unseen result), errored, or idle. statusStale marks expired live reports; terminalActivity explains OSC 7501 reports. sessionStatus is native execution state. Newest activity first. To find a chat by what was said or done in it, use search_chats.",
+             input_schema: json!({
+                 "type": "object",
+                 "properties": {
+@@ -180,10 +181,14 @@ fn catalog() -> Vec<ToolDef> {
+         },
+         ToolDef {
+             name: "read_chat",
+-            description: "Read a chat's transcript as plain messages (newest window by default). Tool calls are summarized one per line.",
++            description: "Read a chat's transcript as plain messages (newest window by default). Tool calls are summarized one per line. With around_position or around_message (from a search_chats snippet), the messages around that one instead: `before` and `after` of it.",
+             input_schema: chat_key_schema(json!({
+                 "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 40, "description": "How many messages, counted from the newest." },
+                 "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "Skip this many newest messages (paging backwards)." },
++                "around_position": { "type": "integer", "minimum": 0, "description": "Read around the message at this position (oldest is 0), e.g. a search_chats snippet's position." },
++                "around_message": { "type": "string", "description": "Read around the message with this id (a search_chats snippet's messageId)." },
++                "before": { "type": "integer", "minimum": 0, "maximum": 100, "default": 3, "description": "With around_*: messages before it." },
++                "after": { "type": "integer", "minimum": 0, "maximum": 100, "default": 3, "description": "With around_*: messages after it." },
+                 "include_reasoning": { "type": "boolean", "default": false },
+                 "include_tools": { "type": "boolean", "default": true }
+             })),
+@@ -320,6 +325,7 @@ fn catalog() -> Vec<ToolDef> {
+     });
+     tools.extend(plugins::catalog());
+     tools.extend(scheduled::catalog());
++    tools.push(search::catalog());
+     tools.extend(themes::catalog());
+     tools.extend(commands::catalog());
+     tools.extend(mcp_servers::catalog());
+@@ -717,6 +723,10 @@ struct ReadChatArgs {
+     limit: Option<usize>,
+     #[serde(default)]
+     offset: usize,
++    around_position: Option<usize>,
++    around_message: Option<String>,
++    before: Option<usize>,
++    after: Option<usize>,
+     #[serde(default)]
+     include_reasoning: bool,
+     include_tools: Option<bool>,
+@@ -958,6 +968,7 @@ impl Tools {
+             command if commands::NAMES.contains(&command) => {
+                 return self.commands(command, args).await;
+             }
++            search::SEARCH_CHATS => return self.search_chats(args).await,
+             tool if scheduled::NAMES.contains(&tool) => {
+                 return self.scheduled(tool, args).await;
+             }
+@@ -1565,18 +1576,14 @@ impl Tools {
+ 
+     async fn read_chat(&self, args: ReadChatArgs) -> anyhow::Result<Value> {
+         let chat = self.zeron.resolve_chat(&args.chat).await?;
+-        let limit = args.limit.unwrap_or(40).clamp(1, 500);
+-        let view = self
+-            .zeron
+-            .window_of(
+-                &chat,
+-                TranscriptWindow {
+-                    limit,
+-                    offset: args.offset,
+-                    after: None,
+-                },
+-            )
+-            .await?;
++        let view = if args.around_position.is_some() || args.around_message.is_some() {
++            self.read_around(&chat, &args).await?
++        } else {
++            let limit = args.limit.unwrap_or(40).clamp(1, 500);
++            self.zeron
++                .window_of(&chat, TranscriptWindow { limit, offset: args.offset, after: None })
++                .await?
++        };
+         let rendered = render_entries(
+             &view.entries,
+             RenderOptions {
+@@ -1593,11 +1600,40 @@ impl Tools {
+             "returned": rendered.len(),
+             "olderRemaining": start,
+             "newerSkipped": total - start - view.entries.len(),
++            "firstPosition": start,
+             "pendingInput": view.info.pending_input,
+             "messages": rendered,
+         }))
+     }
+ 
++    async fn read_around(&self, chat: &Chat, args: &ReadChatArgs) -> anyhow::Result<TranscriptView> {
++        const PAGE: usize = 200;
++        let (before, after) = (args.before.unwrap_or(3).min(100), args.after.unwrap_or(3).min(100));
++        let total = self.zeron.window_of(chat, TranscriptWindow::tail(1)).await?.info.total;
++        let window = |position: usize| {
++            let end = (position + after + 1).min(total);
++            TranscriptWindow { limit: end - position.saturating_sub(before), offset: total - end, after: None }
++        };
++        let wanted = args.around_message.as_deref();
++        if let Some(position) = args.around_position {
++            anyhow::ensure!(position < total, "{} has {total} messages: no position {position}", chat.title.as_deref().unwrap_or(&chat.id));
++            let view = self.zeron.window_of(chat, window(position)).await?;
++            if wanted.is_none_or(|id| view.entries.iter().any(|e| e.id == id)) {
++                return Ok(view);
++            }
++        }
++        let wanted = wanted.expect("a position or a message");
++        let mut offset = 0;
++        while offset < total {
++            let page = self.zeron.window_of(chat, TranscriptWindow { limit: PAGE, offset, after: None }).await?;
++            if let Some(at) = page.entries.iter().position(|e| e.id == wanted) {
++                return self.zeron.window_of(chat, window(page.info.start + at)).await;
++            }
++            offset += PAGE;
++        }
++        anyhow::bail!("no message {wanted} in {}", chat.title.as_deref().unwrap_or(&chat.id))
++    }
++
+     /// `index`: its place in the call.
+     async fn send_message(&self, args: SendArgs, index: usize) -> anyhow::Result<Value> {
+         let text = args.text.trim();
+diff --git a/crates/mcp/src/tools/search.rs b/crates/mcp/src/tools/search.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9ed39d370ecf8f981000e78920fb275828ef4837
+--- /dev/null
++++ b/crates/mcp/src/tools/search.rs
+@@ -0,0 +1,354 @@
++use std::collections::HashMap;
++use std::time::Duration;
++
++use serde::Deserialize;
++use serde_json::{Value, json};
++use zeron_proto::{ChatSearchHit, ChatSearchResult, Device, HarnessId, SearchChatsRequest, capabilities};
++use zeron_rpc::{RpcError, methods};
++
++use super::{ONLINE_SECS, ToolDef, Tools};
++
++pub(super) const SEARCH_CHATS: &str = "search_chats";
++
++const DEVICE_TIMEOUT: Duration = Duration::from_secs(5);
++const DEFAULT_LIMIT: usize = 10;
++
++const DESCRIPTION: &str = "\
++Find past chats by what was said or done in them (\"the call with Paul about mock data and DuckDB\", \
++\"the chat where we discussed devices storage\"), on every device at once. Matches chat titles, the \
++person's and the agents' messages, and what tools were run with (commands, file paths, URLs); not \
++reasoning or tool output. Accents don't matter (\"tim\" finds \"tìm\"). Each hit is a chat (id, title, \
++device, harness, date, archived) with up to 3 snippets, each with the `position` of its message: then \
++call read_chat with that chat and `around_position` to read just that part. Use this, never grep \
++databases or log files, to find a chat. For chats by time (\"yesterday's chats\"), device or project, \
++use list_chats. The reply says which devices couldn't be searched (offline, too slow, or a Zeron too \
++old to search) and whether an index is still being built: say so when nothing is found.";
++
++pub(super) fn catalog() -> ToolDef {
++    ToolDef {
++        name: SEARCH_CHATS,
++        description: DESCRIPTION,
++        input_schema: json!({
++            "type": "object",
++            "properties": {
++                "query": { "type": "string", "description": "Words from the chat: a name, a topic, a command, a file." },
++                "device": { "type": "string", "description": "Only chats hosted on this device (id or name)." },
++                "project": { "type": "string", "description": "Only chats in this project (id, path, or name)." },
++                "harness": { "type": "string", "description": "Only chats on this harness (claude-code, codex, …)." },
++                "include_archived": { "type": "boolean", "default": true },
++                "limit": { "type": "integer", "minimum": 1, "maximum": 20, "default": DEFAULT_LIMIT }
++            },
++            "required": ["query"]
++        }),
++    }
++}
++
++fn yes() -> bool {
++    true
++}
++
++#[derive(Deserialize)]
++struct SearchArgs {
++    query: String,
++    device: Option<String>,
++    project: Option<String>,
++    harness: Option<String>,
++    #[serde(default = "yes")]
++    include_archived: bool,
++    limit: Option<usize>,
++}
++
++enum Answer {
++    Found(ChatSearchResult),
++    TimedOut,
++    TooOld,
++    Failed(String),
++}
++
++impl Tools {
++    pub(super) async fn search_chats(&self, args: Value) -> Result<Value, String> {
++        let args: SearchArgs = serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
++        self.search(args).await.map_err(|e| format!("{e:#}"))
++    }
++
++    async fn search(&self, args: SearchArgs) -> anyhow::Result<Value> {
++        let query = args.query.trim().to_owned();
++        anyhow::ensure!(!query.is_empty(), "query is empty");
++        let harness = match args.harness.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
++            Some(slug) => Some(
++                HarnessId::from_slug(slug)
++                    .ok_or_else(|| anyhow::anyhow!("no harness {slug:?}: see list_harnesses"))?,
++            ),
++            None => None,
++        };
++        let (project, only_device) = match args.project.as_deref() {
++            Some(project) => {
++                let (space, device) = self.zeron.resolve_target(Some(project), args.device.as_deref()).await?;
++                (space, Some(device))
++            }
++            None if args.device.is_some() => (None, Some(self.zeron.resolve_device_id(args.device.as_deref()).await?)),
++            None => (None, None),
++        };
++        let (devices, local, chats, spaces) = tokio::try_join!(
++            self.zeron.devices(),
++            self.zeron.local_device_id(),
++            self.zeron.chats(),
++            self.zeron.spaces()
++        )?;
++        let request = SearchChatsRequest {
++            query,
++            project_id: project.as_ref().map(|s| s.id.clone()),
++            harness,
++            include_archived: args.include_archived,
++            limit: args.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, 20),
++        };
++        let mut hosting: HashMap<&str, usize> = HashMap::new();
++        for chat in &chats {
++            *hosting.entry(chat.device_id.as_str()).or_default() += 1;
++        }
++        let now = chrono::Utc::now();
++        let online = |d: &Device| {
++            d.id == local || d.last_seen_at.is_some_and(|at| now - at <= chrono::Duration::seconds(ONLINE_SECS))
++        };
++        let candidates: Vec<&Device> = devices
++            .iter()
++            .filter(|d| only_device.as_ref().is_none_or(|only| *only == d.id))
++            .filter(|d| d.id == local || hosting.contains_key(d.id.as_str()))
++            .collect();
++        let name_of = |id: &str| devices.iter().find(|d| d.id == id).map_or(id.to_owned(), |d| d.name.clone());
++        let mut offline = Vec::new();
++        let mut asked = Vec::new();
++        for device in candidates {
++            if !online(device) {
++                offline.push(json!({
++                    "device": device.name,
++                    "chats": hosting.get(device.id.as_str()).copied().unwrap_or(0),
++                    "lastSeen": device.last_seen_at,
++                }));
++            } else if device.id != local && !device.supports(capabilities::CHAT_SEARCH_V1) {
++                asked.push((device.id.clone(), futures::future::Either::Left(std::future::ready(Answer::TooOld))));
++            } else {
++                let target = (device.id != local).then(|| device.id.clone());
++                asked.push((device.id.clone(), futures::future::Either::Right(self.ask(target, &request))));
++            }
++        }
++        let local_listed = devices.iter().any(|d| d.id == local);
++        if !local_listed && only_device.as_ref().is_none_or(|only| *only == local) {
++            asked.push((local.clone(), futures::future::Either::Right(self.ask(None, &request))));
++        }
++        let (ids, futures): (Vec<String>, Vec<_>) = asked.into_iter().unzip();
++        let answers = futures::future::join_all(futures).await;
++
++        let mut hits: Vec<(String, ChatSearchHit)> = Vec::new();
++        let (mut searched, mut timed_out, mut too_old, mut failed, mut building) =
++            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
++        let mut truncated = Vec::new();
++        for (device, answer) in ids.into_iter().zip(answers) {
++            let name = name_of(&device);
++            match answer {
++                Answer::Found(result) => {
++                    if result.building {
++                        building.push(json!({ "device": name, "indexedChats": result.indexed, "chats": result.hosted }));
++                    }
++                    if result.truncated {
++                        truncated.push(name.clone());
++                    }
++                    searched.push(name);
++                    hits.extend(result.hits.into_iter().map(|hit| (device.clone(), hit)));
++                }
++                Answer::TimedOut => timed_out.push(name),
++                Answer::TooOld => too_old.push(name),
++                Answer::Failed(error) => failed.push(json!({ "device": name, "error": error })),
++            }
++        }
++        hits.sort_by(|a, b| b.1.score.total_cmp(&a.1.score));
++        hits.truncate(request.limit);
++        let project_name = |id: &str| spaces.iter().find(|s| s.id == id).map(|s| s.display_name());
++        let rows: Vec<Value> = hits
++            .iter()
++            .map(|(device, hit)| {
++                json!({
++                    "chatId": hit.chat_id,
++                    "title": hit.title,
++                    "device": name_of(device),
++                    "harness": hit.harness,
++                    "project": hit.project_id.as_deref().and_then(project_name),
++                    "lastMessageAt": chrono::DateTime::from_timestamp_millis(hit.updated_at),
++                    "archived": hit.archived,
++                    "snippets": hit.snippets.iter().map(|s| json!({
++                        "position": s.position,
++                        "messageId": s.message_id,
++                        "role": s.role,
++                        "at": chrono::DateTime::from_timestamp_millis(s.created_at),
++                        "text": s.text,
++                    })).collect::<Vec<_>>(),
++                })
++            })
++            .collect();
++        let mut reply = json!({ "hits": rows, "searched": searched });
++        let mut missing = Vec::new();
++        if !offline.is_empty() {
++            missing.push("offline devices weren't searched");
++            reply["offline"] = json!(offline);
++        }
++        if !timed_out.is_empty() {
++            missing.push("some devices didn't answer in time");
++            reply["timedOut"] = json!(timed_out);
++        }
++        if !too_old.is_empty() {
++            missing.push("some devices run a Zeron too old to search");
++            reply["tooOldToSearch"] = json!(too_old);
++        }
++        if !failed.is_empty() {
++            missing.push("some devices failed to search");
++            reply["failed"] = json!(failed);
++        }
++        if !building.is_empty() {
++            missing.push("an index is still being built, so recent or old chats can be missing");
++            reply["stillIndexing"] = json!(building);
++        }
++        if !truncated.is_empty() {
++            missing.push("a device ran out of time before reading every match");
++            reply["partial"] = json!(truncated);
++        }
++        if !missing.is_empty() {
++            reply["incomplete"] = json!(format!("Not every chat was searched: {}.", missing.join("; ")));
++        }
++        Ok(reply)
++    }
++
++    async fn ask(&self, target: Option<String>, request: &SearchChatsRequest) -> Answer {
++        let mut params = json!(request);
++        if let Some(target) = target {
++            params["targetDeviceId"] = json!(target);
++        }
++        match tokio::time::timeout(DEVICE_TIMEOUT, self.zeron.call_rpc(methods::SEARCH_CHATS, params)).await {
++            Err(_) => Answer::TimedOut,
++            Ok(Err(RpcError::UnknownMethod(_))) => Answer::TooOld,
++            Ok(Err(error)) => Answer::Failed(error.to_string()),
++            Ok(Ok(value)) => match serde_json::from_value(value) {
++                Ok(result) => Answer::Found(result),
++                Err(error) => Answer::Failed(format!("unexpected reply: {error}")),
++            },
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::sync::Arc;
++
++    use async_trait::async_trait;
++    use futures::StreamExt;
++    use serde_json::{Value, json};
++    use zeron_rpc::{RpcError, RpcReply, RpcService, memory_client, methods};
++
++    use super::super::Tools;
++    use crate::zeron::{Origin, Zeron};
++
++    struct Fleet;
++
++    fn hit(chat: &str, title: &str, score: f64) -> Value {
++        json!({
++            "chatId": chat, "title": title, "archived": false, "harness": "codex",
++            "projectId": null, "updatedAt": 1_765_000_000_000i64, "score": score,
++            "snippets": [{ "messageId": "m4", "position": 4, "role": "user",
++                           "createdAt": 1_765_000_000_000i64, "text": "the **DuckDB** call" }],
++        })
++    }
++
++    #[async_trait]
++    impl RpcService for Fleet {
++        async fn handle(&self, method: &str, params: Value) -> Result<RpcReply, RpcError> {
++            let stream = |item: Value| RpcReply::Stream(futures::stream::iter(vec![item]).boxed());
++            let now = chrono::Utc::now();
++            Ok(match method {
++                methods::LOCAL_DEVICE => RpcReply::Value(json!({ "deviceId": "laptop" })),
++                methods::WATCH_DEVICES => stream(json!([
++                    { "id": "laptop", "name": "Laptop", "platform": "linux", "lastSeenAt": now, "capabilities": ["chat-search-v1"] },
++                    { "id": "desk", "name": "Desk", "platform": "windows", "lastSeenAt": now, "capabilities": ["chat-search-v1"] },
++                    { "id": "slow", "name": "Slow", "platform": "linux", "lastSeenAt": now, "capabilities": ["chat-search-v1"] },
++                    { "id": "old", "name": "Old", "platform": "linux", "lastSeenAt": now },
++                    { "id": "off", "name": "Off", "platform": "macos", "lastSeenAt": now - chrono::Duration::days(1), "capabilities": ["chat-search-v1"] },
++                ])),
++                methods::WATCH_SPACES => stream(json!([])),
++                methods::WATCH_CHATS => stream(json!(["laptop", "desk", "slow", "old", "off"].map(|device| json!({
++                    "id": format!("chat-{device}"), "deviceId": device, "title": device, "archived": false,
++                    "createdAt": "2026-12-01T00:00:00Z",
++                })))),
++                methods::SEARCH_CHATS => match params["targetDeviceId"].as_str() {
++                    None => RpcReply::Value(json!({
++                        "building": false, "indexed": 1, "hosted": 1,
++                        "hits": [hit("chat-laptop", "On the laptop", 2.0)],
++                    })),
++                    Some("desk") => RpcReply::Value(json!({
++                        "building": true, "indexed": 40, "hosted": 90,
++                        "hits": [hit("chat-desk", "On the desk", 5.0)],
++                    })),
++                    Some("slow") => {
++                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
++                        RpcReply::Value(json!({ "building": false, "indexed": 0, "hosted": 0, "hits": [] }))
++                    }
++                    Some(other) => panic!("searched {other}"),
++                },
++                methods::WATCH_DOC_MESSAGES => stream(json!({ "reset": (0..20).map(|n| json!({
++                    "id": format!("m{n}"), "role": if n % 2 == 0 { "user" } else { "assistant" },
++                    "createdAt": n, "deviceId": "laptop",
++                    "parts": [{ "kind": "text", "id": "t", "text": format!("message {n}") }],
++                })).collect::<Vec<_>>() })),
++                other => return Err(RpcError::UnknownMethod(other.into())),
++            })
++        }
++    }
++
++    fn tools() -> Tools {
++        Tools::new(Arc::new(Zeron::with_client(memory_client(Arc::new(Fleet)), Origin::default())))
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn every_device_is_searched_at_once_and_the_ones_that_could_not_be_are_named() {
++        let found = tools().call(super::SEARCH_CHATS, json!({ "query": "duckdb" })).await.unwrap();
++        let hits: Vec<(&str, &str)> = found["hits"]
++            .as_array()
++            .unwrap()
++            .iter()
++            .map(|h| (h["chatId"].as_str().unwrap(), h["device"].as_str().unwrap()))
++            .collect();
++        assert_eq!(hits, [("chat-desk", "Desk"), ("chat-laptop", "Laptop")], "best score first, across devices");
++        assert_eq!(found["hits"][0]["snippets"][0]["position"], 4);
++        assert_eq!(found["searched"], json!(["Laptop", "Desk"]));
++        assert_eq!(found["timedOut"], json!(["Slow"]));
++        assert_eq!(found["tooOldToSearch"], json!(["Old"]));
++        assert_eq!(found["offline"][0]["device"], "Off");
++        assert_eq!(found["stillIndexing"], json!([{ "device": "Desk", "indexedChats": 40, "chats": 90 }]));
++        let incomplete = found["incomplete"].as_str().unwrap();
++        for said in ["offline", "in time", "too old", "still being built"] {
++            assert!(incomplete.contains(said), "{incomplete}");
++        }
++    }
++
++    #[tokio::test]
++    async fn read_chat_opens_around_a_message_by_position_or_id() {
++        let tools = tools();
++        let read = |args: Value| {
++            let tools = &tools;
++            async move {
++                let read = tools.call("read_chat", args).await.unwrap();
++                let ids: Vec<String> =
++                    read["messages"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_owned()).collect();
++                (ids, read["firstPosition"].clone())
++            }
++        };
++        let (ids, first) = read(json!({ "chat": "chat-laptop", "around_position": 10, "before": 2, "after": 1 })).await;
++        assert_eq!(ids, ["m8", "m9", "m10", "m11"]);
++        assert_eq!(first, 8);
++        let (ids, _) = read(json!({ "chat": "chat-laptop", "around_message": "m3" })).await;
++        assert_eq!(ids, ["m0", "m1", "m2", "m3", "m4", "m5", "m6"]);
++        let (ids, _) = read(json!({ "chat": "chat-laptop", "around_position": 10, "around_message": "m15", "before": 1, "after": 1 })).await;
++        assert_eq!(ids, ["m14", "m15", "m16"], "a stale position gives way to the message's id");
++        let (ids, _) = read(json!({ "chat": "chat-laptop", "around_position": 19, "after": 5, "before": 1 })).await;
++        assert_eq!(ids, ["m18", "m19"]);
++        let (ids, _) = read(json!({ "chat": "chat-laptop", "limit": 2 })).await;
++        assert_eq!(ids, ["m18", "m19"], "without around_*, the newest as before");
++    }
++}
+diff --git a/crates/proto/src/entities.rs b/crates/proto/src/entities.rs
+index 9b4295e2c58afaa642944a9f7c786786a5782b68..46fc74d21eb479ca104059063de3a837429c8dfe 100644
+--- a/crates/proto/src/entities.rs
++++ b/crates/proto/src/entities.rs
+@@ -1155,6 +1155,61 @@ pub enum WorkspaceSearchIndexState {
+     Ready,
+ }
+ 
++/// `SearchChats`: the words to find in the chats one device hosts.
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct SearchChatsRequest {
++    pub query: String,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub project_id: Option<String>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub harness: Option<HarnessId>,
++    pub include_archived: bool,
++    pub limit: usize,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct ChatSearchResult {
++    /// Best first.
++    pub hits: Vec<ChatSearchHit>,
++    /// The index is still taking in chats, so a chat can be missing.
++    pub building: bool,
++    /// Chats the index is up to date with, of the chats the device hosts.
++    pub indexed: usize,
++    pub hosted: usize,
++    /// The device's time budget ran out before every match was read.
++    #[serde(default)]
++    pub truncated: bool,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct ChatSearchHit {
++    pub chat_id: String,
++    pub title: Option<String>,
++    pub archived: bool,
++    pub harness: Option<HarnessId>,
++    pub project_id: Option<String>,
++    /// Epoch millis of the chat's last message.
++    pub updated_at: i64,
++    /// Higher is better; comparable across devices.
++    pub score: f64,
++    pub snippets: Vec<ChatSearchSnippet>,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct ChatSearchSnippet {
++    /// `None` for a match in the title.
++    pub message_id: Option<String>,
++    /// The message's place in the transcript, oldest 0.
++    pub position: Option<usize>,
++    pub role: String,
++    pub created_at: i64,
++    pub text: String,
++}
++
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(rename_all = "camelCase")]
+ pub struct WarmWorkspaceSearchResult {
+diff --git a/crates/proto/src/workspace.rs b/crates/proto/src/workspace.rs
+index 52136a2df8cd4593bb6d3ca77467df1cf73ee9a8..3bbe6457a6ee8b1dc3726ba538e4c39ccf724d49 100644
+--- a/crates/proto/src/workspace.rs
++++ b/crates/proto/src/workspace.rs
+@@ -79,6 +79,10 @@ pub mod capabilities {
+     /// in [`CURRENT`].
+     pub const REGISTRY_PEER_V1: &str = "registry-peer-v1";
+ 
++    /// The device keeps a search index of the chats it hosts and answers
++    /// `SearchChats`; an older one can't be searched.
++    pub const CHAT_SEARCH_V1: &str = "chat-search-v1";
++
+     pub const CURRENT: &[&str] = &[
+         COMPOSER_REFERENCES_V1,
+         MESSAGE_QUEUE_V1,
+@@ -94,6 +98,7 @@ pub mod capabilities {
+         ZGX_INTERFACE_V1,
+         UPDATE_ABILITY_V1,
+         ATTACHMENT_STORE_V1,
++        CHAT_SEARCH_V1,
+         crate::voice::remote::CAPABILITY,
+     ];
+ 
+@@ -215,6 +220,7 @@ mod tests {
+                     "zgx-interface-v1",
+                     "update-ability-v1",
+                     "attachment-store-v1",
++                    "chat-search-v1",
+                     "voice-client-media-v1"
+                 ],
+             })
+diff --git a/crates/rpc/src/lib.rs b/crates/rpc/src/lib.rs
+index 3caabebc51863d8afc7fbb799d4702b51a04e2c3..a1f3eba02094ff71fc9956df3d3296fb28ecc63e 100644
+--- a/crates/rpc/src/lib.rs
++++ b/crates/rpc/src/lib.rs
+@@ -313,6 +313,10 @@ pub mod methods {
+     pub const WARM_WORKSPACE_SEARCH: &str = "WarmWorkspaceSearch";
+     /// Plain-text search over a workspace's file contents.
+     pub const SEARCH_WORKSPACE_CONTENT: &str = "SearchWorkspaceContent";
++    /// `SearchChatsRequest` → `ChatSearchResult`: the chats this device
++    /// hosts whose words match, from its own index; relay-forwardable
++    /// (target a device to search its chats).
++    pub const SEARCH_CHATS: &str = "SearchChats";
+     pub const READ_WORKSPACE_IMAGE: &str = "ReadWorkspaceImage";
+     pub const READ_WORKSPACE_FILE: &str = "ReadWorkspaceFile";
+     pub const MOVE_WORKSPACE_ENTRY: &str = "MoveWorkspaceEntry";
+@@ -977,6 +981,7 @@ pub fn agent_allowed(method: &str) -> bool {
+             | methods::WATCH_CHATS
+             | methods::WATCH_SESSIONS
+             | methods::WATCH_DOC_MESSAGES
++            | methods::SEARCH_CHATS
+             | methods::LIST_HARNESSES
+             | methods::LIST_MODELS
+             | methods::LIST_AGENT_ACCOUNTS
+diff --git a/crates/sync/src/lib.rs b/crates/sync/src/lib.rs
+index fde4309c171521933880f754ef6edfd76e14c098..69e1ece56f8db65b84a20f188c02d67e221e736c 100644
+--- a/crates/sync/src/lib.rs
++++ b/crates/sync/src/lib.rs
+@@ -32,6 +32,6 @@ pub use chat_client::{
+ pub use registry::{
+     ReconnectState, RegistryClient, RegistryEvent, RegistryTransport, RegistryTuning,
+ };
+-pub use store::{DocsStore, StoreError};
++pub use store::{DocsStore, SnapshotReader, SnapshotRevision, StoreError};
+ pub use store_recovery::{Recovery as StoreRecovery, corruption_seen, marker_path as store_check_marker, request_check as request_store_check};
+ pub use types::{RoomStatsSnapshot, StaticUrl, SyncError, UrlProvider};
+diff --git a/crates/sync/src/store.rs b/crates/sync/src/store.rs
+index 9704527590af003f0abff58a1b0b30f79ab44aa5..f859584002d3a91bdb4625388da6485af4d51847 100644
+--- a/crates/sync/src/store.rs
++++ b/crates/sync/src/store.rs
+@@ -2,7 +2,7 @@
+ //! processed-command ledger (ARCHITECTURE §2 command plane: entries are marked
+ //! processed BEFORE execution so a crash can never double-execute a command).
+ 
+-use std::collections::HashSet;
++use std::collections::{HashMap, HashSet};
+ use std::path::{Path, PathBuf};
+ use std::sync::{Mutex, MutexGuard, PoisonError};
+ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+@@ -1267,6 +1267,70 @@ impl DocsStore {
+     }
+ }
+ 
++/// A read-only connection of its own to a data dir's `docs.sqlite3`, for
++/// work that reads many docs in the background: it shares no lock with
++/// [`DocsStore`], and its reads (WAL) never wait on a write or hold one up.
++/// Unlike [`DocsStore::load_snapshot`] it changes nothing: no delta base is
++/// recorded and no delta row moved.
++pub struct SnapshotReader {
++    conn: Connection,
++}
++
++/// Where a doc's saved state stands: its snapshot row's save and its newest
++/// delta. Changes whenever the doc is saved.
++pub type SavedDoc = (SnapshotRevision, Vec<Vec<u8>>);
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct SnapshotRevision {
++    pub saved_at: i64,
++    pub last_delta: i64,
++}
++
++impl SnapshotReader {
++    pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, StoreError> {
++        let conn = Connection::open_with_flags(
++            data_dir.as_ref().join("docs.sqlite3"),
++            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
++        )?;
++        conn.busy_timeout(Duration::from_millis(200))?;
++        conn.pragma_update(None, "cache_size", -2048)?;
++        Ok(Self { conn })
++    }
++
++    pub fn revisions(&self) -> Result<HashMap<String, SnapshotRevision>, StoreError> {
++        let mut q = self.conn.prepare_cached(
++            "SELECT s.doc_id, s.saved_at,
++                    COALESCE((SELECT MAX(d.ordinal) FROM snapshot_deltas d WHERE d.doc_id = s.doc_id), 0)
++             FROM snapshots s",
++        )?;
++        let rows = q
++            .query_map([], |r| {
++                Ok((r.get::<_, String>(0)?, SnapshotRevision { saved_at: r.get(1)?, last_delta: r.get(2)? }))
++            })?
++            .collect::<Result<HashMap<_, _>, _>>()?;
++        Ok(rows)
++    }
++
++    /// The doc's snapshot and its saved deltas, oldest first, from one read
++    /// transaction; import them in order for its state.
++    pub fn read(&mut self, doc_id: &str) -> Result<Option<SavedDoc>, StoreError> {
++        let read = self.conn.transaction()?;
++        let row = read
++            .query_row(
++                "SELECT bytes, saved_at FROM snapshots WHERE doc_id = ?1",
++                params![doc_id],
++                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)),
++            )
++            .optional()?;
++        let Some((bytes, saved_at)) = row else { return Ok(None) };
++        let deltas = load_deltas(&read, doc_id)?;
++        read.commit()?;
++        let last_delta = deltas.last().map_or(0, |d| d.ordinal);
++        let parts = std::iter::once(bytes).chain(deltas.into_iter().map(|d| d.bytes)).collect();
++        Ok(Some((SnapshotRevision { saved_at, last_delta }, parts)))
++    }
++}
++
+ /// One saved delta row.
+ #[derive(Debug, Clone)]
+ struct Delta {
+-- 
+2.50.1
+
