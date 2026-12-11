@@ -1,0 +1,902 @@
+From b636e5b9b4b0261527dca7e5753acf02bf56687d Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Fri, 11 Dec 2026 22:17:40 +0000
+Subject: [PATCH] Nested chats show as a tree in the tray and the panel home
+
+The composer's Running tray and the panel home's side chats listed every
+chat under a session in one flat list, a deeper one saying "Under
+<parent>". Now each chat sits under the chat that started it, a step in
+per level, on the sidebar's trunk and branch lines (SessionRow.on_tree,
+laid out by the new SessionRow.nest). "Under <parent>" is gone; the rest
+of the detail line stays.
+
+Tray: siblings go asking, at work, finished, each ranked by the most
+urgent state in its branch, so a chat deep down that asks lifts its whole
+branch to the top. A done chat with one under it still at work stays on
+its tree; only branches done all through fold behind "N finished".
+
+Panel home: siblings keep the view's order (its sort, "working first"),
+each ranked by the most recent lane in its branch; one in a state keeps
+its ancestors listed past "Show N more" and in a folded group.
+---
+ apps/zgx/ui/chat_fixture.luau                 |  24 +++
+ apps/zgx/ui/ds/composer_dock.luau             | 119 ++++++++++++---
+ apps/zgx/ui/ds/panel_home.luau                | 143 +++++++++++++++---
+ apps/zgx/ui/ds/session_row.luau               |  33 +++-
+ apps/zgx/ui/locales/en.json                   |   1 -
+ apps/zgx/ui/locales/zh-Hans.json              |   1 -
+ apps/zgx/ui/screens/chat/lanes.luau           | 126 ++++++++++-----
+ apps/zgx/ui/screens/panel/home.luau           |   2 +-
+ apps/zgx/ui/shell_fixture.luau                |  13 ++
+ apps/zgx/ui/tests/chat_tasks.test.luau        |  29 +++-
+ apps/zgx/ui/tests/panel_home_nested.test.luau |  50 +++++-
+ 11 files changed, 449 insertions(+), 92 deletions(-)
+
+diff --git a/apps/zgx/ui/chat_fixture.luau b/apps/zgx/ui/chat_fixture.luau
+index 7ed9032776279cf051a4492cf2156937456bf46d..362b36447b4853be5ab25a789eb9d5c0640d5ada 100644
+--- a/apps/zgx/ui/chat_fixture.luau
++++ b/apps/zgx/ui/chat_fixture.luau
+@@ -205,6 +205,30 @@ do
+ 			ui.shared("chat.asks", {} :: { [string]: string }):set({ k5 = "approval" })
+ 		end,
+ 	}
++	ui.command {
++		id = "delegated_tree",
++		title = "Three levels under s2, the deepest asking for approval",
++		run = function()
++			local now = table.clone(sessions.now:peek() :: any)
++			local children = table.clone(now.children or {})
++			children.s2 = {
++				{ id = "k7", parent = "s2", title = "Tidy the docs", device = "mac", status = "working", updated = 20, created = 5, child_kind = "side" },
++				{ id = "k4", parent = "s2", title = "Review the parser", device = "mac", status = "waiting", updated = 20, created = 10, child_kind = "side" },
++			}
++			children.k4 = {
++				{ id = "k8", parent = "k4", title = "Read the grammar", device = "mac", status = "waiting", updated = 20, created = 15, child_kind = "side" },
++			}
++			children.k8 = {
++				{ id = "k5", parent = "k8", title = "Run the fuzzer", device = "mac", status = "input", updated = 20, created = 20, child_kind = "subagent", harness_name = "Pi" },
++			}
++			now.children = children
++			sessions.now:set(now)
++			ui.shared("chat.ask_details", {} :: { [string]: any }):set({
++				k5 = { request = "r5", kind = "approval", command = "cargo fuzz run parse" },
++			})
++			ui.shared("chat.asks", {} :: { [string]: string }):set({ k5 = "approval" })
++		end,
++	}
+ 	ui.command {
+ 		id = "delegated_below",
+ 		title = "A subagent under k2 asks for approval",
+diff --git a/apps/zgx/ui/ds/composer_dock.luau b/apps/zgx/ui/ds/composer_dock.luau
+index aa316ac10d23756ccbbe1305591dc96164b9f117..1ae5b84dfb90b0ae1ecf90585dcad1e3eae85644 100644
+--- a/apps/zgx/ui/ds/composer_dock.luau
++++ b/apps/zgx/ui/ds/composer_dock.luau
+@@ -50,6 +50,7 @@ local cargo = require("@self/composer_cargo")
+ local locale = require("@self/locale")
+ local Grid = require("@self/grid")
+ local SelectionMenu = require("@self/selection_menu")
++local SessionRow = require("@self/session_row")
+ 
+ local M = {}
+ 
+@@ -100,6 +101,11 @@ export type Task = {
+ 	-- a question's options each a choice on its own, else buttons at the
+ 	-- row's end, as an approval's are. `id`: another ask of its, another id.
+ 	ask: Ask?,
++	-- A subagent under the one listed before it: its place on their tree
++	-- (SessionRow.Nested's `depth`, `last` and `on`).
++	depth: number?,
++	last: boolean?,
++	on: { number }?,
+ }
+ export type Answer = { id: string, label: string, primary: boolean? }
+ export type Ask = { id: string?, words: string?, code: string?, options: boolean?, answers: { Answer } }
+@@ -1252,7 +1258,7 @@ end
+ -- own. An answer pressed holds (the others out of reach) until its chat
+ -- moves on, or a moment passes and it hasn't.
+ local ASK_HOLD = 4000
+-local function ask_card(t: Task, asked: () -> Ask?, props: Props): Node
++local function ask_card(t: Task, asked: () -> Ask?, props: Props, indent: () -> number): Node
+ 	local held = ui.use_state(nil :: string?)
+ 	local letting_go: (() -> ())? = nil
+ 	ui.on_cleanup(function()
+@@ -1305,7 +1311,9 @@ local function ask_card(t: Task, asked: () -> Ask?, props: Props): Node
+ 	return ui.column {
+ 		hook = false,
+ 		w_full = true,
+-		pl = ui.raw(34, "under the row's words: its inset, the glyph and the gap"),
++		pl = function(): number
++			return ui.raw(34 + indent(), "under the row's words: its inset, the glyph and the gap")
++		end,
+ 		pr = "$space.2",
+ 		pb = "$space.2",
+ 		gap = "$space.2",
+@@ -1367,6 +1375,12 @@ local function ask_card(t: Task, asked: () -> Ask?, props: Props): Node
+ 	}
+ end
+ 
++local TASK_GLYPH, TASK_MARK = 18, 14
++local TASK_LEAD = (SessionRow.SLOT - TASK_MARK) / 2
++local TASK_MARK_INSET = (TASK_GLYPH - TASK_MARK) / 2
++local TASK_TRUNK_TO_GLYPH = SessionRow.BEND + SessionRow.REACH + TASK_LEAD - TASK_MARK_INSET
++local TASK_STEP = TASK_GLYPH / 2 + TASK_TRUNK_TO_GLYPH
++
+ local function task_row(t: Task, row: State<Task>, now: State<number>, props: Props, height: number): Node
+ 	local function ended(): boolean
+ 		return row:get().ended ~= nil
+@@ -1379,9 +1393,42 @@ local function task_row(t: Task, row: State<Task>, now: State<number>, props: Pr
+ 			props.on_open_task(t.id)
+ 		end
+ 	end
++	local pad = n("space.2", 8)
++	local function indent(): number
++		return (row:get().depth or 0) * TASK_STEP
++	end
++	local function trunk_at(level: number): number
++		return pad + TASK_GLYPH / 2 + (level - 1) * TASK_STEP
++	end
++	local function tree(): SessionRow.Tree?
++		local r = row:get()
++		local depth = r.depth or 0
++		if depth == 0 then
++			return nil
++		end
++		return {
++			trunk = function(): number
++				return trunk_at(depth)
++			end,
++			last = function(): boolean
++				return r.last ~= false
++			end,
++			through = function(): { number }
++				local out = {}
++				for _, level in r.on or {} do
++					if level >= 1 then
++						table.insert(out, trunk_at(level))
++					end
++				end
++				return out
++			end,
++		}
++	end
+ 	local p: { [any]: any } = {
+ 		h = height,
+-		pl = "$space.2",
++		pl = function(): number
++			return ui.raw(pad + indent(), "a step in for each level of its tree, as the sidebar's")
++		end,
+ 		pr = "$space.1",
+ 		gap = "$space.2",
+ 		items = "center",
+@@ -1495,20 +1542,28 @@ local function task_row(t: Task, row: State<Task>, now: State<number>, props: Pr
+ 		local a = asked()
+ 		return if a then a.id or "" else nil
+ 	end)
+-	return ui.column {
+-		w_full = true,
+-		ui.row(p),
+-		-- (Another ask in the same row, a new card: what was pressed on the
+-		-- last isn't still pressed.)
+-		ui.presence(function(): string?
+-			return shown_ask:get()
+-		end, function(): Node
+-			return ask_card(t, asked, props)
+-		end, {
++	return SessionRow.on_tree(
++		ui.column {
+ 			w_full = true,
+-			enter = motion.transition { opacity = { 0, 1 }, y = { -4, 0 }, duration = 200, ease = "outCubic" },
+-		}),
+-	}
++			ui.row(p),
++			-- (Another ask in the same row, a new card: what was pressed on the
++			-- last isn't still pressed.)
++			ui.presence(function(): string?
++				return shown_ask:get()
++			end, function(): Node
++				return ask_card(t, asked, props, indent)
++			end, {
++				w_full = true,
++				enter = motion.transition { opacity = { 0, 1 }, y = { -4, 0 }, duration = 200, ease = "outCubic" },
++			}),
++		},
++		tree,
++		function(): number
++			return TASK_LEAD
++		end,
++		nil,
++		height / 2
++	)
+ end
+ 
+ -- An alert: its tone's glyph in its ink, what it is, a word more, its
+@@ -2078,15 +2133,36 @@ local function build(props: Props): ({ Tab }, State<Tray?>, { [string]: number }
+ 			-- Whether the subagents that are done are listed (they fold behind
+ 			-- one row while others run; with none running they are the list).
+ 			local show_finished = ui.use_state(false)
++			local function done_branches(): { [Task]: boolean }
++				local out: { [Task]: boolean } = {}
++				local branch: { Task } = {}
++				local function close()
++					for _, t in branch do
++						if not t.ended then
++							return
++						end
++					end
++					for _, t in branch do
++						out[t] = true
++					end
++				end
++				for _, t in list() do
++					if (t.depth or 0) == 0 then
++						close()
++						branch = {}
++					end
++					table.insert(branch, t)
++				end
++				close()
++				return out
++			end
+ 			local function finished_count(): number
+ 				if not agents then
+ 					return 0
+ 				end
+ 				local n = 0
+-				for _, t in list() do
+-					if t.ended then
+-						n += 1
+-					end
++				for _ in done_branches() do
++					n += 1
+ 				end
+ 				return n
+ 			end
+@@ -2140,8 +2216,9 @@ local function build(props: Props): ({ Tab }, State<Tray?>, { [string]: number }
+ 			local shown = ui.computed(function(): { Listed }
+ 				local out: { Listed } = {}
+ 				local done: { Task } = {}
++				local finished = done_branches()
+ 				for _, t in list() do
+-					if agents and t.ended then
++					if agents and finished[t] then
+ 						table.insert(done, t)
+ 					else
+ 						table.insert(out, { kind = "task", task = t } :: Listed)
+diff --git a/apps/zgx/ui/ds/panel_home.luau b/apps/zgx/ui/ds/panel_home.luau
+index 14348c0a96aad8b02347790b87f65d8dd882c5a7..3f3c95327298d64b4b10f954553c5ed299a76375 100644
+--- a/apps/zgx/ui/ds/panel_home.luau
++++ b/apps/zgx/ui/ds/panel_home.luau
+@@ -195,6 +195,9 @@ export type Lane = {
+ 	detail: string?,
+ 	-- Drawn faded: gone, kept a while (a port closed).
+ 	faded: boolean?,
++	-- The lane it's listed under (a side chat's own side chat), on a trunk
++	-- down from it, as the sidebar's inner groups hang off theirs.
++	parent: string?,
+ 	-- (Its group, as the view makes it: the list's own.)
+ 	group: LaneGroup?,
+ }
+@@ -298,6 +301,8 @@ type Item = {
+ 	path: { LaneGroup }?,
+ 	-- An outer group's trunk runs on past it (two levels of groups).
+ 	through: boolean?,
++	depth: number?,
++	on: { number }?,
+ }
+ 
+ -- A part of lanes (side chats, subagents) as the sidebar draws its own: a
+@@ -449,6 +454,58 @@ function M.Lanes(props: LanesProps): Node
+ 			end
+ 			return out
+ 		end
++		local function lane_tree(lanes: { Lane }): ({ Lane }, (Lane) -> { Lane }, (Lane) -> Lane?)
++			local by_id: { [string]: Lane } = {}
++			for _, l in lanes do
++				by_id[l.id] = l
++			end
++			local function above(l: Lane): Lane?
++				return if l.parent then by_id[l.parent] else nil
++			end
++			local roots: { Lane } = {}
++			local kids: { [Lane]: { Lane } } = {}
++			for _, l in lanes do
++				local p = above(l)
++				if p then
++					kids[p] = kids[p] or {}
++					table.insert(kids[p], l)
++				else
++					table.insert(roots, l)
++				end
++			end
++			local best: { [Lane]: number } = {}
++			local working: { [Lane]: boolean } = {}
++			local function measure(l: Lane)
++				local b, w = sort_key(l), at_work(l)
++				for _, c in kids[l] or {} do
++					measure(c)
++					b = math.max(b, best[c])
++					w = w or working[c]
++				end
++				best[l], working[l] = b, w
++			end
++			for _, r in roots do
++				measure(r)
++			end
++			local function order(rows: { Lane })
++				table.sort(rows, function(a: Lane, b: Lane): boolean
++					if first and working[a] ~= working[b] then
++						return working[a]
++					end
++					if best[a] ~= best[b] then
++						return best[a] > best[b]
++					end
++					return came[a] < came[b]
++				end)
++			end
++			order(roots)
++			for _, k in kids do
++				order(k)
++			end
++			return roots, function(l: Lane): { Lane }
++				return kids[l] or {}
++			end, above
++		end
+ 		local lv = levels()
+ 		local tops = grouped(list, lv[1], "")
+ 		if lv[2] then
+@@ -524,27 +581,58 @@ function M.Lanes(props: LanesProps): Node
+ 				return
+ 			end
+ 			local lanes = g.lanes
+-			local shown: { Lane } = {}
++			local roots, children, above = lane_tree(lanes)
++			local visible: { [Lane]: boolean } = {}
++			local function show_branch(l: Lane)
++				visible[l] = true
++				for _, c in children(l) do
++					show_branch(c)
++				end
++			end
++			local function show_with_above(l: Lane?)
++				while l and not visible[l] do
++					visible[l] = true
++					l = above(l)
++				end
++			end
+ 			local hidden = 0
+ 			local whole = props.expanded(gkey)
+ 			if open then
+-				for i, l in lanes do
+-					if whole or #lanes <= M.LANE_FIRST or i <= M.LANE_FIRST or active(l) then
+-						table.insert(shown, l)
+-					else
+-						hidden += 1
++				for i, r in roots do
++					if whole or #roots <= M.LANE_FIRST or i <= M.LANE_FIRST then
++						show_branch(r)
+ 					end
+ 				end
+-			elseif keep() then
++			end
++			if open or keep() then
+ 				for _, l in lanes do
+ 					if active(l) then
+-						table.insert(shown, l)
++						show_with_above(l)
+ 					end
+ 				end
+ 			end
+-			local paged = open and ((whole and #lanes > M.LANE_FIRST) or hidden > 0)
+-			for i, l in shown do
+-				table.insert(out, { kind = "lane", key = `l:{l.id}`, gkey = gkey, group = g.group, path = here, lane = l, last = i == #shown and not paged })
++			if open then
++				for _, l in lanes do
++					if not visible[l] then
++						hidden += 1
++					end
++				end
++			end
++			local function shown_of(list: { Lane }): { Lane }
++				local kept = {}
++				for _, l in list do
++					if visible[l] then
++						table.insert(kept, l)
++					end
++				end
++				return kept
++			end
++			local paged = open and ((whole and #roots > M.LANE_FIRST) or hidden > 0)
++			for _, n in SessionRow.nest(shown_of(roots), function(l: Lane): { Lane }
++				return shown_of(children(l))
++			end, paged) do
++				local l = n.item
++				table.insert(out, { kind = "lane", key = `l:{l.id}`, gkey = gkey, group = g.group, path = here, lane = l, last = n.last, depth = n.depth, on = n.on })
+ 			end
+ 			if paged then
+ 				local pager: Item = { kind = "pager", key = `p:{gkey}`, gkey = gkey, group = g.group, path = here, n = hidden, whole = whole, last = true, groups = #tops }
+@@ -578,6 +666,7 @@ function M.Lanes(props: LanesProps): Node
+ 	-- Each row's height in the list (with the list's gap under it): a lane's
+ 	-- as the sidebar's density makes it, a header's and a pager's a line.
+ 	local GAP = M.LANE_H - SessionRow.SLOT
++	local WORDS_TRUNK = 12.5
+ 	local function item_h(it: Item): number
+ 		if it.kind == "lane" then
+ 			return SessionRow.row_h(compact(), detail_of(it.lane :: Lane)) + GAP
+@@ -684,7 +773,7 @@ function M.Lanes(props: LanesProps): Node
+ 	-- outer group's gutter. With no groups, none.
+ 	local function trunk_of(g: LaneGroup?): number
+ 		if g and g.kind == "project" and not on("project_icon") then
+-			return 12.5
++			return WORDS_TRUNK
+ 		end
+ 		return SessionRow.SLOT / 2
+ 	end
+@@ -695,6 +784,14 @@ function M.Lanes(props: LanesProps): Node
+ 		end
+ 		return x
+ 	end
++	local function lane_trunk(path: { LaneGroup }, level: number): number
++		local from = if #path > 0 then trunk_at(path, #path) + SessionRow.BEND + SessionRow.REACH else 0
++		local mark = if harness() then SessionRow.SLOT / 2 else WORDS_TRUNK
++		return from + mark + (level - 1) * (mark + SessionRow.BEND + SessionRow.REACH)
++	end
++	local function level_trunk(path: { LaneGroup }, level: number): number
++		return if level == 0 then trunk_at(path, #path) else lane_trunk(path, level)
++	end
+ 	-- A row's place on its groups' trees: a lane's or a pager's, on its
+ 	-- group's trunk; a header's, on its outer group's (an inner group's).
+ 	local function tree_of(now: State<any>): () -> SessionRow.Tree?
+@@ -703,15 +800,13 @@ function M.Lanes(props: LanesProps): Node
+ 			if it == nil then
+ 				return nil
+ 			end
+-			local path = it.path or {}
+-			local depth = if it.kind == "group" then #path else #path
+-			if depth == 0 then
++			if #(it.path or {}) == 0 and (it.depth or 0) == 0 then
+ 				return nil
+ 			end
+ 			return {
+ 				trunk = function(): number
+ 					local cur = now:get() :: Item?
+-					return if cur then trunk_at(cur.path or {}, #(cur.path or {})) else 0
++					return if cur then level_trunk(cur.path or {}, cur.depth or 0) else 0
+ 				end,
+ 				last = function(): boolean
+ 					local cur = now:get() :: Item?
+@@ -719,10 +814,20 @@ function M.Lanes(props: LanesProps): Node
+ 				end,
+ 				through = function(): { number }
+ 					local cur = now:get() :: Item?
+-					if cur and cur.through and cur.path and #cur.path >= 1 then
+-						return { trunk_at(cur.path, 1) }
++					local out = {}
++					if not cur then
++						return out
++					end
++					local path = cur.path or {}
++					if cur.through and #path >= 1 then
++						table.insert(out, trunk_at(path, 1))
++					end
++					for _, level in cur.on or {} do
++						if level >= 1 or #path >= 1 then
++							table.insert(out, level_trunk(path, level))
++						end
+ 					end
+-					return {}
++					return out
+ 				end,
+ 			}
+ 		end
+diff --git a/apps/zgx/ui/ds/session_row.luau b/apps/zgx/ui/ds/session_row.luau
+index eb7a4e77c77ae2bedd18e245915f4d6533aae262..fdac050db18afd09bba7c51ea6b48952e91aba2c 100644
+--- a/apps/zgx/ui/ds/session_row.luau
++++ b/apps/zgx/ui/ds/session_row.luau
+@@ -23,6 +23,8 @@
+ --   SessionRow.subagents(n)               subagents running under it
+ --   SessionRow.on_tree(body, tree, lead)  under a group: a branch off the
+ --                                         group's trunk
++--   SessionRow.nest(roots, children)      rows nested under rows, in order,
++--                                         each with its place on the trunks
+ --   SessionRow.pager_lead(whole)          "Show N more"'s chevron
+ --   SessionRow.pager_words(says)          and its words
+ --   SessionRow.header_words(name, count, folded, trail?)
+@@ -361,7 +363,9 @@ end
+ -- at its start, drawn over its wash. `lead_at`: where the row's mark (or
+ -- its words) starts past the gutter; `gap`: the list's gap under it, the
+ -- trunk running through it to the next row unbroken.
+-function M.on_tree(body: Node, now_tree: () -> Tree?, lead_at: () -> number, gap: number?): Node
++-- `mid`: where the branch meets the row, from its top (a compact row's
++-- line, if not given).
++function M.on_tree(body: Node, now_tree: () -> Tree?, lead_at: () -> number, gap: number?, mid: number?): Node
+ 	-- (A tree with no trunk now draws nothing: a row out of its group.)
+ 	local none: Tree = { trunk = function(): number
+ 		return 0
+@@ -409,7 +413,7 @@ function M.on_tree(body: Node, now_tree: () -> Tree?, lead_at: () -> number, gap
+ 				-- row's middle), the trunk going on below unless it's last.
+ 				c:fill(tree_line.branch {
+ 					x = x,
+-					mid = M.SLOT / 2 + M.OPTICAL,
++					mid = mid or M.SLOT / 2 + M.OPTICAL,
+ 					tip = M.gutter(t) + lead_at() - M.BREAK,
+ 					h = h,
+ 					bend = M.BEND,
+@@ -420,6 +424,31 @@ function M.on_tree(body: Node, now_tree: () -> Tree?, lead_at: () -> number, gap
+ 	}
+ end
+ 
++-- A row's place among rows nested under rows (a chat's side chats under it):
++-- `depth`, 0 for a root; `last`, the last of its siblings (its parent's
++-- trunk ends at it); `on`, the levels whose trunks run on past it, level
++-- `j` the trunk of its ancestor at depth `j - 1`, level 0 the list's own.
++export type Nested<T> = { item: T, depth: number, last: boolean, on: { number } }
++
++-- `roots` and each row's `children` in the order they're listed, depth
++-- first. `more_after`: something follows the last root on the list's trunk.
++function M.nest<T>(roots: { T }, children: (T) -> { T }, more_after: boolean?): { Nested<T> }
++	local out: { Nested<T> } = {}
++	local function walk(rows: { T }, depth: number, on: { number })
++		for i, row in rows do
++			local last = i == #rows and not (depth == 0 and more_after)
++			table.insert(out, { item = row, depth = depth, last = last, on = on })
++			local below = table.clone(on)
++			if not last then
++				table.insert(below, depth)
++			end
++			walk(children(row), depth + 1, below)
++		end
++	end
++	walk(roots, 0, {})
++	return out
++end
++
+ -- How sessions are grouped (the sidebar's Organize): its levels in order,
+ -- outermost first ("project", "device"), as a list; none, one list. Kept
+ -- as a key where a string's wanted ("project>device"; "none"). An old
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 0751b15b046556817bef141c1fc92626d9fdd8c6..8750c684f4e81ba83121f6296d1c474f5ba67d92 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -3585,7 +3585,6 @@
+       "subagents": "Subagents",
+       "open_side": "Open side chat {title}",
+       "open_subagent": "Open subagent {title}",
+-      "under": "Under {title}",
+       "working_first": "Working first",
+       "mark_all_read": "Mark all done as read",
+       "new_side_in": "New side chat in {name}",
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index 7c12e5a32e41cc7c05f1ab6f1cb5bd42f4bf48f2..759b05d2b8121ce20f43f7269d4bf3d16e59451c 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -3585,7 +3585,6 @@
+       "subagents": "子代理",
+       "open_side": "打开侧边对话 {title}",
+       "open_subagent": "打开子代理 {title}",
+-      "under": "位于 {title} 之下",
+       "working_first": "进行中的优先",
+       "mark_all_read": "将已完成的全部标为已读",
+       "new_side_in": "在 {name} 中新建侧边对话",
+diff --git a/apps/zgx/ui/screens/chat/lanes.luau b/apps/zgx/ui/screens/chat/lanes.luau
+index e8d2dc41dd831213a4433003566d26059f039c59..fae8c8e311d696bb1d276a528f3e3a98fb9506ec 100644
+--- a/apps/zgx/ui/screens/chat/lanes.luau
++++ b/apps/zgx/ui/screens/chat/lanes.luau
+@@ -34,6 +34,7 @@
+ local ds = require("@ds")
+ local locale = require("@ds/locale")
+ local SessionLanes = require("@ds/session_lanes")
++local SessionRow = require("@ds/session_row")
+ local sessions = require("@account/sessions")
+ local route = require("@app/screens/shell/route")
+ local store = require("@app/screens/chat/store")
+@@ -131,10 +132,10 @@ end
+ local CHILD = "chat:"
+ 
+ -- The open chat's subagents as the composer's Running tray lists them (its
+--- tasks, ds/composer_dock): running first, in the order they were spawned,
+--- the finished (done or failed) after, newest first, as the lanes card
+--- orders them. A subagent not heard from yet counts as running, as it does
+--- there. Each task's id is the subagent's doc (`ref`). With the chat
++-- tasks, ds/composer_dock): a tree, each chat under the chat that started
++-- it (`depth`, `last`, `on`: its place, SessionRow.nest), siblings ordered
++-- by `sort_by_branch_urgency`. A subagent not heard from yet counts as running, as it
++-- does there. Each task's id is the subagent's doc (`ref`). With the chat
+ -- (`session`), its child chats a Zeron chat started (`child_kind`, a
+ -- subagent's or a side chat's, made through Zeron's tools) are among them,
+ -- listed as a subagent is; those the person started aren't. A child chat's
+@@ -182,6 +183,7 @@ local function shows_in_tray(c: any): boolean
+ end
+ 
+ type Under = { chat: any, above: any? }
++type Branch = { task: any, spawned: number, children: { Branch } }
+ 
+ local function chats_under(session: string?): { Under }
+ 	local out = {}
+@@ -205,51 +207,101 @@ local function chats_under(session: string?): { Under }
+ 	return out
+ end
+ 
++local ASKING, ACTIVE, FINISHED = 1, 2, 3
++
++local function urgency(task: any): number
++	if task.ended then
++		return FINISHED
++	end
++	return if task.state == "approval" or task.state == "input" then ASKING else ACTIVE
++end
++
++local function chat_task(c: any): any
++	local task: any = {
++		id = CHILD .. c.id,
++		kind = "agent",
++		name = c.title,
++		detail = sessions.ran_on(c),
++	}
++	local st = c.status
++	if st == "working" or st == "waiting" or st == "input" then
++		task.since = c.since
++		task.stops = true
++		if st == "input" then
++			task.state = if asks:get()[c.id] == "approval" then "approval" else "input"
++			task.ask = ask_of(c.id)
++		elseif st == "waiting" then
++			task.state = "waiting"
++		end
++	else
++		task.ended = if st == "failed" then "failed" else "done"
++		task.failed = st == "failed" or nil
++	end
++	return task
++end
++
++local function sort_by_branch_urgency(rows: { Branch }): { Branch }
++	local rank: { [Branch]: number } = {}
++	local function branch_rank(b: Branch): number
++		local r = urgency(b.task)
++		for _, c in b.children do
++			r = math.min(r, branch_rank(c))
++		end
++		rank[b] = r
++		return r
++	end
++	for _, b in rows do
++		branch_rank(b)
++		b.children = sort_by_branch_urgency(b.children)
++	end
++	local sorted = table.clone(rows)
++	table.sort(sorted, function(a: Branch, b: Branch): boolean
++		if rank[a] ~= rank[b] then
++			return rank[a] < rank[b]
++		end
++		return if rank[a] == FINISHED then a.spawned > b.spawned else a.spawned < b.spawned
++	end)
++	return sorted
++end
++
+ function M.tasks(session: string?, children_only: boolean?): { any }
+-	local asking, active, finished = {}, {}, {}
++	local roots: { Branch } = {}
++	local spawned = 0
++	local function branch(task: any): Branch
++		spawned += 1
++		return { task = task, spawned = spawned, children = {} }
++	end
+ 	for _, s in if children_only then {} else subagents:get() do
+-		local task = { id = s.ref, kind = "agent", name = s.title }
++		local task: any = { id = s.ref, kind = "agent", name = s.title }
+ 		if s.status == "done" or s.status == "failed" then
+ 			task.ended = s.status
+ 			task.failed = s.status == "failed" or nil
+-			table.insert(finished, 1, task)
+-		else
+-			table.insert(active, task)
+ 		end
++		table.insert(roots, branch(task))
+ 	end
++	local placed: { [string]: Branch } = {}
+ 	for _, d in chats_under(session) do
+ 		local c = d.chat
++		local above = if d.above then placed[d.above.id] else nil
+ 		if shows_in_tray(c) then
+-			local ran = sessions.ran_on(c)
+-			local under = if d.above then locale.s("panel.home.under", { title = d.above.title }) else nil
+-			local task: any = {
+-				id = CHILD .. c.id,
+-				kind = "agent",
+-				name = c.title,
+-				detail = if under and ran then `{under} · {ran}` else under or ran,
+-			}
+-			local st = c.status
+-			if st == "working" or st == "waiting" or st == "input" then
+-				task.since = c.since
+-				task.stops = true
+-				if st == "input" then
+-					task.state = if asks:get()[c.id] == "approval" then "approval" else "input"
+-					task.ask = ask_of(c.id)
+-				elseif st == "waiting" then
+-					task.state = "waiting"
+-				end
+-				-- (What needs the person, first: a long list keeps it in view.)
+-				table.insert(if task.state == "approval" or task.state == "input" then asking else active, task)
+-			else
+-				task.ended = if st == "failed" then "failed" else "done"
+-				task.failed = st == "failed" or nil
+-				table.insert(finished, 1, task)
+-			end
++			local b = branch(chat_task(c))
++			placed[c.id] = b
++			table.insert(if above then above.children else roots, b)
++		elseif above then
++			placed[c.id] = above
+ 		end
+ 	end
+-	table.move(active, 1, #active, #asking + 1, asking)
+-	table.move(finished, 1, #finished, #asking + 1, asking)
+-	return asking
++	local out = {}
++	for _, n in SessionRow.nest(sort_by_branch_urgency(roots), function(b: Branch): { Branch }
++		return b.children
++	end) do
++		local task = n.item.task
++		task.depth = n.depth
++		task.last = n.last
++		task.on = n.on
++		table.insert(out, task)
++	end
++	return out
+ end
+ 
+ -- A tray row's subagent, opened as a tab of the session's panel; a child
+diff --git a/apps/zgx/ui/screens/panel/home.luau b/apps/zgx/ui/screens/panel/home.luau
+index 563c6177ee74d9ba8f18ca4a8bcc870077351983..aa0d63865d38895a300dc97870b93e9374136b02 100644
+--- a/apps/zgx/ui/screens/panel/home.luau
++++ b/apps/zgx/ui/screens/panel/home.luau
+@@ -873,7 +873,7 @@ local function lanes(props: Props, sid: string): Node
+ 					at = c.updated,
+ 					created = c.created,
+ 					child = c,
+-					detail = if above then locale.s("panel.home.under", { title = above.title }) else nil,
++					parent = if above then above.id else nil,
+ 					project = project_data(session_project),
+ 					device = device_data(c.device),
+ 				})
+diff --git a/apps/zgx/ui/shell_fixture.luau b/apps/zgx/ui/shell_fixture.luau
+index 87d2c2a3a408ec58bbf8840e535012f3d61ffbcd..7a26d50deca657a288ec248ca6e3c3c6a042d66f 100644
+--- a/apps/zgx/ui/shell_fixture.luau
++++ b/apps/zgx/ui/shell_fixture.luau
+@@ -1481,6 +1481,19 @@ ui.command {
+ 		ui.shared("chat.asks", {} :: { [string]: string }):set({})
+ 	end,
+ }
++ui.command {
++	id = "tidy_tree",
++	title = "A side chat's side chat's side chat asks",
++	run = function()
++		local kids = (model :: any).children
++		kids.a3[1].updated = NOW - 80
++		kids.t4 = {
++			{ id = "t5", parent = "t4", title = "Profile the runner", device = "mac", status = "input", updated = NOW - 10, created = NOW - 30, agent = "claude" },
++		}
++		publish()
++		ui.shared("chat.asks", {} :: { [string]: string }):set({ t5 = "question" })
++	end,
++}
+ -- Atlas crowded: six more sessions under its three, older than them
+ -- ("Atlas 1" the newest), so it shows its first five and "Show 4 more".
+ ui.command {
+diff --git a/apps/zgx/ui/tests/chat_tasks.test.luau b/apps/zgx/ui/tests/chat_tasks.test.luau
+index 7db2e51fc2f0172bfd7772581af43641e15d89d7..cbb1f32f578f4c948267c0ff497011afd7ce2cb7 100644
+--- a/apps/zgx/ui/tests/chat_tasks.test.luau
++++ b/apps/zgx/ui/tests/chat_tasks.test.luau
+@@ -257,7 +257,7 @@ test("work handed to subagents is a row each: connecting as it's handed over, th
+ 	expect(app:error()).to_be(nil)
+ end)
+ 
+-test("what a chat under a side chat asks is in the session's tray, saying where it's from, and answered there", function()
++test("what a chat under a side chat asks is in the session's tray, and answered there", function()
+ 	local app = mount("chat_fixture.luau")
+ 	app:resize(900, 700)
+ 	app:command("go_s2")
+@@ -268,7 +268,6 @@ test("what a chat under a side chat asks is in the session's tray, saying where
+ 	app:frames(40)
+ 	local tree = app:tree()
+ 	expect(tree).to_contain("Run the fuzzer")
+-	expect(tree).to_contain("Under Review the parser")
+ 	expect(tree).to_contain("cargo fuzz run parse")
+ 	app:click('role:button "Allow once"')
+ 	app:frames(5)
+@@ -278,3 +277,29 @@ test("what a chat under a side chat asks is in the session's tray, saying where
+ 	expect(app:state("calls")).to_contain("open_lane:s2:side_chat:k5")
+ 	expect(app:error()).to_be(nil)
+ end)
++
++local function at(app: any, title: string): (number, number)
++	local line = string.match(app:tree(`role:button "Open {title}" >> "{title}"`), "[^\n]+") or ""
++	local x, y = line:match(" (%-?[%d.]+),(%-?[%d.]+) [%d.]+x[%d.]+")
++	return tonumber(x) or 0, tonumber(y) or 0
++end
++
++test("the tray is a tree: each chat a step in under the one that started it, a branch asking for the person first", function()
++	local app = mount("chat_fixture.luau")
++	app:resize(900, 700)
++	app:command("go_s2")
++	app:frames(30)
++	app:command("delegated_tree")
++	app:frames(30)
++	app:click('role:button "Open Subagents"')
++	app:frames(40)
++	local x1, y1 = at(app, "Review the parser")
++	local x2, y2 = at(app, "Read the grammar")
++	local x3, y3 = at(app, "Run the fuzzer")
++	local x0, y0 = at(app, "Tidy the docs")
++	expect(x1 < x2 and x2 < x3).to_be(true)
++	expect(x3 - x2).to_be(x2 - x1)
++	expect(x0).to_be(x1)
++	expect(y1 < y2 and y2 < y3 and y3 < y0).to_be(true)
++	expect(app:error()).to_be(nil)
++end)
+diff --git a/apps/zgx/ui/tests/panel_home_nested.test.luau b/apps/zgx/ui/tests/panel_home_nested.test.luau
+index 7be446d3e95dc9179ec08a40d9de5c2573a710c8..df2edb0f9904c5987a8ca14bd1d6747a60fa45cd 100644
+--- a/apps/zgx/ui/tests/panel_home_nested.test.luau
++++ b/apps/zgx/ui/tests/panel_home_nested.test.luau
+@@ -1,15 +1,49 @@
+-test("a side chat's side chat is listed, under its parent", function()
++local LIST = "#panel-home-side-list"
++
++local function at(app: any, title: string): (number, number)
++	local line = string.match(app:tree(`{LIST} >> "{title}"`), "[^\n]+") or ""
++	local x, y = line:match(" (%-?[%d.]+),(%-?[%d.]+) [%d.]+x[%d.]+")
++	return tonumber(x) or 0, tonumber(y) or 0
++end
++
++local function open_home(app: any)
++	app:click('#shell-sidebar >> role:button "Tidy the tests"')
++	app:frames(20)
++	app:click('#titlebar >> role:button "Panel"')
++	expect(app:wait("#panel-empty", { timeout_ms = 15000 })).to_be(true)
++	app:frames(30)
++	expect(app:wait(`{LIST} >> "Split the slow suite"`, { timeout_ms = 15000 })).to_be(true)
++end
++
++test("a side chat's side chat is listed right under its parent, a step in", function()
+ 	local app = mount("shell_fixture.luau")
+ 	app:resize(1200, 900)
+ 	app:frames(30)
+ 	app:command("tidy_side_chats")
+ 	app:frames(10)
+-	app:click('#shell-sidebar >> role:button "Tidy the tests"')
+-	app:frames(20)
+-	app:click('#titlebar >> role:button "Panel"')
+-	expect(app:wait("#panel-empty", { timeout_ms = 15000 })).to_be(true)
++	open_home(app)
++	local px, py = at(app, "Split the slow suite")
++	local cx, cy = at(app, "Time each test")
++	local _, oy = at(app, "Drop the dead fixtures")
++	expect(cx > px).to_be(true)
++	expect(py < cy and cy < oy).to_be(true)
++	expect(app:error()).to_be(nil)
++end)
++
++test("three levels nest a step each, and the branch holding the newest lifts above its siblings", function()
++	local app = mount("shell_fixture.luau")
++	app:resize(1200, 900)
+ 	app:frames(30)
+-	expect(app:wait('#panel-home-side-list >> "Split the slow suite"', { timeout_ms = 15000 })).to_be(true)
+-	expect(app:has('#panel-home-side-list >> "Time each test"')).to_be(true)
+-	expect(app:has('#panel-home-side-list >> "Under Split the slow suite"')).to_be(true)
++	app:command("tidy_side_chats")
++	app:command("tidy_tree")
++	app:frames(10)
++	open_home(app)
++	local x1, y1 = at(app, "Split the slow suite")
++	local x2, y2 = at(app, "Time each test")
++	local x3, y3 = at(app, "Profile the runner")
++	local _, other = at(app, "Drop the dead fixtures")
++	expect(x1 < x2 and x2 < x3).to_be(true)
++	expect(x3 - x2).to_be(x2 - x1)
++	expect(y1 < y2 and y2 < y3 and y3 < other).to_be(true)
++	expect(app:error()).to_be(nil)
+ end)
+-- 
+2.50.1
+
