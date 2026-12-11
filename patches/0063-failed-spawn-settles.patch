@@ -1,0 +1,147 @@
+From cc327688910119065d507791e71219ba6f173ed0 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Fri, 11 Dec 2026 20:44:01 +0000
+Subject: [PATCH] A subagent whose spawn call fails settles as failed
+
+Claude's driver opens a spawn's subagent from its prompt as the call
+starts. When the call then fails (a PreToolUse hook blocks it), no
+subagent Done ever comes, so its chip stayed running in the tray and the
+sidebar counted it until the process ended. The spawn's error result now
+settles it as a failed subagent would.
+---
+ crates/engine/src/sessions.rs | 105 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 105 insertions(+)
+
+diff --git a/crates/engine/src/sessions.rs b/crates/engine/src/sessions.rs
+index 6dbf44700a52a4e6cbcb02a6e30920f91acb1108..84b89fe9ba8953af8cdab829c9f626a210a4beb5 100644
+--- a/crates/engine/src/sessions.rs
++++ b/crates/engine/src/sessions.rs
+@@ -5277,6 +5277,27 @@ impl SubagentSink {
+     }
+ }
+ 
++fn failed_spawn_done(
++    event: &AgentEvent,
++    subagents: &HashMap<String, SubagentSink>,
++) -> Option<AgentEvent> {
++    let AgentEvent::ToolResult {
++        id, is_error: true, ..
++    } = event
++    else {
++        return None;
++    };
++    subagents.contains_key(id).then(|| AgentEvent::Subagent {
++        parent_tool_use_id: id.clone(),
++        event: Box::new(AgentEvent::Done {
++            status: DoneStatus::Errored,
++            result: None,
++            error: None,
++            session_id: None,
++        }),
++    })
++}
++
+ /// The parent-chip refresh a tagged event implies, for the in-place (parked)
+ /// path — LIFECYCLE ONLY, mirroring the fold (live tails were rejected:
+ /// per-delta chip rewrites grew the parent doc for the whole run).
+@@ -6909,6 +6930,9 @@ async fn drive_run(
+             }
+             continue;
+         }
++        if let Some(done) = failed_spawn_done(&event, &subagents) {
++            prepared_events.push_front(done);
++        }
+ 
+         // Any stream activity proves the run is alive — keep the session's
+         // freshness inside the UI's 45s staleness window (throttled), and
+@@ -8830,6 +8854,87 @@ mod tests {
+         core.sessions.shutdown().await;
+     }
+ 
++    #[tokio::test]
++    async fn a_spawn_whose_call_fails_settles_its_subagent_as_failed() {
++        use super::*;
++        let (feed, rx) = mpsc::unbounded_channel();
++        let registry = HarnessRegistry::new();
++        registry.register(Arc::new(FeedHarness {
++            feed: Mutex::new(Some(rx)),
++        }));
++        let dir = tempfile::tempdir().unwrap();
++        let core =
++            crate::EngineCore::assemble(dir.path(), Arc::new(registry), HarnessId::Mock, None)
++                .unwrap();
++        let chat = "chat-blocked-spawn";
++        core.sessions
++            .dispatch(chat, HarnessId::Mock, request(), None)
++            .await
++            .unwrap();
++        for event in [
++            started(),
++            AgentEvent::ToolCall {
++                id: "spawn-1".into(),
++                call: zeron_proto::ToolCall::Unknown {
++                    name: "Agent: explore".into(),
++                    input: None,
++                },
++            },
++            AgentEvent::Subagent {
++                parent_tool_use_id: "spawn-1".into(),
++                event: Box::new(AgentEvent::UserMessage {
++                    text: "Explore the build.".into(),
++                }),
++            },
++            AgentEvent::ToolResult {
++                id: "spawn-1".into(),
++                is_error: true,
++                output: Some("PreToolUse:Agent hook error: Blocked Agent".into()),
++                diff: None,
++                preview_paths: Vec::new(),
++                image_payloads: Vec::new(),
++                exit_code: None,
++            },
++            text("retrying"),
++        ] {
++            feed.send(event).unwrap();
++        }
++        let chip_status = || {
++            core.doc_host
++                .open(chat)
++                .ok()
++                .and_then(|h| h.doc().read_entries().ok())
++                .unwrap_or_default()
++                .into_iter()
++                .flat_map(|e| e.parts)
++                .find_map(|p| match p {
++                    MessagePart::Tool {
++                        id,
++                        subagent_status,
++                        ..
++                    } if id == "spawn-1" => Some(subagent_status),
++                    _ => None,
++                })
++        };
++        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
++        while chip_status() != Some(Some(zeron_doc::SubagentStatus::Failed)) {
++            assert!(
++                tokio::time::Instant::now() < deadline,
++                "the chip settles failed, not {:?}",
++                chip_status()
++            );
++            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
++        }
++        assert_eq!(
++            core.sessions
++                .session_status(chat)
++                .map(|s| s.running_subagents),
++            Some(0)
++        );
++        feed.send(done(DoneStatus::Completed)).unwrap();
++        core.sessions.shutdown().await;
++    }
++
+     fn done(status: DoneStatus) -> AgentEvent {
+         AgentEvent::Done {
+             status,
+-- 
+2.50.1
+
