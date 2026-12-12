@@ -1,4 +1,4 @@
-From b636e5b9b4b0261527dca7e5753acf02bf56687d Mon Sep 17 00:00:00 2001
+From b9c2dd6bfe72f16aff9aa068a0a7c7a7568d4eab Mon Sep 17 00:00:00 2001
 From: hoangvu12 <hggaming91@gmail.com>
 Date: Fri, 11 Dec 2026 22:17:40 +0000
 Subject: [PATCH] Nested chats show as a tree in the tray and the panel home
@@ -18,19 +18,27 @@ its tree; only branches done all through fold behind "N finished".
 Panel home: siblings keep the view's order (its sort, "working first"),
 each ranked by the most recent lane in its branch; one in a state keeps
 its ancestors listed past "Show N more" and in a folded group.
+
+A side chat on another device or in another project than its parent is
+listed in its top-level chat's group, under its parent, once; its second
+line names the device or project that differs from the group's, even in
+the compact view. A side chat whose parent isn't listed stays a
+top-level row in its own group.
 ---
  apps/zgx/ui/chat_fixture.luau                 |  24 +++
- apps/zgx/ui/ds/composer_dock.luau             | 119 ++++++++++++---
- apps/zgx/ui/ds/panel_home.luau                | 143 +++++++++++++++---
- apps/zgx/ui/ds/session_row.luau               |  33 +++-
+ apps/zgx/ui/ds/composer_dock.luau             | 119 +++++++++--
+ apps/zgx/ui/ds/panel_home.luau                | 202 ++++++++++++++++--
+ apps/zgx/ui/ds/session_row.luau               |  33 ++-
  apps/zgx/ui/locales/en.json                   |   1 -
  apps/zgx/ui/locales/zh-Hans.json              |   1 -
- apps/zgx/ui/screens/chat/lanes.luau           | 126 ++++++++++-----
+ apps/zgx/ui/panel_cross_device_fixture.luau   |  57 +++++
+ apps/zgx/ui/screens/chat/lanes.luau           | 126 +++++++----
  apps/zgx/ui/screens/panel/home.luau           |   2 +-
  apps/zgx/ui/shell_fixture.luau                |  13 ++
- apps/zgx/ui/tests/chat_tasks.test.luau        |  29 +++-
- apps/zgx/ui/tests/panel_home_nested.test.luau |  50 +++++-
- 11 files changed, 449 insertions(+), 92 deletions(-)
+ apps/zgx/ui/tests/chat_tasks.test.luau        |  29 ++-
+ apps/zgx/ui/tests/panel_home_nested.test.luau |  91 +++++++-
+ 12 files changed, 602 insertions(+), 96 deletions(-)
+ create mode 100644 apps/zgx/ui/panel_cross_device_fixture.luau
 
 diff --git a/apps/zgx/ui/chat_fixture.luau b/apps/zgx/ui/chat_fixture.luau
 index 7ed9032776279cf051a4492cf2156937456bf46d..362b36447b4853be5ab25a789eb9d5c0640d5ada 100644
@@ -263,7 +271,7 @@ index aa316ac10d23756ccbbe1305591dc96164b9f117..1ae5b84dfb90b0ae1ecf90585dcad1e3
  					else
  						table.insert(out, { kind = "task", task = t } :: Listed)
 diff --git a/apps/zgx/ui/ds/panel_home.luau b/apps/zgx/ui/ds/panel_home.luau
-index 14348c0a96aad8b02347790b87f65d8dd882c5a7..3f3c95327298d64b4b10f954553c5ed299a76375 100644
+index 14348c0a96aad8b02347790b87f65d8dd882c5a7..bd5ad0f7f9d2eca1e7701fe6b1d2443f5e644f6a 100644
 --- a/apps/zgx/ui/ds/panel_home.luau
 +++ b/apps/zgx/ui/ds/panel_home.luau
 @@ -195,6 +195,9 @@ export type Lane = {
@@ -285,7 +293,86 @@ index 14348c0a96aad8b02347790b87f65d8dd882c5a7..3f3c95327298d64b4b10f954553c5ed2
  }
  
  -- A part of lanes (side chats, subagents) as the sidebar draws its own: a
-@@ -449,6 +454,58 @@ function M.Lanes(props: LanesProps): Node
+@@ -361,11 +366,61 @@ function M.Lanes(props: LanesProps): Node
+ 			cloud = d ~= nil and d.cloud == true,
+ 		}
+ 	end
++	local all = ui.computed(props.items)
++	local tops = ui.computed(function(): { [string]: Lane }
++		local by_id: { [string]: Lane } = {}
++		for _, l in all:get() do
++			by_id[l.id] = l
++		end
++		local out: { [string]: Lane } = {}
++		for _, l in all:get() do
++			local top, seen = l, { [l] = true }
++			while top.parent and by_id[top.parent] and not seen[by_id[top.parent]] do
++				top = by_id[top.parent]
++				seen[top] = true
++			end
++			out[l.id] = top
++		end
++		return out
++	end)
++	local function group_root(l: Lane): Lane
++		return tops:get()[l.id] or l
++	end
++	local function project_away(l: Lane): boolean
++		local top = group_root(l)
++		return (if l.project then l.project.id else nil) ~= (if top.project then top.project.id else nil)
++	end
++	local function device_away(l: Lane): boolean
++		local top = group_root(l)
++		return (if l.device then l.device.id else nil) ~= (if top.device then top.device.id else nil)
++	end
++	local function away_from_group(l: Lane): boolean
++		local by = organize()
++		return (SessionRow.groups_by(by, "project") and project_away(l)) or (SessionRow.groups_by(by, "device") and device_away(l))
++	end
++	local function compact_of(l: Lane): boolean
++		return compact() and not away_from_group(l)
++	end
++	local UNGROUPED = SessionRow.organize_key({})
++	local LOCATION_SHOWN = true
++	local function away_detail(l: Lane): string
++		return SessionRow.detail(
++			if l.project and project_away(l) then l.project.name else nil,
++			if l.device and device_away(l) then l.device.name else nil,
++			l.branch,
++			UNGROUPED,
++			LOCATION_SHOWN,
++			on("branch")
++		)
++	end
+ 	-- Its second line, by the sidebar's rule (ds/session_row `detail`).
+ 	local function detail_of(l: Lane): string
+ 		if l.detail then
+ 			return l.detail
+ 		end
++		if away_from_group(l) then
++			return away_detail(l)
++		end
+ 		return SessionRow.detail(
+ 			if l.project then l.project.name else nil,
+ 			if l.device then l.device.name else nil,
+@@ -382,7 +437,6 @@ function M.Lanes(props: LanesProps): Node
+ 		end
+ 		return l.at or -math.huge
+ 	end
+-	local all = ui.computed(props.items)
+ 	-- The one group's pager, when the part has one group (under the list).
+ 	local solo: Item? = nil
+ 	local solo_state = ui.use_state(nil :: Item?)
+@@ -417,7 +471,7 @@ function M.Lanes(props: LanesProps): Node
+ 			local order: { string } = {}
+ 			local by: { [string]: Node_ } = {}
+ 			for _, l in lanes do
+-				local group = if level then group_at(l, level, prefix) else nil
++				local group = if level then group_at(group_root(l), level, prefix) else nil
+ 				local key = if group then group.key else `{prefix}all`
+ 				local g = by[key]
+ 				if not g then
+@@ -449,6 +503,58 @@ function M.Lanes(props: LanesProps): Node
  			end
  			return out
  		end
@@ -344,7 +431,7 @@ index 14348c0a96aad8b02347790b87f65d8dd882c5a7..3f3c95327298d64b4b10f954553c5ed2
  		local lv = levels()
  		local tops = grouped(list, lv[1], "")
  		if lv[2] then
-@@ -524,27 +581,58 @@ function M.Lanes(props: LanesProps): Node
+@@ -524,27 +630,58 @@ function M.Lanes(props: LanesProps): Node
  				return
  			end
  			local lanes = g.lanes
@@ -414,15 +501,19 @@ index 14348c0a96aad8b02347790b87f65d8dd882c5a7..3f3c95327298d64b4b10f954553c5ed2
  			end
  			if paged then
  				local pager: Item = { kind = "pager", key = `p:{gkey}`, gkey = gkey, group = g.group, path = here, n = hidden, whole = whole, last = true, groups = #tops }
-@@ -578,6 +666,7 @@ function M.Lanes(props: LanesProps): Node
+@@ -578,9 +715,10 @@ function M.Lanes(props: LanesProps): Node
  	-- Each row's height in the list (with the list's gap under it): a lane's
  	-- as the sidebar's density makes it, a header's and a pager's a line.
  	local GAP = M.LANE_H - SessionRow.SLOT
 +	local WORDS_TRUNK = 12.5
  	local function item_h(it: Item): number
  		if it.kind == "lane" then
- 			return SessionRow.row_h(compact(), detail_of(it.lane :: Lane)) + GAP
-@@ -684,7 +773,7 @@ function M.Lanes(props: LanesProps): Node
+-			return SessionRow.row_h(compact(), detail_of(it.lane :: Lane)) + GAP
++			return SessionRow.row_h(compact_of(it.lane :: Lane), detail_of(it.lane :: Lane)) + GAP
+ 		end
+ 		return M.LANE_H
+ 	end
+@@ -684,7 +822,7 @@ function M.Lanes(props: LanesProps): Node
  	-- outer group's gutter. With no groups, none.
  	local function trunk_of(g: LaneGroup?): number
  		if g and g.kind == "project" and not on("project_icon") then
@@ -431,7 +522,7 @@ index 14348c0a96aad8b02347790b87f65d8dd882c5a7..3f3c95327298d64b4b10f954553c5ed2
  		end
  		return SessionRow.SLOT / 2
  	end
-@@ -695,6 +784,14 @@ function M.Lanes(props: LanesProps): Node
+@@ -695,6 +833,14 @@ function M.Lanes(props: LanesProps): Node
  		end
  		return x
  	end
@@ -446,7 +537,7 @@ index 14348c0a96aad8b02347790b87f65d8dd882c5a7..3f3c95327298d64b4b10f954553c5ed2
  	-- A row's place on its groups' trees: a lane's or a pager's, on its
  	-- group's trunk; a header's, on its outer group's (an inner group's).
  	local function tree_of(now: State<any>): () -> SessionRow.Tree?
-@@ -703,15 +800,13 @@ function M.Lanes(props: LanesProps): Node
+@@ -703,15 +849,13 @@ function M.Lanes(props: LanesProps): Node
  			if it == nil then
  				return nil
  			end
@@ -464,7 +555,7 @@ index 14348c0a96aad8b02347790b87f65d8dd882c5a7..3f3c95327298d64b4b10f954553c5ed2
  				end,
  				last = function(): boolean
  					local cur = now:get() :: Item?
-@@ -719,10 +814,20 @@ function M.Lanes(props: LanesProps): Node
+@@ -719,10 +863,20 @@ function M.Lanes(props: LanesProps): Node
  				end,
  				through = function(): { number }
  					local cur = now:get() :: Item?
@@ -477,17 +568,28 @@ index 14348c0a96aad8b02347790b87f65d8dd882c5a7..3f3c95327298d64b4b10f954553c5ed2
 +					local path = cur.path or {}
 +					if cur.through and #path >= 1 then
 +						table.insert(out, trunk_at(path, 1))
-+					end
+ 					end
+-					return {}
 +					for _, level in cur.on or {} do
 +						if level >= 1 or #path >= 1 then
 +							table.insert(out, level_trunk(path, level))
 +						end
- 					end
--					return {}
++					end
 +					return out
  				end,
  			}
  		end
+@@ -841,7 +995,9 @@ function M.Lanes(props: LanesProps): Node
+ 				else nil,
+ 			tooltip_placement = if tip then require("@self/icon_button").placement("left") else nil,
+ 			SessionRow.Row {
+-				compact = compact,
++				compact = function(): boolean
++					return compact_of(lane())
++				end,
+ 				detail = function(): string
+ 					return detail_of(lane())
+ 				end,
 diff --git a/apps/zgx/ui/ds/session_row.luau b/apps/zgx/ui/ds/session_row.luau
 index eb7a4e77c77ae2bedd18e245915f4d6533aae262..fdac050db18afd09bba7c51ea6b48952e91aba2c 100644
 --- a/apps/zgx/ui/ds/session_row.luau
@@ -577,6 +679,69 @@ index 7c12e5a32e41cc7c05f1ab6f1cb5bd42f4bf48f2..759b05d2b8121ce20f43f7269d4bf3d1
        "working_first": "进行中的优先",
        "mark_all_read": "将已完成的全部标为已读",
        "new_side_in": "在 {name} 中新建侧边对话",
+diff --git a/apps/zgx/ui/panel_cross_device_fixture.luau b/apps/zgx/ui/panel_cross_device_fixture.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..c36e766983b4432ae35644c9606b8693f50e45b8
+--- /dev/null
++++ b/apps/zgx/ui/panel_cross_device_fixture.luau
+@@ -0,0 +1,57 @@
++ui.theme.strict("warn")
++local ds = require("@ds")
++ds.setup()
++local PanelHome = require("@ds/panel_home")
++
++local NOW = os.time()
++local MAC = { id = "mac", name = "MacBook Pro", here = true }
++local BOX = { id = "box", name = "devbox" }
++local lanes = {
++	{ id = "t1", title = "Split the slow suite", agent = "claude", at = NOW - 40, created = NOW - 90, device = MAC },
++	{ id = "t2", title = "Drop the dead fixtures", agent = "claude", at = NOW - 50, created = NOW - 90, device = MAC },
++	{ id = "t4", title = "Time each test", agent = "claude", at = NOW - 30, created = NOW - 60, device = BOX, parent = "t1" },
++	{ id = "t6", title = "Bisect the flake", agent = "claude", at = NOW - 20, created = NOW - 60, device = BOX, parent = "archived-side" },
++}
++
++local folded = ui.state("panel_lanes_folded", {} :: { [string]: boolean })
++local whole = ui.state("panel_lanes_whole", {} :: { [string]: boolean })
++
++return ui.component(function(): Node
++	return ui.column {
++		w = 420,
++		h = 600,
++		p = "$space.3",
++		bg = "$background",
++		PanelHome.Lanes {
++			id = "lanes",
++			list = "lanes-list",
++			label = "Side chats",
++			open = function(): boolean
++				return true
++			end,
++			on_toggle = function() end,
++			items = function(): { any }
++				return lanes
++			end,
++			name = function(l: any): string
++				return `Open side chat {l.title}`
++			end,
++			on_open = function() end,
++			group_open = function(key: string): boolean
++				return not folded:get()[key]
++			end,
++			on_group_toggle = function(key: string)
++				folded:set_key({ key }, not folded:peek()[key])
++			end,
++			expanded = function(key: string): boolean
++				return whole:get()[key] == true
++			end,
++			on_expand = function(key: string, all: boolean)
++				whole:set_key({ key }, all)
++			end,
++			view = function(): any
++				return { organize = "device", compact = true }
++			end,
++		},
++	}
++end)({})
 diff --git a/apps/zgx/ui/screens/chat/lanes.luau b/apps/zgx/ui/screens/chat/lanes.luau
 index e8d2dc41dd831213a4433003566d26059f039c59..fae8c8e311d696bb1d276a528f3e3a98fb9506ec 100644
 --- a/apps/zgx/ui/screens/chat/lanes.luau
@@ -836,10 +1001,10 @@ index 7db2e51fc2f0172bfd7772581af43641e15d89d7..cbb1f32f578f4c948267c0ff497011af
 +	expect(app:error()).to_be(nil)
 +end)
 diff --git a/apps/zgx/ui/tests/panel_home_nested.test.luau b/apps/zgx/ui/tests/panel_home_nested.test.luau
-index 7be446d3e95dc9179ec08a40d9de5c2573a710c8..df2edb0f9904c5987a8ca14bd1d6747a60fa45cd 100644
+index 7be446d3e95dc9179ec08a40d9de5c2573a710c8..004a5c4cfe230951244086e1f72e342304c32463 100644
 --- a/apps/zgx/ui/tests/panel_home_nested.test.luau
 +++ b/apps/zgx/ui/tests/panel_home_nested.test.luau
-@@ -1,15 +1,49 @@
+@@ -1,15 +1,90 @@
 -test("a side chat's side chat is listed, under its parent", function()
 +local LIST = "#panel-home-side-list"
 +
@@ -880,10 +1045,7 @@ index 7be446d3e95dc9179ec08a40d9de5c2573a710c8..df2edb0f9904c5987a8ca14bd1d6747a
 +test("three levels nest a step each, and the branch holding the newest lifts above its siblings", function()
 +	local app = mount("shell_fixture.luau")
 +	app:resize(1200, 900)
- 	app:frames(30)
--	expect(app:wait('#panel-home-side-list >> "Split the slow suite"', { timeout_ms = 15000 })).to_be(true)
--	expect(app:has('#panel-home-side-list >> "Time each test"')).to_be(true)
--	expect(app:has('#panel-home-side-list >> "Under Split the slow suite"')).to_be(true)
++	app:frames(30)
 +	app:command("tidy_side_chats")
 +	app:command("tidy_tree")
 +	app:frames(10)
@@ -895,6 +1057,50 @@ index 7be446d3e95dc9179ec08a40d9de5c2573a710c8..df2edb0f9904c5987a8ca14bd1d6747a
 +	expect(x1 < x2 and x2 < x3).to_be(true)
 +	expect(x3 - x2).to_be(x2 - x1)
 +	expect(y1 < y2 and y2 < y3 and y3 < other).to_be(true)
++	expect(app:error()).to_be(nil)
++end)
++
++local function box_of(app: any, target: string): (number, number)
++	local line = string.match(app:tree(target), "[^\n]+") or ""
++	local x, y = line:match(" (%-?[%d.]+),(%-?[%d.]+) [%d.]+x[%d.]+")
++	return tonumber(x) or 0, tonumber(y) or 0
++end
++
++test("a side chat on another device than its parent is listed once, under its parent in its parent's group, saying where it runs", function()
++	local app = mount("panel_cross_device_fixture.luau")
++	app:resize(500, 700)
++	app:frames(60)
++	local ROW = 'role:button "Open side chat Time each test"'
++	expect(app:count(ROW)).to_be(1)
++	local tall = string.match(app:tree(ROW), " [%d.]+x([%d.]+)")
++	local compact = string.match(app:tree('role:button "Open side chat Split the slow suite"'), " [%d.]+x([%d.]+)")
++	expect(tonumber(tall) > tonumber(compact)).to_be(true)
++	local px, py = box_of(app, '#lanes-list >> "Split the slow suite"')
++	local cx, cy = box_of(app, '#lanes-list >> "Time each test"')
++	local _, oy = box_of(app, '#lanes-list >> "Drop the dead fixtures"')
++	local _, gy = box_of(app, '#lanes-list >> role:button "MacBook Pro"')
++	expect(cx > px).to_be(true)
++	expect(gy < py and py < cy and cy < oy).to_be(true)
++	expect(app:tree(ROW)).to_contain('"devbox"')
++	app:click('#lanes-list >> role:button "MacBook Pro"')
++	app:frames(30)
++	expect(app:tree('#lanes-list >> role:button "MacBook Pro"')).to_contain('"3"')
++	expect(app:error()).to_be(nil)
++end)
++
++test("a side chat whose parent isn't listed stays, a top-level row in its own device's group", function()
++	local app = mount("panel_cross_device_fixture.luau")
++	app:resize(500, 700)
+ 	app:frames(30)
+-	expect(app:wait('#panel-home-side-list >> "Split the slow suite"', { timeout_ms = 15000 })).to_be(true)
+-	expect(app:has('#panel-home-side-list >> "Time each test"')).to_be(true)
+-	expect(app:has('#panel-home-side-list >> "Under Split the slow suite"')).to_be(true)
++	expect(app:count('role:button "Open side chat Bisect the flake"')).to_be(1)
++	local rx = box_of(app, '#lanes-list >> "Split the slow suite"')
++	local ox, oy = box_of(app, '#lanes-list >> "Bisect the flake"')
++	local _, gy = box_of(app, '#lanes-list >> role:button "devbox"')
++	expect(ox).to_be(rx)
++	expect(gy < oy).to_be(true)
 +	expect(app:error()).to_be(nil)
  end)
 -- 
