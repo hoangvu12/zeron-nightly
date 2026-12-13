@@ -1,4 +1,4 @@
-From 828e9bd43548c237cb5cb33355111b51c7186fff Mon Sep 17 00:00:00 2001
+From f2f65003d85b7e18aeb5d11890efa5478a230b09 Mon Sep 17 00:00:00 2001
 From: hoangvu12 <hggaming91@gmail.com>
 Date: Sun, 13 Dec 2026 16:47:34 +0000
 Subject: [PATCH] Bots: workers show as handoff rows in the bot's chat
@@ -24,23 +24,23 @@ Subject: [PATCH] Bots: workers show as handoff rows in the bot's chat
  create mode 100644 apps/zgx/ui/tests/bot_workers.test.luau
 
 diff --git a/apps/zgx/src/bots.rs b/apps/zgx/src/bots.rs
-index ac1cd98db3f4658487c7b854e27ff9da54bdd49f..2c32bab94e9d9b3729182c6e5ece20cf1fe201e8 100644
+index dff6a09f5cf6a5ff7c19481cf033c1935e503e79..63ef6f9f27bdaa8b57a068582f0f2b30ff72015a 100644
 --- a/apps/zgx/src/bots.rs
 +++ b/apps/zgx/src/bots.rs
-@@ -3,7 +3,11 @@
- //!
- //!   bots.list                    `{ bots }`
- //!   bots.create { name, role }   `{ bot }`, its chat made on this device
+@@ -8,7 +8,11 @@
+ //!   bots.create_section { name }            `{ section }`
+ //!   bots.rename_section { id, name }        `{ section }`
+ //!   bots.delete_section { id }              its bots go back to Unassigned
 +//!   bots.workers { chatId, targetDeviceId? }
-+//!                                `{ workers }`: the chats bot `chatId` handed
-+//!                                work to, from its host's delegated tasks
++//!                                           `{ workers }`: the chats bot `chatId` handed
++//!                                           work to, from its host's delegated tasks
  
 +use serde_json::{Value as Json, json};
  use zgx_script::{ScriptHost, Value};
  
  use crate::engine;
-@@ -14,8 +18,33 @@ async fn on(method: &str, arg: Value) -> Result<Value, String> {
-     Ok(json_value(&reply))
+@@ -29,12 +33,62 @@ fn change(host: &ScriptHost, action: &str, method: &'static str, allowed: fn() -
+     });
  }
  
 +fn workers_of(tasks: &Json) -> Json {
@@ -65,17 +65,17 @@ index ac1cd98db3f4658487c7b854e27ff9da54bdd49f..2c32bab94e9d9b3729182c6e5ece20cf
 +}
 +
  pub fn install(host: &ScriptHost) {
+     use crate::plugins::preview::refuse;
      host.async_action("bots.list", |arg| on("ListBots", arg));
 +    host.async_action("bots.workers", |arg| async move {
 +        let tasks = engine::get().call("ListDelegatedTasks", value_json(&arg)).await?;
 +        Ok(json_value(&workers_of(&tasks)))
 +    });
-     host.async_action("bots.create", |arg| {
-         let allowed = crate::plugins::preview::refuse("bots.create");
-         async move {
-@@ -24,3 +53,28 @@ pub fn install(host: &ScriptHost) {
-         }
-     });
+     change(host, "bots.create", "CreateBot", || refuse("bots.create"));
+     change(host, "bots.file", "FileBot", || refuse("bots.file"));
+     change(host, "bots.create_section", "CreateBotSection", || refuse("bots.create_section"));
+     change(host, "bots.rename_section", "RenameBotSection", || refuse("bots.rename_section"));
+     change(host, "bots.delete_section", "DeleteBotSection", || refuse("bots.delete_section"));
  }
 +
 +#[cfg(test)]
@@ -115,29 +115,31 @@ index a982b249ff3b37e84bbbad536d74a4d4c33e5259..513a7d4692032075bb34f7d4ab993c84
          ("model", opt(c["config"]["model"].as_str())),
          // At work (or asking): since when, in Unix seconds.
 diff --git a/apps/zgx/ui/account/bots.luau b/apps/zgx/ui/account/bots.luau
-index 1f07e264845fc44e9440a049062b58fe7b8ffe87..9f4fbab5f290cfe88f5337a5c863c76e2971ad85 100644
+index 900a6f540142e9b6e17a788790003d4a428c8c7e..0123d93e140105c3b9ca1c01133fa96a0931cfce 100644
 --- a/apps/zgx/ui/account/bots.luau
 +++ b/apps/zgx/ui/account/bots.luau
-@@ -7,12 +7,18 @@
- --   bots.refresh()            read them again
- --   bots.watch()              keep reading them while the app runs
- --   bots.create(name, role)   a promise of { bot }
-+--   bots.workers:get()        { [chatId] = Worker }: the chats a bot handed
-+--                             work to, as its engine keeps them
-+--   bots.read_workers(chat, device)  read bot `chat`'s workers again
+@@ -12,14 +12,20 @@
+ --   bots.create_section(name)          a promise of { section }
+ --   bots.rename_section(id, name)
+ --   bots.delete_section(id)            its bots go back to Unassigned
++--   bots.workers:get()                 { [chatId] = Worker }: the chats a bot
++--                                      handed work to, as its engine keeps them
++--   bots.read_workers(chat, device)    read bot `chat`'s workers again
  
  local M = {}
  
- export type Bot = { chatId: string, name: string, role: string, createdAt: number, shape: string?, color: string? }
+ export type Bot = { chatId: string, name: string, role: string, sectionId: string?, createdAt: number, shape: string?, color: string? }
+ export type Section = { id: string, name: string }
 +export type TaskStatus = "queued" | "running" | "awaitingInput" | "completed" | "failed" | "cancelled"
 +export type Worker = { chat: string, title: string, status: TaskStatus, step: string?, result: string?, started: number, settled: number? }
  
  M.now = ui.state("bots", {} :: { Bot })
+ M.sections = ui.state("bots_sections", {} :: { Section })
 +M.workers = ui.state("bot_workers", {} :: { [string]: Worker })
  
  function M.refresh()
  	ui.call("bots.list", {}):after(function(listing: any)
-@@ -32,6 +38,19 @@ function M.watch()
+@@ -40,6 +46,19 @@ function M.watch()
  	ui.every(5000, M.refresh)
  end
  
@@ -170,10 +172,10 @@ index 13a9d7703e1234239509bea9e6c3552b2ddf76bb..61d605bd1e47bde7aab717d1a035345e
  	model: string?,
  	-- At work (or asking): since when, in Unix seconds.
 diff --git a/apps/zgx/ui/bots_stub.luau b/apps/zgx/ui/bots_stub.luau
-index 5d8764ffce5ab2ebdea112493d9ce13f83ca5bcb..5b88f2da3ca49c372767bc421c3a1e75f1cbcfea 100644
+index 04394bc035bfe909c50c77691d046bb3b8643807..72eae09fe37b1b1df5c1f2a852807e5db3b47b33 100644
 --- a/apps/zgx/ui/bots_stub.luau
 +++ b/apps/zgx/ui/bots_stub.luau
-@@ -27,6 +27,7 @@ end
+@@ -81,6 +81,7 @@ end
  
  bots.refresh = function() end
  bots.watch = function() end
@@ -271,10 +273,10 @@ index e7d2e4dd777667ddaca33b397248f7bec9a279e8..f7e13f108987e25d97d792711cd14baf
  }
 +
 diff --git a/apps/zgx/ui/ds/locale_en.luau b/apps/zgx/ui/ds/locale_en.luau
-index 9edf6bdca967ec7cd450a86b681501e204df81d9..cc6968ef9fc4113e25fc347ce1fa36da220b8bd9 100644
+index 4acdf020d65a29fc39d062cc35d48a08cfa81721..7dc8f7f2e1c7f6b78f58ac03e5ad43a3bc3ffaed 100644
 --- a/apps/zgx/ui/ds/locale_en.luau
 +++ b/apps/zgx/ui/ds/locale_en.luau
-@@ -637,6 +637,14 @@ return {
+@@ -638,6 +638,14 @@ return {
  	["ds.transcript.scheduled_edit"] = "Edit…",
  	["ds.transcript.created_routine"] = "Created routine",
  	["ds.transcript.created_routine_label"] = "Created routine {routine}, edit it",
@@ -681,10 +683,10 @@ index 0000000000000000000000000000000000000000..9ba63da7477c7358354e3d429033f331
 +
 +return M
 diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
-index 7961675e3a0202ad1ab99cabd969690232510d01..4ac25c6e0035706d95a9a103c185d3cda19246c1 100644
+index 365a4e12f91511fe6f0ac14dbf28dd4caac05206..23c4a88b845f1b14d48d3538f27401000b14df93 100644
 --- a/apps/zgx/ui/locales/en.json
 +++ b/apps/zgx/ui/locales/en.json
-@@ -801,7 +801,17 @@
+@@ -802,7 +802,17 @@
        "scheduled_run": "Scheduled run of {title} at {time}",
        "scheduled_edit": "Edit…",
        "created_routine": "Created routine",
@@ -704,10 +706,10 @@ index 7961675e3a0202ad1ab99cabd969690232510d01..4ac25c6e0035706d95a9a103c185d3cd
      "user_message": {
        "open_named": "Open {name}",
 diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
-index 79b31eacd0cae96f701a7de9ed2e061524175d19..38aea6280ec18e9c8a69a8c4581307ee3e67f9da 100644
+index 993d6bf3ed7e766fe6459fb6c1c57a52a8c36dbc..a1e554780c293430a1212ceb0bdec340d9c01249 100644
 --- a/apps/zgx/ui/locales/zh-Hans.json
 +++ b/apps/zgx/ui/locales/zh-Hans.json
-@@ -801,7 +801,17 @@
+@@ -802,7 +802,17 @@
        "scheduled_run": "Scheduled run of {title} at {time}",
        "scheduled_edit": "Edit…",
        "created_routine": "Created routine",
