@@ -1,0 +1,1516 @@
+From 790198feb482ab8597fa20c68a5cf533eacbeb5c Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Sun, 13 Dec 2026 16:20:30 +0000
+Subject: [PATCH] nightly: bots: characters: 18 shapes in 9 colours, moving
+ through each state; a bot's sidebar row shows its face, blinking and reacting
+ once to a change (0067)
+
+---
+ apps/zgx/ui/account/bots.luau          |   2 +-
+ apps/zgx/ui/ds/character.luau          | 952 +++++++++++++++++++++++++
+ apps/zgx/ui/ds/character_view.luau     | 168 +++++
+ apps/zgx/ui/ds/session_row.luau        |  26 +-
+ apps/zgx/ui/screens/shell/sidebar.luau |  14 +-
+ apps/zgx/ui/tests/bots.test.luau       |  11 +
+ apps/zgx/ui/tests/character.test.luau  | 216 ++++++
+ 7 files changed, 1385 insertions(+), 4 deletions(-)
+ create mode 100644 apps/zgx/ui/ds/character.luau
+ create mode 100644 apps/zgx/ui/ds/character_view.luau
+ create mode 100644 apps/zgx/ui/tests/character.test.luau
+
+diff --git a/apps/zgx/ui/account/bots.luau b/apps/zgx/ui/account/bots.luau
+index 83f29a0e1e1c365459de9455cf0d2e3b5fec30c7..1f07e264845fc44e9440a049062b58fe7b8ffe87 100644
+--- a/apps/zgx/ui/account/bots.luau
++++ b/apps/zgx/ui/account/bots.luau
+@@ -10,7 +10,7 @@
+ 
+ local M = {}
+ 
+-export type Bot = { chatId: string, name: string, role: string, createdAt: number }
++export type Bot = { chatId: string, name: string, role: string, createdAt: number, shape: string?, color: string? }
+ 
+ M.now = ui.state("bots", {} :: { Bot })
+ 
+diff --git a/apps/zgx/ui/ds/character.luau b/apps/zgx/ui/ds/character.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..7c318be6b6059cb680fd1726e04b4d39bdeb2610
+--- /dev/null
++++ b/apps/zgx/ui/ds/character.luau
+@@ -0,0 +1,952 @@
++local palette = require("./palette")
++
++local rad, sin, cos, abs, max, min, sqrt, pi, exp = math.rad, math.sin, math.cos, math.abs, math.max, math.min, math.sqrt, math.pi, math.exp
++
++export type Look = { shape: string, color: string }
++export type State = "idle" | "thinking" | "working" | "waiting" | "needs_you" | "done" | "failed"
++export type Mode = "still" | "live"
++export type Pose = { yaw: number, pitch: number, roll: number, px: number, py: number, scale: number, sqx: number, sqy: number }
++export type Frame = {
++	pose: Pose,
++	face: string?,
++	lid: number,
++	overlay: string?,
++	u: number,
++	hide_body: boolean,
++	k: number,
++	speed: boolean?,
++}
++export type Mark =
++	{ kind: "fill", pts: { { number } }, color: string }
++	| { kind: "circle", x: number, y: number, r: number, color: string }
++	| { kind: "ring", x: number, y: number, r: number, width: number, color: string }
++
++local M = {}
++
++M.STATES = { "idle", "thinking", "working", "waiting", "needs_you", "done", "failed" } :: { State }
++
++M.COLORS = { "violet", "rose", "orange", "amber", "green", "teal", "sky", "blue", "pink" }
++
++local EYES = "#ffffff"
++
++function M.paint(color: string): string
++	local hue = (palette :: any)[color]
++	return if hue then hue["500"] else palette.violet["500"]
++end
++
++local function with_alpha(hex: string, a: number): string
++	return hex .. string.format("%02x", math.floor(max(0, min(1, a)) * 255 + 0.5))
++end
++
++local function rounded(v: { { number } }, r: number, segs: number?): { { number } }
++	local n_segs = segs or 5
++	local out, n = {}, #v
++	for i = 1, n do
++		local p, c, q = v[(i - 2) % n + 1], v[i], v[i % n + 1]
++		local d1x, d1y, d2x, d2y = p[1] - c[1], p[2] - c[2], q[1] - c[1], q[2] - c[2]
++		local l1, l2 = sqrt(d1x * d1x + d1y * d1y), sqrt(d2x * d2x + d2y * d2y)
++		local rr = min(r, l1 / 2, l2 / 2)
++		local ax, ay = c[1] + d1x / l1 * rr, c[2] + d1y / l1 * rr
++		local bx, by = c[1] + d2x / l2 * rr, c[2] + d2y / l2 * rr
++		for k = 0, n_segs do
++			local t = k / n_segs
++			table.insert(out, {
++				(1 - t) ^ 2 * ax + 2 * (1 - t) * t * c[1] + t * t * bx,
++				(1 - t) ^ 2 * ay + 2 * (1 - t) * t * c[2] + t * t * by,
++			})
++		end
++	end
++	return out
++end
++
++local function rect(x0: number, y0: number, x1: number, y1: number): { { number } }
++	return { { x0, y0 }, { x1, y0 }, { x1, y1 }, { x0, y1 } }
++end
++
++local function ellipse(cx: number, cy: number, rx: number, ry: number?, n: number?): { { number } }
++	local count = n or 18
++	local p = {}
++	for i = 0, count - 1 do
++		local a = i / count * pi * 2
++		table.insert(p, { cx + rx * cos(a), cy + (ry or rx) * sin(a) })
++	end
++	return p
++end
++
++local function stroked(pts: { { number } }, w: number): { { number } }
++	local n = #pts
++	local left, right, dirs = {}, {}, {}
++	local h = w / 2
++	for i = 1, n do
++		local a, b = pts[max(i - 1, 1)], pts[min(i + 1, n)]
++		local dx, dy = b[1] - a[1], b[2] - a[2]
++		local l = sqrt(dx * dx + dy * dy)
++		if l < 1e-6 then
++			l = 1
++		end
++		dirs[i] = { dx / l, dy / l }
++		left[i] = { pts[i][1] - dy / l * h, pts[i][2] + dx / l * h }
++		right[i] = { pts[i][1] + dy / l * h, pts[i][2] - dx / l * h }
++	end
++	local out = {}
++	for i = 1, n do
++		table.insert(out, left[i])
++	end
++	local d = dirs[n]
++	local a0 = math.atan2(d[1], -d[2])
++	for k = 1, 5 do
++		local a = a0 - k * pi / 6
++		table.insert(out, { pts[n][1] + h * cos(a), pts[n][2] + h * sin(a) })
++	end
++	for i = n, 1, -1 do
++		table.insert(out, right[i])
++	end
++	d = dirs[1]
++	a0 = math.atan2(-d[1], d[2])
++	for k = 1, 5 do
++		local a = a0 - k * pi / 6
++		table.insert(out, { pts[1][1] + h * cos(a), pts[1][2] + h * sin(a) })
++	end
++	return out
++end
++
++local BEVEL = { { 0, 1 }, { 0.2929, 0.7071 }, { 1, 0 } }
++local CHAMFER = { { 0, 1 }, { 1, 0 } }
++local function extruded(outline: { { number } }, d: number, b: number, bevel: { { number } }): { { number } }
++	local cx, cy = 0, 0
++	for _, p in outline do
++		cx += p[1]
++		cy += p[2]
++	end
++	cx /= #outline
++	cy /= #outline
++	local pts = {}
++	for _, layer in bevel do
++		local inset = b * (1 - layer[1])
++		local z = (d - b) + b * layer[2]
++		for _, p in outline do
++			local dx, dy = p[1] - cx, p[2] - cy
++			local l = sqrt(dx * dx + dy * dy)
++			local f = if l > 1e-6 then max(0, 1 - inset / l) else 1
++			local x, y = cx + dx * f, cy + dy * f
++			table.insert(pts, { x, y, z })
++			table.insert(pts, { x, y, -z })
++		end
++	end
++	return pts
++end
++
++type Profile = { { number } }
++
++local function radius_at(profile: Profile, y: number): number
++	if y >= profile[1][1] then
++		return profile[1][2]
++	end
++	for i = 1, #profile - 1 do
++		local a, c = profile[i], profile[i + 1]
++		if y >= c[1] then
++			return c[2] + (a[2] - c[2]) * (y - c[1]) / (a[1] - c[1])
++		end
++	end
++	return profile[#profile][2]
++end
++
++local function revolved(profile: Profile, n: number): { { number } }
++	local pts = {}
++	for _, pr in profile do
++		for i = 0, n - 1 do
++			local a = i / n * pi * 2
++			table.insert(pts, { pr[2] * cos(a), pr[1], pr[2] * sin(a) })
++		end
++	end
++	return pts
++end
++
++local function sampled(y0: number, y1: number, steps: number, f: (number) -> number): { { number } }
++	local out = {}
++	for i = 0, steps do
++		local y = y0 + (y1 - y0) * i / steps
++		table.insert(out, { y, max(0, f(y)) })
++	end
++	return out
++end
++
++type Body = {
++	parts: { { { number } } },
++	small_parts: { { { number } } },
++	eye: "plane" | "revolve" | "sphere",
++	profile: Profile?,
++	z: number,
++	ey: number,
++	sp: number,
++	ball: boolean?,
++}
++
++local BODIES: { [string]: Body } = {}
++M.SHAPES = {} :: { string }
++
++local DEPTH, EDGE = 0.34, 0.16
++type Opts = { d: number?, b: number?, ey: number?, sp: number?, n: number? }
++type Outline = { { number } } | { circle: { number } }
++
++local function every_other(pts: { { number } }): { { number } }
++	local out = {}
++	for i = 1, #pts, 2 do
++		table.insert(out, pts[i])
++	end
++	return out
++end
++
++local function flat(name: string, outlines: { Outline }, o: Opts?)
++	local opts = o or {}
++	local parts, small_parts = {}, {}
++	for _, ol in outlines do
++		local c = (ol :: any).circle
++		local outline = if c then ellipse(c[1], c[2], c[3], c[3], 16) else ol :: { { number } }
++		table.insert(parts, extruded(outline, opts.d or DEPTH, opts.b or EDGE, BEVEL))
++		table.insert(small_parts, extruded(every_other(outline), opts.d or DEPTH, opts.b or EDGE, CHAMFER))
++	end
++	BODIES[name] = { parts = parts, small_parts = small_parts, eye = "plane", z = opts.d or DEPTH, ey = opts.ey or 0.05, sp = opts.sp or 0.22 }
++	table.insert(M.SHAPES, name)
++end
++
++local function turned(name: string, profile: Profile, o: Opts?)
++	local opts = o or {}
++	local n = opts.n or 16
++	BODIES[name] = { parts = { revolved(profile, n) }, small_parts = { revolved(profile, max(8, n // 2)) }, eye = "revolve", profile = profile, z = 0, ey = opts.ey or 0.05, sp = opts.sp or 0.22 }
++	table.insert(M.SHAPES, name)
++end
++
++local function disc(x: number, y: number, r: number): Outline
++	return { circle = { x, y, r } }
++end
++
++local function petals(points: number, outer: number, inner: number, r: number): { Outline }
++	local list = {}
++	for k = 0, points - 1 do
++		local a = rad(90) + k * 2 * pi / points
++		local h = pi / points
++		table.insert(list, rounded({
++			{ 0, 0 },
++			{ inner * cos(a - h), inner * sin(a - h) },
++			{ outer * cos(a), outer * sin(a) },
++			{ inner * cos(a + h), inner * sin(a + h) },
++		}, r, 3))
++	end
++	return list
++end
++
++BODIES.ball = { parts = {}, small_parts = {}, eye = "sphere", z = 0, ey = 0.12, sp = 0.22, ball = true }
++table.insert(M.SHAPES, "ball")
++turned("egg", sampled(0.94, -0.98, 14, function(y: number): number
++	return 0.8 * sqrt(max(0, 1 - ((y + 0.02) / 0.96) ^ 2)) * (1 - 0.14 * max(0, y))
++end), { ey = -0.04 })
++turned("drop", sampled(1.04, -0.96, 16, function(y: number): number
++	if y > -0.28 then
++		local s = (y + 0.28) / 1.32
++		return 0.68 * (1 - s ^ 1.7) ^ 0.85
++	end
++	return sqrt(max(0, 0.68 ^ 2 - (y + 0.28) ^ 2))
++end), { ey = -0.26, sp = 0.2 })
++turned("capsule", sampled(1, -1, 14, function(y: number): number
++	local a = abs(y)
++	if a <= 0.44 then
++		return 0.56
++	end
++	return sqrt(max(0, 0.56 ^ 2 - (a - 0.44) ^ 2))
++end), { ey = 0.16, sp = 0.18 })
++turned("gem", { { 0.72, 0.52 }, { 0.36, 0.96 }, { -0.96, 0.02 } }, { n = 8, ey = 0.3, sp = 0.2 })
++turned("pebble", sampled(0.72, -0.72, 12, function(y: number): number
++	return sqrt(max(0, 1 - (y / 0.72) ^ 2))
++end), { ey = 0.04 })
++flat("square", { rounded(rect(-0.85, -0.85, 0.85, 0.85), 0.26) }, { ey = 0.02 })
++flat("house", { rounded({ { 0, 1 }, { 0.9, 0.24 }, { 0.9, -0.88 }, { -0.9, -0.88 }, { -0.9, 0.24 } }, 0.2) }, { ey = -0.12 })
++do
++	local hex = {}
++	for k = 0, 5 do
++		local a = rad(60 * k)
++		table.insert(hex, { cos(a), sin(a) * 0.98 })
++	end
++	flat("hexagon", { rounded(hex, 0.18) }, { ey = 0.02 })
++end
++flat("tablet", { rounded(rect(-1, -0.56, 1, 0.56), 0.56, 7) }, { ey = 0.02, sp = 0.2 })
++flat("wedge", { rounded({ { 0, 0.98 }, { 0.98, -0.82 }, { -0.98, -0.82 } }, 0.32) }, { ey = -0.28, sp = 0.2 })
++do
++	local l = {}
++	for i = 0, 10 do
++		local t = i / 10
++		table.insert(l, { 0.66 * sin(pi * t), 1 - 2 * t })
++	end
++	for i = 9, 1, -1 do
++		local t = i / 10
++		table.insert(l, { -0.66 * sin(pi * t), 1 - 2 * t })
++	end
++	local a = rad(-28)
++	local leaf = {}
++	for _, v in l do
++		table.insert(leaf, { v[1] * cos(a) - v[2] * sin(a), v[1] * sin(a) + v[2] * cos(a) })
++	end
++	flat("leaf", { leaf }, { ey = 0.02, sp = 0.18, b = 0.12 })
++end
++flat("cloud", { disc(-0.42, -0.14, 0.46), disc(0.02, 0.2, 0.58), disc(0.45, -0.12, 0.44), rounded(rect(-0.9, -0.64, 0.9, -0.08), 0.28) }, { ey = -0.12 })
++do
++	local o: { Outline } = {}
++	for k = 0, 4 do
++		local a = rad(90 + 72 * k)
++		table.insert(o, disc(0.54 * cos(a), 0.54 * sin(a), 0.4))
++	end
++	table.insert(o, disc(0, 0, 0.56))
++	flat("flower", o, { ey = 0.04 })
++end
++do
++	local o: { Outline } = {}
++	for k = 0, 3 do
++		local a = rad(45 + 90 * k)
++		table.insert(o, disc(0.46 * cos(a), 0.46 * sin(a), 0.45))
++	end
++	table.insert(o, disc(0, 0, 0.42))
++	flat("clover", o, { ey = 0.02, sp = 0.2 })
++end
++flat("heart", { disc(-0.4, 0.22, 0.5), disc(0.4, 0.22, 0.5), rounded({ { -0.86, 0.1 }, { 0.86, 0.1 }, { 0, -0.92 } }, 0.18) }, { ey = 0.08 })
++flat("sparkle", petals(4, 1.08, 0.42, 0.1), { ey = 0.02, sp = 0.16, b = 0.1 })
++flat("star", petals(6, 1.04, 0.66, 0.08), { ey = 0.02, sp = 0.2, d = 0.28, b = 0.1 })
++
++local function pill(x0: number, y0: number, x1: number, y1: number, w: number): { { number } }
++	return stroked({ { x0, y0 }, { x1, y1 } }, w)
++end
++
++local FACES: { [string]: (x: number, y: number, side: number) -> { { number } } } = {
++	neutral = function(x, y)
++		return pill(x - 0.032, y - 0.14, x + 0.032, y + 0.14, 0.13)
++	end,
++	surprised = function(x, y)
++		return ellipse(x, y + 0.01, 0.105, 0.165, 18)
++	end,
++	happy = function(x, y)
++		return stroked({ { x - 0.1, y - 0.04 }, { x, y + 0.065 }, { x + 0.1, y - 0.04 } }, 0.075)
++	end,
++	inspecting = function(x, y, side)
++		return ellipse(x, y, if side < 0 then 0.08 else 0.125, nil, 18)
++	end,
++	sad = function(x, y, side)
++		return pill(x - side * 0.07, y - 0.13, x + side * 0.05, y + 0.03, 0.12)
++	end,
++	sleepy = function(x, y)
++		return stroked({ { x - 0.1, y + 0.01 }, { x, y - 0.055 }, { x + 0.1, y + 0.01 } }, 0.065)
++	end,
++	squinted = function(x, y, side)
++		return pill(x - 0.1, y + side * 0.035, x + 0.1, y - side * 0.035, 0.08)
++	end,
++	calm = function(x, y)
++		return pill(x - 0.09, y - 0.02, x + 0.09, y - 0.02, 0.12)
++	end,
++	overwhelmed = function(x, y, side)
++		return stroked({ { x - side * 0.06, y + 0.085 }, { x + side * 0.06, y }, { x - side * 0.06, y - 0.085 } }, 0.07)
++	end,
++}
++
++local REST: Pose = { yaw = 22, pitch = 8, roll = 6, px = 0, py = 0, scale = 1, sqx = 1, sqy = 1 }
++local SIDE_REST: Pose = { yaw = 30, pitch = 12, roll = 12, px = 0, py = 0, scale = 1, sqx = 1, sqy = 1 }
++
++local function posed(changes: { [string]: number }?, base: Pose?): Pose
++	local p = table.clone(base or REST)
++	for k, v in changes or {} do
++		(p :: any)[k] = v
++	end
++	return p
++end
++
++local function pose_of(changes: { [string]: number }?): { [string]: number }
++	local o = { pitch = -14, yaw = 10 }
++	for k, v in changes or {} do
++		o[k] = v
++	end
++	return o
++end
++
++local function back_out(x: number): number
++	local c = 1.7
++	return 1 + (c + 1) * (x - 1) ^ 3 + c * (x - 1) ^ 2
++end
++local function back_in_out(x: number): number
++	local c = 1.7 * 1.525
++	if x < 0.5 then
++		return ((2 * x) ^ 2 * ((c + 1) * 2 * x - c)) / 2
++	end
++	return ((2 * x - 2) ^ 2 * ((c + 1) * (x * 2 - 2) + c) + 2) / 2
++end
++local EASE: { [string]: (number) -> number } = {
++	lin = function(x)
++		return x
++	end,
++	io = function(x)
++		if x < 0.5 then
++			return 4 * x ^ 3
++		end
++		return 1 - (-2 * x + 2) ^ 3 / 2
++	end,
++	out = function(x)
++		return 1 - (1 - x) ^ 3
++	end,
++	["in"] = function(x)
++		return x ^ 3
++	end,
++	ov = back_out,
++	an = back_in_out,
++}
++
++type Key = { at: number, ease: string, pose: Pose }
++type Clip = {
++	name: string,
++	len: number,
++	keys: { Key },
++	face: string,
++	faces: { { any } },
++	blinks: { number },
++	auto: boolean,
++	overlay: string?,
++}
++
++local CLIPS: { [string]: Clip } = {}
++
++local function clip(name: string, len: number, keys: { { any } }, o: { [string]: any }?): Clip
++	local ks: { Key } = {}
++	local prev = posed()
++	for _, k in keys do
++		local pose = if k[2] == "hold" then prev else posed(k[3])
++		table.insert(ks, { at = k[1], ease = if k[2] == "hold" then "lin" else k[2], pose = pose })
++		prev = pose
++	end
++	local opts = o or {}
++	local c: Clip = {
++		name = name,
++		len = len,
++		keys = ks,
++		face = opts.face or "neutral",
++		faces = opts.faces or {},
++		blinks = opts.blinks or {},
++		auto = opts.blinks == nil,
++		overlay = opts.overlay,
++	}
++	CLIPS[name] = c
++	return c
++end
++
++clip("idle", 6, {
++	{ 0, "io", {} }, { 0.9, "ov", { yaw = -18, pitch = 18, roll = -4, px = -0.05 } }, { 1.7, "hold" },
++	{ 2.5, "io", { yaw = 36, pitch = -8, roll = 14, px = 0.04 } }, { 3.3, "hold" }, { 4.1, "ov", {} },
++	{ 4.8, "io", { scale = 1.04, sqx = 0.98, sqy = 1.03 } }, { 5.5, "io", {} }, { 6, "hold" },
++}, { blinks = { 0.6, 2.9, 3.08 } })
++clip("idle_b", 4, { { 0, "io", {} }, { 1.6, "ov", { scale = 1.05, yaw = 12 } }, { 2.5, "io", { yaw = 30 } }, { 3.5, "io", {} }, { 4, "hold" } }, { blinks = { 1.5, 3.5 } })
++clip("idle_c", 6, {
++	{ 0, "io", {} }, { 0.6, "io", { pitch = 26, yaw = 4, roll = 8 } }, { 1.1, "hold" }, { 2.0, "io", { pitch = 2, yaw = -2, roll = 12 } }, { 2.7, "hold" },
++	{ 3.9, "io", { pitch = -8, yaw = 44, roll = 18 } }, { 4.8, "hold" }, { 5.6, "io", {} }, { 6, "hold" },
++}, { blinks = { 0.6, 2.05, 2.3, 4.2 } })
++clip("thinking", 1.2, { { 0, "lin", {} }, { 1.2, "hold" } }, { overlay = "dots", blinks = {} })
++clip("working", 5, {
++	{ 0, "io", pose_of() }, { 0.45, "ov", pose_of({ roll = -18, px = -0.06 }) }, { 0.9, "ov", pose_of({ roll = 16, px = 0.05 }) }, { 1.35, "ov", pose_of({ roll = -18, px = -0.06 }) },
++	{ 1.8, "ov", pose_of({ pitch = -10, roll = 10, px = 0.03 }) }, { 2.2, "an", pose_of({ pitch = -24, py = -0.08, sqx = 1.06, sqy = 0.94 }) },
++	{ 2.75, "an", pose_of({ pitch = -6, yaw = 370, py = 0.12 }) }, { 3.2, "ov", pose_of({ yaw = 370 }) },
++	{ 3.6, "ov", pose_of({ yaw = 370, roll = -18, px = -0.06 }) }, { 4.05, "ov", pose_of({ yaw = 370, roll = 16, px = 0.05 }) },
++	{ 4.5, "ov", pose_of({ yaw = 370, roll = -8 }) }, { 5, "io", pose_of({ yaw = 370 }) },
++}, { faces = { { 2.1, "surprised" }, { 3.3, "neutral" } }, blinks = { 1.1, 4.25 } })
++clip("working_b", 4.8, {
++	{ 0, "io", pose_of() }, { 0.75, "io", pose_of() }, { 1.4, "ov", pose_of({ yaw = -6, roll = -30, scale = 0.72 }) }, { 2.25, "ov", pose_of({ yaw = -6, roll = -24, scale = 0.85 }) },
++	{ 2.75, "ov", pose_of({ roll = 20, scale = 1.03 }) }, { 3.05, "hold" }, { 4.4, "an", pose_of({ yaw = -350 }) }, { 4.8, "hold" },
++}, { faces = { { 0.7, "inspecting" }, { 2.55, "surprised" }, { 3.4, "neutral" } }, blinks = { 1.9 } })
++clip("working_c", 5, {
++	{ 0, "io", pose_of() }, { 0.6, "ov", pose_of({ roll = -32, px = -0.07 }) }, { 1.4, "ov", pose_of({ roll = 30, px = 0.04 }) }, { 2.2, "ov", pose_of({ roll = -32, px = -0.07 }) },
++	{ 3.0, "ov", pose_of({ roll = 30, px = 0.04 }) }, { 3.8, "ov", pose_of({ roll = -16 }) }, { 5, "io", pose_of() },
++}, { face = "calm", blinks = { 2.6 } })
++clip("searching", 2.6, { { 0, "io", {} }, { 0.5, "ov", { yaw = -30, px = -0.08 } }, { 1.1, "hold" }, { 1.6, "ov", { yaw = 50, px = 0.08 } }, { 2.2, "hold" }, { 2.6, "io", {} } }, { face = "inspecting", overlay = "radar" })
++clip("waiting", 6, { { 0, "io", {} }, { 2, "io", { yaw = -10, pitch = 6 } }, { 4, "io", { yaw = 32, pitch = 14 } }, { 6, "io", {} } }, { face = "sleepy", overlay = "orbit" })
++clip("needs_you", 2.2, {
++	{ 0, "io", { pitch = 22, yaw = 10 } }, { 0.18, "an", { pitch = 26, yaw = 10, py = 0.16, sqx = 0.94, sqy = 1.08 } },
++	{ 0.42, "ov", { pitch = 22, yaw = 10, sqx = 1.06, sqy = 0.94 } }, { 0.6, "ov", { pitch = 22, yaw = 10 } }, { 2.2, "hold" },
++}, { face = "surprised", overlay = "bang", blinks = { 1.4 } })
++clip("done", 3.6, {
++	{ 0, "io", {} }, { 0.12, "out", { sqx = 1.1, sqy = 0.88 } }, { 0.4, "out", { py = 0.35, sqx = 0.94, sqy = 1.08, pitch = 16 } },
++	{ 0.68, "in", { sqx = 1.08, sqy = 0.9 } }, { 0.82, "out", {} }, { 1.05, "out", { py = 0.22, sqy = 1.05, pitch = 12, roll = -6 } },
++	{ 1.28, "in", { sqx = 1.05, sqy = 0.93 } }, { 1.4, "out", {} }, { 1.58, "out", { py = 0.1, roll = 12 } }, { 1.76, "in", {} },
++	{ 2.5, "an", { yaw = 382 } }, { 3.0, "ov", { yaw = 382 } }, { 3.6, "hold" },
++}, { face = "happy", blinks = {} })
++clip("done_b", 1.8, {
++	{ 0, "io", {} }, { 0.24, "out", { sqx = 1.12, sqy = 0.88 } }, { 0.46, "out", { sqx = 0.93, sqy = 1.09 } }, { 0.68, "out", { sqx = 1.04, sqy = 0.97 } }, { 0.92, "ov", {} }, { 1.8, "hold" },
++}, { face = "happy", blinks = {} })
++clip("failed", 3.4, { { 0, "io", {} }, { 1.2, "io", { pitch = -26, py = -0.16, roll = -8, scale = 0.96 } }, { 3.0, "hold" }, { 3.4, "io", {} } }, { face = "sad", blinks = { 2.2 } })
++clip("blocked", 2.6, {
++	{ 0, "io", {} }, { 0.25, "out", { yaw = -6, scale = 0.9 } }, { 0.4, "out", { yaw = 46, scale = 0.88 } },
++	{ 0.55, "out", { yaw = 0, scale = 0.88 } }, { 0.7, "out", { yaw = 38, scale = 0.88 } }, { 0.9, "ov", { yaw = 18, scale = 0.86 } },
++	{ 1.9, "hold" }, { 2.6, "ov", {} },
++}, { face = "overwhelmed", faces = { { 1.7, "neutral" } } })
++
++local POOLS: { [string]: { string } } = {
++	idle = { "idle", "idle_b", "idle_c" },
++	thinking = { "thinking" },
++	working = { "working", "working_b", "working_c", "searching" },
++	waiting = { "waiting" },
++	needs_you = { "needs_you" },
++	done = { "done", "done_b" },
++	failed = { "failed", "blocked" },
++}
++
++function M.pool(state: State): { string }
++	return POOLS[state] or POOLS.idle
++end
++
++type Playlist = { seq: { { clip: Clip, at: number } }, total: number }
++local playlists: { [string]: Playlist } = {}
++local function playlist_of(state: State, seed: number): Playlist
++	local key = `{state}#{seed}`
++	local found = playlists[key]
++	if found then
++		return found
++	end
++	local pool = M.pool(state)
++	local seq, total, prev, x = {}, 0, 0, seed * 7919 + 13
++	for _ = 1, 24 do
++		x = (x * 1103515245 + 12345) % 2147483648
++		local pick = x % #pool + 1
++		if #pool > 1 and pick == prev then
++			pick = pick % #pool + 1
++		end
++		prev = pick
++		local c = CLIPS[pool[pick]]
++		table.insert(seq, { clip = c, at = total })
++		total += c.len
++	end
++	local made = { seq = seq, total = total }
++	playlists[key] = made
++	return made
++end
++
++function M.playlist(state: State, seed: number): { string }
++	local out = {}
++	for _, e in playlist_of(state, seed).seq do
++		table.insert(out, e.clip.name)
++	end
++	return out
++end
++
++local function play_at(state: State, seed: number, t: number): (Clip, number)
++	local pl = playlist_of(state, seed)
++	local x = t % pl.total
++	for i = #pl.seq, 1, -1 do
++		local e = pl.seq[i]
++		if x >= e.at then
++			return e.clip, x - e.at
++		end
++	end
++	return pl.seq[1].clip, x
++end
++
++local function lid_open(since_blink: number): number
++	if since_blink < 0 or since_blink >= 0.26 then
++		return 1
++	end
++	return if since_blink < 0.11 then 1 - since_blink / 0.11 * 0.95 else 0.05 + (since_blink - 0.11) / 0.15 * 0.95
++end
++
++local function sample(c: Clip, u: number): (Pose, string, number)
++	local ks = c.keys
++	local pose = ks[#ks].pose
++	if u <= ks[1].at then
++		pose = ks[1].pose
++	else
++		for i = 1, #ks - 1 do
++			local k0, k1 = ks[i], ks[i + 1]
++			if u < k1.at then
++				local e = EASE[k1.ease]((u - k0.at) / (k1.at - k0.at))
++				local p = table.clone(k0.pose)
++				for f, v in k0.pose :: any do
++					(p :: any)[f] = v + ((k1.pose :: any)[f] - v) * e
++				end
++				pose = p
++				break
++			end
++		end
++	end
++	local face, lid = c.face, 1
++	for _, b in c.blinks do
++		lid = min(lid, lid_open(u - b))
++	end
++	for _, e in c.faces do
++		lid = min(lid, lid_open(u - e[1]))
++		if u >= e[1] + 0.11 then
++			face = e[2]
++		end
++	end
++	if c.auto then
++		lid = min(lid, lid_open((u + 0.7) % 3.9))
++	end
++	return pose, face, lid
++end
++
++local function blend(a: Pose, b: Pose, k: number): Pose
++	local o = table.clone(a)
++	for f, v in a :: any do
++		(o :: any)[f] = v + ((b :: any)[f] - v) * k
++	end
++	return o
++end
++
++local function playing(state: State, seed: number, u: number): (Frame, Clip)
++	local c, cu = play_at(state, seed, u)
++	local pose, face, lid = sample(c, cu)
++	return { pose = pose, face = face, lid = lid, overlay = c.overlay, u = cu, hide_body = false, k = 1 }, c
++end
++
++local SETTLE, TURN, POP = 0.35, 0.6, 0.3
++
++-- A moving face at `t` seconds: `state` began at `change.at`, after
++-- `change.from` (nil: it has always been in it). `look_at`: how far it
++-- turns toward the pointer ({ yaw, pitch } in degrees).
++function M.frame(state: State, seed: number, t: number, change: { from: State, at: number }?, look_at: { yaw: number, pitch: number }?): Frame
++	local v = if change then max(0, t - change.at) else t
++	local f, c = playing(state, seed, v)
++	if change and change.from ~= state then
++		local was, wc = playing(change.from, seed, change.at)
++		if v < SETTLE then
++			f.pose = blend(was.pose, f.pose, EASE.io(v / SETTLE))
++		end
++		if was.face ~= f.face then
++			f.lid = min(f.lid, lid_open(v))
++			if v < 0.11 then
++				f.face = was.face
++			end
++		end
++		if wc.overlay ~= c.overlay and v < TURN then
++			f.pose.yaw += -180 * (1 - back_out(v / TURN))
++		end
++	end
++	if state == "thinking" then
++		local k = if change then min(1, v / POP) else 1
++		f.k = k
++		f.pose.scale = 1 - 0.7 * k
++		f.hide_body = k > 0.98
++	else
++		f.k = min(1, v / 0.25)
++		if not change then
++			f.k = 1
++		end
++	end
++	if f.hide_body then
++		f.face = nil
++	end
++	if look_at then
++		f.pose.yaw += look_at.yaw
++		f.pose.pitch += look_at.pitch
++	end
++	return f
++end
++
++local STILL: { [string]: { pose: { [string]: number }, face: string, speed: boolean? } } = {
++	idle = { pose = {}, face = "neutral" },
++	thinking = { pose = { yaw = 44, pitch = 16 }, face = "neutral" },
++	working = { pose = pose_of(), face = "neutral", speed = true },
++	waiting = { pose = { pitch = 4 }, face = "sleepy" },
++	needs_you = { pose = { pitch = 24, yaw = 18, roll = -4 }, face = "neutral" },
++	done = { pose = {}, face = "happy" },
++	failed = { pose = { pitch = -18, roll = -6, py = -0.04 }, face = "sad" },
++}
++
++local REACT: { [string]: string } = {
++	idle = "idle_b",
++	thinking = "searching",
++	working = "working_c",
++	waiting = "waiting",
++	needs_you = "needs_you",
++	done = "done_b",
++	failed = "failed",
++}
++M.REACTION = 1.8
++local REST_IN = 0.4
++
++local function rest_of(state: State): (Pose, string, boolean)
++	local s = STILL[state] or STILL.idle
++	return posed(s.pose, SIDE_REST), s.face, s.speed == true
++end
++
++local BLINK_EVERY, BLINK_SHIFT_PER_SEED = 6.5, 2.3
++M.BLINK_EVERY = BLINK_EVERY
++
++local function blink_phase(seed: number, t: number): number
++	return (t + seed * BLINK_SHIFT_PER_SEED) % BLINK_EVERY
++end
++
++function M.next_blink(seed: number, t: number): number
++	return BLINK_EVERY - blink_phase(seed, t)
++end
++
++function M.eyes_open_at(seed: number): number
++	return BLINK_EVERY / 2 - seed * BLINK_SHIFT_PER_SEED
++end
++
++-- A still face at `t` seconds; `since`: when its state last changed (nil:
++-- not since it was first drawn). `seed` sets when it blinks.
++function M.still(state: State, seed: number, t: number, since: number?): Frame
++	local pose, face, speed = rest_of(state)
++	local lid = lid_open(blink_phase(seed, t))
++	local v = if since then t - since else math.huge
++	if v >= 0 and v < M.REACTION then
++		local cp, cface, clid = sample(CLIPS[REACT[state]], v)
++		local reacting = posed({
++			yaw = cp.yaw - REST.yaw + SIDE_REST.yaw,
++			pitch = cp.pitch - REST.pitch + SIDE_REST.pitch,
++			roll = cp.roll - REST.roll + SIDE_REST.roll,
++			px = cp.px,
++			py = min(cp.py, 0.16),
++			scale = min(cp.scale, 1.04),
++			sqx = min(cp.sqx, 1.1),
++			sqy = min(cp.sqy, 1.08),
++		}, SIDE_REST)
++		local into = (v - (M.REACTION - REST_IN)) / REST_IN
++		pose = if into > 0 then blend(reacting, pose, EASE.io(into)) else reacting
++		if into <= 0.5 then
++			face = cface
++		end
++		lid = min(clid, lid_open(v))
++		speed = speed and into > 0
++	end
++	return { pose = pose, face = face, lid = lid, u = t, hide_body = false, k = 1, speed = speed }
++end
++
++local STILL_REACH_PER_RADIUS, LIVE_RADIUS_PER_SIZE, LIVE_BOX_PER_SIZE = 1.5, 0.46, 2.7
++
++function M.box(size: number, mode: Mode): number
++	return if mode == "live" then size * LIVE_BOX_PER_SIZE else size
++end
++
++local function radius(size: number, mode: Mode): number
++	return if mode == "live" then size * LIVE_RADIUS_PER_SIZE else size / 2 / STILL_REACH_PER_RADIUS
++end
++
++local function by_x(a: { number }, b: { number }): boolean
++	return a[1] < b[1] or (a[1] == b[1] and a[2] < b[2])
++end
++
++local function turns_left(o: { number }, a: { number }, b: { number }): boolean
++	return (a[1] - o[1]) * (b[2] - o[2]) - (a[2] - o[2]) * (b[1] - o[1]) > 0
++end
++
++local function convex_hull(pts: { { number } }): { { number } }
++	table.sort(pts, by_x)
++	local n = #pts
++	local out = table.create(2 * n)
++	local k = 0
++	for i = 1, n do
++		local p = pts[i]
++		while k >= 2 and not turns_left(out[k - 1], out[k], p) do
++			k -= 1
++		end
++		k += 1
++		out[k] = p
++	end
++	local lower = k + 1
++	for i = n - 1, 1, -1 do
++		local p = pts[i]
++		while k >= lower and not turns_left(out[k - 1], out[k], p) do
++			k -= 1
++		end
++		k += 1
++		out[k] = p
++	end
++	return table.move(out, 1, k - 1, 1, table.create(k - 1))
++end
++
++local function overlay_marks(out: { Mark }, kind: string, layer: "back" | "front", u: number, cx: number, cy: number, r: number, color: string, k: number)
++	if kind == "orbit" then
++		for j = 0, 4 do
++			local a = u * 2 * pi / 3.6 + j * 2 * pi / 5
++			local front = sin(a) > 0
++			if (layer == "front") == front then
++				table.insert(out, { kind = "circle", x = cx + 1.6 * r * k * cos(a), y = cy + 0.42 * r * k * sin(a), r = r * 0.11 * k * (1 + 0.45 * sin(a)), color = with_alpha(color, 0.55 + 0.4 * sin(a)) })
++			end
++		end
++	elseif layer == "back" then
++		if kind == "radar" then
++			for j = 0, 2 do
++				local f = (u / 1.3 + j / 3) % 1
++				table.insert(out, { kind = "ring", x = cx, y = cy, r = r * (1.05 + 1.2 * f), width = max(1, r * 0.05), color = with_alpha(color, (1 - f) * 0.7 * k) })
++			end
++		end
++	elseif kind == "dots" then
++		for j = -1, 1 do
++			local b = max(0, sin(2 * pi * (u / 1.2 - (j + 1) * 0.16)))
++			local rr = if j == 0 then r * (0.3 + 0.7 * (1 - k)) else r * 0.3 * k
++			if rr > 0.5 then
++				table.insert(out, { kind = "circle", x = cx + j * 0.95 * r * k, y = cy - 0.3 * r * b * k, r = rr * (1 + 0.12 * b * k), color = color })
++			end
++		end
++	elseif kind == "bang" then
++		local v = u % 2.2
++		local drop = (1 - EASE.out(min(1, v / 0.18))) * 0.7 * r
++		local ang = 0.45 * exp(-5.5 * v) * sin(42 * v)
++		local bx, by = cx + 0.95 * r, cy - 1.45 * r - drop
++		local function pt(x: number, y: number): { number }
++			return { bx + x * cos(ang) - y * sin(ang), by + x * sin(ang) + y * cos(ang) }
++		end
++		local w, h = 0.09 * r * k, 0.3 * r * k
++		table.insert(out, { kind = "fill", pts = { pt(-w, -h), pt(w, -h), pt(w * 0.7, h * 0.55), pt(-w * 0.7, h * 0.55) }, color = color })
++		local dot = pt(0, h * 0.95)
++		table.insert(out, { kind = "circle", x = dot[1], y = dot[2], r = w * 0.95, color = color })
++	end
++end
++
++-- What a frame of a face draws, in its box's points (`box(size, mode)`
++-- square), back to front.
++function M.marks(look: Look, f: Frame, size: number, mode: Mode): { Mark }
++	local body = BODIES[look.shape] or BODIES.ball
++	local color = M.paint(look.color)
++	local box = M.box(size, mode)
++	local R = radius(size, mode)
++	local cx, cy = box / 2, box / 2
++	local p = f.pose
++	local cyw, syw = cos(rad(p.yaw)), sin(rad(p.yaw))
++	local cp, sp = cos(rad(p.pitch)), sin(rad(p.pitch))
++	local cr, sr = cos(rad(p.roll)), sin(rad(p.roll))
++	local function turn(x: number, y: number, z: number): (number, number, number)
++		local x1, z1 = x * cyw + z * syw, -x * syw + z * cyw
++		local y2, z2 = y * cp + z1 * sp, -y * sp + z1 * cp
++		return x1 * cr + y2 * sr, -x1 * sr + y2 * cr, z2
++	end
++	local Rs = R * p.scale
++	local bx, by = cx + p.px * R, cy - p.py * R
++	local function screen(X: number, Y: number): (number, number)
++		return bx + X * Rs * p.sqx, by - ((Y + 1) * p.sqy - 1) * Rs
++	end
++	local out: { Mark } = {}
++	local mx, my = screen(0, 0)
++	if f.speed then
++		for j = -1, 1 do
++			local y = my + j * 0.32 * R
++			local len = (if j == 0 then 0.3 else 0.2) * R
++			local x1 = mx - 0.95 * R
++			table.insert(out, { kind = "fill", pts = stroked({ { x1 - len, y }, { x1, y } }, max(1, 0.12 * R)), color = with_alpha(color, 0.6) })
++		end
++	end
++	if f.overlay then
++		overlay_marks(out, f.overlay, "back", f.u, mx, my, Rs, color, f.k)
++	end
++	if not f.hide_body and Rs > 0.5 then
++		if body.ball then
++			local pts = {}
++			for i = 0, 31 do
++				local a = i / 32 * pi * 2
++				local x, y = screen(cos(a), sin(a))
++				table.insert(pts, { x, y })
++			end
++			table.insert(out, { kind = "fill", pts = pts, color = color })
++		else
++			for _, part in if mode == "still" then body.small_parts else body.parts do
++				local pts = {}
++				for i, v in part do
++					local X, Y = turn(v[1], v[2], v[3])
++					local a, b = screen(X, Y)
++					pts[i] = { a, b }
++				end
++				table.insert(out, { kind = "fill", pts = convex_hull(pts), color = color })
++			end
++		end
++		if Rs > R * 0.45 and f.face then
++			local gx = max(-0.07, min(0.07, (p.yaw - REST.yaw) * 0.0012))
++			local gy = max(-0.05, min(0.05, p.pitch * 0.0012))
++			local alpha = 1
++			if body.eye == "plane" then
++				local _, _, nz = turn(0, 0, 1)
++				alpha = max(0, min(1, (nz - 0.05) * 6))
++			end
++			if alpha > 0.02 then
++				for _, side in { -1, 1 } do
++					local ex, ey = side * body.sp + gx, body.ey + gy
++					local eye = (FACES[f.face] or FACES.neutral)(ex, ey, side)
++					local pts, visible = {}, true
++					for _, v in eye do
++						local x, y = v[1], ey + (v[2] - ey) * f.lid
++						local X, Y, Z
++						if body.eye == "plane" then
++							X, Y = turn(x, y, body.z + 0.002)
++						else
++							local z
++							if body.eye == "sphere" then
++								z = sqrt(max(0, 1 - x * x - y * y))
++							else
++								local rr = radius_at(body.profile :: Profile, y)
++								z = sqrt(max(0, rr * rr - x * x))
++							end
++							X, Y, Z = turn(x, y, z)
++							if Z < -0.02 then
++								visible = false
++							end
++						end
++						local a, b = screen(X, Y)
++						table.insert(pts, { a, b })
++					end
++					if visible then
++						table.insert(out, { kind = "fill", pts = pts, color = with_alpha(EYES, alpha) })
++					end
++				end
++			end
++		end
++	end
++	if f.overlay then
++		overlay_marks(out, f.overlay, "front", f.u, mx, my, Rs, color, f.k)
++	end
++	return out
++end
++
++function M.paint_into(c: any, marks: { Mark })
++	for _, m in marks do
++		if m.kind == "fill" then
++			local path = ui.path():move(m.pts[1][1], m.pts[1][2])
++			for i = 2, #m.pts do
++				path = path:line(m.pts[i][1], m.pts[i][2])
++			end
++			c:fill(path:close(), m.color)
++		elseif m.kind == "circle" then
++			c:circle(m.x, m.y, m.r, m.color)
++		else
++			c:stroke(ui.path():ellipse(m.x - m.r, m.y - m.r, m.r * 2, m.r * 2), m.color, m.width)
++		end
++	end
++end
++
++local function hash(s: string): number
++	local h = 2166136261
++	for i = 1, #s do
++		h = bit32.bxor(h, string.byte(s, i))
++		h = (h * 16777619) % 4294967296
++	end
++	return h
++end
++
++function M.seed_of(id: string): number
++	return hash(id) % 1000
++end
++
++function M.look(id: string, shape: string?, color: string?): Look
++	local h = hash(id)
++	local own_shape = M.SHAPES[h % #M.SHAPES + 1]
++	local own_color = M.COLORS[(h // #M.SHAPES) % #M.COLORS + 1]
++	return {
++		shape = if shape and BODIES[shape] then shape else own_shape,
++		color = if color and table.find(M.COLORS, color) then color else own_color,
++	}
++end
++
++local FROM_STATUS: { [string]: State } = {
++	connecting = "thinking",
++	working = "working",
++	waiting = "waiting",
++	input = "needs_you",
++	approval = "needs_you",
++	plan = "needs_you",
++	done = "done",
++	failed = "failed",
++	limited = "failed",
++}
++function M.state_of(status: string?): State
++	return FROM_STATUS[status or ""] or "idle"
++end
++
++return M
+diff --git a/apps/zgx/ui/ds/character_view.luau b/apps/zgx/ui/ds/character_view.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..05c7e870956f7ce12653a8beaa2ca8f4958df27b
+--- /dev/null
++++ b/apps/zgx/ui/ds/character_view.luau
+@@ -0,0 +1,168 @@
++-- A bot's face on screen (ds/character draws it):
++--
++--   CharacterView.Live { look, state, size }    moving: each state its clips,
++--                                               shuffled, with its overlay
++--   CharacterView.Still { look, state, size }   sitting still: it blinks, and
++--                                               reacts once as its state changes
++--
++-- `look` and `state` are functions, followed. `size` is the face's box in
++-- points; a live face draws in a larger box centred on it (Character.box),
++-- its overlays and jumps reaching past the face.
++
++local Character = require("./character")
++local prefers = require("./prefers")
++
++type Look = Character.Look
++type State = Character.State
++
++local max, min = math.max, math.min
++
++local M = {}
++
++export type Props = {
++	look: () -> Look,
++	state: () -> State,
++	size: number,
++	seed: number?,
++}
++
++local FPS = 30
++
++local function reduced_motion(): boolean
++	return prefers.reduced_motion:get()
++end
++
++local function seconds(): number
++	return ui.now() / 1000
++end
++
++local function frame_clock(running: () -> boolean): any
++	local tick = ui.use_state(0)
++	ui.effect(function()
++		if not running() then
++			return
++		end
++		local timer = anime.createTimer {
++			frameRate = FPS,
++			loop = true,
++			onUpdate = function()
++				tick:set(tick:peek() + 1)
++			end,
++		}
++		ui.on_cleanup(function()
++			timer:cancel()
++		end)
++	end)
++	return tick
++end
++
++M.Live = ui.component(function(props: Props): Node
++	local size = props.size
++	local box = Character.box(size, "live")
++	local seed = props.seed or 1
++	local function moving(): boolean
++		return not reduced_motion()
++	end
++	local tick = frame_clock(moving)
++	local follow = ui.use_state({ yaw = 0, pitch = 0 })
++	local born = seconds()
++	local change: { from: State, at: number }? = nil
++	local last: State? = nil
++	return ui.div {
++		w = size,
++		h = size,
++		shrink = 0,
++		ui.canvas {
++			absolute = true,
++			left = (size - box) / 2,
++			top = (size - box) / 2,
++			w = box,
++			h = box,
++			on_pointer_move = function(e: any)
++				follow:set({
++					yaw = max(-1, min(1, (e.local_x - box / 2) / 160)) * 26,
++					pitch = max(-1, min(1, -(e.local_y - box / 2) / 160)) * 19,
++				})
++			end,
++			on_hover = function(inside: boolean)
++				if not inside then
++					follow:set({ yaw = 0, pitch = 0 })
++				end
++			end,
++			draw = function(c: any)
++				tick:get()
++				local t = seconds() - born
++				local state = props.state()
++				if last and state ~= last then
++					change = { from = last :: State, at = t }
++				end
++				last = state
++				if moving() then
++					Character.paint_into(c, Character.marks(props.look(), Character.frame(state, seed, t, change, follow:get()), size, "live"))
++				else
++					local still_box = (box - size) / 2
++					local marks = Character.marks(props.look(), Character.still(state, seed, 0, nil), size, "still")
++					for _, m in marks do
++						if m.kind == "fill" then
++							for _, p in m.pts do
++								p[1] += still_box
++								p[2] += still_box
++							end
++						else
++							m.x += still_box
++							m.y += still_box
++						end
++					end
++					Character.paint_into(c, marks)
++				end
++			end,
++		},
++	}
++end)
++
++local BLINK = 0.3
++
++M.Still = ui.component(function(props: Props): Node
++	local size = props.size
++	local seed = props.seed or 1
++	local blinking = ui.use_state(false)
++	local since = ui.use_state(nil :: number?)
++	local function animating(): boolean
++		return (blinking:get() or since:get() ~= nil) and not reduced_motion()
++	end
++	local tick = frame_clock(animating)
++	local function blink()
++		blinking:set(true)
++		ui.after(BLINK * 1000, function()
++			blinking:set(false)
++		end)
++	end
++	ui.after(Character.next_blink(seed, seconds()) * 1000, function()
++		blink()
++		ui.every(Character.BLINK_EVERY * 1000, blink)
++	end)
++	local last: State? = nil
++	ui.effect(function()
++		local state = props.state()
++		if last and state ~= last then
++			since:set(seconds())
++			ui.after(Character.REACTION * 1000 + 100, function()
++				since:set(nil)
++			end)
++		end
++		last = state
++	end)
++	return ui.canvas {
++		w = size,
++		h = size,
++		shrink = 0,
++		draw = function(c: any)
++			tick:get()
++			local moving = animating()
++			local t = if moving then seconds() else Character.eyes_open_at(seed)
++			Character.paint_into(c, Character.marks(props.look(), Character.still(props.state(), seed, t, since:get()), size, "still"))
++		end,
++	}
++end)
++
++return M
+diff --git a/apps/zgx/ui/ds/session_row.luau b/apps/zgx/ui/ds/session_row.luau
+index fdac050db18afd09bba7c51ea6b48952e91aba2c..150e40300abfd6892e008c739bd526dd35261087 100644
+--- a/apps/zgx/ui/ds/session_row.luau
++++ b/apps/zgx/ui/ds/session_row.luau
+@@ -45,6 +45,8 @@
+ local Icon = require("@self/icon")
+ local Mark = require("@self/mark")
+ local AgentMark = require("@self/agent_mark")
++local Character = require("@self/character")
++local CharacterView = require("@self/character_view")
+ local status = require("@self/status")
+ local FadeText = require("@self/fade_text")
+ local Surface = require("@self/surface")
+@@ -77,6 +79,7 @@ export type Session = {
+ 	branch: string?,
+ 	subagents: number?,
+ 	pr: { number: number, state: string?, title: string? }?,
++	character: Character.Look?,
+ }
+ 
+ function M.line(text: Node, ...: Node?): Node
+@@ -124,7 +127,7 @@ end
+ 
+ -- Its harness's mark, faint unless the session asks to be seen; an agent
+ -- from the ACP registry's, in its colours; none, a faint dot.
+-function M.mark(cur: () -> Session, strong: () -> boolean): Node
++local function harness_mark(cur: () -> Session, strong: () -> boolean): Node
+ 	-- (Keyed by the agent and whether its icon is known: built again only
+ 	-- when either changes.)
+ 	local function registry(): string
+@@ -169,6 +172,27 @@ function M.mark(cur: () -> Session, strong: () -> boolean): Node
+ 	}
+ end
+ 
++function M.mark(cur: () -> Session, strong: () -> boolean): Node
++	local function bot(): boolean
++		return cur().character ~= nil
++	end
++	return ui.div {
++		ui.show(bot, CharacterView.Still {
++			look = function(): Character.Look
++				return cur().character or Character.look(cur().id, nil, nil)
++			end,
++			state = function(): Character.State
++				return Character.state_of(cur().status)
++			end,
++			size = M.SLOT,
++			seed = Character.seed_of(cur().id),
++		}),
++		ui.show(function(): boolean
++			return not bot()
++		end, harness_mark(cur, strong)),
++	}
++end
++
+ -- A state, small: its glyph alone, in its hue (a state with no glyph, its
+ -- dot), its name a tooltip.
+ function M.state(kind: status.Kind): Node
+diff --git a/apps/zgx/ui/screens/shell/sidebar.luau b/apps/zgx/ui/screens/shell/sidebar.luau
+index 80ad7df5f3a76b5d3a6be75e148573209b4bb63b..96687f8397450e66bd9eb0fd539805580006e5ab 100644
+--- a/apps/zgx/ui/screens/shell/sidebar.luau
++++ b/apps/zgx/ui/screens/shell/sidebar.luau
+@@ -14,6 +14,7 @@ local sessions = require("@account/sessions")
+ local project_calls = require("@account/projects")
+ local scheduled = require("@account/scheduled")
+ local bots = require("@account/bots")
++local Character = require("@ds/character")
+ local bot_dialog = require("@app/screens/bots/dialog")
+ local scheduled_dialog = require("@app/screens/scheduled/dialog")
+ local scheduled_actions = require("@app/screens/scheduled/actions")
+@@ -533,7 +534,7 @@ local shelf = ui.computed(function(): { any }
+ 	return out
+ end)
+ 
+-local function row_of(c: sessions.Chat, title: string?, asked: { [string]: string }, names: { [string]: string }): ds.Session?
++local function row_of(c: sessions.Chat, title: string?, asked: { [string]: string }, names: { [string]: string }, character: Character.Look?): ds.Session?
+ 	local status = ASKED[asked[c.id] or ""] or c.status
+ 	local held = held_below(c, asked)
+ 	if outranks(held, status) then
+@@ -561,9 +562,18 @@ local function row_of(c: sessions.Chat, title: string?, asked: { [string]: strin
+ 		device = names[c.device] or locale.s("shell.sidebar.unknown_device"),
+ 		branch = c.branch,
+ 		subagents = (c.running_subagents or 0) + (c.working_side_chats or 0),
++		character = character,
+ 	}) :: any
+ end
+ 
++local stable_looks: { [string]: Character.Look } = {}
++local function stable_look_of(bot: bots.Bot): Character.Look
++	local key = `{bot.chatId}\0{bot.shape or ""}\0{bot.color or ""}`
++	local look = stable_looks[key] or Character.look(bot.chatId, bot.shape, bot.color)
++	stable_looks[key] = look
++	return look
++end
++
+ local bot_rows = ui.computed(function(): { ds.Session }
+ 	local chats: { [string]: sessions.Chat } = {}
+ 	for _, c in sessions.now:get().chats do
+@@ -574,7 +584,7 @@ local bot_rows = ui.computed(function(): { ds.Session }
+ 	local out: { ds.Session } = {}
+ 	for _, bot in bots.now:get() do
+ 		local c = chats[bot.chatId]
+-		local row = c and row_of(c, bot.name, asked, names)
++		local row = c and row_of(c, bot.name, asked, names, stable_look_of(bot))
+ 		if row then
+ 			table.insert(out, row)
+ 		end
+diff --git a/apps/zgx/ui/tests/bots.test.luau b/apps/zgx/ui/tests/bots.test.luau
+index 41bf26f9ba154006209a0f1e051e2727e2d24db6..fe6b5af772711d4c001384945b9100190a3ee161 100644
+--- a/apps/zgx/ui/tests/bots.test.luau
++++ b/apps/zgx/ui/tests/bots.test.luau
+@@ -69,3 +69,14 @@ test("New bot can't be made without a name", function()
+ 	expect(app:state("bots_calls")).to_be("")
+ 	expect((app:tree(DIALOG):match("^[^\n]*"))).never.to_contain("hidden")
+ end)
++
++test("a bot's row leads with its face in place of its harness's mark", function()
++	local app = open()
++	app:command("fixture.bots")
++	app:frames(30)
++	local function marked(row: string): boolean
++		return string.find(app:tree(`{SIDE} >> role:button "{row}"`), "\n%s*@%d+ img ") ~= nil
++	end
++	expect(marked("Scout")).to_be(false)
++	expect(marked("Fix the build")).to_be(true)
++end)
+diff --git a/apps/zgx/ui/tests/character.test.luau b/apps/zgx/ui/tests/character.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..da86fb2f1d66d4080344bbf53244745f3cbb041c
+--- /dev/null
++++ b/apps/zgx/ui/tests/character.test.luau
+@@ -0,0 +1,216 @@
++local Character = require("@ds/character")
++local palette = require("@ds/palette") :: any
++
++local SIDEBAR, PROFILE = 36, 80
++
++local function each_point(marks: { any }, f: (x: number, y: number, reach: number) -> ())
++	for _, m in marks do
++		if m.kind == "fill" then
++			for _, p in m.pts do
++				f(p[1], p[2], 0)
++			end
++		else
++			f(m.x, m.y, m.r + (m.width or 0) / 2)
++		end
++	end
++end
++
++local function outside(marks: { any }, box: number): string?
++	local bad: string? = nil
++	each_point(marks, function(x: number, y: number, reach: number)
++		if bad == nil and (x - reach < 0 or y - reach < 0 or x + reach > box or y + reach > box) then
++			bad = string.format("(%.1f, %.1f) reach %.1f in a %d box", x, y, reach, box)
++		end
++	end)
++	return bad
++end
++
++local function picture(marks: { any }): string
++	local out: { string } = {}
++	for _, m in marks do
++		local line = { m.kind, tostring(m.color) }
++		if m.kind == "fill" then
++			for _, p in m.pts do
++				table.insert(line, string.format("%.1f,%.1f", p[1], p[2]))
++			end
++		else
++			table.insert(line, string.format("%.1f,%.1f,%.1f", m.x, m.y, m.r))
++		end
++		table.insert(out, table.concat(line, " "))
++	end
++	return table.concat(out, "\n")
++end
++
++local function body_colours(marks: { any }): { [string]: boolean }
++	local out: { [string]: boolean } = {}
++	for _, m in marks do
++		if m.kind == "fill" then
++			out[tostring(m.color)] = true
++		end
++	end
++	return out
++end
++
++test("Character: 18 shapes, 9 colours, and every shape paints its body in every colour", function()
++	expect(#Character.SHAPES).to_be(18)
++	expect(#Character.COLORS).to_be(9)
++	for _, shape in Character.SHAPES do
++		for _, colour in Character.COLORS do
++			local look = Character.look("seed", shape, colour)
++			local marks = Character.marks(look, Character.still("idle", 1, 10, nil), SIDEBAR, "still")
++			expect(body_colours(marks)[palette[colour]["500"]]).to_be(true)
++		end
++	end
++end)
++
++test("Character: no shape clips at the sidebar's size, at rest, blinking or reacting to any state", function()
++	local box = Character.box(SIDEBAR, "still")
++	expect(box).to_be(SIDEBAR)
++	for _, shape in Character.SHAPES do
++		local look = Character.look("seed", shape, "violet")
++		for _, state in Character.STATES do
++			for step = 0, 60 do
++				local t = 10 + step * 0.05
++				local bad = outside(Character.marks(look, Character.still(state, 3, t, 10), SIDEBAR, "still"), box)
++				expect(if bad then `{shape} {state} at {t}: {bad}` else nil).to_be_nil()
++			end
++		end
++	end
++end)
++
++test("Character: no shape clips at a profile's size in any state's motion, its overlays included", function()
++	local box = Character.box(PROFILE, "live")
++	for _, shape in Character.SHAPES do
++		local look = Character.look("seed", shape, "teal")
++		for _, state in Character.STATES do
++			for step = 0, 240 do
++				local t = step * 0.05
++				local bad = outside(Character.marks(look, Character.frame(state, 2, t, nil), PROFILE, "live"), box)
++				expect(if bad then `{shape} {state} at {t}: {bad}` else nil).to_be_nil()
++			end
++		end
++	end
++end)
++
++test("Character: each state moves, and no two states move alike", function()
++	local look = Character.look("seed", "ball", "blue")
++	local films: { [string]: string } = {}
++	for _, state in Character.STATES do
++		local frames: { string } = {}
++		local seen: { [string]: boolean } = {}
++		local distinct = 0
++		for step = 0, 40 do
++			local p = picture(Character.marks(look, Character.frame(state, 5, step * 0.15, nil), PROFILE, "live"))
++			table.insert(frames, p)
++			if not seen[p] then
++				seen[p] = true
++				distinct += 1
++			end
++		end
++		expect(distinct > 5).to_be(true)
++		local film = table.concat(frames, "\n--\n")
++		for other, seen_film in films do
++			expect(if seen_film == film then `{state} moves as {other} does` else nil).to_be_nil()
++		end
++		films[state] = film
++	end
++end)
++
++test("Character: thinking hides the body behind three dots; needs you raises a ! over it", function()
++	local look = Character.look("seed", "ball", "blue")
++	local thinking = Character.marks(look, Character.frame("thinking", 1, 0.6, nil), PROFILE, "live")
++	local fills, circles = 0, 0
++	for _, m in thinking do
++		if m.kind == "fill" then
++			fills += 1
++		elseif m.kind == "circle" then
++			circles += 1
++		end
++	end
++	expect(fills).to_be(0)
++	expect(circles).to_be(3)
++	local rest = Character.marks(look, Character.frame("idle", 1, 0.6, nil), PROFILE, "live")
++	local asking = Character.marks(look, Character.frame("needs_you", 1, 0.6, nil), PROFILE, "live")
++	local function top(marks: { any }): number
++		local y = math.huge
++		each_point(marks, function(_, py: number, reach: number)
++			y = math.min(y, py - reach)
++		end)
++		return y
++	end
++	expect(top(asking) < top(rest) - PROFILE * 0.3).to_be(true)
++end)
++
++test("Character: a state's clips are shuffled, never the same one twice in a row", function()
++	for _, state in Character.STATES do
++		for seed = 1, 6 do
++			local names = Character.playlist(state, seed)
++			expect(#names > 4).to_be(true)
++			for i = 2, #names do
++				local pool = Character.pool(state)
++				if #pool > 1 then
++					expect(if names[i] == names[i - 1] then `{state} seed {seed} plays {names[i]} twice` else nil).to_be_nil()
++				end
++			end
++		end
++	end
++	expect(table.concat(Character.playlist("working", 1), ",") ~= table.concat(Character.playlist("working", 2), ",")).to_be(true)
++end)
++
++test("Character: in the sidebar it sits still, blinks now and then, and reacts once when its state changes", function()
++	local look = Character.look("seed", "drop", "orange")
++	local function at(state: string, t: number, since: number?): string
++		return picture(Character.marks(look, Character.still(state, 4, t, since), SIDEBAR, "still"))
++	end
++	local rest = at("working", 100, nil)
++	local same, blinked = 0, 0
++	for step = 0, 200 do
++		if at("working", 100 + step * 0.05, nil) == rest then
++			same += 1
++		else
++			blinked += 1
++		end
++	end
++	expect(same > 180).to_be(true)
++	expect(blinked > 0).to_be(true)
++	local done_rest = at("done", 200, nil)
++	expect(done_rest ~= rest).to_be(true)
++	local moved = 0
++	for step = 1, 20 do
++		if at("done", 50 + step * 0.05, 50) ~= done_rest then
++			moved += 1
++		end
++	end
++	expect(moved > 10).to_be(true)
++	local after = Character.REACTION + 0.5
++	local still_after = 0
++	for step = 0, 10 do
++		if at("done", 50 + after + step * 0.05, 50) == at("done", 200 + step * 0.05, nil) then
++			still_after += 1
++		end
++	end
++	expect(still_after).to_be(11)
++end)
++
++test("Character: a bot keeps the shape and colour it was given; with none it gets its own from its id", function()
++	local given = Character.look("chat-1", "star", "pink")
++	expect(given.shape).to_be("star")
++	expect(given.color).to_be("pink")
++	local a, b = Character.look("chat-1", nil, nil), Character.look("chat-1", nil, nil)
++	expect(a.shape).to_be(b.shape)
++	expect(a.color).to_be(b.color)
++	expect(table.find(Character.SHAPES, a.shape) ~= nil).to_be(true)
++	local odd = Character.look("chat-1", "not a shape", "plaid")
++	expect(odd.shape).to_be(a.shape)
++	expect(odd.color).to_be(a.color)
++	local kinds: { [string]: boolean } = {}
++	for i = 1, 40 do
++		local l = Character.look(`chat-{i}`, nil, nil)
++		kinds[l.shape .. l.color] = true
++	end
++	local n = 0
++	for _ in kinds do
++		n += 1
++	end
++	expect(n > 15).to_be(true)
++end)
+-- 
+2.50.1
+
