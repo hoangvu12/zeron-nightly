@@ -1,0 +1,982 @@
+From f325db2fd1b2d368f934e6851b798d7417ef9cd2 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Sun, 13 Dec 2026 16:08:34 +0000
+Subject: [PATCH] Routines: chat-event triggers
+
+A routine can now run when other chats finish a turn, fail one or wait
+for the person, on chosen chats or projects: a new schedule type,
+{type: "chatEvent", events, chats, projects}, beside every, daily and
+once. The scheduler watches this device's session rows and starts one
+run per event, its message naming the chat above the routine's prompt.
+The routine's own chat, and chats its runs started, never set it off.
+
+schedule_task takes chat titles and project names and resolves them;
+list_scheduled_tasks says which events and chats a routine watches.
+In the app, its routine line and editor say "When a watched chat
+finishes a turn or waits for you"; the editor shows no clock picker and
+saving keeps the events.
+---
+ apps/zgx/ui/account/scheduled.luau         |  11 +-
+ apps/zgx/ui/chat_fixture.luau              |  18 ++
+ apps/zgx/ui/locales/en.json                |   7 +-
+ apps/zgx/ui/locales/zh-Hans.json           |   7 +-
+ apps/zgx/ui/scheduled_stub.luau            |   2 +-
+ apps/zgx/ui/screens/scheduled/actions.luau |   3 +-
+ apps/zgx/ui/screens/scheduled/dialog.luau  |  14 +-
+ apps/zgx/ui/screens/scheduled/when.luau    |  25 +-
+ apps/zgx/ui/tests/routine_events.test.luau |  29 ++
+ crates/engine/src/bots.rs                  |   4 +-
+ crates/engine/src/scheduled.rs             | 124 +++++++-
+ crates/engine/tests/routine_events.rs      | 331 +++++++++++++++++++++
+ crates/mcp/src/tools/scheduled.rs          |  60 +++-
+ crates/proto/src/scheduled.rs              |  19 ++
+ 14 files changed, 629 insertions(+), 25 deletions(-)
+ create mode 100644 apps/zgx/ui/tests/routine_events.test.luau
+ create mode 100644 crates/engine/tests/routine_events.rs
+
+diff --git a/apps/zgx/ui/account/scheduled.luau b/apps/zgx/ui/account/scheduled.luau
+index 6f976fda39fc495c386f224c580ad1bc98098b3e..674125f9a9f346c0fac3ad2e2b74f26211343311 100644
+--- a/apps/zgx/ui/account/scheduled.luau
++++ b/apps/zgx/ui/account/scheduled.luau
+@@ -16,7 +16,16 @@ local sessions = require("@account/sessions")
+ 
+ local M = {}
+ 
+-export type Schedule = { type: string, minutes: number?, time: string?, weekdays: { number }?, at: number? }
++export type Schedule = {
++	type: string,
++	minutes: number?,
++	time: string?,
++	weekdays: { number }?,
++	at: number?,
++	events: { string }?,
++	chats: { string }?,
++	projects: { string }?,
++}
+ export type Target = { kind: string, chatId: string?, spaceId: string? }
+ export type Run = {
+ 	id: string,
+diff --git a/apps/zgx/ui/chat_fixture.luau b/apps/zgx/ui/chat_fixture.luau
+index 009a3f6d6290df67ce6cbe707bfc8aee0be10a49..e7d2e4dd777667ddaca33b397248f7bec9a279e8 100644
+--- a/apps/zgx/ui/chat_fixture.luau
++++ b/apps/zgx/ui/chat_fixture.luau
+@@ -1268,6 +1268,24 @@ ui.command {
+ 	end,
+ }
+ 
++ui.command {
++	id = "routine_event_card",
++	title = "A bot makes a chat-event routine",
++	run = function()
++		require("@account/bots").now:set({ { chatId = "s1", name = "Atlas", role = "", createdAt = 1 } })
++		require("@account/scheduled").save("mac", {
++			id = "watch",
++			title = "Review finished work",
++			prompt = "Say what the chat got done.",
++			schedule = { type = "chatEvent", events = { "turn.finished", "chat.awaiting_input" }, chats = { "s2" } },
++			target = { kind = "chat", chatId = "s1" },
++		})
++		store.messages:push { id = "sched3", role = "assistant", text = "", model = "Opus", blocks = {
++			{ id = "c2", kind = "scheduled_task", task = "watch", device = "mac", title = "Review finished work", schedule = "when a chat finishes a turn" },
++		} }
++	end,
++}
++
+ -- The theme, for captures in both.
+ ui.command { id = "theme_light", title = "Light theme", run = function() ui.theme.follow_system(false); ui.theme.current:set("zeron-light") end }
+ ui.command { id = "theme_dark", title = "Dark theme", run = function() ui.theme.follow_system(false); ui.theme.current:set("zeron-dark") end }
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index b11db92a56d7b25eb8a16fc22284921464fa4b04..7961675e3a0202ad1ab99cabd969690232510d01 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -4398,7 +4398,12 @@
+     "routine_line": "{schedule} · {title}",
+     "routine_title": "Routine",
+     "instruction": "Instruction",
+-    "when_to_run": "When to run"
++    "when_to_run": "When to run",
++    "on_events": "When a watched chat {what}",
++    "event_finished": "finishes a turn",
++    "event_errored": "fails a turn",
++    "event_waiting": "waits for you",
++    "events_or": " or "
+   },
+   "bots": {
+     "new_title": "New bot",
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index 58e1198d3821f08d6446db03a219fc9cb9ccb212..79b31eacd0cae96f701a7de9ed2e061524175d19 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -4398,7 +4398,12 @@
+     "routine_line": "{schedule} · {title}",
+     "routine_title": "Routine",
+     "instruction": "Instruction",
+-    "when_to_run": "When to run"
++    "when_to_run": "When to run",
++    "on_events": "When a watched chat {what}",
++    "event_finished": "finishes a turn",
++    "event_errored": "fails a turn",
++    "event_waiting": "waits for you",
++    "events_or": " or "
+   },
+   "bots": {
+     "new_title": "新建机器人",
+diff --git a/apps/zgx/ui/scheduled_stub.luau b/apps/zgx/ui/scheduled_stub.luau
+index cf039d0d2e31fa57cefd521e5ad9accee0c7ff86..7741a1afb921a5be1623ca412e41b59a0254b375 100644
+--- a/apps/zgx/ui/scheduled_stub.luau
++++ b/apps/zgx/ui/scheduled_stub.luau
+@@ -93,7 +93,7 @@ scheduled.save = function(device: string, body: { [string]: any }): any
+ 		end
+ 	end
+ 	if not found then
+-		found = { id = `t{#tasks + 1}`, deviceId = device, runs = {}, revision = 0, offset = offset_of(device), enabled = true }
++		found = { id = body.id or `t{#tasks + 1}`, deviceId = device, runs = {}, revision = 0, offset = offset_of(device), enabled = true }
+ 		table.insert(tasks, found)
+ 	end
+ 	for _, key in { "title", "prompt", "schedule", "target", "enabled" } do
+diff --git a/apps/zgx/ui/screens/scheduled/actions.luau b/apps/zgx/ui/screens/scheduled/actions.luau
+index 1611545a0a9defd9c8717102248d2156e7fdb4b6..5685388413691318fe52e701376bf8a168274c70 100644
+--- a/apps/zgx/ui/screens/scheduled/actions.luau
++++ b/apps/zgx/ui/screens/scheduled/actions.luau
+@@ -171,7 +171,8 @@ end
+ 
+ function M.schedule(task: scheduled.Task): string
+ 	local text = when.schedule(task.schedule, task.offset)
+-	if task.schedule.type ~= "every" and task.offset ~= when.local_offset_minutes() then
++	local fixed_time = task.schedule.type == "daily" or task.schedule.type == "once"
++	if fixed_time and task.offset ~= when.local_offset_minutes() then
+ 		text = locale.s("scheduled.in_zone", { what = text, zone = when.zone(task.offset) })
+ 	end
+ 	return text
+diff --git a/apps/zgx/ui/screens/scheduled/dialog.luau b/apps/zgx/ui/screens/scheduled/dialog.luau
+index 67303d9f531ea43d2c7a269ab423a0c33766034b..c93a97a1bfb853b12bacc9cd7e0858802be12c5b 100644
+--- a/apps/zgx/ui/screens/scheduled/dialog.luau
++++ b/apps/zgx/ui/screens/scheduled/dialog.luau
+@@ -209,12 +209,17 @@ local function accesses(): { any }
+ 	return out
+ end
+ 
++local function on_events(task: scheduled.Task?): boolean
++	return task ~= nil and task.schedule.type == "chatEvent"
++end
++
+ local function body(): ({ [string]: any }, string?)
+ 	local t, device = parse_key(target:peek())
++	local task = editing:peek()
+ 	local b: { [string]: any } = {
+ 		title = name:peek(),
+ 		prompt = prompt:peek(),
+-		schedule = when.schedule_of(pick:peek()),
++		schedule = if task and on_events(task) then task.schedule else when.schedule_of(pick:peek()),
+ 		target = t,
+ 	}
+ 	local m = model:peek()
+@@ -226,7 +231,6 @@ local function body(): ({ [string]: any }, string?)
+ 	end
+ 	b.access = access:peek()
+ 	watch.put(b)
+-	local task = editing:peek()
+ 	if task then
+ 		b.id = task.id
+ 		b.revision = task.revision
+@@ -538,9 +542,11 @@ function M.view(): Node
+ 				gap = "$space.4",
+ 				field("scheduled.name", ds.TextField { value = name, name = locale.s("scheduled.name"), w_full = true, autofocus = true }),
+ 				field(instruction, ds.TextArea { value = prompt, name = locale.s(instruction), rows = 3, max_rows = 8, w_full = true }),
+-				schedule_field(),
++				if on_events(editing:peek())
++					then field("scheduled.when_to_run", ui.text { id = "scheduled-events", when.schedule((editing:peek() :: scheduled.Task).schedule, 0) })
++					else schedule_field(),
+ 				ui.show(function(): boolean
+-					return for_bot
++					return for_bot and not on_events(editing:get())
+ 				end, watch.view(field)),
+ 				if for_bot then run_history() else field("scheduled.sends_to", select_of("scheduled-target", locale.s("scheduled.sends_to"), target, targets, nil, nil, true)),
+ 				if for_bot
+diff --git a/apps/zgx/ui/screens/scheduled/when.luau b/apps/zgx/ui/screens/scheduled/when.luau
+index 5ef8740da0fe8c4a6731db974f114f552755f73f..3464992052dd42a20a90b291afb3ebf1e45432e5 100644
+--- a/apps/zgx/ui/screens/scheduled/when.luau
++++ b/apps/zgx/ui/screens/scheduled/when.luau
+@@ -2,7 +2,16 @@ local locale = require("@ds/locale")
+ 
+ local M = {}
+ 
+-export type Schedule = { type: string, minutes: number?, time: string?, weekdays: { number }?, at: number? }
++export type Schedule = {
++	type: string,
++	minutes: number?,
++	time: string?,
++	weekdays: { number }?,
++	at: number?,
++	events: { string }?,
++	chats: { string }?,
++	projects: { string }?,
++}
+ 
+ export type HourMinute = string
+ export type IsoDate = string
+@@ -112,8 +121,20 @@ local function every_text(minutes: number): string
+ 	return locale.s("scheduled.every_minutes", { n = minutes })
+ end
+ 
++local EVENT_KEYS = {
++	["turn.finished"] = "scheduled.event_finished",
++	["turn.errored"] = "scheduled.event_errored",
++	["chat.awaiting_input"] = "scheduled.event_waiting",
++}
++
+ function M.schedule(s: Schedule, offset: number, now: number?): string
+-	if s.type == "every" then
++	if s.type == "chatEvent" then
++		local said = {}
++		for _, event in s.events or {} do
++			table.insert(said, locale.s(EVENT_KEYS[event] or event))
++		end
++		return locale.s("scheduled.on_events", { what = table.concat(said, locale.s("scheduled.events_or")) })
++	elseif s.type == "every" then
+ 		return every_text(s.minutes or 60)
+ 	elseif s.type == "once" then
+ 		local ms = s.at or 0
+diff --git a/apps/zgx/ui/tests/routine_events.test.luau b/apps/zgx/ui/tests/routine_events.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..3c95527ee3b05ecdf76ac59e89e8772cdb463010
+--- /dev/null
++++ b/apps/zgx/ui/tests/routine_events.test.luau
+@@ -0,0 +1,29 @@
++local function bot_chat(): any
++	local app = mount("chat_fixture.luau")
++	app:resize(1000, 800)
++	app:frames(30)
++	app:command("fixture.scheduled_chat")
++	app:frames(30)
++	app:command("routine_event_card")
++	app:frames(30)
++	return app
++end
++
++local LINE = 'role:button "Created routine When a watched chat finishes a turn or waits for you · Review finished work, edit it"'
++
++test("a chat-event routine's line says which events wake the bot", function()
++	local app = bot_chat()
++	expect(app:has(LINE)).to_be(true)
++end)
++
++test("editing a chat-event routine keeps its events, with no clock-time picker", function()
++	local app = bot_chat()
++	app:click(LINE)
++	app:frames(30)
++	local editor = app:tree('role:dialog "Routine"')
++	expect(editor).to_contain("When a watched chat finishes a turn or waits for you")
++	expect(app:has('role:dialog "Routine" >> #scheduled-repeat')).to_be(false)
++	app:click('role:dialog "Routine" >> role:button "Save"')
++	app:frames(30)
++	expect(app:has(LINE)).to_be(true)
++end)
+diff --git a/crates/engine/src/bots.rs b/crates/engine/src/bots.rs
+index 240d8ecbae0651a0c366a547dca492389df64f6a..3ae9bf7b8a48e513b38f26e4fdbfa06b3a868464 100644
+--- a/crates/engine/src/bots.rs
++++ b/crates/engine/src/bots.rs
+@@ -83,7 +83,9 @@ pub fn instructions(workspace: &WorkspaceHost, chat_id: &str) -> Option<String>
+          routine with schedule_task, sending to this chat, and say when it runs. A message headed \
+          [Zeron scheduled ...] is one of your routines running: do what it says. If it found nothing worth \
+          telling the person, answer with only {NOTHING_TO_REPORT} and the run ends quietly; otherwise say \
+-         what you found, and the person is notified.",
++         what you found, and the person is notified. A routine can also run when other chats finish a turn, fail \
++         one or wait for the person (schedule type chatEvent, on chosen chats or projects): its run message names \
++         the chat.",
+         bot.name
+     );
+     if !bot.role.is_empty() {
+diff --git a/crates/engine/src/scheduled.rs b/crates/engine/src/scheduled.rs
+index 3e7d31fb8361c01d4d6fd11a2a847f3049916b52..2692f1b984ef6a18a1f579bd6eaf7942cbd483a7 100644
+--- a/crates/engine/src/scheduled.rs
++++ b/crates/engine/src/scheduled.rs
+@@ -1,4 +1,4 @@
+-use std::collections::HashSet;
++use std::collections::{HashMap, HashSet};
+ use std::path::{Path, PathBuf};
+ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+ use std::time::Duration;
+@@ -8,10 +8,10 @@ use serde::Deserialize;
+ use serde_json::{Value, json};
+ use zeron_proto::run_errors::ProviderProblem;
+ use zeron_proto::scheduled::{
+-    KEPT_RUNS, MIN_EVERY_MINUTES, MISSED_GRACE_MS, RunNotice, RunStatus, Schedule, ScheduledTask, ScheduledTasks,
+-    ScriptWatch, Target, TaskRun, WatchSeen, run_message,
++    ChatEvent, KEPT_RUNS, MIN_EVERY_MINUTES, MISSED_GRACE_MS, RunNotice, RunStatus, Schedule, ScheduledTask,
++    ScheduledTasks, ScriptWatch, Target, TaskRun, WatchSeen, run_message,
+ };
+-use zeron_proto::{AccessMode, ChatConfig, DoneStatus, HarnessId, SandboxLevel, Session};
++use zeron_proto::{AccessMode, ChatConfig, DoneStatus, HarnessId, SandboxLevel, Session, SessionStatus};
+ 
+ use crate::agent_accounts::AgentAccounts;
+ use crate::commands::Commands;
+@@ -63,6 +63,7 @@ pub fn next_run<Tz: TimeZone>(schedule: &Schedule, tz: &Tz, from: i64) -> Option
+     match schedule {
+         Schedule::Every { minutes } => Some(from + i64::from((*minutes).max(MIN_EVERY_MINUTES)) * MINUTE_MS),
+         Schedule::Once { at } => (*at > from).then_some(*at),
++        Schedule::ChatEvent { .. } => None,
+         Schedule::Daily { time, weekdays } => {
+             let time = time_of_day(time)?;
+             let start = tz.timestamp_millis_opt(from).single()?.date_naive();
+@@ -82,7 +83,7 @@ pub fn next_run<Tz: TimeZone>(schedule: &Schedule, tz: &Tz, from: i64) -> Option
+ pub fn on_time_slot<Tz: TimeZone>(schedule: &Schedule, tz: &Tz, now: i64) -> Option<i64> {
+     match schedule {
+         Schedule::Daily { .. } => next_run(schedule, tz, now - MISSED_GRACE_MS - 1).filter(|slot| *slot <= now),
+-        Schedule::Once { .. } | Schedule::Every { .. } => None,
++        Schedule::Once { .. } | Schedule::Every { .. } | Schedule::ChatEvent { .. } => None,
+     }
+ }
+ 
+@@ -312,7 +313,23 @@ pub fn parse_schedule(value: &Value, now: i64) -> Result<Schedule, String> {
+             }
+             Ok(Schedule::Once { at })
+         }
+-        other => Err(format!("{other} isn't a schedule type: every, daily or once")),
++        "chatEvent" => {
++            let events: Vec<ChatEvent> = serde_json::from_value(value.get("events").cloned().unwrap_or(Value::Null))
++                .map_err(|_| "A chatEvent schedule needs events: turn.finished, turn.errored or chat.awaiting_input")?;
++            let names = |key: &str| -> Result<Vec<String>, String> {
++                serde_json::from_value(value.get(key).cloned().unwrap_or_else(|| json!([])))
++                    .map_err(|_| format!("{key} is a list of ids"))
++            };
++            let (chats, projects) = (names("chats")?, names("projects")?);
++            if events.is_empty() {
++                return Err("A chatEvent schedule needs at least one event".into());
++            }
++            if chats.is_empty() && projects.is_empty() {
++                return Err("A chatEvent schedule needs the chats or projects it watches".into());
++            }
++            Ok(Schedule::ChatEvent { events, chats, projects })
++        }
++        other => Err(format!("{other} isn't a schedule type: every, daily, once or chatEvent")),
+     }
+ }
+ 
+@@ -416,6 +433,49 @@ pub fn handles(method: &str) -> bool {
+     )
+ }
+ 
++#[derive(Clone, Copy, Default)]
++struct LastSeen {
++    finished_at: Option<i64>,
++    asking: bool,
++}
++
++struct ChatStates {
++    since: i64,
++    chats: HashMap<String, LastSeen>,
++}
++
++impl ChatStates {
++    fn new(since: i64) -> Self {
++        Self { since, chats: HashMap::new() }
++    }
++
++    fn events(&mut self, sessions: &[Session]) -> Vec<(String, ChatEvent)> {
++        let mut happened = Vec::new();
++        for session in sessions {
++            let before = self.chats.get(&session.chat_id).copied().unwrap_or_default();
++            let outcome = session.last_turn_outcome.filter(|o| !o.resumes);
++            let finished_at = outcome.map(|o| o.finished_at.timestamp_millis());
++            if let Some(o) = outcome
++                && finished_at != before.finished_at
++                && finished_at.is_some_and(|at| at > self.since)
++            {
++                match o.status {
++                    DoneStatus::Completed => happened.push((session.chat_id.clone(), ChatEvent::TurnFinished)),
++                    DoneStatus::Errored => happened.push((session.chat_id.clone(), ChatEvent::TurnErrored)),
++                    DoneStatus::Interrupted => {}
++                }
++            }
++            let asking = session.status == SessionStatus::AwaitingInput;
++            if asking && !before.asking {
++                happened.push((session.chat_id.clone(), ChatEvent::AwaitingInput));
++            }
++            let seen = LastSeen { finished_at: finished_at.or(before.finished_at), asking };
++            self.chats.insert(session.chat_id.clone(), seen);
++        }
++        happened
++    }
++}
++
+ #[derive(Clone)]
+ pub struct Scheduler {
+     pub store: ScheduledTaskStore,
+@@ -465,14 +525,19 @@ impl Scheduler {
+         let mut sessions = self.sessions.watch_sessions();
+         let mut changed = self.store.inner.changed.subscribe();
+         let mut known: HashSet<String> = chats.borrow_and_update().iter().map(|c| c.id.clone()).collect();
++        let mut seen = ChatStates::new(self.store.inner.started_at);
++        seen.events(&sessions.borrow_and_update());
+         loop {
+             let present: HashSet<String> = chats.borrow_and_update().iter().map(|c| c.id.clone()).collect();
+             for gone in known.difference(&present) {
+                 self.store.delete_for_chat(gone);
+             }
+             known = present;
+-            sessions.borrow_and_update();
++            let happened = seen.events(&sessions.borrow_and_update());
+             changed.borrow_and_update();
++            for (chat, event) in happened {
++                self.on_chat_event(&chat, event).await;
++            }
+             let wait = self.look().await;
+             tokio::select! {
+                 c = chats.changed() => if c.is_err() { return },
+@@ -639,6 +704,30 @@ impl Scheduler {
+         limited.then(|| format!("{name} is at its usage limit"))
+     }
+ 
++    async fn on_chat_event(&self, chat_id: &str, event: ChatEvent) {
++        let Ok(Some(chat)) = self.workspace.chat(chat_id) else { return };
++        for task in self.store.tasks() {
++            let Schedule::ChatEvent { events, chats, projects } = &task.schedule else { continue };
++            let watched = chats.contains(&chat.id)
++                || chat.space_id.as_ref().is_some_and(|space| projects.contains(space));
++            let its_own = task.bound_chat() == Some(chat_id)
++                || task.runs.iter().any(|r| r.chat_id.as_deref() == Some(chat_id));
++            if !task.enabled || !events.contains(&event) || !watched || its_own {
++                continue;
++            }
++            let title = chat.title.as_deref().unwrap_or("Untitled");
++            let what = match event {
++                ChatEvent::TurnFinished => "finished a turn",
++                ChatEvent::TurnErrored => "ended its turn with an error",
++                ChatEvent::AwaitingInput => "is waiting for the person's input",
++            };
++            let said = format!("Chat \"{title}\" ({chat_id}) {what}. read_chat shows what it said.");
++            if let Err(error) = self.fire(&task.id, now_ms(), false, Some(said)).await {
++                tracing::warn!(task = %task.id, %error, "a chat-event run didn't start");
++            }
++        }
++    }
++
+     /// Start a run of `id` for `slot` (`manual`: Run now), sent with `trigger`.
+     pub async fn fire(&self, id: &str, slot: i64, manual: bool, trigger: Option<String>) -> Result<TaskRun, String> {
+         let now = now_ms();
+@@ -898,6 +987,9 @@ impl Scheduler {
+             Some(value) => {
+                 let schedule = parse_schedule(value, now)?;
+                 let changed = existing.is_none() || schedule != task.schedule;
++                if changed {
++                    self.check_watched(&schedule)?;
++                }
+                 task.schedule = schedule;
+                 changed
+             }
+@@ -922,6 +1014,9 @@ impl Scheduler {
+             }
+             task.watch = parse_watch(watch, task.watch.take())?;
+         }
++        if task.watch.is_some() && matches!(task.schedule, Schedule::ChatEvent { .. }) {
++            return Err("A script watch checks on a clock schedule (every, daily or once), not on chat events".into());
++        }
+         let capped = p.access_ceiling.and_then(|ceiling| {
+             let chosen = task.access;
+             let asked = chosen.unwrap_or(match &task.target {
+@@ -984,6 +1079,21 @@ impl Scheduler {
+         Ok(Saved { task, capped })
+     }
+ 
++    fn check_watched(&self, schedule: &Schedule) -> Result<(), String> {
++        let Schedule::ChatEvent { chats, projects, .. } = schedule else { return Ok(()) };
++        let here = &self.store.inner.device_id;
++        for id in chats {
++            let chat = self.workspace.chat(id).map_err(|e| e.to_string())?.ok_or_else(|| format!("There's no chat {id}"))?;
++            if chat.device_id != *here {
++                return Err(format!("Chat {id} is on another device: its events are seen there"));
++            }
++        }
++        for id in projects {
++            self.workspace.space(id).map_err(|e| e.to_string())?.ok_or_else(|| format!("There's no project {id}"))?;
++        }
++        Ok(())
++    }
++
+     fn check_target(&self, target: &Target) -> Result<(), String> {
+         let here = &self.store.inner.device_id;
+         match target {
+diff --git a/crates/engine/tests/routine_events.rs b/crates/engine/tests/routine_events.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9dd3ba92ba12d369e43ffe8a2b25e627e1234699
+--- /dev/null
++++ b/crates/engine/tests/routine_events.rs
+@@ -0,0 +1,331 @@
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use async_trait::async_trait;
++use futures::StreamExt;
++use futures::stream::BoxStream;
++use serde_json::{Value, json};
++use tokio::sync::mpsc;
++
++use zeron_doc::{MessagePart, SessionCommandPayload};
++use zeron_engine::scheduled::Timing;
++use zeron_engine::{EngineCore, HarnessRegistry};
++use zeron_harness::{Harness, HarnessError, RunControls};
++use zeron_mcp::{Origin, Tools, Zeron};
++use zeron_proto::scheduled::{RunStatus, ScheduledTask, run_notice};
++use zeron_proto::{
++    AccessMode, AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SandboxLevel, SessionStatus,
++    SteeringMode, UserInputAnswer, UserInputQuestion,
++};
++use zeron_rpc::methods;
++
++#[derive(Default)]
++struct Ledger {
++    prompts: Mutex<Vec<String>>,
++}
++
++struct Agent(Arc<Ledger>);
++
++fn done(status: DoneStatus) -> AgentEvent {
++    AgentEvent::Done { status, result: None, error: None, session_id: Some("provider-session".into()) }
++}
++
++#[async_trait]
++impl Harness for Agent {
++    fn id(&self) -> HarnessId {
++        HarnessId::Mock
++    }
++    fn display_name(&self) -> &str {
++        "Agent"
++    }
++    fn supports_steering(&self) -> bool {
++        false
++    }
++    fn steering_mode(&self) -> SteeringMode {
++        SteeringMode::TurnBoundary
++    }
++    fn reasoning_levels(&self) -> &[ReasoningLevel] {
++        &[]
++    }
++    fn deterministic_turn_end(&self) -> bool {
++        true
++    }
++    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
++        Ok(vec![])
++    }
++    async fn run(
++        &self,
++        request: RunRequest,
++        controls: RunControls,
++    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
++        let (tx, rx) = mpsc::channel(16);
++        let ledger = self.0.clone();
++        tokio::spawn(async move {
++            let prompt = request.prompt.clone();
++            ledger.prompts.lock().unwrap().push(prompt.clone());
++            if prompt.starts_with("fail") {
++                let _ = tx.send(Ok(done(DoneStatus::Errored))).await;
++                return;
++            }
++            if prompt.starts_with("ask") {
++                let question = UserInputQuestion {
++                    id: "q1".into(),
++                    header: "Branch".into(),
++                    question: "Which branch?".into(),
++                    options: vec!["main".into(), "next".into()],
++                    multi_select: false,
++                    prefill: None,
++                    multiline: false,
++                    note: None,
++                };
++                let _ = (controls.request_input)(vec![question]).await;
++            }
++            let _ = tx.send(Ok(AgentEvent::TextDelta { text: "Done.".into() })).await;
++            let _ = tx.send(Ok(done(DoneStatus::Completed))).await;
++        });
++        Ok(futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|e| (e, rx)) }).boxed())
++    }
++}
++
++fn request(prompt: &str) -> RunRequest {
++    RunRequest {
++        system_instructions: None,
++        prompt: prompt.into(),
++        harness: Some(HarnessId::Mock),
++        model: None,
++        reasoning: None,
++        model_options: Default::default(),
++        cwd: std::env::temp_dir().display().to_string(),
++        sandbox: SandboxLevel::WorkspaceWrite,
++        auto_approve: false,
++        access: AccessMode::FullAccess,
++        plan: false,
++        code_mode: false,
++        zeron_mcp_only: false,
++        resume: None,
++        attachments: Vec::new(),
++        worktree: None,
++        mcp: None,
++        env: Default::default(),
++        extra_mcp: Vec::new(),
++    }
++}
++
++struct Rig {
++    core: EngineCore,
++    ledger: Arc<Ledger>,
++}
++
++impl Rig {
++    fn new(dir: &std::path::Path) -> Self {
++        let ledger = Arc::new(Ledger::default());
++        let registry = HarnessRegistry::new();
++        registry.register(Arc::new(Agent(ledger.clone())));
++        let core = EngineCore::assemble(dir, Arc::new(registry), HarnessId::Mock, None).unwrap();
++        core.sessions.set_no_ipc_port();
++        core.scheduler.store.set_timing(Timing { tick: Duration::from_millis(100), settle_ms: 300, reattach_ms: 300 });
++        Self { core, ledger }
++    }
++
++    async fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
++        zeron_rpc::memory_client(self.core.rpc_service()).call(method, params).await.map_err(|e| e.to_string())
++    }
++
++    async fn bot(&self, name: &str) -> String {
++        let reply = self.rpc(methods::CREATE_BOT, json!({ "name": name, "role": "Watch the team." })).await.unwrap();
++        reply["bot"]["chatId"].as_str().unwrap().to_owned()
++    }
++
++    fn project(&self, id: &str, name: &str) {
++        let path = std::env::temp_dir().join(format!("routine-events-{id}")).display().to_string();
++        self.core.workspace.create_space(id, &self.core.device_id, &path, Some(name.into()), false).unwrap();
++    }
++
++    fn chat(&self, id: &str, title: &str, project: Option<&str>) {
++        let cwd = Some(std::env::temp_dir().display().to_string());
++        self.core.workspace.create_chat(id, project, Some(&self.core.device_id), None, cwd).unwrap();
++        self.core.workspace.rename_chat(id, title).unwrap();
++    }
++
++    fn tools_of(&self, chat: &str) -> Tools {
++        let service = zeron_rpc::agent_service(self.core.rpc_service(), chat.to_owned());
++        let origin = Origin { chat_id: Some(chat.to_owned()), ..Default::default() };
++        Tools::new(Arc::new(Zeron::with_client(zeron_rpc::memory_client(service), origin)))
++    }
++
++    async fn routine(&self, bot: &str, args: Value) -> ScheduledTask {
++        let made = self.tools_of(bot).call("schedule_task", args).await.unwrap();
++        let id = made["scheduled_task_id"].as_str().unwrap().to_owned();
++        self.core.scheduler.store.tasks().into_iter().find(|t| t.id == id).expect("the routine")
++    }
++
++    fn send(&self, chat: &str, prompt: &str) {
++        let payload = SessionCommandPayload::Run { request: request(prompt), message_id: uuid::Uuid::new_v4().to_string() };
++        self.core.doc_host.queue_command(chat, payload).unwrap();
++    }
++
++    fn status(&self, chat: &str) -> Option<SessionStatus> {
++        self.core.sessions.watch_sessions().borrow().iter().find(|s| s.chat_id == chat).map(|s| s.status)
++    }
++
++    fn idle(&self, chat: &str) -> bool {
++        self.status(chat) == Some(SessionStatus::Idle) && !self.core.sessions.turn_in_flight(chat)
++    }
++
++    fn turn_over(&self, chat: &str) -> bool {
++        matches!(self.status(chat), Some(SessionStatus::Idle | SessionStatus::Errored)) && !self.core.sessions.turn_in_flight(chat)
++    }
++
++    fn entries(&self, chat: &str) -> Vec<Arc<zeron_doc::SessionMessageEntry>> {
++        self.core.doc_host.open(chat).unwrap().doc().read_entries_shared().unwrap()
++    }
++
++    fn run_bodies_in(&self, chat: &str) -> Vec<String> {
++        self.entries(chat)
++            .iter()
++            .flat_map(|e| e.parts.iter())
++            .filter_map(|p| match p {
++                MessagePart::Text { text, .. } => run_notice(text.as_str()).map(|(_, body)| body.to_owned()),
++                _ => None,
++            })
++            .collect()
++    }
++
++    fn settled(&self, bot: &str, task: &str) -> bool {
++        self.idle(bot)
++            && self
++                .core
++                .scheduler
++                .store
++                .tasks()
++                .iter()
++                .find(|t| t.id == task)
++                .is_some_and(|t| t.open_run().is_none())
++    }
++
++    async fn until(&self, what: &str, check: impl Fn(&Rig) -> bool) {
++        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
++        while !check(self) {
++            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {what}");
++            tokio::time::sleep(Duration::from_millis(30)).await;
++        }
++    }
++
++    async fn answer(&self, chat: &str) {
++        self.until("the question", |r| {
++            r.entries(chat).iter().flat_map(|e| e.parts.iter()).any(|p| matches!(p, MessagePart::Input { resolved: false, .. }))
++        })
++        .await;
++        let request_id = self
++            .entries(chat)
++            .iter()
++            .flat_map(|e| e.parts.clone().into_iter())
++            .find_map(|p| match p {
++                MessagePart::Input { request_id, resolved: false, .. } => Some(request_id),
++                _ => None,
++            })
++            .unwrap();
++        let answers = vec![UserInputAnswer { question_id: "q1".into(), labels: vec!["main".into()] }];
++        self.core.doc_host.queue_command(chat, SessionCommandPayload::RespondInput { request_id, answers }).unwrap();
++    }
++}
++
++const QUIET_SPELL: Duration = Duration::from_millis(600);
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn each_chat_event_fires_once_and_wakes_the_bot_with_a_notice_naming_the_chat() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.bot("Atlas").await;
++    rig.project("p-site", "Website");
++    rig.chat("login", "Fix login", None);
++    rig.chat("docs", "Write docs", Some("p-site"));
++
++    let routine = rig
++        .routine(
++            &atlas,
++            json!({
++                "title": "Watch the team",
++                "prompt": "Look at what happened and tell me if it matters.",
++                "schedule": {
++                    "type": "chatEvent",
++                    "events": ["turn.finished", "turn.errored", "chat.awaiting_input"],
++                    "chats": ["Fix login"],
++                    "projects": ["Website"],
++                },
++            }),
++        )
++        .await;
++    assert_eq!(routine.bound_chat(), Some(atlas.as_str()));
++    assert_eq!(routine.next_run_at, None, "an event routine has no clock time");
++
++    rig.send("login", "hello");
++    rig.until("the bot woken", |r| r.run_bodies_in(&atlas).len() == 1 && r.settled(&atlas, &routine.id)).await;
++    tokio::time::sleep(QUIET_SPELL).await;
++    let runs = rig.run_bodies_in(&atlas);
++    assert_eq!(runs.len(), 1, "{runs:#?}");
++    assert!(runs[0].contains("Fix login") && runs[0].contains("finished"), "{}", runs[0]);
++    assert!(runs[0].contains("Look at what happened"), "{}", runs[0]);
++
++    rig.send("docs", "fail the build");
++    rig.until("the bot woken", |r| r.run_bodies_in(&atlas).len() == 2 && r.settled(&atlas, &routine.id)).await;
++    tokio::time::sleep(QUIET_SPELL).await;
++    let runs = rig.run_bodies_in(&atlas);
++    assert_eq!(runs.len(), 2, "{runs:#?}");
++    assert!(runs[1].contains("Write docs") && runs[1].contains("error"), "{}", runs[1]);
++
++    rig.send("login", "ask which branch");
++    rig.until("the bot woken", |r| r.run_bodies_in(&atlas).len() == 3 && r.settled(&atlas, &routine.id)).await;
++    tokio::time::sleep(QUIET_SPELL).await;
++    let runs = rig.run_bodies_in(&atlas);
++    assert_eq!(runs.len(), 3, "{runs:#?}");
++    assert!(runs[2].contains("Fix login") && runs[2].contains("waiting"), "{}", runs[2]);
++
++    assert!(rig.ledger.prompts.lock().unwrap().iter().filter(|p| run_notice(p).is_some()).count() >= 3);
++    rig.answer("login").await;
++    rig.until("the answered turn's event", |r| r.run_bodies_in(&atlas).len() == 4 && r.settled(&atlas, &routine.id)).await;
++    tokio::time::sleep(QUIET_SPELL).await;
++    assert_eq!(rig.run_bodies_in(&atlas).len(), 4);
++    let task = rig.core.scheduler.store.tasks().into_iter().find(|t| t.id == routine.id).unwrap();
++    assert!(task.runs.iter().all(|r| r.status == RunStatus::Completed), "{:#?}", task.runs);
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn events_outside_the_chosen_chats_projects_and_events_do_not_fire() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.bot("Atlas").await;
++    rig.project("p-site", "Website");
++    rig.project("p-app", "App");
++    rig.chat("login", "Fix login", None);
++    rig.chat("other", "Unrelated chat", None);
++    rig.chat("docs", "Write docs", Some("p-site"));
++    rig.chat("app", "App work", Some("p-app"));
++
++    let routine = rig
++        .routine(
++            &atlas,
++            json!({
++                "prompt": "Review the finished work.",
++                "schedule": { "type": "chatEvent", "events": ["turn.finished"], "chats": ["login", atlas], "projects": ["p-site"] },
++            }),
++        )
++        .await;
++
++    rig.send("other", "hello");
++    rig.send("app", "hello");
++    rig.send("login", "fail now");
++    rig.send(&atlas, "hello from the person");
++    rig.until("the turns over", |r| ["other", "app", "login"].iter().all(|c| r.turn_over(c)) && r.idle(&atlas)).await;
++    tokio::time::sleep(QUIET_SPELL).await;
++    assert!(rig.run_bodies_in(&atlas).is_empty(), "{:#?}", rig.run_bodies_in(&atlas));
++
++    rig.send("docs", "hello");
++    rig.until("the bot woken", |r| r.run_bodies_in(&atlas).len() == 1 && r.settled(&atlas, &routine.id)).await;
++    tokio::time::sleep(QUIET_SPELL).await;
++    let runs = rig.run_bodies_in(&atlas);
++    assert_eq!(runs.len(), 1, "the bot's own turn after the run fires nothing: {runs:#?}");
++    assert!(runs[0].contains("Write docs"), "{}", runs[0]);
++    rig.core.sessions.shutdown().await;
++}
+diff --git a/crates/mcp/src/tools/scheduled.rs b/crates/mcp/src/tools/scheduled.rs
+index a0ca6535e165dbf069b69ceb5754e36ce257ab7e..6aef4bb76be50fd9d191286a7d7e8f2b295c2e8f 100644
+--- a/crates/mcp/src/tools/scheduled.rs
++++ b/crates/mcp/src/tools/scheduled.rs
+@@ -1,7 +1,7 @@
+ use chrono::{FixedOffset, TimeZone};
+ use serde::Deserialize;
+ use serde_json::{Value, json};
+-use zeron_proto::scheduled::{Schedule, ScheduledTask, ScheduledTasks, Target};
++use zeron_proto::scheduled::{ChatEvent, Schedule, ScheduledTask, ScheduledTasks, Target};
+ use zeron_rpc::{RpcError, methods};
+ 
+ use super::{ToolDef, Tools};
+@@ -18,8 +18,11 @@ something and report back, wait in this turn, or start a background command that
+ wait_on_background: never a schedule. Each run sends `prompt` as a new message on its own, to this chat \
+ (sends_to \"this_chat\", the default) or to a new chat each run (\"new_chat\", in `project`, or a scratch \
+ folder on `device`). `schedule`: {type:\"every\",minutes} (1 at least), {type:\"daily\",time:\"HH:MM\",\
+-weekdays?:[\"mon\",…]} (every day without weekdays) or {type:\"once\",at:\"2026-12-09T18:00\"}, times on \
+-the clock of the device that runs it. `watch` {command, contains?} makes each due time run `command` on that device instead, and the task runs only when its output changes (or, with `contains`, when new output contains that text), or once when the command fails (until what it says changes). `scheduled_task_id` updates that task: only the fields given change, \
++weekdays?:[\"mon\",…]} (every day without weekdays), {type:\"once\",at:\"2026-12-09T18:00\"}, times on \
++the clock of the device that runs it, or {type:\"chatEvent\",events:[\"turn.finished\",\"turn.errored\",\
++\"chat.awaiting_input\"],chats?:[chat id or title],projects?:[project id or name]}: a run each time one of those \
++chats, or a chat in those projects, finishes a turn, fails one or waits for the person; its message names the chat. \
++`watch` {command, contains?} makes each due time run `command` on that device instead, and the task runs only when its output changes (or, with `contains`, when new output contains that text), or once when the command fails (until what it says changes). `scheduled_task_id` updates that task: only the fields given change, \
+ enabled=false pauses it. Its runs get your chat's access at most. Tell the person when it runs next.";
+ 
+ const LIST_DESCRIPTION: &str = "\
+@@ -47,11 +50,14 @@ pub(super) fn catalog() -> Vec<ToolDef> {
+                         "type": ["object", "string"],
+                         "description": "When it runs (see the tool's description). Required to make one.",
+                         "properties": {
+-                            "type": { "type": "string", "enum": ["every", "daily", "once"] },
++                            "type": { "type": "string", "enum": ["every", "daily", "once", "chatEvent"] },
+                             "minutes": { "type": "integer", "minimum": 1 },
+                             "time": { "type": "string" },
+                             "weekdays": { "type": "array", "items": { "type": ["string", "integer"] } },
+-                            "at": { "type": "string" }
++                            "at": { "type": "string" },
++                            "events": { "type": "array", "items": { "type": "string", "enum": ["turn.finished", "turn.errored", "chat.awaiting_input"] } },
++                            "chats": { "type": "array", "items": { "type": "string" } },
++                            "projects": { "type": "array", "items": { "type": "string" } }
+                         }
+                     },
+                     "sends_to": { "type": "string", "enum": ["this_chat", "new_chat"], "description": "Where each run goes. Default: this chat." },
+@@ -149,6 +155,24 @@ fn said(schedule: &Schedule, offset_minutes: i32) -> String {
+             format!("{} at {time}", days.join(", "))
+         }
+         Schedule::Once { at } => format!("once, {}", when(*at, offset_minutes)),
++        Schedule::ChatEvent { events, chats, projects } => {
++            let said: Vec<&str> = events
++                .iter()
++                .map(|e| match e {
++                    ChatEvent::TurnFinished => "finishes a turn",
++                    ChatEvent::TurnErrored => "fails a turn",
++                    ChatEvent::AwaitingInput => "waits for the person",
++                })
++                .collect();
++            let mut watched = Vec::new();
++            if !chats.is_empty() {
++                watched.push(format!("chats {}", chats.join(", ")));
++            }
++            if !projects.is_empty() {
++                watched.push(format!("projects {}", projects.join(", ")));
++            }
++            format!("when a chat {} ({})", said.join(" or "), watched.join("; "))
++        }
+     }
+ }
+ 
+@@ -256,6 +280,24 @@ impl Tools {
+         Ok(reply)
+     }
+ 
++    async fn watched_chats(&self, schedule: &Value) -> anyhow::Result<Option<Vec<String>>> {
++        let Some(keys) = schedule.get("chats").and_then(Value::as_array) else { return Ok(None) };
++        let mut ids = Vec::new();
++        for key in keys {
++            ids.push(self.zeron.resolve_chat(key.as_str().unwrap_or_default()).await?.id);
++        }
++        Ok(Some(ids))
++    }
++
++    async fn watched_projects(&self, schedule: &Value) -> anyhow::Result<Option<Vec<String>>> {
++        let Some(keys) = schedule.get("projects").and_then(Value::as_array) else { return Ok(None) };
++        let mut ids = Vec::new();
++        for key in keys {
++            ids.push(self.zeron.resolve_space(key.as_str().unwrap_or_default()).await?.id);
++        }
++        Ok(Some(ids))
++    }
++
+     async fn schedule_task(&self, args: ScheduleArgs) -> anyhow::Result<Value> {
+         let mut params = json!({});
+         let device = match &args.scheduled_task_id {
+@@ -295,11 +337,17 @@ impl Tools {
+             params["prompt"] = json!(prompt);
+         }
+         if let Some(schedule) = &args.schedule {
+-            params["schedule"] = match schedule {
++            let mut schedule = match schedule {
+                 Value::String(text) => serde_json::from_str(text)
+                     .map_err(|_| anyhow::anyhow!("schedule is an object, as the tool's description shows"))?,
+                 other => other.clone(),
+             };
++            for (key, resolved) in [("chats", self.watched_chats(&schedule).await?), ("projects", self.watched_projects(&schedule).await?)] {
++                if let Some(ids) = resolved {
++                    schedule[key] = json!(ids);
++                }
++            }
++            params["schedule"] = schedule;
+         }
+         if let Some(harness) = &args.harness {
+             params["model"] = json!({ "harness": harness, "model": args.model, "reasoning": args.effort });
+diff --git a/crates/proto/src/scheduled.rs b/crates/proto/src/scheduled.rs
+index 7dcb45a54139d11a43e5c3bd0d952448c9ca6fb7..b0cc1dbbc41b615af3318cf2b27f1e4e9dc97cee 100644
+--- a/crates/proto/src/scheduled.rs
++++ b/crates/proto/src/scheduled.rs
+@@ -29,6 +29,25 @@ pub enum Schedule {
+     },
+     /// Once, at `at` (epoch millis).
+     Once { at: i64 },
++    /// Each time one of `events` happens in a chat of `chats` or of a
++    /// project in `projects` hosted on the device that runs it.
++    ChatEvent {
++        events: Vec<ChatEvent>,
++        #[serde(default, skip_serializing_if = "Vec::is_empty")]
++        chats: Vec<String>,
++        #[serde(default, skip_serializing_if = "Vec::is_empty")]
++        projects: Vec<String>,
++    },
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
++pub enum ChatEvent {
++    #[serde(rename = "turn.finished")]
++    TurnFinished,
++    #[serde(rename = "turn.errored")]
++    TurnErrored,
++    #[serde(rename = "chat.awaiting_input")]
++    AwaitingInput,
+ }
+ 
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+-- 
+2.50.1
+
