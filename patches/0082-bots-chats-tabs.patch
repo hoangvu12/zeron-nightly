@@ -1,0 +1,757 @@
+From 4d06941c73ba5193d0bb3b137ec121b0c82b1ebf Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Sun, 13 Dec 2026 20:38:53 +0000
+Subject: [PATCH] Bots: Bots and Chats tabs in the sidebar
+
+---
+ apps/zgx/ui/ds/segmented.luau                 |  28 +++-
+ apps/zgx/ui/ds/sidebar.luau                   |  71 ++++++----
+ apps/zgx/ui/locales/en.json                   |   6 +
+ apps/zgx/ui/locales/zh-Hans.json              |   6 +
+ apps/zgx/ui/screens/shell/sidebar.luau        |  89 ++++++++++++-
+ apps/zgx/ui/templates/zeron-v2/.base.json     |   2 +-
+ .../zgx/ui/templates/zeron-v2/ds/sidebar.luau |  71 ++++++----
+ apps/zgx/ui/tests/bots.test.luau              |  26 +++-
+ apps/zgx/ui/tests/groups.test.luau            |   9 +-
+ apps/zgx/ui/tests/sidebar_tabs.test.luau      | 123 ++++++++++++++++++
+ 10 files changed, 359 insertions(+), 72 deletions(-)
+ create mode 100644 apps/zgx/ui/tests/sidebar_tabs.test.luau
+
+diff --git a/apps/zgx/ui/ds/segmented.luau b/apps/zgx/ui/ds/segmented.luau
+index 579b045de8bd33acf6ceb5ddd8e65ba75a20c620..571e9ff1298224f68a35ef8c8f881d7c76447ebd 100644
+--- a/apps/zgx/ui/ds/segmented.luau
++++ b/apps/zgx/ui/ds/segmented.luau
+@@ -6,7 +6,7 @@
+ -- `Segmented { value = state, options = { { value = false, label = "Light" }, { value = true, label = "Dark" } } }`.
+ 
+ -- (A label may be a message, `ui.t`, drawn as it is.)
+-export type Option = { value: any, label: string | Message | () -> string }
++export type Option = { value: any, label: string | Message | () -> string, count: (() -> number)? }
+ export type Props = {
+ 	value: State<any>,
+ 	options: { Option },
+@@ -78,6 +78,7 @@ return function(props: Props): Node
+ 			ui.div {
+ 				ref = ref,
+ 				role = "radio",
++				label = option.label :: any,
+ 				checked = chosen,
+ 				focusable = true,
+ 				variants = recipe { chosen = chosen },
+@@ -101,10 +102,27 @@ return function(props: Props): Node
+ 					end
+ 					return false
+ 				end,
+-				ui.text {
+-					option.label,
+-					text_size = "$font.size.sm",
+-					weight = "$font.weight.medium",
++				ui.row {
++					gap = "$zeron.space.tight",
++					items = "center",
++					ui.text {
++						option.label,
++						text_size = "$font.size.sm",
++						weight = "$font.weight.medium",
++					},
++					if option.count
++						then ui.show(function(): boolean
++							return (option.count :: () -> number)() > 0
++						end, ui.text {
++							function(): string
++								return tostring((option.count :: () -> number)())
++							end,
++							tabular = true,
++							text_size = "$font.size.xs",
++							weight = "$font.weight.medium",
++							color = "$warning",
++						})
++						else nil,
+ 				},
+ 			}
+ 		)
+diff --git a/apps/zgx/ui/ds/sidebar.luau b/apps/zgx/ui/ds/sidebar.luau
+index f8dd272a7af2feef9741244baa70bb6afe9929a3..c8432c7dcd29d4a4a93de22b0c79b62f954d5a7b 100644
+--- a/apps/zgx/ui/ds/sidebar.luau
++++ b/apps/zgx/ui/ds/sidebar.luau
+@@ -208,6 +208,8 @@ export type Props = {
+ 	renaming_section: State<string?>?,
+ 	group_chats: Live<{ Session }>?,
+ 	on_new_group: (() -> ())?,
++	-- Whether New bot and New group chat show (always, by default).
++	bot_actions: (() -> boolean)?,
+ 	card: boolean?,
+ 	projects: Live<{ Project }>,
+ 	-- (A state or a function for an account that arrives or changes.)
+@@ -278,6 +280,10 @@ export type Props = {
+ 	-- A line between the top and the list (what the filter shows, and the
+ 	-- way back to all of it).
+ 	notice: Node?,
++	-- Over the top (not on the rail).
++	head: Node?,
++	-- What the list says while it has nothing to show ("No sessions yet").
++	empty: (() -> string)?,
+ 	-- Over you at the foot, under the list (a banner of the app's).
+ 	tip: Node?,
+ 	-- A session's context menu (a secondary click on its row): its entries
+@@ -2245,30 +2251,36 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 			end), hint(ui.shortcut_text("cmd+k"))),
+ 			on_click = props.on_search,
+ 		},
+-		if props.on_new_bot
+-			then row {
+-				name = function(): string
+-					return locale.s("ds.sidebar.new_bot")
+-				end,
+-				lead = Icon { name = "bot", size = 16 },
+-				words = line(label(function(): string
+-					return locale.s("ds.sidebar.new_bot")
+-				end)),
+-				on_click = props.on_new_bot,
+-			}
+-			else nil,
+-		if props.on_new_group
+-			then row {
+-				name = function(): string
+-					return locale.s("ds.sidebar.new_group_chat")
+-				end,
+-				lead = Icon { name = "users-group-rounded", size = 16 },
+-				words = line(label(function(): string
+-					return locale.s("ds.sidebar.new_group_chat")
+-				end)),
+-				on_click = props.on_new_group,
+-			}
+-			else nil,
++		ui.show(props.bot_actions or function(): boolean
++			return true
++		end, ui.column {
++			w_full = true,
++			gap = "$zeron.list.gap",
++			if props.on_new_bot
++				then row {
++					name = function(): string
++						return locale.s("ds.sidebar.new_bot")
++					end,
++					lead = Icon { name = "bot", size = 16 },
++					words = line(label(function(): string
++						return locale.s("ds.sidebar.new_bot")
++					end)),
++					on_click = props.on_new_bot,
++				}
++				else nil,
++			if props.on_new_group
++				then row {
++					name = function(): string
++						return locale.s("ds.sidebar.new_group_chat")
++					end,
++					lead = Icon { name = "users-group-rounded", size = 16 },
++					words = line(label(function(): string
++						return locale.s("ds.sidebar.new_group_chat")
++					end)),
++					on_click = props.on_new_group,
++				}
++				else nil,
++		}),
+ 		if props.pages
+ 			-- (Each page's row follows it: a plugin renaming its page or
+ 			-- changing its icon shows here in place.)
+@@ -5437,6 +5449,9 @@ fn layer(input:LayerInput)->vec4<f32> {
+ 		gap = "$space.2",
+ 		top,
+ 	}
++	if props.head and not is_island then
++		table.insert(body, 1, props.head)
++	end
+ 	if props.notice then
+ 		table.insert(body, props.notice)
+ 	end
+@@ -5454,9 +5469,13 @@ fn layer(input:LayerInput)->vec4<f32> {
+ 			local ix = index:get()
+ 			local grouped = SessionRow.levels(organize:get())[1] == "project" and #ix.projects > 0
+ 			local loading = props.loading ~= nil and props.loading()
+-			return not is_island and not loading and not grouped and #ix.everything == 0 and #ix.pinned_ids == 0
++			local bots = 0
++			for _, g in ix.bot_groups do
++				bots += #g.sessions
++			end
++			return not is_island and not loading and not grouped and #ix.everything == 0 and #ix.pinned_ids == 0 and bots == 0 and #ix.group_ids == 0
+ 		end, ui.text {
+-			locale.t("ds.sidebar.empty"),
++			props.empty or locale.t("ds.sidebar.empty"),
+ 			id = "sidebar-empty",
+ 			px = "$space.2",
+ 			pb = "$space.2",
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 695307e1887e28dfb56eae9f046a30b0e1fdf802..131fcbba21f7a10567f0a69b9a913e53b6636184 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -2829,6 +2829,12 @@
+         "rename_title": "Rename session",
+         "name": "Name",
+         "name_placeholder": "Session name"
++      },
++      "tabs": {
++        "label": "Sidebar list",
++        "bots": "Bots",
++        "chats": "Chats",
++        "no_bots": "No bots yet"
+       }
+     },
+     "boundary": {
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index ba76ae94a4f30d64e1e091be37643369ed248b14..8fd6b063d5faf9724e9f503e927e1994c6cd5fa7 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -2829,6 +2829,12 @@
+         "rename_title": "重命名会话",
+         "name": "名称",
+         "name_placeholder": "会话名称"
++      },
++      "tabs": {
++        "label": "侧边栏列表",
++        "bots": "机器人",
++        "chats": "对话",
++        "no_bots": "还没有机器人"
+       }
+     },
+     "boundary": {
+diff --git a/apps/zgx/ui/screens/shell/sidebar.luau b/apps/zgx/ui/screens/shell/sidebar.luau
+index f8630926d863051f404c5ba34567c291595882f5..43aca9645658d75e53e4750e9807d2f4c8bc7b4f 100644
+--- a/apps/zgx/ui/screens/shell/sidebar.luau
++++ b/apps/zgx/ui/screens/shell/sidebar.luau
+@@ -38,6 +38,7 @@ local fit = require("@app/screens/shell/fit")
+ local motion = require("@ds/motion")
+ local boundary = require("@app/screens/shell/boundary")
+ local control = require("@ds/control")
++local Segmented = require("@ds/segmented")
+ local locale = require("@ds/locale")
+ local ds_session_row = require("@ds/session_row")
+ local activity = require("@app/screens/shell/activity")
+@@ -104,6 +105,7 @@ local shared = {
+ 	-- Its view, kept here so a sidebar made again comes back as it was.
+ 	offset = ui.state("shell_sidebar_offset", 0),
+ 	folded = ui.persist("shell_sidebar_folded", {} :: { [string]: boolean }),
++	tab = ui.persist("shell_sidebar_tab", "chats"),
+ }
+ 
+ -- The same, field by field.
+@@ -644,6 +646,74 @@ local group_rows = ui.computed(function(): { ds.Session }
+ 	return out
+ end)
+ 
++export type Waiting = { bots: number, chats: number }
++local WAITS_ON_YOU: { [string]: boolean } = { input = true, approval = true }
++local waiting = ui.computed(function(): Waiting
++	local asked = asks:get()
++	local bot_ids = bots.ids()
++	local hidden = group_chats.hidden()
++	local rooms: { [string]: boolean } = {}
++	for _, group in group_chats.now:get() do
++		rooms[group.chatId] = true
++	end
++	local out: Waiting = { bots = 0, chats = 0 }
++	for _, c in sessions.now:get().chats do
++		local status = ASKED[asked[c.id] or ""] or c.status
++		local held = held_below(c, asked)
++		if outranks(held, status) then
++			status = held
++		end
++		if not WAITS_ON_YOU[status or ""] then
++			continue
++		end
++		if bot_ids[c.id] or rooms[c.id] then
++			out.bots += 1
++		elseif not hidden[c.id] then
++			out.chats += 1
++		end
++	end
++	return out
++end)
++
++local function on_tab(tab: string): () -> boolean
++	return function(): boolean
++		return shared.tab:get() == tab
++	end
++end
++local function only_on(tab: string, list: { get: (any) -> any }): () -> any
++	return function(): any
++		return if shared.tab:get() == tab then list:get() else {}
++	end
++end
++local activity_on_chats = {
++	get = function(_): boolean
++		return shared.tab:get() == "chats" and activity.on:get()
++	end,
++	peek = function(_): boolean
++		return shared.tab:peek() == "chats" and activity.on:peek()
++	end,
++	set = function(_, on: boolean)
++		activity.on:set(on)
++	end,
++}
++
++local function tabs(): Node
++	return Segmented {
++		id = "sidebar-tabs",
++		value = shared.tab,
++		fill = true,
++		label = ui.t("shell.sidebar.tabs.label"),
++		options = {
++			{ value = "bots", label = ui.t("shell.sidebar.tabs.bots") :: any, count = function(): number
++				return waiting:get().bots
++			end },
++			{ value = "chats", label = ui.t("shell.sidebar.tabs.chats") :: any, count = function(): number
++				return waiting:get().chats
++			end },
++		},
++	}
++end
++
+ local projects = ui.computed(function(): { ds.SidebarProject }
+ 	local now = sessions.now:get()
+ 	local asked = asks:get()
+@@ -742,7 +812,7 @@ local function project_filter(): Node
+ 	}
+ 	return ui.show(
+ 		function(): boolean
+-			return shared.details.project_filter:get()
++			return shared.details.project_filter:get() and shared.tab:get() == "chats"
+ 		end,
+ 		ui.div {
+ 			id = "sidebar-project-filter",
+@@ -1966,7 +2036,7 @@ M.Sidebar = ui.component(function(props: Props): Node
+ 		end,
+ 		island = props.island,
+ 		selected = shared.selected,
+-		projects = projects,
++		projects = only_on("chats", projects),
+ 		here = function(): string?
+ 			local _, here = devices()
+ 			return here
+@@ -1979,18 +2049,19 @@ M.Sidebar = ui.component(function(props: Props): Node
+ 			route.new_chat(if device then project else checkout_here(project), if device then device_named(device, project) else nil)
+ 		end,
+ 		on_archive = M.archive,
+-		archived = shelf,
+-		bots = bot_groups,
++		archived = only_on("chats", shelf),
++		bots = only_on("bots", bot_groups),
++		bot_actions = on_tab("bots"),
+ 		on_new_bot = bot_dialog.open,
+ 		on_rename_bot_section = bots.rename_section,
+ 		on_delete_bot_section = bots.delete_section,
+ 		renaming_section = renaming_bot_section,
+-		group_chats = group_rows,
++		group_chats = only_on("bots", group_rows),
+ 		on_new_group = group_dialog.open,
+ 		known = function(): { ds.SidebarProject }
+ 			return groups:get().list
+ 		end :: any,
+-		activity = activity.on,
++		activity = activity_on_chats :: any,
+ 		on_activity_settings = function()
+ 			route.settings("activity")
+ 		end,
+@@ -2013,7 +2084,11 @@ M.Sidebar = ui.component(function(props: Props): Node
+ 		menu_many = menu_of,
+ 		project_menu = project_menu,
+ 		narrowed = function(): boolean
+-			return narrow:get() ~= nil
++			return shared.tab:get() == "bots" or narrow:get() ~= nil
++		end,
++		head = if props.island then nil else tabs(),
++		empty = function(): string
++			return locale.s(if shared.tab:get() == "bots" then "shell.sidebar.tabs.no_bots" else "ds.sidebar.empty")
+ 		end,
+ 		notice = if props.island
+ 			then nil
+diff --git a/apps/zgx/ui/templates/zeron-v2/.base.json b/apps/zgx/ui/templates/zeron-v2/.base.json
+index a0c124a25d8561ab2ff32f3afac5f37d5bfaae27..928d3e852c87b25215f848d4d53e85d223a37844 100644
+--- a/apps/zgx/ui/templates/zeron-v2/.base.json
++++ b/apps/zgx/ui/templates/zeron-v2/.base.json
+@@ -1,5 +1,5 @@
+ {
+-  "ds/sidebar.luau": "0ee8d3968dcd3a21",
++  "ds/sidebar.luau": "a90160e28a65c7ba",
+   "ds/tokens.luau": "0575770327f5e5f2",
+   "screens/chat/composer.luau": "c100b0614026fa33",
+   "screens/chat/lane_tab.luau": "a9de653312018e30",
+diff --git a/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau b/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau
+index d7f061b7588990226fb7d6916e56556a5af2b06b..58ba517863afbdbf2b2c24df5ba3b18127e33780 100644
+--- a/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau
++++ b/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau
+@@ -183,6 +183,8 @@ export type Props = {
+ 	renaming_section: State<string?>?,
+ 	group_chats: Live<{ Session }>?,
+ 	on_new_group: (() -> ())?,
++	-- Whether New bot and New group chat show (always, by default).
++	bot_actions: (() -> boolean)?,
+ 	projects: Live<{ Project }>,
+ 	-- (A state or a function for an account that arrives or changes.)
+ 	user: Live<User>?,
+@@ -252,6 +254,10 @@ export type Props = {
+ 	-- A line between the top and the list (what the filter shows, and the
+ 	-- way back to all of it).
+ 	notice: Node?,
++	-- Over the top (not on the rail).
++	head: Node?,
++	-- What the list says while it has nothing to show ("No sessions yet").
++	empty: (() -> string)?,
+ 	-- Over you at the foot, under the list (a banner of the app's).
+ 	tip: Node?,
+ 	-- A session's context menu (a secondary click on its row): its entries
+@@ -2197,30 +2203,36 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 			end), hint(ui.shortcut_text("cmd+k"))),
+ 			on_click = props.on_search,
+ 		},
+-		if props.on_new_bot
+-			then row {
+-				name = function(): string
+-					return locale.s("ds.sidebar.new_bot")
+-				end,
+-				lead = Icon { name = "bot", size = 16 },
+-				words = line(label(function(): string
+-					return locale.s("ds.sidebar.new_bot")
+-				end)),
+-				on_click = props.on_new_bot,
+-			}
+-			else nil,
+-		if props.on_new_group
+-			then row {
+-				name = function(): string
+-					return locale.s("ds.sidebar.new_group_chat")
+-				end,
+-				lead = Icon { name = "users-group-rounded", size = 16 },
+-				words = line(label(function(): string
+-					return locale.s("ds.sidebar.new_group_chat")
+-				end)),
+-				on_click = props.on_new_group,
+-			}
+-			else nil,
++		ui.show(props.bot_actions or function(): boolean
++			return true
++		end, ui.column {
++			w_full = true,
++			gap = "$zeron.list.gap",
++			if props.on_new_bot
++				then row {
++					name = function(): string
++						return locale.s("ds.sidebar.new_bot")
++					end,
++					lead = Icon { name = "bot", size = 16 },
++					words = line(label(function(): string
++						return locale.s("ds.sidebar.new_bot")
++					end)),
++					on_click = props.on_new_bot,
++				}
++				else nil,
++			if props.on_new_group
++				then row {
++					name = function(): string
++						return locale.s("ds.sidebar.new_group_chat")
++					end,
++					lead = Icon { name = "users-group-rounded", size = 16 },
++					words = line(label(function(): string
++						return locale.s("ds.sidebar.new_group_chat")
++					end)),
++					on_click = props.on_new_group,
++				}
++				else nil,
++		}),
+ 		if props.pages
+ 			-- (Each page's row follows it: a plugin renaming its page or
+ 			-- changing its icon shows here in place.)
+@@ -5364,6 +5376,9 @@ fn layer(input:LayerInput)->vec4<f32> {
+ 		gap = "$space.2",
+ 		top,
+ 	}
++	if props.head and not is_island then
++		table.insert(body, 1, props.head)
++	end
+ 	if props.notice then
+ 		table.insert(body, props.notice)
+ 	end
+@@ -5381,9 +5396,13 @@ fn layer(input:LayerInput)->vec4<f32> {
+ 			local ix = index:get()
+ 			local grouped = SessionRow.levels(organize:get())[1] == "project" and #ix.projects > 0
+ 			local loading = props.loading ~= nil and props.loading()
+-			return not is_island and not loading and not grouped and #ix.everything == 0 and #ix.pinned_ids == 0
++			local bots = 0
++			for _, g in ix.bot_groups do
++				bots += #g.sessions
++			end
++			return not is_island and not loading and not grouped and #ix.everything == 0 and #ix.pinned_ids == 0 and bots == 0 and #ix.group_ids == 0
+ 		end, ui.text {
+-			locale.t("ds.sidebar.empty"),
++			props.empty or locale.t("ds.sidebar.empty"),
+ 			id = "sidebar-empty",
+ 			px = "$space.2",
+ 			pb = "$space.2",
+diff --git a/apps/zgx/ui/tests/bots.test.luau b/apps/zgx/ui/tests/bots.test.luau
+index b6084644cea3fce105fadf7f9e7c51af7f96815c..e4c8036ae8b57526fa24e94732af69bfdf6b49bb 100644
+--- a/apps/zgx/ui/tests/bots.test.luau
++++ b/apps/zgx/ui/tests/bots.test.luau
+@@ -12,23 +12,28 @@ local function at(tree: string, text: string): number?
+ 	return string.find(tree, `"{text}"`, 1, true)
+ end
+ 
+-test("a bot is listed by its name under Bots, above the projects, and nowhere else", function()
++local function bots_tab(app: any)
++	app:click('#sidebar-tabs >> role:radio "Bots"')
++	app:frames(30)
++end
++
++test("a bot is listed by its name under Bots, and its chat's title nowhere", function()
+ 	local app = open()
++	bots_tab(app)
+ 	expect(at(app:tree(SIDE), "Bots")).to_be_nil()
+ 	app:command("fixture.bots")
+ 	app:frames(30)
+ 	local tree = app:tree(SIDE)
+-	local bots, scout, project = at(tree, "Bots"), at(tree, "Scout"), at(tree, "Borealis")
+-	expect(bots ~= nil and scout ~= nil and project ~= nil).to_be(true)
+-	expect((bots :: number) < (scout :: number) and (scout :: number) < (project :: number)).to_be(true)
++	local bots, scout = at(tree, "Bots"), at(tree, "Scout")
++	expect(bots ~= nil and scout ~= nil and (bots :: number) < (scout :: number)).to_be(true)
+ 	expect(at(tree, "Answer the review")).to_be_nil()
+-	expect(at(tree, "Ship the release") ~= nil).to_be(true)
+ end)
+ 
+ test("a pinned bot moves from Bots to Pinned, listed once", function()
+ 	local app = open()
+ 	app:command("fixture.bots")
+ 	app:frames(30)
++	bots_tab(app)
+ 	app:right_click(`{SIDE} >> "Scout"`)
+ 	app:frames(20)
+ 	app:click('role:menuitem "Pin"')
+@@ -41,6 +46,7 @@ test("a pinned bot moves from Bots to Pinned, listed once", function()
+ end)
+ 
+ local function new_bot(app: any)
++	bots_tab(app)
+ 	app:click(`#sidebar-actions >> role:button "New bot"`)
+ 	app:frames(30)
+ end
+@@ -162,10 +168,13 @@ test("a bot's row leads with its face in place of its harness's mark", function(
+ 	local app = open()
+ 	app:command("fixture.bots")
+ 	app:frames(30)
++	bots_tab(app)
+ 	local function marked(row: string): boolean
+ 		return string.find(app:tree(`{SIDE} >> role:button "{row}"`), "\n%s*@%d+ img ") ~= nil
+ 	end
+ 	expect(marked("Scout")).to_be(false)
++	app:click('#sidebar-tabs >> role:radio "Chats"')
++	app:frames(30)
+ 	expect(marked("Fix the build")).to_be(true)
+ end)
+ 
+@@ -204,13 +213,15 @@ test("a new bot is listed under Unassigned, under Bots", function()
+ 	local app = open()
+ 	app:command("fixture.bots")
+ 	app:frames(30)
+-	expect(before(app:tree(SIDE), "Bots", "Unassigned", "Scout", "Borealis")).to_be(true)
++	bots_tab(app)
++	expect(before(app:tree(SIDE), "Bots", "Unassigned", "Scout")).to_be(true)
+ end)
+ 
+ test("bots are listed under their sections, then the rest under Unassigned", function()
+ 	local app = open()
+ 	app:command("fixture.bot_sections")
+ 	app:frames(30)
++	bots_tab(app)
+ 	expect(before(app:tree(SIDE), "Bots", "Ops", "Scout", "Unassigned", "Triage")).to_be(true)
+ end)
+ 
+@@ -218,6 +229,7 @@ test("Move to, New section files the bot into a new section, named as it's made"
+ 	local app = open()
+ 	app:command("fixture.bots")
+ 	app:frames(30)
++	bots_tab(app)
+ 	move_scout_to(app, "New section")
+ 	expect(app:state("bots_calls")).to_be("section:New section,file:b2:s1")
+ 	app:fill(`{SIDE} >> role:textbox "Section name"`, "Review")
+@@ -233,6 +245,7 @@ test("Move to files a bot into one of your sections, and back to Unassigned", fu
+ 	local app = open()
+ 	app:command("fixture.bot_sections")
+ 	app:frames(30)
++	bots_tab(app)
+ 	move_scout_to(app, "Unassigned")
+ 	expect(before(app:tree(SIDE), "Ops", "Unassigned", "Scout")).to_be(true)
+ 	move_scout_to(app, "Ops")
+@@ -244,6 +257,7 @@ test("deleting a section moves its bots back to Unassigned", function()
+ 	local app = open()
+ 	app:command("fixture.bot_sections")
+ 	app:frames(30)
++	bots_tab(app)
+ 	app:hover(`{SIDE} >> "Ops"`)
+ 	app:frames(20)
+ 	app:click(`{SIDE} >> role:button "Section options"`)
+diff --git a/apps/zgx/ui/tests/groups.test.luau b/apps/zgx/ui/tests/groups.test.luau
+index cbc5de7c0ee2e21edcce1f83160e03ef3487a461..13dab35e6388665c3fb972ef0320d41d962a70d4 100644
+--- a/apps/zgx/ui/tests/groups.test.luau
++++ b/apps/zgx/ui/tests/groups.test.luau
+@@ -12,6 +12,11 @@ local function at(tree: string, text: string): number?
+ 	return string.find(tree, `"{text}"`, 1, true)
+ end
+ 
++local function bots_tab(app: any)
++	app:click('#sidebar-tabs >> role:radio "Bots"')
++	app:frames(30)
++end
++
+ local function marks(app: any, row: string): number
+ 	local _, n = string.gsub(app:tree(`{SIDE} >> role:button "{row}"`), "\n%s*@%d+ img ", "")
+ 	return n
+@@ -19,8 +24,9 @@ end
+ 
+ test("a group chat is listed by its name under Group chats, its bots' faces in place of its harness's mark, and its seats nowhere", function()
+ 	local app = open()
+-	expect(at(app:tree(SIDE), "Group chats")).to_be_nil()
+ 	local as_a_chat = marks(app, "Ship the release")
++	bots_tab(app)
++	expect(at(app:tree(SIDE), "Group chats")).to_be_nil()
+ 	app:command("fixture.groups")
+ 	app:frames(30)
+ 	local tree = app:tree(SIDE)
+@@ -36,6 +42,7 @@ test("New group chat makes a group of the bots picked, led by the one chosen, an
+ 	local app = open()
+ 	app:command("fixture.groups")
+ 	app:frames(30)
++	bots_tab(app)
+ 	app:click(`#sidebar-actions >> role:button "New group chat"`)
+ 	app:frames(30)
+ 	app:type(`{DIALOG} >> role:textbox "Name"`, "Release")
+diff --git a/apps/zgx/ui/tests/sidebar_tabs.test.luau b/apps/zgx/ui/tests/sidebar_tabs.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..a1cdd231a1b3c60d89a231ad8ea08194c3284e84
+--- /dev/null
++++ b/apps/zgx/ui/tests/sidebar_tabs.test.luau
+@@ -0,0 +1,123 @@
++local SIDE = "#sidebar"
++local ACTIONS = "#sidebar-actions"
++local TABS = "#sidebar-tabs"
++
++local function open(): any
++	local app = mount("shell_fixture.luau")
++	app:resize(1200, 900)
++	app:frames(30)
++	return app
++end
++
++local function at(tree: string, text: string): number?
++	return string.find(tree, `"{text}"`, 1, true)
++end
++
++local function shown(tree: string): string
++	local out: { string } = {}
++	for line in tree:gmatch("[^\n]+") do
++		if not line:find(" hidden", 1, true) then
++			table.insert(out, line)
++		end
++	end
++	return table.concat(out, "\n")
++end
++
++local function tab(app: any, name: string)
++	app:click(`{TABS} >> role:radio "{name}"`)
++	app:frames(30)
++end
++
++local function badge(app: any, name: string): string?
++	return string.match(shown(app:tree(`{TABS} >> role:radio "{name}"`)), `"{name}".-"(%d+)"`)
++end
++
++test("the Chats tab is the stock list: projects and their chats, no bots, no group chats, no bot actions", function()
++	local app = open()
++	app:command("fixture.bots")
++	app:frames(30)
++	tab(app, "Chats")
++	local tree = shown(app:tree(SIDE))
++	expect(at(tree, "Borealis") ~= nil and at(tree, "Fix the build") ~= nil).to_be(true)
++	expect(at(tree, "Bots")).to_be_nil()
++	expect(at(tree, "Scout")).to_be_nil()
++	app:command("fixture.groups")
++	app:frames(30)
++	tree = shown(app:tree(SIDE))
++	expect(at(tree, "Borealis") ~= nil).to_be(true)
++	expect(at(tree, "Group chats")).to_be_nil()
++	expect(at(tree, "Nightly plan")).to_be_nil()
++	local actions = shown(app:tree(ACTIONS))
++	expect(at(actions, "New chat") ~= nil and at(actions, "Search") ~= nil).to_be(true)
++	expect(at(actions, "New bot")).to_be_nil()
++	expect(at(actions, "New group chat")).to_be_nil()
++end)
++
++test("the Bots tab lists the bots and group chats and none of the chats", function()
++	local app = open()
++	app:command("fixture.groups")
++	app:frames(30)
++	tab(app, "Bots")
++	local tree = shown(app:tree(SIDE))
++	local bots, scout, groups, plan = at(tree, "Bots"), at(tree, "Scout"), at(tree, "Group chats"), at(tree, "Nightly plan")
++	expect(bots ~= nil and scout ~= nil and groups ~= nil and plan ~= nil).to_be(true)
++	expect((bots :: number) < (scout :: number) and (scout :: number) < (groups :: number) and (groups :: number) < (plan :: number)).to_be(true)
++	expect(at(tree, "Borealis")).to_be_nil()
++	expect(at(tree, "Fix the build")).to_be_nil()
++	expect(at(tree, "No sessions yet")).to_be_nil()
++	local actions = shown(app:tree(ACTIONS))
++	expect(at(actions, "New bot") ~= nil and at(actions, "New group chat") ~= nil).to_be(true)
++end)
++
++test("a section of your chats is on the Chats tab only", function()
++	local app = open()
++	app:command("section")
++	app:frames(30)
++	tab(app, "Chats")
++	expect(at(shown(app:tree(SIDE)), "Later") ~= nil).to_be(true)
++	tab(app, "Bots")
++	expect(at(shown(app:tree(SIDE)), "Later")).to_be_nil()
++end)
++
++test("with no bots, the Bots tab says so", function()
++	local app = open()
++	tab(app, "Bots")
++	local tree = shown(app:tree(SIDE))
++	expect(at(tree, "No bots yet") ~= nil).to_be(true)
++	expect(at(tree, "Fix the build")).to_be_nil()
++end)
++
++test("each tab's badge counts what waits on you on its side, whichever tab is open", function()
++	local app = open()
++	expect(badge(app, "Chats")).to_be("1")
++	expect(badge(app, "Bots")).to_be_nil()
++	app:command("fixture.groups")
++	app:frames(30)
++	expect(badge(app, "Bots")).to_be("1")
++	expect(badge(app, "Chats")).to_be_nil()
++	tab(app, "Bots")
++	expect(badge(app, "Bots")).to_be("1")
++end)
++
++test("a bot asking for approval counts on the Bots tab, not the Chats tab", function()
++	local app = open()
++	app:command("fixture.bots")
++	app:frames(30)
++	app:set_state("chat.asks", { b2 = "approval" })
++	app:frames(30)
++	expect(badge(app, "Bots")).to_be("1")
++	expect(badge(app, "Chats")).to_be("1")
++end)
++
++test("the tab last used is the one open after a relaunch", function()
++	local app = open()
++	app:command("fixture.bots")
++	app:frames(30)
++	tab(app, "Bots")
++	local again = open()
++	again:command("fixture.bots")
++	again:frames(30)
++	local tree = shown(again:tree(SIDE))
++	expect(at(tree, "Scout") ~= nil).to_be(true)
++	expect(at(tree, "Fix the build")).to_be_nil()
++end)
+-- 
+2.50.1
+
