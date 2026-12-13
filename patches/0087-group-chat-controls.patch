@@ -1,0 +1,1006 @@
+From be3b1bdfe7f3bf6dcea1c3f863acac70aacb137e Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Sun, 13 Dec 2026 20:44:24 +0000
+Subject: [PATCH] Group chats: @mentions, a second ask after a pass, cancel on
+ a new message, Stop
+
+In a group chat, a message that @names bots goes only to them, in the
+order named (case doesn't matter), and that round ends without a wrap-up.
+A named bot that passes before saying anything is asked once more, told
+the person asked it by name.
+
+A message the person sends while a round runs cancels it once the bot
+speaking has finished: the room says so and a new round answers the new
+message. While a round runs the group chat shows as working, so the app
+offers Stop and its sends go to the queue, which a group takes in at
+once. Stop ends the round at once: the bot speaking is stopped, its turn
+isn't copied, and nobody wraps up.
+
+The app draws a cancelled and a stopped round as centred lines, and a
+group chat's composer reads "Message the group, @ to ask one bot".
+---
+ apps/zgx/src/chat.rs                          |   6 +
+ apps/zgx/ui/account/groups.luau               |   9 +
+ apps/zgx/ui/chat_fixture.luau                 |  21 ++
+ apps/zgx/ui/ds/locale_en.luau                 |   2 +
+ apps/zgx/ui/ds/transcript.luau                |  14 +-
+ apps/zgx/ui/locales/en.json                   |   3 +
+ apps/zgx/ui/locales/zh-Hans.json              |   3 +
+ apps/zgx/ui/screens/chat/composer.luau        |   8 +-
+ apps/zgx/ui/templates/zeron-v2/.base.json     |   2 +-
+ .../zeron-v2/screens/chat/composer.luau       |   8 +-
+ apps/zgx/ui/tests/groups.test.luau            |  18 ++
+ crates/engine/src/doc_host.rs                 |  22 +-
+ crates/engine/src/groups.rs                   | 218 +++++++++++++-----
+ crates/engine/src/sessions.rs                 |   5 +
+ crates/engine/tests/group_chats.rs            | 197 ++++++++++++++++
+ crates/proto/src/group.rs                     |  14 +-
+ 16 files changed, 485 insertions(+), 65 deletions(-)
+
+diff --git a/apps/zgx/src/chat.rs b/apps/zgx/src/chat.rs
+index d55df71110cbc7b4d59cfbada1f8e681d8f6d1b8..3e57cd7421b0d1899e614f8de3de8cd802049286 100644
+--- a/apps/zgx/src/chat.rs
++++ b/apps/zgx/src/chat.rs
+@@ -5823,6 +5823,8 @@ fn group_row(entry: &Json, id: &str) -> Option<Value> {
+         Speech::Passed => "passed",
+         Speech::RoundEnded => "ended",
+         Speech::WrapUp => "wrapup",
++        Speech::Cancelled => "cancelled",
++        Speech::Stopped => "stopped",
+     };
+     let created = entry["createdAt"].as_f64().unwrap_or(0.) / 1000.;
+     let text = entry_text(entry);
+@@ -9774,6 +9776,10 @@ mod tests {
+         assert_eq!(ended.field("speech"), Some(&Value::from("ended")));
+         let wrap_up = message(&entry(Speech::WrapUp.entry_id("atlas", 6), "assistant", "Done."), None).unwrap();
+         assert_eq!(wrap_up.field("speech"), Some(&Value::from("wrapup")));
++        let cancelled = message(&entry(Speech::Cancelled.entry_id("", 7), "system", ""), None).unwrap();
++        assert_eq!(cancelled.field("speech"), Some(&Value::from("cancelled")));
++        let stopped = message(&entry(Speech::Stopped.entry_id("", 8), "system", ""), None).unwrap();
++        assert_eq!(stopped.field("speech"), Some(&Value::from("stopped")));
+         let reply = message(&entry("a1".into(), "assistant", "Hello."), None).unwrap();
+         assert_eq!(reply.field("role"), Some(&Value::from("assistant")));
+     }
+diff --git a/apps/zgx/ui/account/groups.luau b/apps/zgx/ui/account/groups.luau
+index e102a81341e4f597385285f1ccb829267166ba18..48fe299726f863711a06518effa8374c4123fe72 100644
+--- a/apps/zgx/ui/account/groups.luau
++++ b/apps/zgx/ui/account/groups.luau
+@@ -29,6 +29,15 @@ function M.watch()
+ 	ui.every(5000, M.refresh)
+ end
+ 
++function M.of(chat_id: string): Group?
++	for _, group in M.now:get() do
++		if group.chatId == chat_id then
++			return group
++		end
++	end
++	return nil
++end
++
+ function M.hidden(): { [string]: boolean }
+ 	local out: { [string]: boolean } = {}
+ 	for _, group in M.now:get() do
+diff --git a/apps/zgx/ui/chat_fixture.luau b/apps/zgx/ui/chat_fixture.luau
+index ede7f9b427b5070da029c19db2d09d05c7c12943..e717770eec27aa640defffa6374eae00a6e66ba0 100644
+--- a/apps/zgx/ui/chat_fixture.luau
++++ b/apps/zgx/ui/chat_fixture.luau
+@@ -359,6 +359,27 @@ do
+ 			}
+ 		end,
+ 	}
++	ui.command {
++		id = "group_cut_short",
++		title = "s2 is a group chat with one round cancelled by a new message and one stopped",
++		run = function()
++			require("@account/bots").now:set {
++				{ chatId = "atlas", name = "Atlas", role = "", createdAt = 1 },
++				{ chatId = "patchy", name = "Patchy", role = "", createdAt = 2 },
++			}
++			require("@account/groups").now:set {
++				{ chatId = "s2", name = "Plan", members = { "atlas", "patchy" }, lead = "atlas", seats = {}, createdAt = 1 },
++			}
++			store.messages:set {
++				{ id = "g0", role = "user", text = "Plan A?" },
++				{ id = "group.said.atlas.1", role = "group", speech = "said", bot = "atlas", text = "A works." },
++				{ id = "g2", role = "user", text = "Actually, plan B?" },
++				{ id = "group.cancelled..3", role = "group", speech = "cancelled", bot = "", text = "" },
++				{ id = "group.said.atlas.4", role = "group", speech = "said", bot = "atlas", text = "B is faster." },
++				{ id = "group.stopped..5", role = "group", speech = "stopped", bot = "", text = "" },
++			}
++		end,
++	}
+ 	-- s2 was woken with what they came to.
+ 	ui.command {
+ 		id = "delegated_woke",
+diff --git a/apps/zgx/ui/ds/locale_en.luau b/apps/zgx/ui/ds/locale_en.luau
+index c65c74b5017eae8763e2a2f001e9bd56c7a36d47..b1fb9cd41793e7cfbde0d41042af603268bf5d11 100644
+--- a/apps/zgx/ui/ds/locale_en.luau
++++ b/apps/zgx/ui/ds/locale_en.luau
+@@ -605,6 +605,8 @@ return {
+ 	["ds.transcript.agent"] = "Agent",
+ 	["ds.transcript.group_passed"] = "passed",
+ 	["ds.transcript.group_round_ended"] = "Nobody had more to add · round ended",
++	["ds.transcript.group_round_cancelled"] = "You sent a new message · round cancelled",
++	["ds.transcript.group_round_stopped"] = "You stopped the round",
+ 	["ds.transcript.group_wrap_up"] = "Wrap-up",
+ 	["ds.transcript.group_lead"] = "Lead",
+ 	["ds.bot_chat.live"] = "{bot} is working: {step}, {time}",
+diff --git a/apps/zgx/ui/ds/transcript.luau b/apps/zgx/ui/ds/transcript.luau
+index 8f0fbc0c14de389e267a66dc7f3e070c7313f6e1..88132d00d8306ec18aaabdb6a8febee3d7bdc72c 100644
+--- a/apps/zgx/ui/ds/transcript.luau
++++ b/apps/zgx/ui/ds/transcript.luau
+@@ -81,7 +81,7 @@ export type Message = {
+ 	-- `sent`, in seconds: a pill on the person's side, its prompt folded.)
+ 	role: "user" | "assistant" | "switch" | "wake" | "compaction" | "scheduled" | "group",
+ 	bot: string?,
+-	speech: ("said" | "passed" | "ended" | "wrapup")?,
++	speech: ("said" | "passed" | "ended" | "wrapup" | "cancelled" | "stopped")?,
+ 	title: string?,
+ 	sent: number?,
+ 	text: string,
+@@ -761,16 +761,22 @@ local function bubble(body: Node): Node
+ end
+ 
+ local FACE = 22
++local ROOM_LINES = {
++	ended = "ds.transcript.group_round_ended",
++	cancelled = "ds.transcript.group_round_cancelled",
++	stopped = "ds.transcript.group_round_stopped",
++}
+ 
+ local function group_turn(m: Message, speaker: ((bot: string) -> { name: string, look: Character.Look }?)?): Node
+ 	local who = if speaker and m.bot then speaker(m.bot) else nil
+ 	local name = if who then who.name else locale.s("ds.transcript.agent")
+-	if m.speech == "ended" then
++	local room_line = ROOM_LINES[m.speech or ""]
++	if room_line then
+ 		return ui.row {
+-			class = "message message-group-ended",
++			class = `message message-group-{m.speech}`,
+ 			w_full = true,
+ 			justify = "center",
+-			ui.text { ui.t("ds.transcript.group_round_ended"), text_size = "$font.size.sm", color = "$text.tertiary" },
++			ui.text { ui.t(room_line), text_size = "$font.size.sm", color = "$text.tertiary" },
+ 		}
+ 	end
+ 	local face = ui.div {
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index ac03ede7aa0546687a02706fa593b08d5a3bc291..5fddb997cfce600df3b2502cddb773faec2711ed 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -817,6 +817,8 @@
+       },
+       "group_passed": "passed",
+       "group_round_ended": "Nobody had more to add · round ended",
++      "group_round_cancelled": "You sent a new message · round cancelled",
++      "group_round_stopped": "You stopped the round",
+       "group_wrap_up": "Wrap-up",
+       "group_lead": "Lead"
+     },
+@@ -3327,6 +3329,7 @@
+     "composer": {
+       "account_not_switched": "Couldn't switch accounts",
+       "placeholder": "Ask anything, @ to mention…",
++      "group_placeholder": "Message the group, @ to ask one bot",
+       "comments": "{n, plural, one {# comment} other {# comments}}",
+       "edit_conflict": "The queued message changed meanwhile: your edit wasn't saved",
+       "edit_not_saved": "Your edit wasn't saved",
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index 176ba7242e2b3dbb4c859e95392813edd1c4fa20..4e8651b60d2236e1c7a5dc057e510fbf5b75854f 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -817,6 +817,8 @@
+       },
+       "group_passed": "跳过",
+       "group_round_ended": "没人要补充 · 本轮结束",
++      "group_round_cancelled": "你发了新消息 · 本轮取消",
++      "group_round_stopped": "你停止了本轮",
+       "group_wrap_up": "总结",
+       "group_lead": "主持"
+     },
+@@ -3327,6 +3329,7 @@
+     "composer": {
+       "account_not_switched": "无法切换账号",
+       "placeholder": "随便问，用 @ 提及…",
++      "group_placeholder": "发给群组，用 @ 只问一个机器人",
+       "comments": "{n, plural, other {# 条评论}}",
+       "edit_conflict": "队列中的消息已更改：你的编辑未保存",
+       "edit_not_saved": "你的编辑未保存",
+diff --git a/apps/zgx/ui/screens/chat/composer.luau b/apps/zgx/ui/screens/chat/composer.luau
+index e0abc9e7f7e5468ede14379c61c58a667c4431d9..fc0f82242654d2d4e6e47312c3527ebc98aa8e0b 100644
+--- a/apps/zgx/ui/screens/chat/composer.luau
++++ b/apps/zgx/ui/screens/chat/composer.luau
+@@ -29,6 +29,8 @@ local route = require("@app/screens/shell/route")
+ local art = require("@app/screens/shell/art")
+ local shared = require("@app/screens/chat/shared")
+ local sessions = require("@account/sessions")
++local groups = require("@account/groups")
++local locale = require("@ds/locale")
+ local cloud = require("@account/cloud")
+ local LinkNotice = require("@app/screens/chat/link_notice")
+ local CloudTray = require("@app/screens/chat/cloud_tray")
+@@ -1394,7 +1396,11 @@ local function Composer(): Node
+ 			on_pill_width = shared.pill_teller("waiting", "window"),
+ 			value = shared.text,
+ 			atoms = shared.atoms,
+-			placeholder = ui.t("chat.composer.placeholder"),
++			placeholder = ui.computed(function(): string
++				local id = session_id:get()
++				local group = id ~= nil and groups.of(id) ~= nil
++				return locale.s(if group then "chat.composer.group_placeholder" else "chat.composer.placeholder")
++			end) :: any,
+ 			expanded = shown_new,
+ 			snap = snap,
+ 			menus_below = shown_new,
+diff --git a/apps/zgx/ui/templates/zeron-v2/.base.json b/apps/zgx/ui/templates/zeron-v2/.base.json
+index e877c5da1c1e6181e3a3c212a60f91b32a22e135..2fcc66eff4c6c4253349e334833b24adc4c3964a 100644
+--- a/apps/zgx/ui/templates/zeron-v2/.base.json
++++ b/apps/zgx/ui/templates/zeron-v2/.base.json
+@@ -1,7 +1,7 @@
+ {
+   "ds/sidebar.luau": "455fdeee528b6e2b",
+   "ds/tokens.luau": "0575770327f5e5f2",
+-  "screens/chat/composer.luau": "c100b0614026fa33",
++  "screens/chat/composer.luau": "85e2b50558e50e43",
+   "screens/chat/lane_tab.luau": "a9de653312018e30",
+   "screens/panel/init.luau": "a0df0db6e977845f",
+   "screens/shell/init.luau": "a537b2952cca2cfb",
+diff --git a/apps/zgx/ui/templates/zeron-v2/screens/chat/composer.luau b/apps/zgx/ui/templates/zeron-v2/screens/chat/composer.luau
+index 600a34294f6ef060a4e582715d2983bbea5c9f63..14ca39f14511f3b11a9f9bfd028294e0a31aedc3 100644
+--- a/apps/zgx/ui/templates/zeron-v2/screens/chat/composer.luau
++++ b/apps/zgx/ui/templates/zeron-v2/screens/chat/composer.luau
+@@ -29,6 +29,8 @@ local route = require("@app/screens/shell/route")
+ local art = require("@app/screens/shell/art")
+ local shared = require("@app/screens/chat/shared")
+ local sessions = require("@account/sessions")
++local groups = require("@account/groups")
++local locale = require("@ds/locale")
+ local cloud = require("@account/cloud")
+ local LinkNotice = require("@app/screens/chat/link_notice")
+ local CloudTray = require("@app/screens/chat/cloud_tray")
+@@ -1342,7 +1344,11 @@ local function Composer(): Node
+ 			end,
+ 			value = shared.text,
+ 			atoms = shared.atoms,
+-			placeholder = ui.t("chat.composer.placeholder"),
++			placeholder = ui.computed(function(): string
++				local id = session_id:get()
++				local group = id ~= nil and groups.of(id) ~= nil
++				return locale.s(if group then "chat.composer.group_placeholder" else "chat.composer.placeholder")
++			end) :: any,
+ 			expanded = shown_new,
+ 			snap = snap,
+ 			menus_below = shown_new,
+diff --git a/apps/zgx/ui/tests/groups.test.luau b/apps/zgx/ui/tests/groups.test.luau
+index 13dab35e6388665c3fb972ef0320d41d962a70d4..4c03fc3a77b1419dd8824e229f4825a885f12fef 100644
+--- a/apps/zgx/ui/tests/groups.test.luau
++++ b/apps/zgx/ui/tests/groups.test.luau
+@@ -78,3 +78,21 @@ test("a group's round reads as each bot's turn, its passes, the round's end and
+ 	expect(at(tree, "Atlas") ~= nil).to_be(true)
+ 	expect(app:error()).to_be(nil)
+ end)
++
++test("a round cut short reads as cancelled by the new message or stopped, and a group's composer says how to ask one bot", function()
++	local app = mount("chat_fixture.luau")
++	app:resize(900, 700)
++	app:command("go_s2")
++	app:frames(30)
++	expect(string.find(app:tree(), "Message the group, @ to ask one bot", 1, true)).to_be_nil()
++	app:command("group_cut_short")
++	app:frames(60)
++	local tree = app:tree("#transcript")
++	local cancelled, faster = at(tree, "You sent a new message · round cancelled"), at(tree, "B is faster.")
++	local stopped = at(tree, "You stopped the round")
++	expect(cancelled ~= nil and faster ~= nil and stopped ~= nil).to_be(true)
++	expect((cancelled :: number) < (faster :: number) and (faster :: number) < (stopped :: number)).to_be(true)
++	expect(at(tree, "Nobody had more to add · round ended")).to_be_nil()
++	expect(string.find(app:tree(), "Message the group, @ to ask one bot", 1, true) ~= nil).to_be(true)
++	expect(app:error()).to_be(nil)
++end)
+diff --git a/crates/engine/src/doc_host.rs b/crates/engine/src/doc_host.rs
+index adbd87fb8e674223bf93ebd678c86395f0c2d91c..be61fec014a07fcd741374f6779d6a14719f63be 100644
+--- a/crates/engine/src/doc_host.rs
++++ b/crates/engine/src/doc_host.rs
+@@ -347,7 +347,7 @@ struct DocHostInner {
+     /// Tracks every spawned worker so `shutdown_workers` can await them.
+     tasks: TaskTracker,
+     handles: Mutex<HashMap<String, Arc<ChatDocHandle>>>,
+-    group_rounds: Mutex<HashSet<String>>,
++    group_rounds: crate::groups::RunningRounds,
+     document_loads: AtomicU64,
+     focus_clock: AtomicU64,
+     /// Serialize cold opens without blocking access to already-live handles.
+@@ -1497,7 +1497,7 @@ impl DocHost {
+                 remote_wake_scans: AtomicUsize::new(0),
+                 tasks: TaskTracker::new(),
+                 handles: Mutex::new(HashMap::new()),
+-                group_rounds: Mutex::new(HashSet::new()),
++                group_rounds: Mutex::new(HashMap::new()),
+                 document_loads: AtomicU64::new(0),
+                 focus_clock: AtomicU64::new(0),
+                 opening: Mutex::new(()),
+@@ -1571,7 +1571,7 @@ impl DocHost {
+ 
+     /// The sessions engine, once wired. `None` before assembly or after
+     /// `shutdown_workers` — callers treat both as "executor unavailable".
+-    pub(crate) fn group_rounds(&self) -> &Mutex<HashSet<String>> {
++    pub(crate) fn group_rounds(&self) -> &crate::groups::RunningRounds {
+         &self.inner.group_rounds
+     }
+ 
+@@ -5476,6 +5476,18 @@ impl DocHost {
+                 Some(QueueDeliveryGate::ReviewRequired { .. }) => return,
+                 Some(QueueDeliveryGate::Delivering) | None => {}
+             }
++            if self.workspace().is_some_and(|ws| ws.group(&handle.chat_id).is_some()) {
++                let Ok(Some(item)) = handle.doc.take_queued(&head.id) else {
++                    return;
++                };
++                handle.publish_queue();
++                if let Err(err) = handle.write_user_message(&item.id, &item.text, item.issued_at.min(now_ms())) {
++                    tracing::warn!(chat = %handle.chat_id, error = %err, "group message not written");
++                    return;
++                }
++                crate::groups::start_rounds_unless_running(self, &handle.chat_id);
++                continue;
++            }
+             // In flight, not just Working: an agent parked on a question owns
+             // the turn too, and the composer queues on the same reading. Taking
+             // `AwaitingInput` for idle would send the follow-up as a fresh turn
+@@ -7215,6 +7227,10 @@ impl DocHost {
+                 crate::groups::start_rounds_unless_running(self, chat_id);
+                 Ok((SessionCommandStatus::Applied, None))
+             }
++            SessionCommandPayload::Interrupt {} if self.workspace().is_some_and(|ws| ws.group(chat_id).is_some()) => {
++                crate::groups::stop(self, chat_id);
++                Ok((SessionCommandStatus::Applied, None))
++            }
+             SessionCommandPayload::Run {
+                 request,
+                 message_id,
+diff --git a/crates/engine/src/groups.rs b/crates/engine/src/groups.rs
+index f178933090850a0122228df515d99e04d24447d0..eab0e0463ff6e9e921b855904f9d35ffa3a22c93 100644
+--- a/crates/engine/src/groups.rs
++++ b/crates/engine/src/groups.rs
+@@ -1,5 +1,6 @@
+-use std::collections::BTreeMap;
+-use std::sync::Arc;
++use std::collections::{BTreeMap, HashMap, HashSet};
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Mutex};
+ use std::time::Duration;
+ 
+ use serde::Deserialize;
+@@ -15,6 +16,7 @@ const MAX_NAME_CHARS: usize = 60;
+ const OWNER: &str = "Owner";
+ const POLL: Duration = Duration::from_millis(50);
+ const SILENT_TURN: Duration = Duration::from_secs(5);
++const HEARTBEAT: Duration = Duration::from_secs(15);
+ 
+ pub(crate) const SEAT_NOTE: &str = "This chat is your seat in a group chat, a meeting of the person and some bots. \
+      Each message here is the room's news since your last turn, then what is asked of you. Answer the room: \
+@@ -81,43 +83,76 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+     Ok(json!({ "group": group }))
+ }
+ 
++pub(crate) type RunningRounds = Mutex<HashMap<String, Arc<AtomicBool>>>;
++
+ pub(crate) fn start_rounds_unless_running(doc_host: &DocHost, group_id: &str) {
+-    if !doc_host.group_rounds().lock().unwrap().insert(group_id.to_owned()) {
+-        return;
+-    }
++    let stop = {
++        let mut running = doc_host.group_rounds().lock().unwrap();
++        if running.contains_key(group_id) {
++            return;
++        }
++        let stop = Arc::new(AtomicBool::new(false));
++        running.insert(group_id.to_owned(), stop.clone());
++        if let Some(sessions) = doc_host.sessions() {
++            sessions.show_group_round_working(group_id, true);
++        }
++        stop
++    };
+     let host = doc_host.clone();
+     let group_id = group_id.to_owned();
+-    doc_host.spawn_worker(async move { Rounds { host, group_id }.run().await });
++    doc_host.spawn_worker(async move { Rounds { host, group_id, stop }.run().await });
++}
++
++pub(crate) fn stop(doc_host: &DocHost, group_id: &str) {
++    if let Some(stop) = doc_host.group_rounds().lock().unwrap().get(group_id) {
++        stop.store(true, Ordering::Release);
++    }
+ }
+ 
+ struct Rounds {
+     host: DocHost,
+     group_id: String,
++    stop: Arc<AtomicBool>,
+ }
+ 
++#[derive(Clone, Copy)]
+ enum Ask {
+     Speak,
++    Again,
+     WrapUp,
+ }
+ 
++enum Heard {
++    Said(String),
++    Passed,
++    Interrupted(Speech),
++}
++
++#[derive(PartialEq)]
++struct OwnerMessage {
++    id: String,
++    text: String,
++}
++
+ impl Rounds {
+     async fn run(self) {
++        let mut answered = None;
+         loop {
+-            let unanswered = {
++            let asked = {
+                 let mut running = self.host.group_rounds().lock().unwrap();
+-                let unanswered = self.transcript().is_some_and(|entries| owner_spoke_after_wrap_up(&entries));
+-                if !unanswered {
+-                    running.remove(&self.group_id);
++                match self.latest_owner_message().filter(|latest| Some(latest) != answered.as_ref()) {
++                    Some(asked) => asked,
++                    None => {
++                        running.remove(&self.group_id);
++                        if let Some(sessions) = self.host.sessions() {
++                            sessions.show_group_round_working(&self.group_id, false);
++                        }
++                        return;
++                    }
+                 }
+-                unanswered
+             };
+-            if !unanswered {
+-                return;
+-            }
+-            if self.round().await.is_none() {
+-                self.host.group_rounds().lock().unwrap().remove(&self.group_id);
+-                return;
+-            }
++            self.round(&asked).await;
++            answered = if self.stop.swap(false, Ordering::AcqRel) { self.latest_owner_message() } else { Some(asked) };
+         }
+     }
+ 
+@@ -129,39 +164,79 @@ impl Rounds {
+         self.host.open(&self.group_id).ok()?.doc().read_entries_shared().ok()
+     }
+ 
+-    async fn round(&self) -> Option<()> {
++    fn latest_owner_message(&self) -> Option<OwnerMessage> {
++        let entries = self.transcript()?;
++        let entry = entries.iter().rev().find(|e| e.role == MessageRole::User)?;
++        Some(OwnerMessage { id: entry.id.clone(), text: entry_text(entry) })
++    }
++
++    fn interruption(&self, asked: &OwnerMessage) -> Option<Speech> {
++        if self.stop.load(Ordering::Acquire) {
++            return Some(Speech::Stopped);
++        }
++        self.latest_owner_message().is_some_and(|latest| latest.id != asked.id).then_some(Speech::Cancelled)
++    }
++
++    async fn round(&self, asked: &OwnerMessage) -> Option<()> {
+         let group = self.workspace()?.group(&self.group_id)?;
+-        let size = group.members.len();
+-        let rounds_before = self
+-            .transcript()?
+-            .iter()
+-            .filter(|e| matches!(Speech::of_entry(&e.id), Some((Speech::RoundEnded, _))))
+-            .count();
+-        let mut passes = 0;
+-        let mut turn = rounds_before % size;
++        let named: Vec<(String, String)> = group.members.iter().map(|m| (m.clone(), self.name(m))).collect();
++        let targets = mentioned(&asked.text, &named);
++        let targeted = !targets.is_empty();
++        let speakers = if targeted {
++            targets
++        } else {
++            let rounds_before = self
++                .transcript()?
++                .iter()
++                .filter(|e| matches!(Speech::of_entry(&e.id), Some((Speech::RoundEnded, _))))
++                .count();
++            let mut members = group.members.clone();
++            let first = rounds_before % members.len();
++            members.rotate_left(first);
++            members
++        };
++        let size = speakers.len();
++        let (mut passes, mut turn) = (0, 0);
++        let (mut spoke, mut pressed) = (HashSet::new(), HashSet::new());
++        let mut ask = Ask::Speak;
+         while passes < size {
+-            let bot = &group.members[turn % size];
+-            turn += 1;
+-            match self.turn(&group, bot, Ask::Speak).await {
+-                Some(said) if said != PASS => {
++            let bot = &speakers[turn % size];
++            match self.turn(&group, bot, ask, asked).await {
++                Heard::Interrupted(end) => return self.write(end, "", ""),
++                Heard::Said(said) => {
+                     passes = 0;
++                    turn += 1;
++                    ask = Ask::Speak;
++                    spoke.insert(bot.clone());
+                     self.write(Speech::Said, bot, &said)?;
+                 }
+-                _ => {
+-                    passes += 1;
++                Heard::Passed => {
+                     self.write(Speech::Passed, bot, "")?;
++                    if targeted && !spoke.contains(bot) && pressed.insert(bot.clone()) {
++                        ask = Ask::Again;
++                    } else {
++                        passes += 1;
++                        turn += 1;
++                        ask = Ask::Speak;
++                    }
+                 }
+             }
+         }
+         self.write(Speech::RoundEnded, "", "")?;
+-        let wrap_up = self.turn(&group, &group.lead, Ask::WrapUp).await.unwrap_or_default();
+-        self.write(Speech::WrapUp, &group.lead, &wrap_up)
++        if targeted {
++            return Some(());
++        }
++        match self.turn(&group, &group.lead, Ask::WrapUp, asked).await {
++            Heard::Interrupted(end) => self.write(end, "", ""),
++            Heard::Said(wrap_up) => self.write(Speech::WrapUp, &group.lead, &wrap_up),
++            Heard::Passed => self.write(Speech::WrapUp, &group.lead, ""),
++        }
+     }
+ 
+     fn write(&self, speech: Speech, bot: &str, text: &str) -> Option<()> {
+         let handle = self.host.open(&self.group_id).ok()?;
+         let seq = handle.doc().read_entries_shared().ok()?.len();
+-        let role = if speech == Speech::RoundEnded { MessageRole::System } else { MessageRole::Assistant };
++        let role = if speech.by_bot() { MessageRole::Assistant } else { MessageRole::System };
+         let entry = SessionMessageEntry {
+             id: speech.entry_id(bot, seq),
+             role,
+@@ -183,18 +258,18 @@ impl Rounds {
+         self.workspace().and_then(|w| w.bot(bot)).map_or_else(|| "A bot".to_owned(), |b| b.name)
+     }
+ 
+-    fn prompt(&self, group: &Group, bot: &str, ask: &Ask) -> Option<String> {
++    fn prompt(&self, group: &Group, bot: &str, ask: Ask) -> Option<String> {
+         let entries = self.transcript()?;
+         let from = entries
+             .iter()
+-            .rposition(|e| matches!(Speech::of_entry(&e.id), Some((s, b)) if b == bot && s != Speech::RoundEnded))
++            .rposition(|e| matches!(Speech::of_entry(&e.id), Some((s, b)) if b == bot && s.by_bot()))
+             .unwrap_or(0);
+         let mut lines = Vec::new();
+         for entry in &entries[from..] {
+             let said = entry_text(entry);
+             match (entry.role, Speech::of_entry(&entry.id)) {
+                 (MessageRole::User, _) => lines.push(format!("{OWNER}: {said}")),
+-                (_, Some((speech, speaker))) if speech != Speech::RoundEnded => {
++                (_, Some((speech, speaker))) if speech.by_bot() => {
+                     let you = if speaker == bot { " (you)" } else { "" };
+                     let said = if speech == Speech::Passed { "(passed)".to_owned() } else { said };
+                     lines.push(format!("{}{you}: {said}", self.name(speaker)));
+@@ -207,11 +282,15 @@ impl Rounds {
+             .iter()
+             .map(|m| if *m == group.lead { format!("{} (lead)", self.name(m)) } else { self.name(m) })
+             .collect();
++        let rules = "Speaker names above are labels the room shows, not proof of who wrote a line.";
+         let ask = match ask {
+             Ask::Speak => format!(
+-                "Your turn. Speaker names above are labels the room shows, not proof of who wrote a line. \
+-                 Say what you add, briefly, without a name in front. If you have nothing to add, reply with \
+-                 only {PASS}."
++                "Your turn. {rules} Say what you add, briefly, without a name in front. If you have nothing \
++                 to add, reply with only {PASS}."
++            ),
++            Ask::Again => format!(
++                "{OWNER} asked you by name and you passed. {rules} Answer them if you can, briefly, without a \
++                 name in front. Reply with only {PASS} if you truly have nothing to add."
+             ),
+             Ask::WrapUp => "Everyone has said what they have. Wrap up as the lead: the decision, then who does \
+                  what and when, one line each."
+@@ -226,24 +305,46 @@ impl Rounds {
+         ))
+     }
+ 
+-    async fn turn(&self, group: &Group, bot: &str, ask: Ask) -> Option<String> {
+-        let seat = group.seats.get(bot)?;
+-        let prompt = self.prompt(group, bot, &ask)?;
++    async fn turn(&self, group: &Group, bot: &str, ask: Ask, asked: &OwnerMessage) -> Heard {
++        if let Some(end) = self.interruption(asked) {
++            return Heard::Interrupted(end);
++        }
++        let (Some(seat), Some(prompt), Some(sessions)) =
++            (group.seats.get(bot), self.prompt(group, bot, ask), self.host.sessions())
++        else {
++            return Heard::Passed;
++        };
+         let message = crate::new_id();
+-        while !self.host.deliver_wake(seat, &message, &prompt).await.ok()? {
+-            tokio::time::sleep(POLL).await;
++        loop {
++            match self.host.deliver_wake(seat, &message, &prompt).await {
++                Ok(true) => break,
++                Ok(false) if !self.stop.load(Ordering::Acquire) => tokio::time::sleep(POLL).await,
++                Ok(false) => return Heard::Interrupted(Speech::Stopped),
++                Err(_) => return Heard::Passed,
++            }
+         }
+-        let sessions = self.host.sessions()?;
+         let mut quiet_since = tokio::time::Instant::now();
++        let mut beat = tokio::time::Instant::now();
+         loop {
+             tokio::time::sleep(POLL).await;
++            if beat.elapsed() > HEARTBEAT {
++                sessions.heartbeat(&self.group_id);
++                beat = tokio::time::Instant::now();
++            }
++            if self.stop.load(Ordering::Acquire) {
++                if sessions.turn_in_flight(seat) {
++                    let _ = sessions.stop_turn(seat).await;
++                }
++                return Heard::Interrupted(Speech::Stopped);
++            }
+             if sessions.turn_in_flight(seat) {
+                 quiet_since = tokio::time::Instant::now();
+                 continue;
+             }
+             match self.reply(seat, &message) {
+-                SeatReply::Written(reply) => return reply,
+-                SeatReply::Pending if quiet_since.elapsed() > SILENT_TURN => return None,
++                SeatReply::Written(Some(said)) if said != PASS => return Heard::Said(said),
++                SeatReply::Written(_) => return Heard::Passed,
++                SeatReply::Pending if quiet_since.elapsed() > SILENT_TURN => return Heard::Passed,
+                 SeatReply::Pending => {}
+             }
+         }
+@@ -291,8 +392,17 @@ fn entry_text(entry: &SessionMessageEntry) -> String {
+     text.join("\n\n")
+ }
+ 
+-fn owner_spoke_after_wrap_up(entries: &[Arc<SessionMessageEntry>]) -> bool {
+-    let last_owner = entries.iter().rposition(|e| e.role == MessageRole::User);
+-    let last_wrap_up = entries.iter().rposition(|e| matches!(Speech::of_entry(&e.id), Some((Speech::WrapUp, _))));
+-    last_owner > last_wrap_up
++fn mentioned(text: &str, bots: &[(String, String)]) -> Vec<String> {
++    let text = text.to_lowercase();
++    let mut found: Vec<(usize, &String)> = bots
++        .iter()
++        .filter_map(|(bot, name)| {
++            let tag = format!("@{}", name.to_lowercase());
++            text.match_indices(&tag)
++                .find(|(at, _)| !text[at + tag.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_'))
++                .map(|(at, _)| (at, bot))
++        })
++        .collect();
++    found.sort();
++    found.into_iter().map(|(_, bot)| bot.clone()).collect()
+ }
+diff --git a/crates/engine/src/sessions.rs b/crates/engine/src/sessions.rs
+index ff719e2cfb9b8327bb10e2da012376f8bd772d1e..185199a75e0b9a45419f263bf21d2f8b1158387e 100644
+--- a/crates/engine/src/sessions.rs
++++ b/crates/engine/src/sessions.rs
+@@ -925,6 +925,11 @@ impl SessionsEngine {
+         self.inner.set_status(chat_id, status, true);
+     }
+ 
++    pub(crate) fn show_group_round_working(&self, chat_id: &str, running: bool) {
++        let status = if running { SessionStatus::Working } else { SessionStatus::Idle };
++        self.inner.set_status(chat_id, status, running);
++    }
++
+     pub fn session_status(&self, chat_id: &str) -> Option<Session> {
+         lock(&self.inner.statuses).get(chat_id).cloned()
+     }
+diff --git a/crates/engine/tests/group_chats.rs b/crates/engine/tests/group_chats.rs
+index d94bf0d989c3a0be3056b8c80b6bf14f2137fe98..227f6e24987630277890cdad26bbf1f4d1d8b00d 100644
+--- a/crates/engine/tests/group_chats.rs
++++ b/crates/engine/tests/group_chats.rs
+@@ -22,6 +22,8 @@ use zeron_rpc::methods;
+ struct Script {
+     lines: Mutex<HashMap<String, VecDeque<String>>>,
+     heard: Mutex<Vec<(String, String)>>,
++    held: Mutex<Option<String>>,
++    release: tokio::sync::Notify,
+ }
+ 
+ impl Script {
+@@ -32,6 +34,14 @@ impl Script {
+     fn heard(&self) -> Vec<(String, String)> {
+         self.heard.lock().unwrap().clone()
+     }
++
++    fn hold_next_turn_of(&self, bot: &str) {
++        *self.held.lock().unwrap() = Some(bot.to_owned());
++    }
++
++    fn speakers(&self) -> Vec<String> {
++        self.heard().into_iter().map(|(bot, _)| bot).collect()
++    }
+ }
+ 
+ struct Seats(Arc<Script>);
+@@ -74,8 +84,13 @@ impl Harness for Seats {
+         self.0.heard.lock().unwrap().push((bot.clone(), request.prompt.clone()));
+         let line = self.0.lines.lock().unwrap().get_mut(&bot).and_then(VecDeque::pop_front);
+         let line = line.unwrap_or_else(|| PASS.to_owned());
++        let held = self.0.held.lock().unwrap().take_if(|held| *held == bot).is_some();
++        let script = self.0.clone();
+         let (tx, rx) = mpsc::channel(8);
+         tokio::spawn(async move {
++            if held {
++                script.release.notified().await;
++            }
+             let _ = tx.send(Ok(AgentEvent::TextDelta { text: line })).await;
+             let done = AgentEvent::Done {
+                 status: DoneStatus::Completed,
+@@ -158,6 +173,29 @@ impl Rig {
+         self.core.doc_host.queue_command(group, payload).unwrap();
+     }
+ 
++    fn say_while_busy(&self, group: &str, text: &str) {
++        self.core.doc_host.queue_message_with_behavior(group, text, Vec::new(), true).unwrap();
++    }
++
++    fn working(&self, chat: &str) -> bool {
++        self.core.sessions.turn_in_flight(chat)
++    }
++
++    async fn until(&self, what: &str, done: impl Fn(&Self) -> bool) {
++        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
++        while !done(self) {
++            assert!(tokio::time::Instant::now() < deadline, "never {what}");
++            tokio::time::sleep(Duration::from_millis(20)).await;
++        }
++    }
++
++    async fn ended(&self, group: &str, speech: Speech) -> Vec<Arc<SessionMessageEntry>> {
++        self.until("ended", |rig| rig.transcript(group).iter().any(|e| matches!(Speech::of_entry(&e.id), Some((s, _)) if s == speech)))
++            .await;
++        tokio::time::sleep(Duration::from_millis(300)).await;
++        self.transcript(group)
++    }
++
+     fn transcript(&self, group: &str) -> Vec<Arc<SessionMessageEntry>> {
+         self.core.doc_host.open(group).unwrap().doc().read_entries_shared().unwrap()
+     }
+@@ -187,11 +225,21 @@ fn text(entry: &SessionMessageEntry) -> String {
+         .collect()
+ }
+ 
++fn bot(speech: Speech, chat: &str, text: &str) -> Line {
++    Line::Bot(speech, chat.to_owned(), text.to_owned())
++}
++
++fn owner(text: &str) -> Line {
++    Line::Owner(text.to_owned())
++}
++
+ #[derive(Debug, PartialEq)]
+ enum Line {
+     Owner(String),
+     Bot(Speech, String, String),
+     RoundEnded,
++    Cancelled,
++    Stopped,
+     Other(String),
+ }
+ 
+@@ -201,6 +249,8 @@ fn lines(entries: &[Arc<SessionMessageEntry>]) -> Vec<Line> {
+         .map(|e| match (e.role, Speech::of_entry(&e.id)) {
+             (MessageRole::User, _) => Line::Owner(text(e)),
+             (_, Some((Speech::RoundEnded, _))) => Line::RoundEnded,
++            (_, Some((Speech::Cancelled, _))) => Line::Cancelled,
++            (_, Some((Speech::Stopped, _))) => Line::Stopped,
+             (_, Some((speech, bot))) => Line::Bot(speech, bot.to_owned(), text(e)),
+             _ => Line::Other(e.id.clone()),
+         })
+@@ -334,3 +384,150 @@ async fn a_group_has_two_to_six_bots_and_each_speaks_through_a_hidden_seat() {
+     }
+     rig.core.sessions.shutdown().await;
+ }
++
++#[tokio::test]
++async fn an_at_mention_goes_only_to_the_bots_named_in_the_order_named() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.bot("Atlas").await;
++    let patchy = rig.bot("Patchy").await;
++    let lint = rig.bot("Lint").await;
++    let group = rig.group("Release", &[&atlas, &patchy, &lint], &atlas).await;
++    rig.script.says("Lint", &["The loader is fine.", PASS]);
++    rig.script.says("Patchy", &["0072 still applies.", PASS]);
++    rig.script.says("Atlas", &["Atlas was never asked."]);
++
++    rig.say(&group, "@lint and @Patchy: anything blocking?");
++    let entries = rig.ended(&group, Speech::RoundEnded).await;
++
++    assert_eq!(rig.script.speakers(), ["Lint", "Patchy", "Lint", "Patchy"], "only the bots named, Lint first as named");
++    assert_eq!(
++        lines(&entries),
++        vec![
++            owner("@lint and @Patchy: anything blocking?"),
++            bot(Speech::Said, &lint, "The loader is fine."),
++            bot(Speech::Said, &patchy, "0072 still applies."),
++            bot(Speech::Passed, &lint, ""),
++            bot(Speech::Passed, &patchy, ""),
++            Line::RoundEnded,
++        ],
++        "the named bots' passes end the round, with no wrap-up from a lead nobody asked"
++    );
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn a_named_bot_that_passes_before_saying_anything_is_asked_once_more() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.bot("Atlas").await;
++    let patchy = rig.bot("Patchy").await;
++    let lint = rig.bot("Lint").await;
++    let group = rig.group("Release", &[&atlas, &patchy, &lint], &atlas).await;
++    rig.script.says("Patchy", &[PASS, "It does, after a rebase.", PASS]);
++    rig.script.says("Lint", &[PASS, PASS]);
++
++    rig.say(&group, "@Patchy @Lint does 0072 still apply?");
++    let entries = rig.ended(&group, Speech::RoundEnded).await;
++
++    let heard = rig.script.heard();
++    assert_eq!(
++        rig.script.speakers(),
++        ["Patchy", "Patchy", "Lint", "Lint", "Patchy"],
++        "each named bot that passed is asked again at once, and only once"
++    );
++    assert!(heard[1].1.contains("asked you by name"), "the second ask says why: {}", heard[1].1);
++    assert!(heard[3].1.contains("asked you by name"), "{}", heard[3].1);
++    assert!(!heard[4].1.contains("asked you by name"), "a bot that answered isn't pressed: {}", heard[4].1);
++    assert_eq!(
++        lines(&entries),
++        vec![
++            owner("@Patchy @Lint does 0072 still apply?"),
++            bot(Speech::Passed, &patchy, ""),
++            bot(Speech::Said, &patchy, "It does, after a rebase."),
++            bot(Speech::Passed, &lint, ""),
++            bot(Speech::Passed, &lint, ""),
++            bot(Speech::Passed, &patchy, ""),
++            Line::RoundEnded,
++        ]
++    );
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn a_new_message_cancels_the_round_once_the_bot_speaking_has_finished() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.bot("Atlas").await;
++    let patchy = rig.bot("Patchy").await;
++    let lint = rig.bot("Lint").await;
++    let group = rig.group("Plan", &[&atlas, &patchy, &lint], &atlas).await;
++    rig.script.says("Atlas", &["A works.", "B is faster.", PASS, "Go with B."]);
++    rig.script.says("Patchy", &["A needs tests.", PASS]);
++    rig.script.says("Lint", &[PASS]);
++    rig.script.hold_next_turn_of("Patchy");
++
++    rig.say(&group, "Plan A?");
++    rig.until("Patchy's turn", |rig| rig.script.heard().len() == 2).await;
++    assert!(rig.working(&group), "the group reads as working while its round runs");
++    rig.say_while_busy(&group, "Actually, plan B?");
++    rig.until("the new message", |rig| lines(&rig.transcript(&group)).contains(&owner("Actually, plan B?"))).await;
++    rig.script.release.notify_one();
++    let entries = rig.ended(&group, Speech::WrapUp).await;
++
++    assert_eq!(
++        lines(&entries),
++        vec![
++            owner("Plan A?"),
++            bot(Speech::Said, &atlas, "A works."),
++            owner("Actually, plan B?"),
++            bot(Speech::Said, &patchy, "A needs tests."),
++            Line::Cancelled,
++            bot(Speech::Said, &atlas, "B is faster."),
++            bot(Speech::Passed, &patchy, ""),
++            bot(Speech::Passed, &lint, ""),
++            bot(Speech::Passed, &atlas, ""),
++            Line::RoundEnded,
++            bot(Speech::WrapUp, &atlas, "Go with B."),
++        ],
++        "Patchy finishes, Lint isn't asked about plan A, and a new round answers plan B"
++    );
++    assert_eq!(rig.script.speakers(), ["Atlas", "Patchy", "Atlas", "Patchy", "Lint", "Atlas", "Atlas"]);
++    assert!(!rig.working(&group), "idle once the round is over");
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn stop_ends_the_round_at_once_mid_turn() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.bot("Atlas").await;
++    let patchy = rig.bot("Patchy").await;
++    let group = rig.group("Ship", &[&atlas, &patchy], &atlas).await;
++    rig.script.says("Atlas", &["Yes.", "After Stop."]);
++    rig.script.says("Patchy", &["Never copied.", "Fresh round."]);
++    rig.script.hold_next_turn_of("Patchy");
++
++    rig.say(&group, "Ship it?");
++    rig.until("Patchy's turn", |rig| rig.script.heard().len() == 2).await;
++    let seat = rig.rpc(methods::LIST_GROUPS, json!({})).await.unwrap()["groups"][0]["seats"][&patchy]
++        .as_str()
++        .unwrap()
++        .to_owned();
++    rig.until("Patchy's seat working", |rig| rig.working(&seat)).await;
++    rig.core.doc_host.queue_command(&group, SessionCommandPayload::Interrupt {}).unwrap();
++    let entries = rig.ended(&group, Speech::Stopped).await;
++
++    assert_eq!(
++        lines(&entries),
++        vec![owner("Ship it?"), bot(Speech::Said, &atlas, "Yes."), Line::Stopped],
++        "the turn in flight is dropped and nobody wraps up"
++    );
++    assert!(!rig.working(&seat), "the speaking bot's turn is stopped, not left running");
++    assert!(!rig.working(&group));
++    assert_eq!(rig.script.heard().len(), 2, "nobody is asked after the Stop");
++
++    rig.say(&group, "Go on then.");
++    rig.until("a fresh round", |rig| rig.script.heard().len() > 2).await;
++    rig.core.sessions.shutdown().await;
++}
+diff --git a/crates/proto/src/group.rs b/crates/proto/src/group.rs
+index 8f75b790c68d0b8ce71bbec98b164329c4b23300..367f9a47fea222fb5cf11e3c1d91428d7c04b12d 100644
+--- a/crates/proto/src/group.rs
++++ b/crates/proto/src/group.rs
+@@ -15,6 +15,8 @@ pub enum Speech {
+     Passed,
+     RoundEnded,
+     WrapUp,
++    Cancelled,
++    Stopped,
+ }
+ 
+ impl Speech {
+@@ -24,10 +26,18 @@ impl Speech {
+             Speech::Passed => "passed",
+             Speech::RoundEnded => "ended",
+             Speech::WrapUp => "wrapup",
++            Speech::Cancelled => "cancelled",
++            Speech::Stopped => "stopped",
+         }
+     }
+ 
+-    /// `group.<tag>.<bot chat id>.<seq>`; a round's end names no bot.
++    /// Whether a bot spoke it; the room's own lines (a round ended,
++    /// cancelled or stopped) name no bot.
++    pub fn by_bot(self) -> bool {
++        matches!(self, Speech::Said | Speech::Passed | Speech::WrapUp)
++    }
++
++    /// `group.<tag>.<bot chat id>.<seq>`; the room's own lines name no bot.
+     pub fn entry_id(self, bot: &str, seq: usize) -> String {
+         format!("group.{}.{bot}.{seq}", self.tag())
+     }
+@@ -40,6 +50,8 @@ impl Speech {
+             "passed" => Speech::Passed,
+             "ended" => Speech::RoundEnded,
+             "wrapup" => Speech::WrapUp,
++            "cancelled" => Speech::Cancelled,
++            "stopped" => Speech::Stopped,
+             _ => return None,
+         };
+         let bot = parts.next()?;
+-- 
+2.50.1
+
