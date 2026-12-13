@@ -1,0 +1,1019 @@
+From fd236eac49a110f016cbace44ee010360bb2db59 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Sun, 13 Dec 2026 15:34:40 +0000
+Subject: [PATCH] Bots: primary bot
+
+One bot is the primary, marked with a star on its sidebar row and its
+chat's tab. The first bot made is the primary; SetPrimaryBot (and a bot
+made with primary) replaces it; deleting the primary's chat is refused.
+The choice is one field of one registry row, so two devices choosing at
+once still agree on one, and a later choice beats one stamped by a
+clock running ahead.
+
+New bot with no bots introduces the primary bot (Not now / Create
+Primary Bot); with bots but none primary, Use an existing Bot / Create
+Primary Bot. A bot's menu has Make primary bot; the primary's Delete is
+off.
+---
+ apps/zgx/src/bots.rs                          |  4 +-
+ apps/zgx/src/plugins/preview.rs               |  1 +
+ apps/zgx/ui/account/bots.luau                 | 21 +++-
+ apps/zgx/ui/bots_stub.luau                    | 31 +++++-
+ apps/zgx/ui/ds/sidebar.luau                   | 17 ++++
+ apps/zgx/ui/locales/en.json                   | 13 ++-
+ apps/zgx/ui/locales/zh-Hans.json              | 13 ++-
+ apps/zgx/ui/screens/bots/dialog.luau          | 97 ++++++++++++++++++-
+ apps/zgx/ui/screens/shell/session_tabs.luau   | 15 +++
+ apps/zgx/ui/screens/shell/sidebar.luau        | 26 ++++-
+ apps/zgx/ui/templates/zeron-v2/.base.json     |  2 +-
+ .../zgx/ui/templates/zeron-v2/ds/sidebar.luau | 17 ++++
+ apps/zgx/ui/tests/bots.test.luau              | 79 +++++++++++++++
+ crates/doc/src/registry/bots.rs               | 75 +++++++++++++-
+ crates/engine/src/bots.rs                     | 36 ++++++-
+ crates/engine/src/rpc.rs                      |  1 +
+ crates/engine/src/workspace_host.rs           |  4 +
+ crates/engine/tests/bots.rs                   | 46 +++++++++
+ crates/engine/tests/bots_sync.rs              | 47 +++++++++
+ crates/rpc/src/lib.rs                         |  1 +
+ 20 files changed, 526 insertions(+), 20 deletions(-)
+
+diff --git a/apps/zgx/src/bots.rs b/apps/zgx/src/bots.rs
+index 5c46b5b97e899002c2e665bda88bb3826dd18af6..2497d56749c64d8b63ca0df03af7021e13152c2b 100644
+--- a/apps/zgx/src/bots.rs
++++ b/apps/zgx/src/bots.rs
+@@ -3,7 +3,7 @@
+ //! account shares.
+ //!
+ //!   bots.list                               `{ bots, sections }`
+-//!   bots.create { name, title, role, shape, color }   `{ bot }`, its chat made on this device
++//!   bots.create { name, title, role, shape, color, primary } `{ bot }`, its chat made on this device
+ //!   bots.file { chatId, sectionId? }        `{ bot }`, no section: Unassigned
+ //!   bots.create_section { name }            `{ section }`
+ //!   bots.rename_section { id, name }        `{ section }`
+@@ -11,6 +11,7 @@
+ //!   bots.workers { chatId, targetDeviceId? }
+ //!                                           `{ workers }`: the chats bot `chatId` handed
+ //!                                           work to, from its host's delegated tasks
++//!   bots.set_primary { chatId }             `{ bot }`
+ 
+ use serde_json::{Value as Json, json};
+ use zgx_script::{ScriptHost, Value};
+@@ -66,6 +67,7 @@ pub fn install(host: &ScriptHost) {
+     change(host, "bots.create_section", "CreateBotSection", || refuse("bots.create_section"));
+     change(host, "bots.rename_section", "RenameBotSection", || refuse("bots.rename_section"));
+     change(host, "bots.delete_section", "DeleteBotSection", || refuse("bots.delete_section"));
++    change(host, "bots.set_primary", "SetPrimaryBot", || refuse("bots.set_primary"));
+ }
+ 
+ #[cfg(test)]
+diff --git a/apps/zgx/src/plugins/preview.rs b/apps/zgx/src/plugins/preview.rs
+index 0752956f0f05d088d01deec93f2dc1ec445e1c43..dd2d957aa7234fb8f02adff26cb7623d00d4431c 100644
+--- a/apps/zgx/src/plugins/preview.rs
++++ b/apps/zgx/src/plugins/preview.rs
+@@ -105,6 +105,7 @@ pub const BLOCKED: &[&str] = &[
+     "bots.create_section",
+     "bots.rename_section",
+     "bots.delete_section",
++    "bots.set_primary",
+     "groups.create",
+     "github.disconnect",
+     "github.forget",
+diff --git a/apps/zgx/ui/account/bots.luau b/apps/zgx/ui/account/bots.luau
+index 33c06690c229070d504df36829d1b412b4595dc5..b2396201d038c5d60b897bc0c38fd6df1a3cdeba 100644
+--- a/apps/zgx/ui/account/bots.luau
++++ b/apps/zgx/ui/account/bots.luau
+@@ -7,8 +7,10 @@
+ --   bots.ids()                         { [chatId] = true }
+ --   bots.refresh()                     read them again
+ --   bots.watch()                       keep reading them while the app runs
++--   bots.primary()                     the primary Bot, if one is chosen
+ --   bots.create(profile)               a promise of { bot }; profile: name,
+---                                      title, role, shape, color
++--                                      title, role, shape, color, primary
++--   bots.set_primary(chatId)           a promise of { bot }
+ --   bots.file(chatId, sectionId?)      into a section, or (nil) Unassigned
+ --   bots.create_section(name)          a promise of { section }
+ --   bots.rename_section(id, name)
+@@ -19,11 +21,11 @@
+ 
+ local M = {}
+ 
+-export type Bot = { chatId: string, name: string, title: string?, role: string, sectionId: string?, createdAt: number, shape: string?, color: string? }
++export type Bot = { chatId: string, name: string, title: string?, role: string, sectionId: string?, createdAt: number, shape: string?, color: string?, primary: boolean? }
+ export type Section = { id: string, name: string }
+ export type TaskStatus = "queued" | "running" | "awaitingInput" | "completed" | "failed" | "cancelled"
+ export type Worker = { chat: string, title: string, status: TaskStatus, step: string?, result: string?, started: number, settled: number? }
+-export type Profile = { name: string, title: string, role: string, shape: string, color: string }
++export type Profile = { name: string, title: string, role: string, shape: string, color: string, primary: boolean? }
+ 
+ M.now = ui.state("bots", {} :: { Bot })
+ M.sections = ui.state("bots_sections", {} :: { Section })
+@@ -74,10 +76,23 @@ local function refreshed(call: any): any
+ 	return call
+ end
+ 
++function M.primary(): Bot?
++	for _, bot in M.now:get() do
++		if bot.primary then
++			return bot
++		end
++	end
++	return nil
++end
++
+ function M.create(profile: Profile): any
+ 	return refreshed(ui.call("bots.create", profile))
+ end
+ 
++function M.set_primary(chat_id: string): any
++	return refreshed(ui.call("bots.set_primary", { chatId = chat_id }))
++end
++
+ function M.file(chat_id: string, section_id: string?): any
+ 	return refreshed(ui.call("bots.file", { chatId = chat_id, sectionId = section_id }))
+ end
+diff --git a/apps/zgx/ui/bots_stub.luau b/apps/zgx/ui/bots_stub.luau
+index 2c91bcb1fccebca4c4f7ed07b4a4c1e14a687ddd..96fa8bb8ac805b42821d9d697530ff89847c0597 100644
+--- a/apps/zgx/ui/bots_stub.luau
++++ b/apps/zgx/ui/bots_stub.luau
+@@ -79,12 +79,31 @@ bots.delete_section = function(id: string): any
+ 	return answered({})
+ end
+ 
++local function choose(chat_id: string)
++	local all = {}
++	for _, bot in bots.now:peek() do
++		local b = table.clone(bot)
++		b.primary = bot.chatId == chat_id
++		table.insert(all, b)
++	end
++	bots.now:set(all)
++end
++
+ bots.refresh = function() end
+ bots.watch = function() end
+ bots.read_workers = function() end
+ bots.create = function(p: any): any
+-	note(`create:{p.name}|{p.title}|{p.role}|{p.shape}|{p.color}`)
+-	return answered({ bot = add("a3", p.name, p.role, p) })
++	note(`create:{p.name}|{p.title}|{p.role}|{p.shape}|{p.color}` .. (if p.primary then "|primary" else ""))
++	local bot = add("a3", p.name, p.role, p)
++	if p.primary or bots.primary() == nil then
++		choose(bot.chatId)
++	end
++	return answered({ bot = bot })
++end
++bots.set_primary = function(chat_id: string): any
++	note(`primary:{chat_id}`)
++	choose(chat_id)
++	return answered({})
+ end
+ 
+ ui.command {
+@@ -94,6 +113,14 @@ ui.command {
+ 	end,
+ }
+ 
++ui.command {
++	id = "fixture.primary_bot",
++	run = function()
++		add("b1", "Vega", "Front door.")
++		choose("b1")
++	end,
++}
++
+ ui.command {
+ 	id = "fixture.bot_sections",
+ 	run = function()
+diff --git a/apps/zgx/ui/ds/sidebar.luau b/apps/zgx/ui/ds/sidebar.luau
+index f8dd272a7af2feef9741244baa70bb6afe9929a3..06b07b3d26f427035c5406ba800e8ee9d95715d8 100644
+--- a/apps/zgx/ui/ds/sidebar.luau
++++ b/apps/zgx/ui/ds/sidebar.luau
+@@ -92,6 +92,8 @@ export type Session = {
+ 	rank: number?,
+ 	-- An archived one's project, by its id (the rest are under theirs).
+ 	project: string?,
++	-- A star after its title, named this.
++	star: string?,
+ }
+ export type PullRequest = { number: number, state: ("open" | "merged" | "closed" | "draft")?, title: string? }
+ -- (`src`: its own artwork, a picture chosen for it or its favicon, in place
+@@ -1457,6 +1459,21 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 				end, { shrink = 0, y = OPTICAL })
+ 			end),
+ 			title,
++			ui.show(function(): boolean
++				return cur().star ~= nil
++			end, function(): Node
++				return ui.div {
++					class = "session-star",
++					role = "img",
++					label = function(): string
++						return cur().star or ""
++					end,
++					shrink = 0,
++					y = OPTICAL,
++					color = "$warning",
++					Icon { name = "star-bold", size = 12 },
++				}
++			end),
+ 		}
+ 		-- `.session-title`: the row's title, what plugins place beside (a
+ 		-- badge after it stays in the row, outside the title's fade).
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 695307e1887e28dfb56eae9f046a30b0e1fdf802..36f6f84f68a0f95b8b916d10875f89c28f723d2e 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -4505,7 +4505,18 @@
+     "own_answer_placeholder": "Type your own answer",
+     "title": "Title",
+     "title_placeholder": "A short title, like Reviewer",
+-    "meet": "Meet {name}"
++    "meet": "Meet {name}",
++    "new_primary_title": "New primary bot",
++    "primary": "Primary bot",
++    "primary_title": "Introducing Primary Bot",
++    "primary_body": "Your Primary Bot is the front door. It takes your requests or hands them to the right bot, makes new bots, checks in when it needs you, and tidies every bot's memory overnight.",
++    "create_primary": "Create Primary Bot",
++    "use_existing": "Use an existing Bot",
++    "not_now": "Not now",
++    "choose_primary": "Choose your primary bot",
++    "couldnt_choose": "Couldn't make it the primary bot",
++    "make_primary": "Make primary bot",
++    "primary_cant_delete": "Your primary bot can't be deleted: make another bot primary first"
+   },
+   "groups": {
+     "new_title": "New group chat",
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index ba76ae94a4f30d64e1e091be37643369ed248b14..8bacb0277b52f5d1c44254e531c4129ab24bb262 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -4505,7 +4505,18 @@
+     "own_answer_placeholder": "输入你自己的回答",
+     "title": "头衔",
+     "title_placeholder": "简短头衔，比如审查员",
+-    "meet": "认识一下 {name}"
++    "meet": "认识一下 {name}",
++    "new_primary_title": "新建主机器人",
++    "primary": "主机器人",
++    "primary_title": "认识主机器人",
++    "primary_body": "主机器人是你的入口。它接下你的请求，或交给合适的机器人；它会创建新的机器人，需要你时来找你，并在夜里整理每个机器人的记忆。",
++    "create_primary": "创建主机器人",
++    "use_existing": "使用已有的机器人",
++    "not_now": "以后再说",
++    "choose_primary": "选择你的主机器人",
++    "couldnt_choose": "无法设为主机器人",
++    "make_primary": "设为主机器人",
++    "primary_cant_delete": "主机器人无法删除：请先把另一个机器人设为主机器人"
+   },
+   "groups": {
+     "new_title": "新建群聊",
+diff --git a/apps/zgx/ui/screens/bots/dialog.luau b/apps/zgx/ui/screens/bots/dialog.luau
+index 9d30a308ed64f361dab760a2d62ade66aa93694c..6564e1bf80d73f49d8c32e4e893f395d74bdbbaf 100644
+--- a/apps/zgx/ui/screens/bots/dialog.luau
++++ b/apps/zgx/ui/screens/bots/dialog.luau
+@@ -12,6 +12,10 @@ local M = {}
+ type Step = "create" | "onboarding" | "hello"
+ 
+ local open = ui.state("bot_dialog_open", false)
++local first_run_open = ui.state("bot_first_run_open", false)
++local intro_open = ui.state("bot_intro_open", false)
++local pick_open = ui.state("bot_pick_open", false)
++local as_primary = ui.state("bot_dialog_primary", false)
+ local step = ui.state("bot_dialog_step", "create" :: Step)
+ local name = ui.state("bot_dialog_name", "")
+ local title = ui.state("bot_dialog_title", "")
+@@ -38,15 +42,28 @@ local function create_my_own()
+ 	pick({ name = "", title = "", role = "", shape = suggestions.FIRST_LOOK.shape, color = suggestions.FIRST_LOOK.color })
+ end
+ 
+-function M.open()
++local function open_form(primary: boolean)
+ 	create_my_own()
+ 	job:set("")
+ 	own_answer:set("")
+ 	busy:set(false)
+ 	step:set("create")
++	as_primary:set(primary)
++	first_run_open:set(false)
++	intro_open:set(false)
+ 	open:set(true)
+ end
+ 
++function M.open()
++	if bots.primary() then
++		open_form(false)
++	elseif #bots.now:peek() == 0 then
++		first_run_open:set(true)
++	else
++		intro_open:set(true)
++	end
++end
++
+ local function look(): Character.Look
+ 	return Character.look("new-bot", shape:get(), color:get())
+ end
+@@ -318,6 +335,7 @@ local function create()
+ 			role = suggestions.folded(role:get(), answer()),
+ 			shape = shape:get(),
+ 			color = color:get(),
++			primary = as_primary:get(),
+ 		})
+ 		:after(function(reply: any)
+ 			busy:set(false)
+@@ -427,12 +445,68 @@ local function hello_step(): Node
+ 	}
+ end
+ 
+-function M.view(): Node
++local function choose(chat_id: string)
++	bots.set_primary(chat_id):after(function()
++		pick_open:set(false)
++	end, function(err: any)
++		ds.toast.show {
++			title = locale.s("bots.couldnt_choose"),
++			body = if type(err) == "table" then err.message else tostring(err),
++			tone = "danger",
++		}
++	end)
++end
++
++local function introducing(state: State<boolean>, way_out: { cancel: any, aside: any }): Node
++	return ds.Dialog {
++		open = state,
++		size = "md",
++		icon = "star-bold",
++		title = ui.t("bots.primary_title"),
++		body = ui.t("bots.primary_body"),
++		confirm = {
++			label = ui.t("bots.create_primary"),
++			keep_open = true,
++			on_click = function()
++				open_form(true)
++			end,
++		},
++		cancel = way_out.cancel,
++		aside = way_out.aside,
++	}
++end
++
++local function pick_primary(): Node
++	return ds.Dialog {
++		open = pick_open,
++		size = "sm",
++		title = ui.t("bots.choose_primary"),
++		build = function(): Node
++			local rows: { Node } = {}
++			for _, bot in bots.now:peek() do
++				table.insert(
++					rows,
++					ds.Button {
++						bot.name,
++						tone = "ghost",
++						w_full = true,
++						on_click = function()
++							choose(bot.chatId)
++						end,
++					}
++				)
++			end
++			return ui.column { id = "bot-pick", w_full = true, gap = "$space.1", table.unpack(rows) }
++		end,
++	}
++end
++
++local function form(): Node
+ 	return ds.Dialog {
+ 		open = open,
+ 		size = "lg",
+ 		title = function(): string
+-			return locale.s("bots.new_title")
++			return locale.s(if as_primary:get() then "bots.new_primary_title" else "bots.new_title")
+ 		end,
+ 		cancel = false,
+ 		build = function(): Node
+@@ -453,4 +527,21 @@ function M.view(): Node
+ 	}
+ end
+ 
++function M.view(): Node
++	return ui.div {
++		introducing(first_run_open, { cancel = ui.t("bots.not_now") }),
++		introducing(intro_open, {
++			cancel = false,
++			aside = {
++				label = ui.t("bots.use_existing"),
++				on_click = function()
++					pick_open:set(true)
++				end,
++			},
++		}),
++		pick_primary(),
++		form(),
++	}
++end
++
+ return M
+diff --git a/apps/zgx/ui/screens/shell/session_tabs.luau b/apps/zgx/ui/screens/shell/session_tabs.luau
+index 7093d6455afdd839d85adcb581d095c2a9189e10..755c7ab37f04372fe60be7f756c0a6a44a9a380b 100644
+--- a/apps/zgx/ui/screens/shell/session_tabs.luau
++++ b/apps/zgx/ui/screens/shell/session_tabs.luau
+@@ -16,6 +16,8 @@ local TabStrip = require("@ds/tab_strip")
+ local look = require("@app/screens/shell/project_look")
+ local route = require("@app/screens/shell/route")
+ local sessions = require("@account/sessions")
++local bots = require("@account/bots")
++local locale = require("@ds/locale")
+ local splits = require("@app/screens/shell/split")
+ 
+ local M = {}
+@@ -490,6 +492,19 @@ local Tab = ui.component(function(props: { chat: string, strip: any }): Node
+ 				text_size = "$font.size.sm",
+ 				weight = "$font.weight.medium",
+ 			},
++			ui.show(function(): boolean
++				local primary = bots.primary()
++				return primary ~= nil and primary.chatId == face(id)
++			end, function(): Node
++				return ui.div {
++					id = `session-tab-{id}-primary`,
++					role = "img",
++					label = locale.s("bots.primary"),
++					shrink = 0,
++					color = "$warning",
++					ds.Icon { name = "star-bold", size = 12 },
++				}
++			end),
+ 			ui.row {
+ 				w = SLOT,
+ 				h = SLOT,
+diff --git a/apps/zgx/ui/screens/shell/sidebar.luau b/apps/zgx/ui/screens/shell/sidebar.luau
+index f8630926d863051f404c5ba34567c291595882f5..13c60b06e8b0b7b7bb12530c62d628d725c5041c 100644
+--- a/apps/zgx/ui/screens/shell/sidebar.luau
++++ b/apps/zgx/ui/screens/shell/sidebar.luau
+@@ -536,7 +536,7 @@ local shelf = ui.computed(function(): { any }
+ 	return out
+ end)
+ 
+-local function row_of(c: sessions.Chat, title: string?, asked: { [string]: string }, names: { [string]: string }, character: Character.Look?, faces: { Character.Look }?): ds.Session?
++local function row_of(c: sessions.Chat, title: string?, star: string?, asked: { [string]: string }, names: { [string]: string }, character: Character.Look?, faces: { Character.Look }?): ds.Session?
+ 	local status = ASKED[asked[c.id] or ""] or c.status
+ 	local held = held_below(c, asked)
+ 	if outranks(held, status) then
+@@ -555,6 +555,7 @@ local function row_of(c: sessions.Chat, title: string?, asked: { [string]: strin
+ 	return kept({
+ 		id = c.id,
+ 		title = title,
++		star = star,
+ 		status = status :: any,
+ 		time = if on_shelf == "asleep" and c.sleep_until then activity.wakes_in(c.sleep_until) else c.updated,
+ 		shelf = on_shelf,
+@@ -595,7 +596,7 @@ local bot_groups = ui.computed(function(): { ds.SidebarBotGroup }
+ 	table.insert(out, unassigned)
+ 	for _, bot in bots.now:get() do
+ 		local c = chats[bot.chatId]
+-		local row = c and row_of(c, bot.name, asked, names, stable_look_of(bot))
++		local row = c and row_of(c, bot.name, if bot.primary then locale.s("bots.primary") else nil, asked, names, stable_look_of(bot))
+ 		if row then
+ 			table.insert((bot.sectionId and by_section[bot.sectionId] or unassigned).sessions, row)
+ 		end
+@@ -636,7 +637,7 @@ local group_rows = ui.computed(function(): { ds.Session }
+ 	local out: { ds.Session } = {}
+ 	for _, group in group_chats.now:get() do
+ 		local c = chats[group.chatId]
+-		local row = c and row_of(c, group.name, asked, names, nil, stable_faces_of(group, looks))
++		local row = c and row_of(c, group.name, nil, asked, names, nil, stable_faces_of(group, looks))
+ 		if row then
+ 			table.insert(out, row)
+ 		end
+@@ -701,7 +702,7 @@ local projects = ui.computed(function(): { ds.SidebarProject }
+ 		if just and not (just_group and c.project and by[c.project] == just_group) then
+ 			continue
+ 		end
+-		local row = row_of(c, c.title, asked, names)
++		local row = row_of(c, c.title, nil, asked, names)
+ 		if row then
+ 			table.insert(((c.project and by[c.project]) or loose).sessions, row)
+ 		end
+@@ -1542,6 +1543,9 @@ local function menu_of(wanted: { string }): { any }?
+ 			end,
+ 		}
+ 	end
++	local bot = if one then bots.ids()[one.id] else nil
++	local primary = bots.primary()
++	local is_primary = primary ~= nil and table.find(ids, primary.chatId) ~= nil
+ 	local all: { any } = {
+ 		one ~= nil and {
+ 			label = locale.s("common.rename"),
+@@ -1550,6 +1554,19 @@ local function menu_of(wanted: { string }): { any }?
+ 				M.rename(ids[1])
+ 			end,
+ 		},
++		bot and not is_primary and {
++			label = locale.s("bots.make_primary"),
++			icon = "star",
++			on_select = function()
++				bots.set_primary(ids[1]):after(function() end, function(err: any)
++					ds.toast.show {
++						title = locale.s("bots.couldnt_choose"),
++						body = if type(err) == "table" then err.message else tostring(err),
++						tone = "danger",
++					}
++				end)
++			end,
++		},
+ 		not side and {
+ 			label = locale.s(if pinned then "shell.sidebar.menu.unpin" else "shell.sidebar.menu.pin"),
+ 			icon = "pin",
+@@ -1606,6 +1623,7 @@ local function menu_of(wanted: { string }): { any }?
+ 			label = locale.s("shell.sidebar.menu.delete"),
+ 			icon = "trash-bin-minimalistic",
+ 			danger = true,
++			disabled = if is_primary then locale.s("bots.primary_cant_delete") else nil,
+ 			on_select = function()
+ 				ask_delete(ids)
+ 			end,
+diff --git a/apps/zgx/ui/templates/zeron-v2/.base.json b/apps/zgx/ui/templates/zeron-v2/.base.json
+index a0c124a25d8561ab2ff32f3afac5f37d5bfaae27..00b5a4d623eae97f75e68837394495590d0c5ec3 100644
+--- a/apps/zgx/ui/templates/zeron-v2/.base.json
++++ b/apps/zgx/ui/templates/zeron-v2/.base.json
+@@ -1,5 +1,5 @@
+ {
+-  "ds/sidebar.luau": "0ee8d3968dcd3a21",
++  "ds/sidebar.luau": "4316124aa4037e92",
+   "ds/tokens.luau": "0575770327f5e5f2",
+   "screens/chat/composer.luau": "c100b0614026fa33",
+   "screens/chat/lane_tab.luau": "a9de653312018e30",
+diff --git a/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau b/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau
+index d7f061b7588990226fb7d6916e56556a5af2b06b..35219c9ebbe2c819de179a928474ce9ae133ceae 100644
+--- a/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau
++++ b/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau
+@@ -81,6 +81,8 @@ export type Session = {
+ 	rank: number?,
+ 	-- An archived one's project, by its id (the rest are under theirs).
+ 	project: string?,
++	-- A star after its title, named this.
++	star: string?,
+ }
+ export type PullRequest = { number: number, state: ("open" | "merged" | "closed" | "draft")?, title: string? }
+ -- (`src`: its own artwork, a picture chosen for it or its favicon, in place
+@@ -1417,6 +1419,21 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 				end, { shrink = 0, y = OPTICAL })
+ 			end),
+ 			title,
++			ui.show(function(): boolean
++				return cur().star ~= nil
++			end, function(): Node
++				return ui.div {
++					class = "session-star",
++					role = "img",
++					label = function(): string
++						return cur().star or ""
++					end,
++					shrink = 0,
++					y = OPTICAL,
++					color = "$warning",
++					Icon { name = "star-bold", size = 12 },
++				}
++			end),
+ 		}
+ 		-- `.session-title`: the row's title, what plugins place beside (a
+ 		-- badge after it stays in the row, outside the title's fade).
+diff --git a/apps/zgx/ui/tests/bots.test.luau b/apps/zgx/ui/tests/bots.test.luau
+index b6084644cea3fce105fadf7f9e7c51af7f96815c..abdbe7e55a2eef5df6fb7572538010a60270b182 100644
+--- a/apps/zgx/ui/tests/bots.test.luau
++++ b/apps/zgx/ui/tests/bots.test.luau
+@@ -41,6 +41,8 @@ test("a pinned bot moves from Bots to Pinned, listed once", function()
+ end)
+ 
+ local function new_bot(app: any)
++	app:command("fixture.primary_bot")
++	app:frames(10)
+ 	app:click(`#sidebar-actions >> role:button "New bot"`)
+ 	app:frames(30)
+ end
+@@ -255,3 +257,80 @@ test("deleting a section moves its bots back to Unassigned", function()
+ 	expect(at(tree, "Ops")).to_be_nil()
+ 	expect(before(tree, "Bots", "Unassigned", "Scout")).to_be(true)
+ end)
++
++local STAR = '"Primary bot"'
++
++local function stars(tree: string): number
++	local _, n = string.gsub(tree, STAR, "")
++	return n
++end
++
++local function starred(tree: string, name: string): boolean
++	local row, star = at(tree, name), string.find(tree, STAR, 1, true)
++	return stars(tree) == 1 and row ~= nil and star ~= nil and (row :: number) < (star :: number)
++end
++
++test("with no bots, New bot introduces the primary bot, and the bot it makes is the primary, starred on its row and its tab", function()
++	local app = open()
++	app:click(`#sidebar-actions >> role:button "New bot"`)
++	app:frames(30)
++	expect(app:has('role:button "Use an existing Bot"')).to_be(false)
++	app:click('role:button "Create Primary Bot"')
++	app:frames(30)
++	local form = 'role:dialog "New primary bot"'
++	app:type(`{form} >> role:textbox "Name"`, "Nova")
++	app:frames(10)
++	app:click(`{form} >> role:button "Get started"`)
++	app:frames(20)
++	app:click(`{form} >> role:button "Create bot"`)
++	app:frames(160)
++	local calls = app:state("bots_calls")
++	expect(string.match(calls, "^create:([^|]*)|")).to_be("Nova")
++	expect(string.sub(calls, -8)).to_be("|primary")
++	expect(starred(app:tree(SIDE), "Nova")).to_be(true)
++	expect(app:has("#session-tab-a3-primary")).to_be(true)
++end)
++
++test("Not now leaves the introduction without making a bot", function()
++	local app = open()
++	app:click(`#sidebar-actions >> role:button "New bot"`)
++	app:frames(30)
++	app:click('role:button "Not now"')
++	app:frames(30)
++	expect(app:state("bots_calls")).to_be("")
++	expect((app:tree('role:dialog "Introducing Primary Bot"'):match("^[^\n]*"))).to_contain("hidden")
++	expect(app:has('role:button "Create bot"')).to_be(false)
++end)
++
++test("bots without a primary: Use an existing Bot makes the chosen one primary and stars it", function()
++	local app = open()
++	app:command("fixture.bots")
++	app:frames(30)
++	expect(stars(app:tree(SIDE))).to_be(0)
++	app:click(`#sidebar-actions >> role:button "New bot"`)
++	app:frames(30)
++	app:click('role:button "Use an existing Bot"')
++	app:frames(30)
++	app:click('#bot-pick >> role:button "Scout"')
++	app:frames(30)
++	expect(app:state("bots_calls")).to_be("primary:b2")
++	expect(starred(app:tree(SIDE), "Scout")).to_be(true)
++end)
++
++test("Make primary bot moves the star, and the primary bot's Delete is turned off", function()
++	local app = open()
++	app:command("fixture.primary_bot")
++	app:command("fixture.bots")
++	app:frames(30)
++	expect(starred(app:tree(SIDE), "Vega")).to_be(true)
++	app:right_click(`{SIDE} >> "Scout"`)
++	app:frames(20)
++	app:click('role:menuitem "Make primary bot"')
++	app:frames(30)
++	expect(app:state("bots_calls")).to_be("primary:b2")
++	expect(starred(app:tree(SIDE), "Scout")).to_be(true)
++	app:right_click(`{SIDE} >> "Scout"`)
++	app:frames(20)
++	expect(app:has('role:menuitem "Make primary bot"')).to_be(false)
++	expect(app:tree('role:menuitem "Delete…"')).to_contain("disabled")
++end)
+diff --git a/crates/doc/src/registry/bots.rs b/crates/doc/src/registry/bots.rs
+index 36424fd34dfdea97cab191b8bf91ae06571594bf..c62a7ae9311d075bc0422b4ae13f6fa1149dc0b8 100644
+--- a/crates/doc/src/registry/bots.rs
++++ b/crates/doc/src/registry/bots.rs
+@@ -11,6 +11,8 @@ const SHAPE: &str = "shape";
+ const COLOR: &str = "color";
+ const CREATED_AT: &str = "createdAt";
+ const ORDER: &str = "order";
++const PRIMARY_BOT: &str = "primaryBot";
++const CHAT_ID: &str = "chatId";
+ 
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(rename_all = "camelCase")]
+@@ -25,6 +27,8 @@ pub struct Bot {
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub color: Option<String>,
+     pub created_at: i64,
++    #[serde(default)]
++    pub primary: bool,
+ }
+ 
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+@@ -48,7 +52,7 @@ fn section_of_row(row: &RegistryRow) -> BotSection {
+ }
+ 
+ impl RegistryDoc {
+-    fn bot_of_row(&self, row: &RegistryRow) -> Bot {
++    fn bot_of_row(&self, row: &RegistryRow, primary: Option<&str>) -> Bot {
+         Bot {
+             chat_id: row.id.clone(),
+             name: text(row, NAME),
+@@ -58,15 +62,35 @@ impl RegistryDoc {
+             shape: Some(text(row, SHAPE)).filter(|shape| !shape.is_empty()),
+             color: Some(text(row, COLOR)).filter(|color| !color.is_empty()),
+             created_at: number(row, CREATED_AT),
++            primary: primary == Some(row.id.as_str()),
+         }
+     }
+ 
+     pub fn bot(&self, chat_id: &str) -> Option<Bot> {
+-        self.overlay_row(KIND_BOTS, chat_id).map(|row| self.bot_of_row(&row))
++        let primary = self.primary_bot_pointer();
++        self.overlay_row(KIND_BOTS, chat_id).map(|row| self.bot_of_row(&row, primary.as_deref()))
+     }
+ 
+     pub fn bots(&self) -> Vec<Bot> {
+-        self.overlay_rows(KIND_BOTS).iter().map(|row| self.bot_of_row(row)).collect()
++        let primary = self.primary_bot_pointer();
++        self.overlay_rows(KIND_BOTS).iter().map(|row| self.bot_of_row(row, primary.as_deref())).collect()
++    }
++
++    fn primary_bot_pointer(&self) -> Option<String> {
++        let row = self.overlay_row(KIND_PREFERENCES, PRIMARY_BOT)?;
++        row.fields.get(CHAT_ID).and_then(Value::as_str).map(str::to_owned)
++    }
++
++    pub fn set_primary_bot(&mut self, chat_id: &str) {
++        let op = RowOp {
++            kind: KIND_PREFERENCES.to_owned(),
++            id: PRIMARY_BOT.to_owned(),
++            op: OpKind::Upsert,
++            set: Some(fields([(CHAT_ID, json!(chat_id))])),
++            hlc: self.next_hlc_after_row(KIND_PREFERENCES, PRIMARY_BOT),
++            clocks: None,
++        };
++        self.enqueue_ops(vec![op]);
+     }
+ 
+     pub fn create_bot(&mut self, bot: &Bot) -> Result<(), String> {
+@@ -150,3 +174,48 @@ impl RegistryDoc {
+         self.enqueue_ops(vec![RowOp { kind: KIND_BOT_SECTIONS.to_owned(), id: id.to_owned(), op, set, hlc, clocks: None }]);
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn bot(chat_id: &str) -> Bot {
++        Bot {
++            chat_id: chat_id.into(),
++            name: chat_id.into(),
++            role: String::new(),
++            section_id: None,
++            title: String::new(),
++            shape: None,
++            color: None,
++            created_at: 1,
++            primary: false,
++        }
++    }
++
++    fn sent(doc: &RegistryDoc) -> Vec<RowOp> {
++        doc.pending_ops().cloned().collect()
++    }
++
++    fn primaries(doc: &RegistryDoc) -> Vec<String> {
++        doc.bots().into_iter().filter(|bot| bot.primary).map(|bot| bot.chat_id).collect()
++    }
++
++    #[test]
++    fn two_devices_choosing_different_primaries_at_once_agree_on_one() {
++        let mut a = RegistryDoc::new("dev-a");
++        let mut b = RegistryDoc::new("dev-b");
++        a.create_bot(&bot("atlas")).unwrap();
++        a.create_bot(&bot("scout")).unwrap();
++        b.apply_peer_ops("dev-a", sent(&a));
++
++        a.set_primary_bot("atlas");
++        b.set_primary_bot("scout");
++        let (from_a, from_b) = (sent(&a), sent(&b));
++        a.apply_peer_ops("dev-b", from_b);
++        b.apply_peer_ops("dev-a", from_a);
++
++        assert_eq!(primaries(&a).len(), 1, "{:?}", primaries(&a));
++        assert_eq!(primaries(&a), primaries(&b));
++    }
++}
+diff --git a/crates/engine/src/bots.rs b/crates/engine/src/bots.rs
+index bbeb0fa44de3b32adc29ed03dfc9ba8c8a3b5cf4..65297962bd91a7ea0718603bd29bee3e12649beb 100644
+--- a/crates/engine/src/bots.rs
++++ b/crates/engine/src/bots.rs
+@@ -19,6 +19,7 @@ pub fn handles(method: &str) -> bool {
+             | methods::CREATE_BOT_SECTION
+             | methods::RENAME_BOT_SECTION
+             | methods::DELETE_BOT_SECTION
++            | methods::SET_PRIMARY_BOT
+     )
+ }
+ 
+@@ -32,6 +33,14 @@ struct Create {
+     shape: Option<String>,
+     color: Option<String>,
+     device_id: Option<String>,
++    #[serde(default)]
++    primary: bool,
++}
++
++#[derive(Deserialize)]
++#[serde(rename_all = "camelCase")]
++struct Choose {
++    chat_id: String,
+ }
+ 
+ #[derive(Deserialize)]
+@@ -117,6 +126,7 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+                 shape: look(create.shape),
+                 color: look(create.color),
+                 created_at: crate::now_ms(),
++                primary: false,
+             };
+             workspace.create_bot(&bot)?;
+             let device = create.device_id.unwrap_or_else(|| workspace.device_id().to_owned());
+@@ -124,7 +134,18 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+                 .create_chat(&bot.chat_id, None, Some(&device), None, None)
+                 .map_err(|e| e.to_string())?;
+             workspace.rename_chat(&bot.chat_id, &bot.name).map_err(|e| e.to_string())?;
+-            Ok(json!({ "bot": bot }))
++            if create.primary || primary(workspace).is_none() {
++                workspace.set_primary_bot(&bot.chat_id);
++            }
++            Ok(json!({ "bot": workspace.bot(&bot.chat_id) }))
++        }
++        methods::SET_PRIMARY_BOT => {
++            let choose: Choose = parsed(params)?;
++            if !workspace.bots().iter().any(|bot| bot.chat_id == choose.chat_id) {
++                return Err("No such bot".into());
++            }
++            workspace.set_primary_bot(&choose.chat_id);
++            Ok(json!({ "bot": workspace.bot(&choose.chat_id) }))
+         }
+         methods::FILE_BOT => {
+             let file: File = parsed(params)?;
+@@ -170,6 +191,19 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+     }
+ }
+ 
++fn primary(workspace: &WorkspaceHost) -> Option<zeron_doc::Bot> {
++    workspace.bots().into_iter().find(|bot| bot.primary)
++}
++
++pub fn refuse_delete(workspace: &WorkspaceHost, chat_id: &str) -> Result<(), String> {
++    match primary(workspace) {
++        Some(bot) if bot.chat_id == chat_id => {
++            Err(format!("{} is your primary bot: make another bot primary before deleting it", bot.name))
++        }
++        _ => Ok(()),
++    }
++}
++
+ pub fn instructions(workspace: &WorkspaceHost, chat_id: &str) -> Option<String> {
+     if let Some(group) = workspace.group_of_seat(chat_id) {
+         let bot = workspace.bot(group.bot_of_seat(chat_id)?)?;
+diff --git a/crates/engine/src/rpc.rs b/crates/engine/src/rpc.rs
+index ea611398f85284297a31f72edef82ed7d1375b5e..9c5a818643af1a4ba5b571eb5f7a1e564f6c35a6 100644
+--- a/crates/engine/src/rpc.rs
++++ b/crates/engine/src/rpc.rs
+@@ -2620,6 +2620,7 @@ impl EngineRpc {
+                     .map(drop)
+             }
+             MutateParams::DeleteChat { chat_id } => {
++                crate::bots::refuse_delete(&self.workspace, &chat_id).map_err(RpcError::Failed)?;
+                 let on_cloud = self
+                     .workspace
+                     .chat(&chat_id)
+diff --git a/crates/engine/src/workspace_host.rs b/crates/engine/src/workspace_host.rs
+index 4b580e32b74e7223419a0a839703a712d8b4defa..5c3d6bf6c2edd308da6574e794cf56e53455cddd 100644
+--- a/crates/engine/src/workspace_host.rs
++++ b/crates/engine/src/workspace_host.rs
+@@ -934,6 +934,10 @@ impl WorkspaceHost {
+         self.mutate(|doc| doc.create_bot(bot))
+     }
+ 
++    pub fn set_primary_bot(&self, chat_id: &str) {
++        self.mutate(|doc| doc.set_primary_bot(chat_id))
++    }
++
+     pub fn edit_bot(&self, chat_id: &str, name: Option<&str>, role: Option<&str>) -> Result<(), String> {
+         self.mutate(|doc| doc.edit_bot(chat_id, name, role))
+     }
+diff --git a/crates/engine/tests/bots.rs b/crates/engine/tests/bots.rs
+index 5765d71d315eba7dc8c1a1f53c0917ee65d57f69..9f38703b42c666eec3a37d11cdb6a088650463c6 100644
+--- a/crates/engine/tests/bots.rs
++++ b/crates/engine/tests/bots.rs
+@@ -364,3 +364,49 @@ async fn a_new_bot_keeps_the_title_shape_and_colour_it_was_made_with() {
+     assert_eq!((&atlas["title"], atlas.get("shape"), atlas.get("color")), (&json!(""), None, None), "{atlas}");
+     rig.core.sessions.shutdown().await;
+ }
++
++fn primaries(listed: &Value) -> Vec<String> {
++    listed["bots"]
++        .as_array()
++        .unwrap()
++        .iter()
++        .filter(|bot| bot["primary"] == true)
++        .map(|bot| bot["name"].as_str().unwrap().to_owned())
++        .collect()
++}
++
++#[tokio::test]
++async fn one_bot_is_primary_it_can_be_replaced_and_it_cant_be_deleted() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.create_bot("Atlas", "Front door.").await;
++    let scout = rig.create_bot("Scout", "Watch the CI dashboard.").await;
++    assert_eq!(primaries(&rig.listing().await), ["Atlas"], "the first bot is the primary");
++
++    let refused = rig.rpc(methods::MUTATE, json!({ "op": "deleteChat", "chatId": atlas })).await;
++    assert!(refused.unwrap_err().contains("primary bot"));
++    assert!(rig.core.workspace.chat(&atlas).unwrap().is_some());
++
++    rig.rpc(methods::SET_PRIMARY_BOT, json!({ "chatId": scout })).await.unwrap();
++    assert_eq!(primaries(&rig.listing().await), ["Scout"]);
++    rig.rpc(methods::MUTATE, json!({ "op": "deleteChat", "chatId": atlas })).await.unwrap();
++    let listed = rig.listing().await;
++    assert_eq!(listed["bots"].as_array().unwrap().len(), 1, "{listed}");
++    assert_eq!(primaries(&listed), ["Scout"]);
++
++    rig.core.workspace.create_chat("plain", None, Some(&rig.core.device_id), None, None).unwrap();
++    let not_a_bot = rig.rpc(methods::SET_PRIMARY_BOT, json!({ "chatId": "plain" })).await;
++    assert!(not_a_bot.unwrap_err().contains("No such bot"));
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn a_bot_made_as_the_primary_takes_over_from_the_old_one() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    rig.create_bot("Atlas", "Front door.").await;
++    rig.rpc(methods::CREATE_BOT, json!({ "name": "Nova", "role": "The new front door.", "primary": true })).await.unwrap();
++    rig.create_bot("Scout", "Watch the CI dashboard.").await;
++    assert_eq!(primaries(&rig.listing().await), ["Nova"]);
++    rig.core.sessions.shutdown().await;
++}
+diff --git a/crates/engine/tests/bots_sync.rs b/crates/engine/tests/bots_sync.rs
+index b8176a50727dba0559ebe64e1d64296da19760f8..fd301d9b7121e0a643fb81e92b47db2e23980fd9 100644
+--- a/crates/engine/tests/bots_sync.rs
++++ b/crates/engine/tests/bots_sync.rs
+@@ -302,3 +302,50 @@ async fn a_section_rename_wins_over_one_its_device_had_seen_from_a_clock_running
+     desk.core.sessions.shutdown().await;
+     laptop.core.sessions.shutdown().await;
+ }
++
++fn primaries(listing: &Value) -> Vec<&Value> {
++    listing["bots"].as_array().unwrap().iter().filter(|bot| bot["primary"] == true).map(|bot| &bot["chatId"]).collect()
++}
++
++async fn until_primary(device: &Device, chat: &str) {
++    until_listing(device, &format!("{chat} the one primary"), |l| primaries(l) == [chat]).await;
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn a_primary_chosen_on_one_device_is_the_primary_on_every_device_even_after_a_clock_running_ahead() {
++    let room = MockRegistryServer::start().await;
++    let root = tempfile::tempdir().unwrap();
++    let desk = Device::new(root.path(), "desk", &room);
++    let laptop = Device::new(root.path(), "laptop", &room);
++    let atlas = desk.rpc(methods::CREATE_BOT, json!({ "name": "Atlas", "role": "Front door." })).await["bot"]["chatId"]
++        .as_str()
++        .unwrap()
++        .to_owned();
++    let scout = desk.rpc(methods::CREATE_BOT, json!({ "name": "Scout", "role": "Watch CI." })).await["bot"]["chatId"]
++        .as_str()
++        .unwrap()
++        .to_owned();
++    until_primary(&laptop, &atlas).await;
++
++    let an_hour_ahead = chrono::Utc::now().timestamp_millis() + 3_600_000;
++    let phone_choice = json!({
++        "batch": "phone-1",
++        "ops": [{
++            "kind": "preferences",
++            "id": "primaryBot",
++            "op": "upsert",
++            "set": { "chatId": scout },
++            "hlc": zeron_doc::encode_hlc(an_hour_ahead, 0, "phone"),
++        }],
++    });
++    assert_eq!(room.http_push("phone", &phone_choice.to_string()).0, 200);
++    until_primary(&laptop, &scout).await;
++
++    laptop.rpc(methods::SET_PRIMARY_BOT, json!({ "chatId": atlas })).await;
++    for device in [&desk, &laptop] {
++        until_primary(device, &atlas).await;
++    }
++
++    desk.core.sessions.shutdown().await;
++    laptop.core.sessions.shutdown().await;
++}
+diff --git a/crates/rpc/src/lib.rs b/crates/rpc/src/lib.rs
+index 97072c5414b052c112c9a507dcc8b514cfda7092..2bb04ab853eae59e669abc568890798a26140c84 100644
+--- a/crates/rpc/src/lib.rs
++++ b/crates/rpc/src/lib.rs
+@@ -339,6 +339,7 @@ pub mod methods {
+     pub const CREATE_BOT_SECTION: &str = "CreateBotSection";
+     pub const RENAME_BOT_SECTION: &str = "RenameBotSection";
+     pub const DELETE_BOT_SECTION: &str = "DeleteBotSection";
++    pub const SET_PRIMARY_BOT: &str = "SetPrimaryBot";
+     pub const CREATE_GROUP: &str = "CreateGroup";
+     pub const LIST_GROUPS: &str = "ListGroups";
+     pub const LIST_SCHEDULED_TASKS: &str = "ListScheduledTasks";
+-- 
+2.50.1
+
