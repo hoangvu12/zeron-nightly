@@ -1,0 +1,1262 @@
+From f2e5292f5e6a37d5cc9579efc5882e4f7b3bdf1f Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Sun, 13 Dec 2026 15:26:59 +0000
+Subject: [PATCH] Bots: memory repo
+
+Each bot remembers across chats in a private git repo, zeron-bot-memory:
+one folder per bot plus shared/, each with a MEMORY.md index of one-line
+entries linking to topic files. Nothing is created until the owner
+approves it in Settings > Bots: SetUpBotMemory then creates the private
+repo with this device's GitHub CLI login (or takes a repo the owner
+already has), seeds an empty one with a README and shared/MEMORY.md, and
+records its URL in a botMemory row of the workspace registry, so every
+device's bots use the same repo. Agents can't call it.
+
+Every turn of a bot's chat carries, after its role, its own checkout's
+path, how notes are kept, and its MEMORY.md, cut at 200 lines with a note
+saying how many there are. Each chat gets its own checkout under the
+engine's data dir (bot-memory/<chat id>): cloned on its first turn with
+the bot as the commit author and pull.rebase on, so a rejected push is
+fixed with a plain `git pull` and push; fast-forwarded before each later
+turn, leaving unpushed commits alone. A chat below a bot (a worker) gets
+the same with its own checkout once memory is set up. A new bot's folder
+is its name in lower case, unlike any other bot's.
+---
+ apps/zgx/src/bots.rs                        |   9 +
+ apps/zgx/src/plugins/preview.rs             |   1 +
+ apps/zgx/ui/account/bots.luau               |  13 +-
+ apps/zgx/ui/bots_stub.luau                  |   7 +
+ apps/zgx/ui/locales/en.json                 |  16 +
+ apps/zgx/ui/locales/zh-Hans.json            |  16 +
+ apps/zgx/ui/screens/settings/bots.luau      |  93 +++++
+ apps/zgx/ui/screens/settings/init.luau      |   2 +
+ apps/zgx/ui/tests/bot_memory.test.luau      |  41 +++
+ apps/zgx/ui/tests/cloud_billing.test.luau   |   2 +
+ apps/zgx/ui/tests/plugin_settings.test.luau |   4 +
+ crates/doc/src/registry/bots.rs             |  31 +-
+ crates/engine/src/bot_memory.rs             | 203 +++++++++++
+ crates/engine/src/bots.rs                   |   7 +-
+ crates/engine/src/lib.rs                    |   2 +
+ crates/engine/src/rpc.rs                    |   7 +
+ crates/engine/src/sessions.rs               |  20 +-
+ crates/engine/src/source_control.rs         |  23 ++
+ crates/engine/src/workspace_host.rs         |   8 +
+ crates/engine/tests/bot_memory.rs           | 373 ++++++++++++++++++++
+ crates/rpc/src/lib.rs                       |   1 +
+ 21 files changed, 872 insertions(+), 7 deletions(-)
+ create mode 100644 apps/zgx/ui/screens/settings/bots.luau
+ create mode 100644 apps/zgx/ui/tests/bot_memory.test.luau
+ create mode 100644 crates/engine/src/bot_memory.rs
+ create mode 100644 crates/engine/tests/bot_memory.rs
+
+diff --git a/apps/zgx/src/bots.rs b/apps/zgx/src/bots.rs
+index ac1cd98db3f4658487c7b854e27ff9da54bdd49f..7da0f69066bba49204e64589a954b0b1d405951c 100644
+--- a/apps/zgx/src/bots.rs
++++ b/apps/zgx/src/bots.rs
+@@ -3,6 +3,8 @@
+ //!
+ //!   bots.list                    `{ bots }`
+ //!   bots.create { name, role }   `{ bot }`, its chat made on this device
++//!   bots.set_up_memory { remote? } `{ memory }`, the owner's approval of the
++//!                                memory repo (no remote: create it on GitHub)
+ 
+ use zgx_script::{ScriptHost, Value};
+ 
+@@ -23,4 +25,11 @@ pub fn install(host: &ScriptHost) {
+             on("CreateBot", arg).await
+         }
+     });
++    host.async_action("bots.set_up_memory", |arg| {
++        let allowed = crate::plugins::preview::refuse("bots.set_up_memory");
++        async move {
++            allowed?;
++            on("SetUpBotMemory", arg).await
++        }
++    });
+ }
+diff --git a/apps/zgx/src/plugins/preview.rs b/apps/zgx/src/plugins/preview.rs
+index efbfc0b3a7ce5dd31306d6a243c651ced14d9d68..beea9ba0306fc82ffb765b615f9aee9090c313b9 100644
+--- a/apps/zgx/src/plugins/preview.rs
++++ b/apps/zgx/src/plugins/preview.rs
+@@ -101,6 +101,7 @@ pub const BLOCKED: &[&str] = &[
+     "scheduled.delete",
+     "scheduled.run",
+     "bots.create",
++    "bots.set_up_memory",
+     "github.disconnect",
+     "github.forget",
+     "engine.restart",
+diff --git a/apps/zgx/ui/account/bots.luau b/apps/zgx/ui/account/bots.luau
+index 1f07e264845fc44e9440a049062b58fe7b8ffe87..74227e24fe8d6b2c9a1c2b55c9a3b3bb912cda18 100644
+--- a/apps/zgx/ui/account/bots.luau
++++ b/apps/zgx/ui/account/bots.luau
+@@ -7,17 +7,22 @@
+ --   bots.refresh()            read them again
+ --   bots.watch()              keep reading them while the app runs
+ --   bots.create(name, role)   a promise of { bot }
++--   bots.memory:get()         the memory repo's URL, nil until the owner sets it up
++--   bots.set_up_memory(remote) the owner's approval: a promise; "" creates
++--                             the private zeron-bot-memory on GitHub
+ 
+ local M = {}
+ 
+-export type Bot = { chatId: string, name: string, role: string, createdAt: number, shape: string?, color: string? }
++export type Bot = { chatId: string, name: string, role: string, createdAt: number, shape: string?, color: string?, memoryFolder: string }
+ 
+ M.now = ui.state("bots", {} :: { Bot })
++M.memory = ui.state("bots_memory", nil :: string?)
+ 
+ function M.refresh()
+ 	ui.call("bots.list", {}):after(function(listing: any)
+ 		if type(listing) == "table" then
+ 			M.now:set(listing.bots or {})
++			M.memory:set(listing.memory)
+ 		end
+ 	end, function() end)
+ end
+@@ -46,4 +51,10 @@ function M.create(name: string, role: string): any
+ 	return call
+ end
+ 
++function M.set_up_memory(remote: string): any
++	local call = ui.call("bots.set_up_memory", if remote ~= "" then { remote = remote } else {})
++	call:after(M.refresh, function() end)
++	return call
++end
++
+ return M
+diff --git a/apps/zgx/ui/bots_stub.luau b/apps/zgx/ui/bots_stub.luau
+index 5d8764ffce5ab2ebdea112493d9ce13f83ca5bcb..59d8db3417814dec7ca4782166a2cacbf3812fd3 100644
+--- a/apps/zgx/ui/bots_stub.luau
++++ b/apps/zgx/ui/bots_stub.luau
+@@ -32,6 +32,13 @@ bots.create = function(name: string, role: string): any
+ 	return answered({ bot = add("a3", name, role) })
+ end
+ 
++bots.set_up_memory = function(remote: string): any
++	note(`memory:{remote}`)
++	local made = if remote ~= "" then remote else "https://github.com/ada/zeron-bot-memory"
++	bots.memory:set(made)
++	return answered({ memory = made })
++end
++
+ ui.command {
+ 	id = "fixture.bots",
+ 	run = function()
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 7961675e3a0202ad1ab99cabd969690232510d01..d8198a7fd1bde4d7dc2490b4217971cf7f9d345b 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -2655,6 +2655,22 @@
+     },
+     "scheduled": {
+       "title": "Scheduled tasks"
++    },
++    "bots": {
++      "title": "Bots",
++      "terms": "bot memory repo git github zeron-bot-memory",
++      "description": "Named teammates that keep their own chats and remember across them.",
++      "memory": {
++        "section": "Memory",
++        "label": "Memory repo",
++        "terms": "remember notes git github private repo zeron-bot-memory",
++        "approve_description": "Bots remember across chats in a private git repo of short notes. Nothing is created until you click.",
++        "create": "Create zeron-bot-memory",
++        "use": "Use this repo",
++        "existing": "Use a repo you have",
++        "existing_description": "Leave empty to create a private zeron-bot-memory on your GitHub account, with this device's GitHub CLI.",
++        "couldnt": "Couldn't set up bot memory"
++      }
+     }
+   },
+   "common": {
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index 79b31eacd0cae96f701a7de9ed2e061524175d19..1d0b02d80c5b8cd21623e7687998e72dd2b82045 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -2655,6 +2655,22 @@
+     },
+     "scheduled": {
+       "title": "Scheduled tasks"
++    },
++    "bots": {
++      "title": "机器人",
++      "terms": "机器人 记忆 仓库 git github zeron-bot-memory",
++      "description": "有名字的队友，各有自己的对话，并在对话之间保持记忆。",
++      "memory": {
++        "section": "记忆",
++        "label": "记忆仓库",
++        "terms": "记住 笔记 git github 私有 仓库 zeron-bot-memory",
++        "approve_description": "机器人把简短笔记存在一个私有 git 仓库里，在对话之间记住它们。点击之前不会创建任何东西。",
++        "create": "创建 zeron-bot-memory",
++        "use": "使用此仓库",
++        "existing": "使用已有仓库",
++        "existing_description": "留空则用此设备的 GitHub CLI 在你的 GitHub 账户上创建私有仓库 zeron-bot-memory。",
++        "couldnt": "无法设置机器人记忆"
++      }
+     }
+   },
+   "common": {
+diff --git a/apps/zgx/ui/screens/settings/bots.luau b/apps/zgx/ui/screens/settings/bots.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..20fda7ff01ff1f94e3f9104b488b9b4e69a6c53b
+--- /dev/null
++++ b/apps/zgx/ui/screens/settings/bots.luau
+@@ -0,0 +1,93 @@
++local ds = require("@ds")
++local locale = require("@ds/locale")
++local bots = require("@account/bots")
++local search = require("@app/screens/settings/search")
++
++local M = {}
++
++M.ID = "bots"
++M.TITLE = "Bots"
++
++search.index(M.ID, ui.t("settings.bots.title"), ui.t("settings.bots.terms"), {
++	{ key = "memory", title = ui.t("settings.bots.memory.label"), terms = ui.t("settings.bots.memory.terms") },
++})
++
++local existing = ui.state("settings_bots_existing_repo", "")
++local busy = ui.state("settings_bots_busy", false)
++
++local function set_up()
++	busy:set(true)
++	bots.set_up_memory(string.match(existing:get(), "^%s*(.-)%s*$") or ""):after(function()
++		busy:set(false)
++	end, function(err: any)
++		busy:set(false)
++		ds.toast.show {
++			title = locale.s("settings.bots.memory.couldnt"),
++			body = if type(err) == "table" then err.message else tostring(err),
++			tone = "danger",
++		}
++	end)
++end
++
++local function approval(): Node
++	return ui.column {
++		w_full = true,
++		search.anchor(
++			"memory",
++			ds.Settings.Row {
++				label = ui.t("settings.bots.memory.existing"),
++				description = ui.t("settings.bots.memory.existing_description"),
++				stacked = true,
++				control = ds.TextField {
++					value = existing,
++					name = ui.t("settings.bots.memory.existing"),
++					placeholder = "git@github.com:you/notes.git",
++					inputmode = "url",
++					w_full = true,
++				},
++			}
++		),
++		ds.Settings.Rule(),
++		ds.Settings.Row {
++			label = ui.t("settings.bots.memory.label"),
++			description = ui.t("settings.bots.memory.approve_description"),
++			control = ds.Button {
++				function(): string
++					return if string.match(existing:get(), "%S")
++						then locale.s("settings.bots.memory.use")
++						else locale.s("settings.bots.memory.create")
++				end,
++				size = "sm",
++				busy = function(): boolean
++					return busy:get()
++				end,
++				on_click = set_up,
++			},
++		},
++	}
++end
++
++function M.view(): Node
++	return ds.Settings.Page {
++		title = ui.t("settings.bots.title"),
++		description = ui.t("settings.bots.description"),
++		ds.Settings.Section {
++			title = ui.t("settings.bots.memory.section"),
++			ds.Settings.Group {
++				ui.show(function(): boolean
++					return bots.memory:get() == nil
++				end, approval()),
++				ui.show(function(): boolean
++					return bots.memory:get() ~= nil
++				end, ds.Settings.Row {
++					label = ui.t("settings.bots.memory.label"),
++					description = function(): string
++						return bots.memory:get() or ""
++					end,
++				}),
++			},
++		},
++	}
++end
++
++return M
+diff --git a/apps/zgx/ui/screens/settings/init.luau b/apps/zgx/ui/screens/settings/init.luau
+index 7464dd66bd01a4abe3dabe30256076d3259968dd..d17d285ab17cbac1155d67eecaecb478c6a1f922 100644
+--- a/apps/zgx/ui/screens/settings/init.luau
++++ b/apps/zgx/ui/screens/settings/init.luau
+@@ -27,6 +27,7 @@ local mcp_page = require("@app/screens/settings/mcp")
+ local devices = require("@app/screens/settings/devices")
+ local projects_page = require("@app/screens/settings/projects")
+ local scheduled_page = require("@app/screens/settings/scheduled")
++local bots_page = require("@app/screens/settings/bots")
+ local files = require("@app/screens/settings/files")
+ local browser = require("@app/screens/settings/browser")
+ local browser_history = require("@app/screens/settings/browser_history")
+@@ -83,6 +84,7 @@ add(mcp_page, "remote-server", "Devices", true)
+ add(devices, "laptop", "Devices")
+ add(projects_page, "folder-with-files", "Devices")
+ add(scheduled_page, "calendar-clock", "Devices")
++add(bots_page, "bot", "Devices")
+ add(members, "users-group-rounded", "Organization")
+ -- Last, under Zeron's own heading (the shipping app's About and its
+ -- updates, in its app menu): after everything, Archived too.
+diff --git a/apps/zgx/ui/tests/bot_memory.test.luau b/apps/zgx/ui/tests/bot_memory.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..dd932f254084ec3eb995d766406f6f81cf1759e3
+--- /dev/null
++++ b/apps/zgx/ui/tests/bot_memory.test.luau
+@@ -0,0 +1,41 @@
++local PAGE = "#settings-page"
++local NAV = "#settings-nav"
++
++local function bots_settings(): any
++	local app = mount("shell_fixture.luau")
++	app:resize(1200, 900)
++	app:frames(30)
++	app:command("settings_stub.sign_in")
++	app:command("shell.settings")
++	app:frames(20)
++	app:click(`{NAV} >> role:tab "Bots"`)
++	app:frames(30)
++	return app
++end
++
++local function shows(app: any, text: string): boolean
++	return app:tree(PAGE):find(text, 1, true) ~= nil
++end
++
++test("the memory repo is created only when the owner clicks, and then shows where it is", function()
++	local app = bots_settings()
++	expect(shows(app, "Memory repo")).to_be(true)
++	app:frames(60)
++	expect(app:state("bots_calls")).to_be("")
++	app:click(`{PAGE} >> role:button "Create zeron-bot-memory"`)
++	app:frames(30)
++	expect(app:state("bots_calls")).to_be("memory:")
++	expect(shows(app, "https://github.com/ada/zeron-bot-memory")).to_be(true)
++	expect(app:has(`{PAGE} >> role:button "Create zeron-bot-memory"`)).to_be(false)
++end)
++
++test("a repo the owner already has is used instead of creating one", function()
++	local app = bots_settings()
++	app:type(`{PAGE} >> role:textbox "Use a repo you have"`, "git@github.com:ada/notes.git")
++	app:frames(10)
++	app:click(`{PAGE} >> role:button "Use this repo"`)
++	app:frames(30)
++	expect(app:state("bots_calls")).to_be("memory:git@github.com:ada/notes.git")
++	expect(app:has(`{PAGE} >> role:textbox "Use a repo you have"`)).to_be(false)
++	expect(shows(app, "git@github.com:ada/notes.git")).to_be(true)
++end)
+diff --git a/apps/zgx/ui/tests/cloud_billing.test.luau b/apps/zgx/ui/tests/cloud_billing.test.luau
+index a54039849b701f22faae6b8c5fff1b398634b674..51e0f929351287903fd4a4291eab75bc816c9acd 100644
+--- a/apps/zgx/ui/tests/cloud_billing.test.luau
++++ b/apps/zgx/ui/tests/cloud_billing.test.luau
+@@ -40,6 +40,7 @@ local function open(page: string?, offer: boolean?): any
+ 	app:command("shell.settings")
+ 	app:frames(20)
+ 	if page then
++		app:scroll(NAV, 2000)
+ 		app:click(`{NAV} >> role:tab "{page}"`)
+ 		app:frames(30)
+ 	end
+@@ -153,6 +154,7 @@ end)
+ test("a billing read that fails says so, and tries again", function()
+ 	local app = open(nil)
+ 	app:command("cloud_stub.fail_next")
++	app:scroll(NAV, 2000)
+ 	app:click(`{NAV} >> role:tab "Billing"`)
+ 	app:frames(30)
+ 	expect(shows(app, PAGE, "Couldn't load billing")).to_be(true)
+diff --git a/apps/zgx/ui/tests/plugin_settings.test.luau b/apps/zgx/ui/tests/plugin_settings.test.luau
+index b529ba245a0cd10cf92ed3d7248f2462bb5ce43f..1beae9e1eec996a1f59c5fa336c689563259c5f8 100644
+--- a/apps/zgx/ui/tests/plugin_settings.test.luau
++++ b/apps/zgx/ui/tests/plugin_settings.test.luau
+@@ -24,6 +24,7 @@ end
+ local function greeter(app: any): any
+ 	app:command("plugin_on")
+ 	app:frames(20)
++	app:scroll(NAV, 2000)
+ 	app:click(TAB)
+ 	app:frames(30)
+ 	return app
+@@ -74,6 +75,7 @@ test("a plugin's page is listed under Plugins while it's on, and goes when it's
+ 	expect(heading ~= nil and heading < tab and tab < zeron and zeron < about).to_be(true)
+ 	expect(app:tree(TAB)).to_contain('text "G"')
+ 	-- Drawn by Zeron from what it declares: its sections and every kind.
++	app:scroll(NAV, 2000)
+ 	app:click(TAB)
+ 	app:frames(30)
+ 	for _, part in { 'heading "Greeter"', 'heading "Greeting"', 'heading "More"', 'switch "Show the greeting"', 'textbox "Greeting"', 'radio "Excited"', 'button "Where it shows"', 'textbox "Greet again every"', 'button "Choose Postcards folder"' } do
+@@ -128,6 +130,7 @@ test("what's set goes to the host and stays, in place, off and on again", functi
+ 	app:frames(20)
+ 	app:command("plugin_on")
+ 	app:frames(20)
++	app:scroll(NAV, 2000)
+ 	app:click(TAB)
+ 	app:frames(30)
+ 	expect(line(app, 'switch "Show the greeting"')).to_contain("unchecked")
+@@ -228,6 +231,7 @@ test("a status the plugin reports is drawn beside the control, and cleared", fun
+ 	app:command("status_clear")
+ 	app:command("plugin_on")
+ 	app:frames(20)
++	app:scroll(NAV, 2000)
+ 	app:click(TAB)
+ 	app:frames(30)
+ 	expect(app:tree("#setting-keys")).never.to_contain('"Set up"')
+diff --git a/crates/doc/src/registry/bots.rs b/crates/doc/src/registry/bots.rs
+index cf7ed17b0135c5b23dff6c941cca295d8adaaf27..d7798547cca424dcdad524b3b63fb3c6561ac3d3 100644
+--- a/crates/doc/src/registry/bots.rs
++++ b/crates/doc/src/registry/bots.rs
+@@ -1,10 +1,15 @@
+ use super::*;
+ 
+ pub const KIND_BOTS: &str = "bots";
++pub const KIND_BOT_MEMORY: &str = "botMemory";
++
++const MEMORY_REPO: &str = "repo";
++const REMOTE: &str = "remote";
+ 
+ const NAME: &str = "name";
+ const ROLE: &str = "role";
+ const CREATED_AT: &str = "createdAt";
++const MEMORY_FOLDER: &str = "memoryFolder";
+ 
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(rename_all = "camelCase")]
+@@ -13,6 +18,7 @@ pub struct Bot {
+     pub name: String,
+     pub role: String,
+     pub created_at: i64,
++    pub memory_folder: String,
+ }
+ 
+ impl Bot {
+@@ -23,6 +29,7 @@ impl Bot {
+             name: text(NAME),
+             role: text(ROLE),
+             created_at: row.fields.get(CREATED_AT).and_then(Value::as_i64).unwrap_or_default(),
++            memory_folder: Some(text(MEMORY_FOLDER)).filter(|folder| !folder.is_empty()).unwrap_or_else(|| row.id.clone()),
+         }
+     }
+ }
+@@ -37,10 +44,32 @@ impl RegistryDoc {
+     }
+ 
+     pub fn create_bot(&mut self, bot: &Bot) -> Result<(), String> {
+-        let set = fields([(NAME, json!(bot.name)), (ROLE, json!(bot.role)), (CREATED_AT, json!(bot.created_at))]);
++        let set = fields([
++            (NAME, json!(bot.name)),
++            (ROLE, json!(bot.role)),
++            (CREATED_AT, json!(bot.created_at)),
++            (MEMORY_FOLDER, json!(bot.memory_folder)),
++        ]);
+         self.write_bot(&bot.chat_id, OpKind::Upsert, set)
+     }
+ 
++    pub fn bot_memory_remote(&self) -> Option<String> {
++        let row = self.overlay_row(KIND_BOT_MEMORY, MEMORY_REPO)?;
++        row.fields.get(REMOTE).and_then(Value::as_str).map(str::to_owned)
++    }
++
++    pub fn set_bot_memory_remote(&mut self, remote: &str) {
++        let op = RowOp {
++            kind: KIND_BOT_MEMORY.to_owned(),
++            id: MEMORY_REPO.to_owned(),
++            op: OpKind::Upsert,
++            set: Some(fields([(REMOTE, json!(remote))])),
++            hlc: self.next_hlc(),
++            clocks: None,
++        };
++        self.enqueue_ops(vec![op]);
++    }
++
+     /// Writes only the fields given, so an edit of the role made on one
+     /// device never undoes a rename made on another. Each field keeps its
+     /// last write: an edit beats every value of the profile this device had
+diff --git a/crates/engine/src/bot_memory.rs b/crates/engine/src/bot_memory.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..76c8f33a66a5170bf025bb5518cbc049ce4e9dd4
+--- /dev/null
++++ b/crates/engine/src/bot_memory.rs
+@@ -0,0 +1,203 @@
++use std::path::Path;
++use std::time::Duration;
++
++use serde::Deserialize;
++use serde_json::{Value, json};
++use zeron_doc::Bot;
++
++use crate::source_control::GitHubCli;
++use crate::workspace_host::WorkspaceHost;
++
++pub const REPO_NAME: &str = "zeron-bot-memory";
++pub const CHECKOUTS: &str = "bot-memory";
++pub const INDEX_CAP: usize = 200;
++const INDEX: &str = "MEMORY.md";
++const GIT_TIMEOUT: Duration = Duration::from_secs(60);
++
++const README: &str = "# Zeron bot memory\n\nWhat Zeron's bots remember across chats: one folder per bot and `shared/` for all of them. \
++Each folder's MEMORY.md is an index of one-line entries (`[source: ...; added: YYYY-MM-DD]`) linking to topic files (`[[file.md]]`).\n";
++
++#[derive(Deserialize)]
++struct SetUp {
++    remote: Option<String>,
++}
++
++pub async fn set_up(workspace: &WorkspaceHost, github: &GitHubCli, scratch: &Path, params: Value) -> Result<Value, String> {
++    if let Some(remote) = workspace.bot_memory_remote() {
++        return Err(format!("Bot memory is already set up at {remote}"));
++    }
++    let set_up: SetUp = serde_json::from_value(params).map_err(|e| e.to_string())?;
++    let remote = match set_up.remote.map(|r| r.trim().to_owned()).filter(|r| !r.is_empty()) {
++        Some(remote) => remote,
++        None => github.create_private_repo(REPO_NAME).await?,
++    };
++    seed(&remote, scratch).await?;
++    workspace.set_bot_memory_remote(&remote);
++    Ok(json!({ "memory": remote }))
++}
++
++async fn seed(remote: &str, scratch: &Path) -> Result<(), String> {
++    std::fs::create_dir_all(scratch).map_err(|e| e.to_string())?;
++    let dir = tempfile::tempdir_in(scratch).map_err(|e| e.to_string())?;
++    let checkout = dir.path().join("repo");
++    git(scratch, &["clone", "-q", remote, &path_arg(&checkout)]).await?;
++    if git(&checkout, &["rev-parse", "--verify", "-q", "HEAD"]).await.is_ok() {
++        return Ok(());
++    }
++    std::fs::create_dir_all(checkout.join("shared")).map_err(|e| e.to_string())?;
++    std::fs::write(checkout.join("README.md"), README).map_err(|e| e.to_string())?;
++    std::fs::write(checkout.join("shared").join(INDEX), "").map_err(|e| e.to_string())?;
++    git(&checkout, &["add", "-A"]).await?;
++    git(&checkout, &["-c", "user.name=Zeron", "-c", "user.email=bots@zeron.invalid", "commit", "-q", "-m", "Start bot memory"])
++        .await?;
++    git(&checkout, &["push", "-q", "origin", "HEAD:refs/heads/main"]).await?;
++    Ok(())
++}
++
++enum BotChat {
++    Own(Bot),
++    WorkerOf(Bot),
++}
++
++fn bot_chat(workspace: &WorkspaceHost, chat_id: &str) -> Option<BotChat> {
++    if let Some(bot) = workspace.bot(chat_id) {
++        return Some(BotChat::Own(bot));
++    }
++    let mut id = chat_id.to_owned();
++    for _ in 0..32 {
++        id = workspace.chat(&id).ok().flatten()?.parent_chat_id?;
++        if let Some(bot) = workspace.bot(&id) {
++            return Some(BotChat::WorkerOf(bot));
++        }
++    }
++    None
++}
++
++pub async fn instructions(workspace: &WorkspaceHost, chat_id: &str, root: &Path, turn_running: bool) -> Option<String> {
++    let (bot, worker) = match bot_chat(workspace, chat_id)? {
++        BotChat::Own(bot) => (bot, false),
++        BotChat::WorkerOf(bot) => (bot, true),
++    };
++    let remote = workspace.bot_memory_remote();
++    if worker && remote.is_none() {
++        return None;
++    }
++    let mut text = if worker {
++        format!("You are working for {}, a bot in Zeron, on a task it handed you.", bot.name)
++    } else {
++        crate::bots::instructions(workspace, chat_id)?
++    };
++    if let Some(remote) = remote {
++        let checkout = root.join(chat_id);
++        let synced = match (checkout.join(".git").exists(), turn_running) {
++            (false, _) => clone_checkout(&remote, &checkout, &bot).await,
++            (true, false) => fast_forward_unless_diverged(&checkout).await,
++            (true, true) => Ok(()),
++        };
++        text.push_str("\n\n");
++        text.push_str(&memory(&bot, worker, &checkout, synced));
++    }
++    Some(text)
++}
++
++fn memory(bot: &Bot, worker: bool, checkout: &Path, synced: Result<(), String>) -> String {
++    let folder = &bot.memory_folder;
++    let whose = if worker { format!("{}'s", bot.name) } else { "Your".to_owned() };
++    let mut text = format!(
++        "## Memory\n\nYou remember across chats through a git repo of markdown notes that every bot shares. This chat has its own checkout of it:\n\
++Your memory checkout: {}\n\n\
++{whose} notes go in {folder}/, notes for every bot in shared/. Each folder's {INDEX} is an index of one-line entries saying where each came from and when (`[source: ...; added: YYYY-MM-DD]`), \
++linking to topic files in the same folder for detail (`[[topic.md]]`). Keep each {INDEX} under {INDEX_CAP} lines.\n\n\
++Read and search the notes with ordinary tools. To remember something, edit the files, commit, and `git push`. \
++If the push is rejected because another bot pushed first, run `git pull` (it rebases your commit onto theirs) and push again.",
++        checkout.display()
++    );
++    if let Err(err) = synced {
++        text.push_str(&format!("\n\nThe checkout couldn't be brought up to date before this turn: {err}"));
++    }
++    text.push_str(&format!("\n\n{whose} {INDEX} ({folder}/{INDEX}):\n\n"));
++    text.push_str(&index(&checkout.join(folder).join(INDEX)));
++    text
++}
++
++fn index(path: &Path) -> String {
++    let content = std::fs::read_to_string(path).unwrap_or_default();
++    let lines: Vec<&str> = content.lines().collect();
++    if lines.iter().all(|line| line.trim().is_empty()) {
++        return "(empty: nothing remembered yet)".to_owned();
++    }
++    if lines.len() <= INDEX_CAP {
++        return lines.join("\n");
++    }
++    format!(
++        "{}\n\n[{INDEX} has {} lines; only the first {INDEX_CAP} are shown. Read the rest in the file, then tidy it back under {INDEX_CAP} lines.]",
++        lines[..INDEX_CAP].join("\n"),
++        lines.len()
++    )
++}
++
++async fn clone_checkout(remote: &str, checkout: &Path, bot: &Bot) -> Result<(), String> {
++    let parent = checkout.parent().unwrap_or(checkout);
++    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
++    git(parent, &["clone", "-q", remote, &path_arg(checkout)]).await?;
++    let email = format!("{}@bots.zeron.invalid", bot.memory_folder);
++    for (key, value) in [("user.name", bot.name.as_str()), ("user.email", &email), ("pull.rebase", "true")] {
++        git(checkout, &["config", key, value]).await?;
++    }
++    Ok(())
++}
++
++async fn fast_forward_unless_diverged(checkout: &Path) -> Result<(), String> {
++    git(checkout, &["fetch", "-q", "origin"]).await?;
++    let diverged_or_dirty = git(checkout, &["merge", "-q", "--ff-only", "@{u}"]).await.is_err();
++    if diverged_or_dirty {
++        tracing::debug!(checkout = %checkout.display(), "bot memory left for its agent to rebase");
++    }
++    Ok(())
++}
++
++fn path_arg(path: &Path) -> String {
++    path.display().to_string()
++}
++
++async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
++    let mut command = tokio::process::Command::new("git");
++    #[cfg(windows)]
++    {
++        use std::os::windows::process::CommandExt;
++        command.as_std_mut().creation_flags(0x08000000);
++    }
++    command
++        .args(args)
++        .current_dir(dir)
++        .env("GIT_TERMINAL_PROMPT", "0")
++        .stdin(std::process::Stdio::null())
++        .kill_on_drop(true);
++    let output = tokio::time::timeout(GIT_TIMEOUT, command.output())
++        .await
++        .map_err(|_| format!("git {} timed out", args[0]))?
++        .map_err(|e| format!("git: {e}"))?;
++    if !output.status.success() {
++        return Err(format!("git {}: {}", args[0], String::from_utf8_lossy(&output.stderr).trim()));
++    }
++    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
++}
++
++pub fn folder_for(name: &str, taken: &[String]) -> String {
++    let mut slug = String::new();
++    for c in name.chars().flat_map(char::to_lowercase) {
++        if c.is_ascii_alphanumeric() {
++            slug.push(c);
++        } else if !slug.is_empty() && !slug.ends_with('-') {
++            slug.push('-');
++        }
++    }
++    let base = match slug.trim_end_matches('-') {
++        "" | "shared" => "bot".to_owned(),
++        base => base.to_owned(),
++    };
++    (1..)
++        .map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") })
++        .find(|folder| !taken.contains(folder))
++        .unwrap_or(base)
++}
+diff --git a/crates/engine/src/bots.rs b/crates/engine/src/bots.rs
+index 3ae9bf7b8a48e513b38f26e4fdbfa06b3a868464..4b0416068c2957710d022955c66f418c7fe21006 100644
+--- a/crates/engine/src/bots.rs
++++ b/crates/engine/src/bots.rs
+@@ -43,14 +43,17 @@ fn parsed<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, String> {
+ 
+ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Value, String> {
+     match method {
+-        methods::LIST_BOTS => Ok(json!({ "bots": workspace.bots() })),
++        methods::LIST_BOTS => Ok(json!({ "bots": workspace.bots(), "memory": workspace.bot_memory_remote() })),
+         methods::CREATE_BOT => {
+             let create: Create = parsed(params)?;
++            let name = checked_name(&create.name)?;
++            let taken: Vec<String> = workspace.bots().into_iter().map(|bot| bot.memory_folder).collect();
+             let bot = Bot {
+                 chat_id: crate::new_id(),
+-                name: checked_name(&create.name)?.to_owned(),
++                name: name.to_owned(),
+                 role: create.role.trim().to_owned(),
+                 created_at: crate::now_ms(),
++                memory_folder: crate::bot_memory::folder_for(name, &taken),
+             };
+             workspace.create_bot(&bot)?;
+             let device = create.device_id.unwrap_or_else(|| workspace.device_id().to_owned());
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index 23f1a2996db457c592001ea8fe42b3536a93f21f..e335f907b6b9a5fa77df834bad19b4c8f74a949c 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -37,6 +37,7 @@ pub fn build_id() -> &'static str {
+ }
+ pub mod auth;
+ mod change_request_store;
++mod bot_memory;
+ mod bots;
+ pub mod change_requests;
+ pub mod chat_search;
+@@ -427,6 +428,7 @@ impl EngineCore {
+         doc_host.spawn_transcript_salvage(profile.store_root().join("journals"));
+         let repos = Repos::new(data_dir, &device_id);
+         sessions.set_scratch_root(repos.scratch_root());
++        sessions.set_bot_memory_root(data_dir.join(bot_memory::CHECKOUTS));
+         doc_host.set_repos(repos.clone());
+         let change_requests = CheckoutChangeRequests::start(repos.clone(), &device_id);
+         let workspace_files = WorkspaceFiles::with_cloud_checkout(
+diff --git a/crates/engine/src/rpc.rs b/crates/engine/src/rpc.rs
+index 795b57365154abe87f95321290d7dd38a9a50a86..0504f8b18ff9d8f6ebc38a3b7b748d404c6195f4 100644
+--- a/crates/engine/src/rpc.rs
++++ b/crates/engine/src/rpc.rs
+@@ -3977,6 +3977,13 @@ impl RpcService for EngineRpc {
+         if crate::scheduled::handles(method) {
+             return self.scheduled_rpc(method, params).await;
+         }
++        if method == methods::SET_UP_BOT_MEMORY {
++            let root = self.repos.data_dir().join(crate::bot_memory::CHECKOUTS);
++            let reply = crate::bot_memory::set_up(&self.workspace, &self.github, &root, params)
++                .await
++                .map_err(RpcError::Failed)?;
++            return Ok(RpcReply::Value(reply));
++        }
+         if crate::bots::handles(method) {
+             let reply = crate::bots::call(&self.workspace, method, params).map_err(RpcError::Failed)?;
+             return Ok(RpcReply::Value(reply));
+diff --git a/crates/engine/src/sessions.rs b/crates/engine/src/sessions.rs
+index 55a3faff8e5005716e35063e7270cc23fd3f386d..65fba5a1d45c30f28b39e956e42a0927b664f5b0 100644
+--- a/crates/engine/src/sessions.rs
++++ b/crates/engine/src/sessions.rs
+@@ -367,6 +367,7 @@ struct Inner {
+     /// [`crate::Repos::scratch_root`]; bare tests fall back to
+     /// `~/.zeron/scratch`.
+     scratch_root: OnceLock<std::path::PathBuf>,
++    bot_memory_root: OnceLock<std::path::PathBuf>,
+     /// Fired with `(chat_id, cwd)` when a user prompt starts a turn (fresh
+     /// dispatch or accepted steer) — the diff sync snapshots the checkout tree
+     /// for the Changes pane's "Latest turn" scope. Absent in bare tests.
+@@ -623,6 +624,7 @@ impl SessionsEngine {
+                 titles: OnceLock::new(),
+                 generated_images: OnceLock::new(),
+                 scratch_root: OnceLock::new(),
++                bot_memory_root: OnceLock::new(),
+                 turn_listener: OnceLock::new(),
+                 plugins: OnceLock::new(),
+                 mcp_servers: OnceLock::new(),
+@@ -836,6 +838,10 @@ impl SessionsEngine {
+         let _ = self.inner.scratch_root.set(root);
+     }
+ 
++    pub(crate) fn set_bot_memory_root(&self, root: std::path::PathBuf) {
++        let _ = self.inner.bot_memory_root.set(root);
++    }
++
+     pub fn set_generated_images(
+         &self,
+         uploads: crate::uploads::Uploads,
+@@ -1498,10 +1504,18 @@ impl SessionsEngine {
+         // guards go through `code_mode_changed`.
+         request.code_mode = false;
+         request.zeron_mcp_only = false;
+-        request.system_instructions = self
++        let memory_root = self
+             .inner
+-            .workspace()
+-            .and_then(|workspace| crate::bots::instructions(&workspace, chat_id));
++            .bot_memory_root
++            .get()
++            .cloned()
++            .unwrap_or_else(|| scratch_root.with_file_name(crate::bot_memory::CHECKOUTS));
++        request.system_instructions = match self.inner.workspace() {
++            Some(workspace) => {
++                crate::bot_memory::instructions(&workspace, chat_id, &memory_root, self.turn_in_flight(chat_id)).await
++            }
++            None => None,
++        };
+         // The engine's own `/compact` for an idle chat ([`idle_compact`]):
+         // no user message, preview, title or turn snapshot. Any other turn
+         // takes the chat out of its idle spell: a compaction armed for it
+diff --git a/crates/engine/src/source_control.rs b/crates/engine/src/source_control.rs
+index f4f0129e2d132cdd188d4ccedce65ec03992aa99..ac309b2e71ef87f8e97651c4ff9d5b29a3b478df 100644
+--- a/crates/engine/src/source_control.rs
++++ b/crates/engine/src/source_control.rs
+@@ -360,6 +360,29 @@ pub struct GitHubCli {
+ }
+ 
+ impl GitHubCli {
++    pub(crate) async fn create_private_repo(&self, name: &str) -> Result<String, String> {
++        let request = ProcessRequest {
++            program: "gh".into(),
++            args: vec!["repo".into(), "create".into(), name.into(), "--private".into()],
++            stdin: None,
++            cwd: None,
++            env: vec![("GH_PROMPT_DISABLED".into(), "1".into())],
++            timeout: GITHUB_TIMEOUT,
++            output_limit: GITHUB_OUTPUT_LIMIT,
++        };
++        let output = self.runner.run(request).await.map_err(|err| match err {
++            ProcessRunError::Spawn(io::ErrorKind::NotFound) => {
++                "The GitHub CLI (gh) isn't installed on this device".to_owned()
++            }
++            _ => "The GitHub CLI couldn't be run".to_owned(),
++        })?;
++        let printed = String::from_utf8_lossy(&output.stdout);
++        match printed.lines().map(str::trim).rfind(|line| !line.is_empty()) {
++            Some(url) if output.success => Ok(url.to_owned()),
++            _ => Err(format!("Couldn't create {name} on GitHub: {}", String::from_utf8_lossy(&output.stderr).trim())),
++        }
++    }
++
+     /// Shared across RPC clients on this engine. Simultaneous identical reads
+     /// share one provider call; distinct reads run side by side. The read runs
+     /// detached, so it completes and is cached even when every caller has gone
+diff --git a/crates/engine/src/workspace_host.rs b/crates/engine/src/workspace_host.rs
+index 33dfddbb50a7a503c81efcb1c3b204e8a1a454e8..b88f596b9edc6fa7bb2529eb31a92ea74784c769 100644
+--- a/crates/engine/src/workspace_host.rs
++++ b/crates/engine/src/workspace_host.rs
+@@ -938,6 +938,14 @@ impl WorkspaceHost {
+         self.mutate(|doc| doc.edit_bot(chat_id, name, role))
+     }
+ 
++    pub fn bot_memory_remote(&self) -> Option<String> {
++        self.read(|doc| doc.bot_memory_remote())
++    }
++
++    pub fn set_bot_memory_remote(&self, remote: &str) {
++        self.mutate(|doc| doc.set_bot_memory_remote(remote));
++    }
++
+     pub fn change_sidebar_pin(
+         &self,
+         change: &zeron_proto::SidebarPinChange,
+diff --git a/crates/engine/tests/bot_memory.rs b/crates/engine/tests/bot_memory.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..cb53626e910b214268433e917e3cd50167af4e50
+--- /dev/null
++++ b/crates/engine/tests/bot_memory.rs
+@@ -0,0 +1,373 @@
++use std::path::{Path, PathBuf};
++use std::process::Command;
++use std::sync::{Arc, Mutex, Once};
++use std::time::Duration;
++
++use async_trait::async_trait;
++use futures::StreamExt;
++use futures::stream::BoxStream;
++use serde_json::{Value, json};
++use tokio::sync::mpsc;
++
++use zeron_doc::SessionCommandPayload;
++use zeron_engine::{EngineCore, HarnessRegistry};
++use zeron_harness::{Harness, HarnessError, RunControls};
++use zeron_proto::{
++    AccessMode, AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SandboxLevel, SessionStatus,
++    SteeringMode,
++};
++use zeron_rpc::methods;
++
++const CHECKOUT: &str = "Your memory checkout: ";
++
++#[derive(Clone)]
++struct Turn {
++    prompt: String,
++    instructions: Option<String>,
++    shell: Option<(bool, String)>,
++}
++
++#[derive(Default)]
++struct Ledger {
++    turns: Mutex<Vec<Turn>>,
++}
++
++fn checkout_of(instructions: &str) -> Option<PathBuf> {
++    instructions.lines().find_map(|line| line.strip_prefix(CHECKOUT)).map(PathBuf::from)
++}
++
++fn sh(dir: &Path, script: &str) -> (bool, String) {
++    let out = Command::new("sh").arg("-c").arg(script).current_dir(dir).output().unwrap();
++    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
++    (out.status.success(), text)
++}
++
++struct ShellAgent(Arc<Ledger>);
++
++fn done() -> AgentEvent {
++    AgentEvent::Done {
++        status: DoneStatus::Completed,
++        result: None,
++        error: None,
++        session_id: Some("provider-session".into()),
++    }
++}
++
++#[async_trait]
++impl Harness for ShellAgent {
++    fn id(&self) -> HarnessId {
++        HarnessId::Mock
++    }
++    fn display_name(&self) -> &str {
++        "Shell agent"
++    }
++    fn supports_steering(&self) -> bool {
++        true
++    }
++    fn steering_mode(&self) -> SteeringMode {
++        SteeringMode::StepBoundary
++    }
++    fn reasoning_levels(&self) -> &[ReasoningLevel] {
++        &[]
++    }
++    fn deterministic_turn_end(&self) -> bool {
++        true
++    }
++    fn stops_turn_in_place(&self) -> bool {
++        true
++    }
++    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
++        Ok(vec![])
++    }
++    async fn run(
++        &self,
++        request: RunRequest,
++        mut controls: RunControls,
++    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
++        let ledger = self.0.clone();
++        let instructions = request.system_instructions.clone();
++        let (tx, rx) = mpsc::channel(64);
++        tokio::spawn(async move {
++            let turn = |prompt: &str| {
++                let shell = prompt.strip_prefix("$ ").map(|script| {
++                    let dir = instructions.as_deref().and_then(checkout_of).expect("a memory checkout to run in");
++                    sh(&dir, script)
++                });
++                ledger.turns.lock().unwrap().push(Turn {
++                    prompt: prompt.to_owned(),
++                    instructions: instructions.clone(),
++                    shell,
++                })
++            };
++            let _ = tx
++                .send(Ok(AgentEvent::SessionStarted {
++                    harness: HarnessId::Mock,
++                    model: "shell".into(),
++                    tools: vec![],
++                    cwd: request.cwd.clone(),
++                    session_id: "provider-session".into(),
++                    assistant_message_id: "a0".into(),
++                }))
++                .await;
++            turn(&request.prompt);
++            if tx.send(Ok(done())).await.is_err() {
++                return;
++            }
++            loop {
++                tokio::select! {
++                    _ = controls.interrupt.cancelled() => return,
++                    steer = controls.steering.recv() => {
++                        let Some(steer) = steer else { return };
++                        turn(&steer.prompt);
++                        let boundary = AgentEvent::Steered { assistant_message_id: None, next_assistant_message_id: None };
++                        if tx.send(Ok(boundary)).await.is_err() || tx.send(Ok(done())).await.is_err() {
++                            return;
++                        }
++                    }
++                }
++            }
++        });
++        Ok(futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|e| (e, rx)) }).boxed())
++    }
++}
++
++fn request(prompt: &str) -> RunRequest {
++    RunRequest {
++        system_instructions: None,
++        prompt: prompt.into(),
++        harness: Some(HarnessId::Mock),
++        model: None,
++        reasoning: None,
++        model_options: Default::default(),
++        cwd: std::env::temp_dir().display().to_string(),
++        sandbox: SandboxLevel::WorkspaceWrite,
++        auto_approve: false,
++        access: AccessMode::FullAccess,
++        plan: false,
++        code_mode: false,
++        zeron_mcp_only: false,
++        resume: None,
++        attachments: Vec::new(),
++        worktree: None,
++        mcp: None,
++        env: Default::default(),
++        extra_mcp: Vec::new(),
++    }
++}
++
++fn fake_gh() -> PathBuf {
++    static SET: Once = Once::new();
++    let root = std::env::temp_dir().join(format!("zeron-bot-memory-gh-{}", std::process::id()));
++    SET.call_once(|| {
++        let bin = root.join("bin");
++        std::fs::create_dir_all(&bin).unwrap();
++        let script = bin.join("gh");
++        std::fs::write(
++            &script,
++            format!(
++                "#!/bin/sh\necho \"$*\" >> '{log}'\nif [ \"$1 $2\" = 'repo create' ]; then\n  git init -q --bare -b main '{root}/created/'\"$3\"'.git' && echo '{root}/created/'\"$3\"'.git'\nfi\n",
++                log = root.join("calls.log").display(),
++                root = root.display(),
++            ),
++        )
++        .unwrap();
++        use std::os::unix::fs::PermissionsExt;
++        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
++        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
++        unsafe { std::env::set_var("PATH", path) };
++    });
++    root
++}
++
++fn gh_calls() -> String {
++    std::fs::read_to_string(fake_gh().join("calls.log")).unwrap_or_default()
++}
++
++fn bare_repo(dir: &Path) -> PathBuf {
++    let remote = dir.join("remote.git");
++    assert!(Command::new("git").args(["init", "-q", "--bare", "-b", "main"]).arg(&remote).status().unwrap().success());
++    remote
++}
++
++struct Rig {
++    core: EngineCore,
++    ledger: Arc<Ledger>,
++}
++
++impl Rig {
++    fn new(dir: &Path) -> Self {
++        fake_gh();
++        let ledger = Arc::new(Ledger::default());
++        let registry = HarnessRegistry::new();
++        registry.register(Arc::new(ShellAgent(ledger.clone())));
++        let core = EngineCore::assemble(dir, Arc::new(registry), HarnessId::Mock, None).unwrap();
++        core.sessions.set_no_ipc_port();
++        Self { core, ledger }
++    }
++
++    async fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
++        zeron_rpc::memory_client(self.core.rpc_service()).call(method, params).await.map_err(|e| e.to_string())
++    }
++
++    async fn create_bot(&self, name: &str) -> Value {
++        let reply = self.rpc(methods::CREATE_BOT, json!({ "name": name, "role": "Keep notes." })).await.unwrap();
++        reply["bot"].clone()
++    }
++
++    async fn turn(&self, chat: &str, prompt: &str) -> Turn {
++        let payload = SessionCommandPayload::Run { request: request(prompt), message_id: uuid::Uuid::new_v4().to_string() };
++        self.core.doc_host.queue_command(chat, payload).unwrap();
++        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
++        loop {
++            let seen = self.ledger.turns.lock().unwrap().iter().rev().find(|t| t.prompt == prompt).cloned();
++            let idle = self.core.sessions.session_status(chat).is_some_and(|s| s.status == SessionStatus::Idle);
++            if let (Some(turn), true) = (seen, idle) {
++                return turn;
++            }
++            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for the turn {prompt:?}");
++            tokio::time::sleep(Duration::from_millis(20)).await;
++        }
++    }
++}
++
++#[tokio::test]
++async fn nothing_is_created_on_github_until_the_owner_approves_the_memory_repo() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.create_bot("Atlas").await;
++    let atlas = atlas["chatId"].as_str().unwrap();
++
++    let before = rig.turn(atlas, "hello").await.instructions.unwrap();
++    assert_eq!(checkout_of(&before), None, "{before}");
++    assert!(!gh_calls().contains("repo create"), "{}", gh_calls());
++    assert_eq!(rig.rpc(methods::LIST_BOTS, json!({})).await.unwrap()["memory"], Value::Null);
++
++    let approved = rig.rpc(methods::SET_UP_BOT_MEMORY, json!({})).await.unwrap();
++    assert!(gh_calls().contains("repo create zeron-bot-memory --private"), "{}", gh_calls());
++    let remote = approved["memory"].as_str().unwrap().to_owned();
++    assert!(remote.ends_with("zeron-bot-memory.git"), "{remote}");
++    assert_eq!(rig.rpc(methods::LIST_BOTS, json!({})).await.unwrap()["memory"], remote.as_str());
++
++    let after = rig.turn(atlas, "and now?").await.instructions.unwrap();
++    let checkout = checkout_of(&after).expect("a checkout once memory is set up");
++    let (ok, origin) = sh(&checkout, "git remote get-url origin");
++    assert!(ok && origin.trim() == remote, "{origin}");
++    assert!(checkout.join("shared/MEMORY.md").is_file(), "the new repo is seeded with shared/");
++    rig.core.sessions.shutdown().await;
++}
++
++fn push_from_outside(dir: &Path, remote: &Path, script: &str) {
++    let outside = dir.join(format!("outside-{}", uuid::Uuid::new_v4()));
++    let (ok, out) = sh(dir, &format!("git clone -q '{}' '{}'", remote.display(), outside.display()));
++    assert!(ok, "{out}");
++    let (ok, out) = sh(&outside, &format!("{script} && git add -A && git -c user.name=Owner -c user.email=o@o commit -qm outside && git push -q"));
++    assert!(ok, "{out}");
++}
++
++async fn rig_with_memory(dir: &Path) -> (Rig, PathBuf) {
++    let rig = Rig::new(&dir.join("engine"));
++    let remote = bare_repo(dir);
++    rig.rpc(methods::SET_UP_BOT_MEMORY, json!({ "remote": remote.display().to_string() })).await.unwrap();
++    (rig, remote)
++}
++
++fn remote_log(remote: &Path, format: &str) -> String {
++    sh(remote, &format!("git log --format='{format}' main")).1
++}
++
++#[tokio::test]
++async fn every_bot_turn_loads_its_memory_index_truncated_at_the_cap_with_a_note() {
++    let dir = tempfile::tempdir().unwrap();
++    let (rig, remote) = rig_with_memory(dir.path()).await;
++    let atlas = rig.create_bot("Atlas").await;
++    let (atlas, folder) = (atlas["chatId"].as_str().unwrap(), atlas["memoryFolder"].as_str().unwrap());
++    rig.core
++        .workspace
++        .create_chat("plain", None, Some(&rig.core.device_id), None, Some(std::env::temp_dir().display().to_string()))
++        .unwrap();
++    push_from_outside(
++        dir.path(),
++        &remote,
++        &format!("mkdir -p {folder} && for n in $(seq 1 250); do echo \"- note $n\"; done > {folder}/MEMORY.md"),
++    );
++
++    let first = rig.turn(atlas, "what do you know?").await.instructions.unwrap();
++    let lines: Vec<&str> = first.lines().collect();
++    assert!(lines.contains(&"- note 1") && lines.contains(&"- note 200"), "{first}");
++    assert!(!lines.contains(&"- note 201"), "{first}");
++    assert!(first.contains("MEMORY.md has 250 lines; only the first 200 are shown"), "{first}");
++
++    push_from_outside(dir.path(), &remote, &format!("echo '- the release is on Friday' > {folder}/MEMORY.md"));
++    let next = rig.turn(atlas, "and now?").await.instructions.unwrap();
++    assert!(next.lines().any(|line| line == "- the release is on Friday"), "{next}");
++    assert!(!next.lines().any(|line| line == "- note 1"), "{next}");
++    assert!(!next.contains("only the first 200"), "{next}");
++
++    assert_eq!(rig.turn("plain", "hello").await.instructions, None);
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn two_clashing_pushes_both_land_after_a_rebase() {
++    let dir = tempfile::tempdir().unwrap();
++    let (rig, remote) = rig_with_memory(dir.path()).await;
++    let atlas = rig.create_bot("Atlas").await;
++    let scout = rig.create_bot("Scout").await;
++    let (atlas, atlas_folder) = (atlas["chatId"].as_str().unwrap(), atlas["memoryFolder"].as_str().unwrap());
++    let (scout, scout_folder) = (scout["chatId"].as_str().unwrap(), scout["memoryFolder"].as_str().unwrap());
++
++    let note = |folder: &str, text: &str| {
++        format!("$ mkdir -p {folder} && echo '- {text}' >> {folder}/MEMORY.md && git add -A && git commit -qm '{text}'")
++    };
++    let committed = rig.turn(atlas, &note(atlas_folder, "ship on Friday")).await.shell.unwrap();
++    assert!(committed.0, "{}", committed.1);
++    let pushed = rig.turn(scout, &format!("{} && git push -q", note(scout_folder, "CI is green"))).await.shell.unwrap();
++    assert!(pushed.0, "{}", pushed.1);
++
++    let clash = rig.turn(atlas, "$ git push -q").await.shell.unwrap();
++    assert!(!clash.0, "the later push is rejected: {}", clash.1);
++    let rebased = rig.turn(atlas, "$ git pull -q && git push -q").await.shell.unwrap();
++    assert!(rebased.0, "{}", rebased.1);
++
++    let log = remote_log(&remote, "%an: %s");
++    assert!(log.contains("Atlas: ship on Friday") && log.contains("Scout: CI is green"), "{log}");
++    assert_eq!(sh(&remote, "git log --merges --oneline main").1, "", "rebased, not merged");
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn two_writing_workers_use_separate_checkouts() {
++    let dir = tempfile::tempdir().unwrap();
++    let (rig, remote) = rig_with_memory(dir.path()).await;
++    let atlas = rig.create_bot("Atlas").await;
++    let (atlas, folder) = (atlas["chatId"].as_str().unwrap(), atlas["memoryFolder"].as_str().unwrap());
++    push_from_outside(dir.path(), &remote, &format!("mkdir -p {folder} && echo '- the owner likes short replies' > {folder}/MEMORY.md"));
++    for worker in ["w1", "w2"] {
++        rig.core
++            .workspace
++            .create_chat_with_parent(worker, None, Some(&rig.core.device_id), None, Some(std::env::temp_dir().display().to_string()), Some(atlas.to_owned()))
++            .unwrap();
++    }
++
++    let first = rig
++        .turn("w1", &format!("$ echo '- found the flaky test' > {folder}/flaky.md && git add -A && git commit -qm 'w1 notes'"))
++        .await;
++    assert!(first.shell.as_ref().unwrap().0, "{:?}", first.shell);
++    let first = first.instructions.unwrap();
++    assert!(first.contains("working for Atlas"), "{first}");
++    assert!(first.lines().any(|line| line == "- the owner likes short replies"), "a worker reads its bot's index: {first}");
++    let second = rig
++        .turn("w2", &format!("$ test ! -e {folder}/flaky.md && echo '- the build takes 4 minutes' > {folder}/build.md && git add -A && git commit -qm 'w2 notes' && git push -q"))
++        .await;
++    assert!(second.shell.as_ref().unwrap().0, "w2 doesn't see w1's files: {:?}", second.shell);
++    let landed = rig.turn("w1", "$ git pull -q && git push -q").await.shell.unwrap();
++    assert!(landed.0, "{}", landed.1);
++    let own = rig.turn(atlas, "hello").await.instructions.unwrap();
++
++    let checkouts = [checkout_of(&first), checkout_of(&second.instructions.unwrap()), checkout_of(&own)];
++    let checkouts: Vec<PathBuf> = checkouts.into_iter().map(Option::unwrap).collect();
++    assert!(checkouts[0] != checkouts[1] && checkouts[0] != checkouts[2] && checkouts[1] != checkouts[2], "{checkouts:?}");
++    let log = remote_log(&remote, "%s");
++    assert!(log.contains("w1 notes") && log.contains("w2 notes"), "{log}");
++    rig.core.sessions.shutdown().await;
++}
+diff --git a/crates/rpc/src/lib.rs b/crates/rpc/src/lib.rs
+index 5eb5f2af0455779e99b251feac1ec1fec0e0db42..e2257417ff038a03b2db02212f6ba3bcf8b082e8 100644
+--- a/crates/rpc/src/lib.rs
++++ b/crates/rpc/src/lib.rs
+@@ -335,6 +335,7 @@ pub mod methods {
+     pub const LIST_BOTS: &str = "ListBots";
+     pub const CREATE_BOT: &str = "CreateBot";
+     pub const EDIT_BOT: &str = "EditBot";
++    pub const SET_UP_BOT_MEMORY: &str = "SetUpBotMemory";
+     pub const LIST_SCHEDULED_TASKS: &str = "ListScheduledTasks";
+     pub const UPSERT_SCHEDULED_TASK: &str = "UpsertScheduledTask";
+     pub const DELETE_SCHEDULED_TASK: &str = "DeleteScheduledTask";
+-- 
+2.50.1
+
