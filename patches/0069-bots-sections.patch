@@ -1,0 +1,1565 @@
+From 0dcda6ee1cf52ed13b90eedccd04b11f822c30d9 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Sun, 13 Dec 2026 15:14:21 +0000
+Subject: [PATCH] Bots: sections and Unassigned
+
+A new bot lands in Unassigned under Bots. The person makes their own
+bot sections from a bot's Move to (New section, named in place), files
+bots into them or back to Unassigned, and renames or deletes a section
+from its title's menu; deleting one puts its bots back in Unassigned.
+
+Sections are `botSections` rows of the workspace registry (name and
+order) and a bot's section is a field of its `bots` row, so both reach
+every device and survive a restart. A bot whose section is gone is
+listed as Unassigned. New engine methods: FileBot, CreateBotSection,
+RenameBotSection, DeleteBotSection; ListBots also returns the sections.
+---
+ apps/zgx/src/bots.rs                          |  30 ++-
+ apps/zgx/src/plugins/preview.rs               |   4 +
+ apps/zgx/ui/account/bots.luau                 |  47 ++++-
+ apps/zgx/ui/bots_stub.luau                    |  64 +++++++
+ apps/zgx/ui/ds/init.luau                      |   1 +
+ apps/zgx/ui/ds/locale_en.luau                 |   1 +
+ apps/zgx/ui/ds/sidebar.luau                   | 177 ++++++++++++++++--
+ apps/zgx/ui/locales/en.json                   |   3 +-
+ apps/zgx/ui/locales/zh-Hans.json              |   3 +-
+ apps/zgx/ui/screens/shell/sidebar.luau        |  79 +++++++-
+ apps/zgx/ui/templates/zeron-v2/.base.json     |   2 +-
+ .../zgx/ui/templates/zeron-v2/ds/sidebar.luau | 177 ++++++++++++++++--
+ apps/zgx/ui/tests/bots.test.luau              |  87 +++++++++
+ crates/doc/src/registry.rs                    |   2 +-
+ crates/doc/src/registry/bots.rs               |  77 ++++++--
+ crates/doc/src/registry/tests.rs              |  17 ++
+ crates/engine/src/bots.rs                     |  79 +++++++-
+ crates/engine/src/workspace_host.rs           |  24 +++
+ crates/engine/tests/bots.rs                   |  92 +++++++++
+ crates/engine/tests/bots_sync.rs              |  82 ++++++++
+ crates/rpc/src/lib.rs                         |   4 +
+ 21 files changed, 984 insertions(+), 68 deletions(-)
+
+diff --git a/apps/zgx/src/bots.rs b/apps/zgx/src/bots.rs
+index ac1cd98db3f4658487c7b854e27ff9da54bdd49f..dff6a09f5cf6a5ff7c19481cf033c1935e503e79 100644
+--- a/apps/zgx/src/bots.rs
++++ b/apps/zgx/src/bots.rs
+@@ -1,8 +1,13 @@
+ //! Bots, from this device's engine (crates/engine bots.rs): their profiles
+-//! live in the workspace registry, which every device of the account shares.
++//! and sections live in the workspace registry, which every device of the
++//! account shares.
+ //!
+-//!   bots.list                    `{ bots }`
+-//!   bots.create { name, role }   `{ bot }`, its chat made on this device
++//!   bots.list                               `{ bots, sections }`
++//!   bots.create { name, role }              `{ bot }`, its chat made on this device
++//!   bots.file { chatId, sectionId? }        `{ bot }`, no section: Unassigned
++//!   bots.create_section { name }            `{ section }`
++//!   bots.rename_section { id, name }        `{ section }`
++//!   bots.delete_section { id }              its bots go back to Unassigned
+ 
+ use zgx_script::{ScriptHost, Value};
+ 
+@@ -14,13 +19,22 @@ async fn on(method: &str, arg: Value) -> Result<Value, String> {
+     Ok(json_value(&reply))
+ }
+ 
+-pub fn install(host: &ScriptHost) {
+-    host.async_action("bots.list", |arg| on("ListBots", arg));
+-    host.async_action("bots.create", |arg| {
+-        let allowed = crate::plugins::preview::refuse("bots.create");
++fn change(host: &ScriptHost, action: &str, method: &'static str, allowed: fn() -> Result<(), String>) {
++    host.async_action(action, move |arg| {
++        let allowed = allowed();
+         async move {
+             allowed?;
+-            on("CreateBot", arg).await
++            on(method, arg).await
+         }
+     });
+ }
++
++pub fn install(host: &ScriptHost) {
++    use crate::plugins::preview::refuse;
++    host.async_action("bots.list", |arg| on("ListBots", arg));
++    change(host, "bots.create", "CreateBot", || refuse("bots.create"));
++    change(host, "bots.file", "FileBot", || refuse("bots.file"));
++    change(host, "bots.create_section", "CreateBotSection", || refuse("bots.create_section"));
++    change(host, "bots.rename_section", "RenameBotSection", || refuse("bots.rename_section"));
++    change(host, "bots.delete_section", "DeleteBotSection", || refuse("bots.delete_section"));
++}
+diff --git a/apps/zgx/src/plugins/preview.rs b/apps/zgx/src/plugins/preview.rs
+index efbfc0b3a7ce5dd31306d6a243c651ced14d9d68..107375eb44c8c14989517a5f7f14d1202859f624 100644
+--- a/apps/zgx/src/plugins/preview.rs
++++ b/apps/zgx/src/plugins/preview.rs
+@@ -101,6 +101,10 @@ pub const BLOCKED: &[&str] = &[
+     "scheduled.delete",
+     "scheduled.run",
+     "bots.create",
++    "bots.file",
++    "bots.create_section",
++    "bots.rename_section",
++    "bots.delete_section",
+     "github.disconnect",
+     "github.forget",
+     "engine.restart",
+diff --git a/apps/zgx/ui/account/bots.luau b/apps/zgx/ui/account/bots.luau
+index 83f29a0e1e1c365459de9455cf0d2e3b5fec30c7..e1e85fff612e2b3817973c636ba378d92e3efcbd 100644
+--- a/apps/zgx/ui/account/bots.luau
++++ b/apps/zgx/ui/account/bots.luau
+@@ -1,23 +1,31 @@
+ -- Bots, from this device's engine (src/bots.rs). A bot is a chat with a
+--- profile; the profiles live in the workspace registry, the same on every
+--- device.
++-- profile; the profiles and the sections they're filed in live in the
++-- workspace registry, the same on every device.
+ --
+---   bots.now:get()            { Bot }, oldest first
+---   bots.ids()                { [chatId] = true }
+---   bots.refresh()            read them again
+---   bots.watch()              keep reading them while the app runs
+---   bots.create(name, role)   a promise of { bot }
++--   bots.now:get()                     { Bot }, oldest first
++--   bots.sections:get()                { Section }, in their order
++--   bots.ids()                         { [chatId] = true }
++--   bots.refresh()                     read them again
++--   bots.watch()                       keep reading them while the app runs
++--   bots.create(name, role)            a promise of { bot }
++--   bots.file(chatId, sectionId?)      into a section, or (nil) Unassigned
++--   bots.create_section(name)          a promise of { section }
++--   bots.rename_section(id, name)
++--   bots.delete_section(id)            its bots go back to Unassigned
+ 
+ local M = {}
+ 
+-export type Bot = { chatId: string, name: string, role: string, createdAt: number }
++export type Bot = { chatId: string, name: string, role: string, sectionId: string?, createdAt: number }
++export type Section = { id: string, name: string }
+ 
+ M.now = ui.state("bots", {} :: { Bot })
++M.sections = ui.state("bots_sections", {} :: { Section })
+ 
+ function M.refresh()
+ 	ui.call("bots.list", {}):after(function(listing: any)
+ 		if type(listing) == "table" then
+ 			M.now:set(listing.bots or {})
++			M.sections:set(listing.sections or {})
+ 		end
+ 	end, function() end)
+ end
+@@ -40,10 +48,29 @@ function M.ids(): { [string]: boolean }
+ 	return out
+ end
+ 
+-function M.create(name: string, role: string): any
+-	local call = ui.call("bots.create", { name = name, role = role })
++local function refreshed(call: any): any
+ 	call:after(M.refresh, function() end)
+ 	return call
+ end
+ 
++function M.create(name: string, role: string): any
++	return refreshed(ui.call("bots.create", { name = name, role = role }))
++end
++
++function M.file(chat_id: string, section_id: string?): any
++	return refreshed(ui.call("bots.file", { chatId = chat_id, sectionId = section_id }))
++end
++
++function M.create_section(name: string): any
++	return refreshed(ui.call("bots.create_section", { name = name }))
++end
++
++function M.rename_section(id: string, name: string): any
++	return refreshed(ui.call("bots.rename_section", { id = id, name = name }))
++end
++
++function M.delete_section(id: string): any
++	return refreshed(ui.call("bots.delete_section", { id = id }))
++end
++
+ return M
+diff --git a/apps/zgx/ui/bots_stub.luau b/apps/zgx/ui/bots_stub.luau
+index 5d8764ffce5ab2ebdea112493d9ce13f83ca5bcb..04394bc035bfe909c50c77691d046bb3b8643807 100644
+--- a/apps/zgx/ui/bots_stub.luau
++++ b/apps/zgx/ui/bots_stub.luau
+@@ -25,6 +25,60 @@ local function add(chat_id: string, name: string, role: string)
+ 	return bot
+ end
+ 
++local function section_of(chat_id: string, section_id: string?)
++	local all = table.clone(bots.now:peek())
++	for i, bot in all do
++		if bot.chatId == chat_id then
++			all[i] = table.clone(bot)
++			all[i].sectionId = section_id
++		end
++	end
++	bots.now:set(all)
++end
++
++local made = 0
++bots.file = function(chat_id: string, section_id: string?): any
++	note(`file:{chat_id}:{section_id or "-"}`)
++	section_of(chat_id, section_id)
++	return answered({})
++end
++bots.create_section = function(name: string): any
++	made += 1
++	local section = { id = `s{made}`, name = name }
++	note(`section:{name}`)
++	local all = table.clone(bots.sections:peek())
++	table.insert(all, section)
++	bots.sections:set(all)
++	return answered({ section = section })
++end
++bots.rename_section = function(id: string, name: string): any
++	note(`rename:{id}:{name}`)
++	local all = table.clone(bots.sections:peek())
++	for i, sec in all do
++		if sec.id == id then
++			all[i] = { id = id, name = name }
++		end
++	end
++	bots.sections:set(all)
++	return answered({})
++end
++bots.delete_section = function(id: string): any
++	note(`delete:{id}`)
++	local kept = {}
++	for _, sec in bots.sections:peek() do
++		if sec.id ~= id then
++			table.insert(kept, sec)
++		end
++	end
++	bots.sections:set(kept)
++	for _, bot in bots.now:peek() do
++		if bot.sectionId == id then
++			section_of(bot.chatId, nil)
++		end
++	end
++	return answered({})
++end
++
+ bots.refresh = function() end
+ bots.watch = function() end
+ bots.create = function(name: string, role: string): any
+@@ -38,3 +92,13 @@ ui.command {
+ 		add("b2", "Scout", "Review pull requests.")
+ 	end,
+ }
++
++ui.command {
++	id = "fixture.bot_sections",
++	run = function()
++		bots.sections:set({ { id = "ops", name = "Ops" } })
++		add("b2", "Scout", "Review pull requests.")
++		add("a2", "Triage", "Sort new issues by area.")
++		section_of("b2", "ops")
++	end,
++}
+diff --git a/apps/zgx/ui/ds/init.luau b/apps/zgx/ui/ds/init.luau
+index 0722a344a4952121efd2079d7b66e4d75aea5187..a71e3ca5032f61be56f75ca1af6cfe31d29f055c 100644
+--- a/apps/zgx/ui/ds/init.luau
++++ b/apps/zgx/ui/ds/init.luau
+@@ -23,6 +23,7 @@ local status = require("@self/status")
+ local sidebar = require("@self/sidebar")
+ export type SidebarSession = sidebar.Session
+ export type SidebarProject = sidebar.Project
++export type SidebarBotGroup = sidebar.BotGroup
+ export type StatusKind = status.Kind
+ export type Harness = model_picker.Harness
+ export type Model = model_picker.Model
+diff --git a/apps/zgx/ui/ds/locale_en.luau b/apps/zgx/ui/ds/locale_en.luau
+index 9edf6bdca967ec7cd450a86b681501e204df81d9..4acdf020d65a29fc39d062cc35d48a08cfa81721 100644
+--- a/apps/zgx/ui/ds/locale_en.luau
++++ b/apps/zgx/ui/ds/locale_en.luau
+@@ -391,6 +391,7 @@ return {
+ 	["ds.sidebar.asleep"] = "Asleep",
+ 	["ds.sidebar.bots"] = "Bots",
+ 	["ds.sidebar.new_bot"] = "New bot",
++	["ds.sidebar.unassigned"] = "Unassigned",
+ 	["ds.git.pull_request"] = "Pull request",
+ 	["ds.git.file"] = "File",
+ 	["ds.git.comment_on_line"] = "Comment on line {n}",
+diff --git a/apps/zgx/ui/ds/sidebar.luau b/apps/zgx/ui/ds/sidebar.luau
+index 5d2b02d7a6a5e26d84e9563c70fa68684a4f7ff0..7e69f931e42ad5dd9033998c652dbc2f1fc7252e 100644
+--- a/apps/zgx/ui/ds/sidebar.luau
++++ b/apps/zgx/ui/ds/sidebar.luau
+@@ -144,6 +144,8 @@ export type Sort = "updated" | "created"
+ -- A section of your own: its name, and its sessions (by id) in the order
+ -- they were put there.
+ export type Section = { id: string, name: string, sessions: { string } }
++-- Bots in a section of the person's (`id`), or in none ("Unassigned", no `id`).
++export type BotGroup = { id: string?, name: string, sessions: { Session } }
+ -- Where sessions are put by hand, in order: pinned, and each section. A
+ -- session is in one place at most; put in one, it leaves its group.
+ export type Places = { pinned: { string }, sections: { Section } }
+@@ -197,8 +199,13 @@ export type Props = {
+ 	on_reset: (() -> ())?,
+ 	selected: State<string?>,
+ 	pinned: Live<{ Session }>?,
+-	bots: Live<{ Session }>?,
++	bots: Live<{ BotGroup }>?,
+ 	on_new_bot: (() -> ())?,
++	on_rename_bot_section: ((id: string, name: string) -> ())?,
++	on_delete_bot_section: ((id: string) -> ())?,
++	-- The section of yours whose name is being typed: the caller's (one it
++	-- has just made), else its own.
++	renaming_section: State<string?>?,
+ 	card: boolean?,
+ 	projects: Live<{ Project }>,
+ 	-- (A state or a function for an account that arrives or changes.)
+@@ -590,7 +597,7 @@ return ui.component(function(props: Props): Node
+ 		-- (The archived ones, apart: no place lists them but their shelf.)
+ 		archived: { [string]: Session },
+ 		pinned_ids: { string },
+-		bot_ids: { string },
++		bot_groups: { Section },
+ 		everything: { Session },
+ 		devices: { string },
+ 		here: string?,
+@@ -598,7 +605,7 @@ return ui.component(function(props: Props): Node
+ 	local index = ui.computed(function(): Index
+ 		local projects = follow(props.projects, {} :: { Project })
+ 		local here: string? = follow(props.here, nil :: string?)
+-		local out: Index = { projects = projects, project_of = {}, by_project = {}, by_id = {}, archived = {}, pinned_ids = {}, bot_ids = {}, everything = {}, devices = {}, here = here }
++		local out: Index = { projects = projects, project_of = {}, by_project = {}, by_id = {}, archived = {}, pinned_ids = {}, bot_groups = {}, everything = {}, devices = {}, here = here }
+ 		for _, p in follow(props.known, {} :: { Project }) do
+ 			out.by_project[p.id] = p
+ 		end
+@@ -617,9 +624,13 @@ return ui.component(function(props: Props): Node
+ 			out.by_id[s.id] = s
+ 			table.insert(out.pinned_ids, s.id)
+ 		end
+-		for _, s in follow(props.bots, {} :: { Session }) do
+-			out.by_id[s.id] = s
+-			table.insert(out.bot_ids, s.id)
++		for _, g in follow(props.bots, {} :: { BotGroup }) do
++			local ids: { string } = {}
++			for _, s in g.sessions do
++				out.by_id[s.id] = s
++				table.insert(ids, s.id)
++			end
++			table.insert(out.bot_groups, { id = g.id or "", name = g.name, sessions = ids })
+ 		end
+ 		local seen: { [string]: boolean } = {}
+ 		if here then
+@@ -726,7 +737,7 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 	-- preview was.
+ 	local grab_dy = 0
+ 	-- A section being renamed (just made, or "Rename" chosen).
+-	local renaming = ui.use_state(nil :: string?)
++	local renaming: State<string?> = props.renaming_section or ui.use_state(nil :: string?)
+ 	-- (The session being renamed in its row: the caller's, else its own.)
+ 	local session_renaming: State<string?> = props.renaming_session or ui.use_state(nil :: string?)
+ 	-- Each section's fold, by its id.
+@@ -2910,16 +2921,27 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 			return { items = items, at = at, counts = counts }
+ 		end
+ 
+-		local bot_rows: { Session } = {}
+-		for _, s in sessions_of(index:get().bot_ids) do
+-			if placed[s.id] == nil then
+-				table.insert(bot_rows, s)
++		local bot_groups: { { sec: Section, rows: { Session } } } = {}
++		local bot_count = 0
++		for _, sec in index:get().bot_groups do
++			local rows: { Session } = {}
++			for _, s in sessions_of(sec.sessions) do
++				if placed[s.id] == nil then
++					table.insert(rows, s)
++				end
+ 			end
++			bot_count += #rows
++			table.insert(bot_groups, { sec = sec, rows = rows })
+ 		end
+-		if #bot_rows > 0 then
++		if bot_count > 0 then
+ 			local f = bots_fold()
+-			add({ kind = "title", key = "title:bots", place = "regular", chain = {}, title = "ds.sidebar.bots", n = #bot_rows, fold = bots_fold, open = bots_open, base = title_h })
+-			sessions_rows("bots", bot_rows, "none", { f }, "regular", nil, folding({}, f))
++			add({ kind = "title", key = "title:bots", place = "regular", chain = {}, title = "ds.sidebar.bots", n = bot_count, fold = bots_fold, open = bots_open, base = title_h })
++			for _, g in bot_groups do
++				if f.present and (g.sec.id ~= "" or #g.rows > 0) then
++					add({ kind = "botsec", key = `botsec:{g.sec.id}`, place = "regular", chain = { f }, sec = g.sec, n = #g.rows, base = title_h })
++				end
++				sessions_rows(`bots:{g.sec.id}`, g.rows, "none", { f }, "regular", nil, folding({}, f))
++			end
+ 		end
+ 		-- Pinned: while it has any, or while a session is dragged (to be
+ 		-- pinned there).
+@@ -3610,6 +3632,125 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 		}
+ 	end
+ 
++	local function bot_section_title(sec_now: () -> Section): Node
++		local id = sec_now().id
++		local hovered = ui.use_state(false)
++		local menu_open = ui.use_state(false)
++		local name = ui.use_state(sec_now().name)
++		local function editing(): boolean
++			return renaming:get() == id
++		end
++		local function rename_done(keep: boolean)
++			if renaming:peek() ~= id then
++				return
++			end
++			renaming:set(nil)
++			local v = string.match(name:peek(), "^%s*(.-)%s*$") or ""
++			if keep and v ~= "" and v ~= sec_now().name and props.on_rename_bot_section then
++				props.on_rename_bot_section(id, v)
++			else
++				name:set(sec_now().name)
++			end
++		end
++		local dots = IconButton {
++			icon = "more-horizontal",
++			label = locale.t("ds.sidebar.section_options"),
++			tooltip = locale.s("ds.sidebar.section_options"),
++			size = "sm",
++			tone = "quiet",
++			lit = menu_open,
++			on_click = function()
++				menu_open:set(true)
++			end,
++		}
++		local menu = ui.popover(Glass.style({
++			open = menu_open,
++			anchor = dots,
++			placement = { side = "bottom", align = "end", offset = 4 },
++			w = 180,
++			p = 0,
++			gap = 0,
++			rounded = "$radius.lg",
++			build = function()
++				return Menu.Group {
++					menu_item("pen", locale.s("ds.sidebar.rename"), function()
++						menu_open:set(false)
++						name:set(sec_now().name)
++						renaming:set(id)
++					end),
++					menu_item("trash-bin-minimalistic", locale.s("ds.sidebar.delete"), function()
++						menu_open:set(false)
++						if props.on_delete_bot_section then
++							props.on_delete_bot_section(id)
++						end
++					end, true),
++				}
++			end,
++		}, "menu"))
++		return ui.row {
++			class = "section-header",
++			w_full = true,
++			h = TITLE,
++			shrink = 0,
++			pl = "$space.2",
++			pr = "$space.1",
++			gap = "$space.1",
++			items = "center",
++			color = "$text.tertiary",
++			hover = { color = "$text.secondary" },
++			on_hover = function(inside: boolean)
++				hovered:set(inside)
++			end,
++			ui.show(
++				editing,
++				ui.input(EditorMenu.on({
++					value = name,
++					label = locale.t("ds.sidebar.section_name"),
++					placeholder = locale.t("ds.sidebar.section_name"),
++					grow = 1,
++					h = 20,
++					px = 0,
++					border = 0,
++					bg = "#00000000",
++					focus = { border = 0, outline = 0 },
++					text_size = "$font.size.xs",
++					weight = "$font.weight.medium",
++					color = "$text.primary",
++					select_on_focus = true,
++					on_key = function(e): boolean
++						if e.key == "Enter" then
++							rename_done(true)
++							return true
++						elseif e.key == "Escape" then
++							rename_done(false)
++							return true
++						end
++						return false
++					end,
++					on_blur = function()
++						rename_done(true)
++					end,
++					on_mount = function(el)
++						ui.after(0, function()
++							el:focus()
++						end)
++					end,
++				})),
++				FadeText {
++					function(): string
++						return sec_now().name
++					end,
++					grow = 1,
++					text_size = "$font.size.xs",
++					weight = "$font.weight.medium",
++				}
++			),
++			ui.show(function(): boolean
++				return (hovered:get() or menu_open:get()) and not editing()
++			end, menu),
++		}
++	end
++
+ 	-- A group's header in the list: its tile and name; a click folds it
+ 	-- (folded, how many it holds, and its tile's badge for the most pressing
+ 	-- of them); under the pointer, a project's new chat.
+@@ -4251,6 +4392,14 @@ fn layer(input:LayerInput)->vec4<f32> {
+ 					local cur = now()
+ 					return cur.sec :: Section, cur.n or 0
+ 				end)
++			elseif it.kind == "botsec" and (it.sec :: Section).id == "" then
++				node = section(locale.t("ds.sidebar.unassigned"), nil, function(): number
++					return now().n or 0
++				end)
++			elseif it.kind == "botsec" then
++				node = bot_section_title(function(): Section
++					return now().sec :: Section
++				end)
+ 			elseif it.kind == "group" then
+ 				-- (An inner group's header hangs off its outer group's trunk.)
+ 				node = group_head(it.g :: Group, function(): Group
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index ce2a3562182fb09d2c4737050524b6f7b3ec243c..7a54c2363cc9590657bc7cabb7b87fbe2bc12d5a 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -505,7 +505,8 @@
+       "working": "Working",
+       "asleep": "Asleep",
+       "bots": "Bots",
+-      "new_bot": "New bot"
++      "new_bot": "New bot",
++      "unassigned": "Unassigned"
+     },
+     "git": {
+       "pull_request": "Pull request",
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index 12a15acac263128f6e5de6e42ba4c8c0df8178cc..dfe7d15ebe5e93ae1388ae15e2091e84d2902057 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -505,7 +505,8 @@
+       "working": "进行中",
+       "asleep": "已休眠",
+       "bots": "机器人",
+-      "new_bot": "新建机器人"
++      "new_bot": "新建机器人",
++      "unassigned": "未分组"
+     },
+     "git": {
+       "pull_request": "拉取请求",
+diff --git a/apps/zgx/ui/screens/shell/sidebar.luau b/apps/zgx/ui/screens/shell/sidebar.luau
+index 80ad7df5f3a76b5d3a6be75e148573209b4bb63b..4d69a625432ca54762aa6c29588b0b8d79899737 100644
+--- a/apps/zgx/ui/screens/shell/sidebar.luau
++++ b/apps/zgx/ui/screens/shell/sidebar.luau
+@@ -564,24 +564,34 @@ local function row_of(c: sessions.Chat, title: string?, asked: { [string]: strin
+ 	}) :: any
+ end
+ 
+-local bot_rows = ui.computed(function(): { ds.Session }
++local bot_groups = ui.computed(function(): { ds.SidebarBotGroup }
+ 	local chats: { [string]: sessions.Chat } = {}
+ 	for _, c in sessions.now:get().chats do
+ 		chats[c.id] = c
+ 	end
+ 	local asked = asks:get()
+ 	local names = devices()
+-	local out: { ds.Session } = {}
++	local out: { ds.SidebarBotGroup } = {}
++	local by_section: { [string]: ds.SidebarBotGroup } = {}
++	for _, sec in bots.sections:get() do
++		local g: ds.SidebarBotGroup = { id = sec.id, name = sec.name, sessions = {} }
++		by_section[sec.id] = g
++		table.insert(out, g)
++	end
++	local unassigned: ds.SidebarBotGroup = { name = locale.s("ds.sidebar.unassigned"), sessions = {} }
++	table.insert(out, unassigned)
+ 	for _, bot in bots.now:get() do
+ 		local c = chats[bot.chatId]
+ 		local row = c and row_of(c, bot.name, asked, names)
+ 		if row then
+-			table.insert(out, row)
++			table.insert((bot.sectionId and by_section[bot.sectionId] or unassigned).sessions, row)
+ 		end
+ 	end
+ 	return out
+ end)
+ 
++local renaming_bot_section = ui.state("shell_renaming_bot_section", nil :: string?)
++
+ local projects = ui.computed(function(): { ds.SidebarProject }
+ 	local now = sessions.now:get()
+ 	local asked = asks:get()
+@@ -1196,6 +1206,62 @@ local function sections_menu(ids: { string }): { any }
+ 	})
+ 	return into
+ end
++local function every_bot(ids: { string }): boolean
++	local known = bots.ids()
++	for _, id in ids do
++		if not known[id] then
++			return false
++		end
++	end
++	return true
++end
++local function bot_sections_menu(ids: { string }): { any }
++	local where: { [string]: string } = {}
++	for _, bot in bots.now:peek() do
++		where[bot.chatId] = bot.sectionId or ""
++	end
++	local function all_at(section: string): boolean
++		for _, id in ids do
++			if where[id] ~= section then
++				return false
++			end
++		end
++		return true
++	end
++	local function file(section: string?)
++		for _, id in ids do
++			bots.file(id, section)
++		end
++	end
++	local into: { any } = { { heading = locale.s("shell.sidebar.menu.sections") } }
++	local places = table.clone(bots.sections:peek())
++	table.insert(places, { id = "", name = locale.s("ds.sidebar.unassigned") })
++	for _, sec in places do
++		local here = all_at(sec.id)
++		table.insert(into, {
++			label = sec.name,
++			icon = "folder",
++			checked = function(): boolean
++				return here
++			end,
++			on_select = function()
++				file(if sec.id == "" then nil else sec.id)
++			end,
++		})
++	end
++	table.insert(into, { separator = true })
++	table.insert(into, {
++		label = locale.s("shell.sidebar.menu.new_section"),
++		icon = "plus",
++		on_select = function()
++			bots.create_section(locale.s("shell.sidebar.menu.new_section")):after(function(made: any)
++				file(made.section.id)
++				renaming_bot_section:set(made.section.id)
++			end, function() end)
++		end,
++	})
++	return into
++end
+ -- What Copy offers a session: its folder, its harness's link and id where it
+ -- has them (a Codex thread's), and its own id.
+ local function copies_menu(c: sessions.Chat): { any }
+@@ -1448,7 +1514,7 @@ local function menu_of(wanted: { string }): { any }?
+ 		not side and not activity.on:peek() and {
+ 			label = locale.s("shell.sidebar.menu.move_to"),
+ 			icon = "folder-with-files",
+-			submenu = sections_menu(ids),
++			submenu = if every_bot(ids) then bot_sections_menu(ids) else sections_menu(ids),
+ 		},
+ 		not side and activity.on:peek() and sleep_entry(chats),
+ 		stop_waiting_entry(chats),
+@@ -1861,8 +1927,11 @@ M.Sidebar = ui.component(function(props: Props): Node
+ 		end,
+ 		on_archive = M.archive,
+ 		archived = shelf,
+-		bots = bot_rows,
++		bots = bot_groups,
+ 		on_new_bot = bot_dialog.open,
++		on_rename_bot_section = bots.rename_section,
++		on_delete_bot_section = bots.delete_section,
++		renaming_section = renaming_bot_section,
+ 		known = function(): { ds.SidebarProject }
+ 			return groups:get().list
+ 		end :: any,
+diff --git a/apps/zgx/ui/templates/zeron-v2/.base.json b/apps/zgx/ui/templates/zeron-v2/.base.json
+index d01a410d43aa98f9a5551dce4ca13c1efeee6388..f72e9af220c486c2000c2127b1a450b719f67bcf 100644
+--- a/apps/zgx/ui/templates/zeron-v2/.base.json
++++ b/apps/zgx/ui/templates/zeron-v2/.base.json
+@@ -1,5 +1,5 @@
+ {
+-  "ds/sidebar.luau": "52fffaba690e8edb",
++  "ds/sidebar.luau": "255cdbb7b8aa593b",
+   "ds/tokens.luau": "0575770327f5e5f2",
+   "screens/chat/composer.luau": "c100b0614026fa33",
+   "screens/chat/lane_tab.luau": "a9de653312018e30",
+diff --git a/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau b/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau
+index e87b7d981fd8b6a0d562db2bb006a5046675f3a9..6ba5a4f6fe1cd22cae86105288fbd687a197b46c 100644
+--- a/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau
++++ b/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau
+@@ -133,6 +133,8 @@ export type Sort = "updated" | "created"
+ -- A section of your own: its name, and its sessions (by id) in the order
+ -- they were put there.
+ export type Section = { id: string, name: string, sessions: { string } }
++-- Bots in a section of the person's (`id`), or in none ("Unassigned", no `id`).
++export type BotGroup = { id: string?, name: string, sessions: { Session } }
+ -- Where sessions are put by hand, in order: pinned, and each section. A
+ -- session is in one place at most; put in one, it leaves its group.
+ export type Places = { pinned: { string }, sections: { Section } }
+@@ -172,8 +174,13 @@ export type Props = {
+ 	width: State<number>?,
+ 	selected: State<string?>,
+ 	pinned: Live<{ Session }>?,
+-	bots: Live<{ Session }>?,
++	bots: Live<{ BotGroup }>?,
+ 	on_new_bot: (() -> ())?,
++	on_rename_bot_section: ((id: string, name: string) -> ())?,
++	on_delete_bot_section: ((id: string) -> ())?,
++	-- The section of yours whose name is being typed: the caller's (one it
++	-- has just made), else its own.
++	renaming_section: State<string?>?,
+ 	projects: Live<{ Project }>,
+ 	-- (A state or a function for an account that arrives or changes.)
+ 	user: Live<User>?,
+@@ -547,7 +554,7 @@ return ui.component(function(props: Props): Node
+ 		-- (The archived ones, apart: no place lists them but their shelf.)
+ 		archived: { [string]: Session },
+ 		pinned_ids: { string },
+-		bot_ids: { string },
++		bot_groups: { Section },
+ 		everything: { Session },
+ 		devices: { string },
+ 		here: string?,
+@@ -555,7 +562,7 @@ return ui.component(function(props: Props): Node
+ 	local index = ui.computed(function(): Index
+ 		local projects = follow(props.projects, {} :: { Project })
+ 		local here: string? = follow(props.here, nil :: string?)
+-		local out: Index = { projects = projects, project_of = {}, by_project = {}, by_id = {}, archived = {}, pinned_ids = {}, bot_ids = {}, everything = {}, devices = {}, here = here }
++		local out: Index = { projects = projects, project_of = {}, by_project = {}, by_id = {}, archived = {}, pinned_ids = {}, bot_groups = {}, everything = {}, devices = {}, here = here }
+ 		for _, p in follow(props.known, {} :: { Project }) do
+ 			out.by_project[p.id] = p
+ 		end
+@@ -574,9 +581,13 @@ return ui.component(function(props: Props): Node
+ 			out.by_id[s.id] = s
+ 			table.insert(out.pinned_ids, s.id)
+ 		end
+-		for _, s in follow(props.bots, {} :: { Session }) do
+-			out.by_id[s.id] = s
+-			table.insert(out.bot_ids, s.id)
++		for _, g in follow(props.bots, {} :: { BotGroup }) do
++			local ids: { string } = {}
++			for _, s in g.sessions do
++				out.by_id[s.id] = s
++				table.insert(ids, s.id)
++			end
++			table.insert(out.bot_groups, { id = g.id or "", name = g.name, sessions = ids })
+ 		end
+ 		local seen: { [string]: boolean } = {}
+ 		if here then
+@@ -683,7 +694,7 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 	-- preview was.
+ 	local grab_dy = 0
+ 	-- A section being renamed (just made, or "Rename" chosen).
+-	local renaming = ui.use_state(nil :: string?)
++	local renaming: State<string?> = props.renaming_section or ui.use_state(nil :: string?)
+ 	-- (The session being renamed in its row: the caller's, else its own.)
+ 	local session_renaming: State<string?> = props.renaming_session or ui.use_state(nil :: string?)
+ 	-- Each section's fold, by its id.
+@@ -2862,16 +2873,27 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 			return { items = items, at = at, counts = counts }
+ 		end
+ 
+-		local bot_rows: { Session } = {}
+-		for _, s in sessions_of(index:get().bot_ids) do
+-			if placed[s.id] == nil then
+-				table.insert(bot_rows, s)
++		local bot_groups: { { sec: Section, rows: { Session } } } = {}
++		local bot_count = 0
++		for _, sec in index:get().bot_groups do
++			local rows: { Session } = {}
++			for _, s in sessions_of(sec.sessions) do
++				if placed[s.id] == nil then
++					table.insert(rows, s)
++				end
+ 			end
++			bot_count += #rows
++			table.insert(bot_groups, { sec = sec, rows = rows })
+ 		end
+-		if #bot_rows > 0 then
++		if bot_count > 0 then
+ 			local f = bots_fold()
+-			add({ kind = "title", key = "title:bots", place = "regular", chain = {}, title = "ds.sidebar.bots", n = #bot_rows, fold = bots_fold, open = bots_open, base = title_h })
+-			sessions_rows("bots", bot_rows, "none", { f }, "regular", nil, folding({}, f))
++			add({ kind = "title", key = "title:bots", place = "regular", chain = {}, title = "ds.sidebar.bots", n = bot_count, fold = bots_fold, open = bots_open, base = title_h })
++			for _, g in bot_groups do
++				if f.present and (g.sec.id ~= "" or #g.rows > 0) then
++					add({ kind = "botsec", key = `botsec:{g.sec.id}`, place = "regular", chain = { f }, sec = g.sec, n = #g.rows, base = title_h })
++				end
++				sessions_rows(`bots:{g.sec.id}`, g.rows, "none", { f }, "regular", nil, folding({}, f))
++			end
+ 		end
+ 		-- Pinned: while it has any, or while a session is dragged (to be
+ 		-- pinned there).
+@@ -3562,6 +3584,125 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 		}
+ 	end
+ 
++	local function bot_section_title(sec_now: () -> Section): Node
++		local id = sec_now().id
++		local hovered = ui.use_state(false)
++		local menu_open = ui.use_state(false)
++		local name = ui.use_state(sec_now().name)
++		local function editing(): boolean
++			return renaming:get() == id
++		end
++		local function rename_done(keep: boolean)
++			if renaming:peek() ~= id then
++				return
++			end
++			renaming:set(nil)
++			local v = string.match(name:peek(), "^%s*(.-)%s*$") or ""
++			if keep and v ~= "" and v ~= sec_now().name and props.on_rename_bot_section then
++				props.on_rename_bot_section(id, v)
++			else
++				name:set(sec_now().name)
++			end
++		end
++		local dots = IconButton {
++			icon = "more-horizontal",
++			label = locale.t("ds.sidebar.section_options"),
++			tooltip = locale.s("ds.sidebar.section_options"),
++			size = "sm",
++			tone = "quiet",
++			lit = menu_open,
++			on_click = function()
++				menu_open:set(true)
++			end,
++		}
++		local menu = ui.popover(Glass.style({
++			open = menu_open,
++			anchor = dots,
++			placement = { side = "bottom", align = "end", offset = 4 },
++			w = 180,
++			p = 0,
++			gap = 0,
++			rounded = "$radius.lg",
++			build = function()
++				return Menu.Group {
++					menu_item("pen", locale.s("ds.sidebar.rename"), function()
++						menu_open:set(false)
++						name:set(sec_now().name)
++						renaming:set(id)
++					end),
++					menu_item("trash-bin-minimalistic", locale.s("ds.sidebar.delete"), function()
++						menu_open:set(false)
++						if props.on_delete_bot_section then
++							props.on_delete_bot_section(id)
++						end
++					end, true),
++				}
++			end,
++		}, "menu"))
++		return ui.row {
++			class = "section-header",
++			w_full = true,
++			h = TITLE,
++			shrink = 0,
++			pl = "$space.2",
++			pr = "$space.1",
++			gap = "$space.1",
++			items = "center",
++			color = "$text.tertiary",
++			hover = { color = "$text.secondary" },
++			on_hover = function(inside: boolean)
++				hovered:set(inside)
++			end,
++			ui.show(
++				editing,
++				ui.input(EditorMenu.on({
++					value = name,
++					label = locale.t("ds.sidebar.section_name"),
++					placeholder = locale.t("ds.sidebar.section_name"),
++					grow = 1,
++					h = 20,
++					px = 0,
++					border = 0,
++					bg = "#00000000",
++					focus = { border = 0, outline = 0 },
++					text_size = "$font.size.xs",
++					weight = "$font.weight.medium",
++					color = "$text.primary",
++					select_on_focus = true,
++					on_key = function(e): boolean
++						if e.key == "Enter" then
++							rename_done(true)
++							return true
++						elseif e.key == "Escape" then
++							rename_done(false)
++							return true
++						end
++						return false
++					end,
++					on_blur = function()
++						rename_done(true)
++					end,
++					on_mount = function(el)
++						ui.after(0, function()
++							el:focus()
++						end)
++					end,
++				})),
++				FadeText {
++					function(): string
++						return sec_now().name
++					end,
++					grow = 1,
++					text_size = "$font.size.xs",
++					weight = "$font.weight.medium",
++				}
++			),
++			ui.show(function(): boolean
++				return (hovered:get() or menu_open:get()) and not editing()
++			end, menu),
++		}
++	end
++
+ 	-- A group's header in the list: its tile and name; a click folds it
+ 	-- (folded, how many it holds, and its tile's badge for the most pressing
+ 	-- of them); under the pointer, a project's new chat.
+@@ -4203,6 +4344,14 @@ fn layer(input:LayerInput)->vec4<f32> {
+ 					local cur = now()
+ 					return cur.sec :: Section, cur.n or 0
+ 				end)
++			elseif it.kind == "botsec" and (it.sec :: Section).id == "" then
++				node = section(locale.t("ds.sidebar.unassigned"), nil, function(): number
++					return now().n or 0
++				end)
++			elseif it.kind == "botsec" then
++				node = bot_section_title(function(): Section
++					return now().sec :: Section
++				end)
+ 			elseif it.kind == "group" then
+ 				-- (An inner group's header hangs off its outer group's trunk.)
+ 				node = group_head(it.g :: Group, function(): Group
+diff --git a/apps/zgx/ui/tests/bots.test.luau b/apps/zgx/ui/tests/bots.test.luau
+index 41bf26f9ba154006209a0f1e051e2727e2d24db6..8f54de4ca4b13ca9713920ab28cb263636cbbc67 100644
+--- a/apps/zgx/ui/tests/bots.test.luau
++++ b/apps/zgx/ui/tests/bots.test.luau
+@@ -69,3 +69,90 @@ test("New bot can't be made without a name", function()
+ 	expect(app:state("bots_calls")).to_be("")
+ 	expect((app:tree(DIALOG):match("^[^\n]*"))).never.to_contain("hidden")
+ end)
++
++local function before(tree: string, ...: string): boolean
++	local last = 0
++	for _, text in { ... } do
++		local at = string.find(tree, `"{text}"`, last + 1, true)
++		if at == nil then
++			return false
++		end
++		last = at
++	end
++	return true
++end
++
++local function shown(tree: string): string
++	local out: { string } = {}
++	for line in tree:gmatch("[^\n]+") do
++		if not line:find(" hidden", 1, true) then
++			table.insert(out, line)
++		end
++	end
++	return table.concat(out, "\n")
++end
++
++local function move_scout_to(app: any, place: string)
++	app:right_click(`{SIDE} >> "Scout"`)
++	app:frames(20)
++	app:hover('role:menuitem "Move to"')
++	app:frames(30)
++	app:click(`role:menuitem "{place}"`)
++	app:frames(60)
++end
++
++test("a new bot is listed under Unassigned, under Bots", function()
++	local app = open()
++	app:command("fixture.bots")
++	app:frames(30)
++	expect(before(app:tree(SIDE), "Bots", "Unassigned", "Scout", "Borealis")).to_be(true)
++end)
++
++test("bots are listed under their sections, then the rest under Unassigned", function()
++	local app = open()
++	app:command("fixture.bot_sections")
++	app:frames(30)
++	expect(before(app:tree(SIDE), "Bots", "Ops", "Scout", "Unassigned", "Triage")).to_be(true)
++end)
++
++test("Move to, New section files the bot into a new section, named as it's made", function()
++	local app = open()
++	app:command("fixture.bots")
++	app:frames(30)
++	move_scout_to(app, "New section")
++	expect(app:state("bots_calls")).to_be("section:New section,file:b2:s1")
++	app:fill(`{SIDE} >> role:textbox "Section name"`, "Review")
++	app:key("Enter")
++	app:frames(30)
++	expect(app:state("bots_calls")).to_be("section:New section,file:b2:s1,rename:s1:Review")
++	local tree = shown(app:tree(SIDE))
++	expect(before(tree, "Bots", "Review", "Scout")).to_be(true)
++	expect(at(tree, "Unassigned")).to_be_nil()
++end)
++
++test("Move to files a bot into one of your sections, and back to Unassigned", function()
++	local app = open()
++	app:command("fixture.bot_sections")
++	app:frames(30)
++	move_scout_to(app, "Unassigned")
++	expect(before(app:tree(SIDE), "Ops", "Unassigned", "Scout")).to_be(true)
++	move_scout_to(app, "Ops")
++	expect(app:state("bots_calls")).to_be("file:b2:-,file:b2:ops")
++	expect(before(app:tree(SIDE), "Ops", "Scout", "Unassigned", "Triage")).to_be(true)
++end)
++
++test("deleting a section moves its bots back to Unassigned", function()
++	local app = open()
++	app:command("fixture.bot_sections")
++	app:frames(30)
++	app:hover(`{SIDE} >> "Ops"`)
++	app:frames(20)
++	app:click(`{SIDE} >> role:button "Section options"`)
++	app:frames(30)
++	app:click('role:menuitem "Delete"')
++	app:frames(60)
++	expect(app:state("bots_calls")).to_be("delete:ops")
++	local tree = shown(app:tree(SIDE))
++	expect(at(tree, "Ops")).to_be_nil()
++	expect(before(tree, "Bots", "Unassigned", "Scout")).to_be(true)
++end)
+diff --git a/crates/doc/src/registry.rs b/crates/doc/src/registry.rs
+index a317d00271bad48c6a77fe07559990f108bb7063..163c1ddb52a78ce64e9672dc75c8fde63f4c460d 100644
+--- a/crates/doc/src/registry.rs
++++ b/crates/doc/src/registry.rs
+@@ -46,7 +46,7 @@ pub const KIND_SIDEBAR_PINS: &str = "sidebarPins";
+ /// A repository's name and icon, shared by its copies; see `repository_looks`.
+ pub const KIND_REPOSITORY_LOOKS: &str = "repositoryLooks";
+ mod bots;
+-pub use bots::{Bot, KIND_BOTS};
++pub use bots::{Bot, BotSection, KIND_BOTS};
+ mod cloud_agents;
+ pub use cloud_agents::{CloudAgentChoice, CloudAgentChoices, KIND_CLOUD_AGENTS};
+ mod device_endpoints;
+diff --git a/crates/doc/src/registry/bots.rs b/crates/doc/src/registry/bots.rs
+index cf7ed17b0135c5b23dff6c941cca295d8adaaf27..7ab83decf5dbf4728f7ac6dab7edf7dff7e2f9fa 100644
+--- a/crates/doc/src/registry/bots.rs
++++ b/crates/doc/src/registry/bots.rs
+@@ -1,10 +1,13 @@
+ use super::*;
+ 
+ pub const KIND_BOTS: &str = "bots";
++const KIND_BOT_SECTIONS: &str = "botSections";
+ 
+ const NAME: &str = "name";
+ const ROLE: &str = "role";
++const SECTION: &str = "section";
+ const CREATED_AT: &str = "createdAt";
++const ORDER: &str = "order";
+ 
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(rename_all = "camelCase")]
+@@ -12,28 +15,47 @@ pub struct Bot {
+     pub chat_id: String,
+     pub name: String,
+     pub role: String,
++    pub section_id: Option<String>,
+     pub created_at: i64,
+ }
+ 
+-impl Bot {
+-    fn of_row(row: &RegistryRow) -> Self {
+-        let text = |field: &str| row.fields.get(field).and_then(Value::as_str).unwrap_or_default().to_owned();
+-        Self {
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct BotSection {
++    pub id: String,
++    pub name: String,
++    pub order: i64,
++}
++
++fn text(row: &RegistryRow, field: &str) -> String {
++    row.fields.get(field).and_then(Value::as_str).unwrap_or_default().to_owned()
++}
++
++fn number(row: &RegistryRow, field: &str) -> i64 {
++    row.fields.get(field).and_then(Value::as_i64).unwrap_or_default()
++}
++
++fn section_of_row(row: &RegistryRow) -> BotSection {
++    BotSection { id: row.id.clone(), name: text(row, NAME), order: number(row, ORDER) }
++}
++
++impl RegistryDoc {
++    fn bot_of_row(&self, row: &RegistryRow) -> Bot {
++        Bot {
+             chat_id: row.id.clone(),
+-            name: text(NAME),
+-            role: text(ROLE),
+-            created_at: row.fields.get(CREATED_AT).and_then(Value::as_i64).unwrap_or_default(),
++            name: text(row, NAME),
++            role: text(row, ROLE),
++            section_id: Some(text(row, SECTION)).filter(|id| self.bot_section(id).is_some()),
++            created_at: number(row, CREATED_AT),
+         }
+     }
+-}
+ 
+-impl RegistryDoc {
+     pub fn bot(&self, chat_id: &str) -> Option<Bot> {
+-        self.overlay_row(KIND_BOTS, chat_id).map(|row| Bot::of_row(&row))
++        self.overlay_row(KIND_BOTS, chat_id).map(|row| self.bot_of_row(&row))
+     }
+ 
+     pub fn bots(&self) -> Vec<Bot> {
+-        self.overlay_rows(KIND_BOTS).iter().map(Bot::of_row).collect()
++        self.overlay_rows(KIND_BOTS).iter().map(|row| self.bot_of_row(row)).collect()
+     }
+ 
+     pub fn create_bot(&mut self, bot: &Bot) -> Result<(), String> {
+@@ -58,6 +80,10 @@ impl RegistryDoc {
+         self.write_bot(chat_id, OpKind::Update, set)
+     }
+ 
++    pub fn file_bot(&mut self, chat_id: &str, section_id: Option<&str>) -> Result<(), String> {
++        self.write_bot(chat_id, OpKind::Update, fields([(SECTION, json!(section_id.unwrap_or_default()))]))
++    }
++
+     fn write_bot(&mut self, chat_id: &str, op: OpKind, set: BTreeMap<String, Value>) -> Result<(), String> {
+         let op = RowOp {
+             kind: KIND_BOTS.to_owned(),
+@@ -73,4 +99,33 @@ impl RegistryDoc {
+         self.enqueue_ops(vec![op]);
+         Ok(())
+     }
++
++    pub fn bot_section(&self, id: &str) -> Option<BotSection> {
++        self.overlay_row(KIND_BOT_SECTIONS, id).map(|row| section_of_row(&row))
++    }
++
++    pub fn bot_sections(&self) -> Vec<BotSection> {
++        let mut sections: Vec<_> = self.overlay_rows(KIND_BOT_SECTIONS).iter().map(section_of_row).collect();
++        sections.sort_by(|a, b| (a.order, &a.id).cmp(&(b.order, &b.id)));
++        sections
++    }
++
++    pub fn create_bot_section(&mut self, id: &str, name: &str) -> BotSection {
++        let order = self.bot_sections().last().map_or(0, |last| last.order + 1);
++        self.write_section(id, OpKind::Upsert, Some(fields([(NAME, json!(name)), (ORDER, json!(order))])));
++        BotSection { id: id.to_owned(), name: name.to_owned(), order }
++    }
++
++    pub fn rename_bot_section(&mut self, id: &str, name: &str) {
++        self.write_section(id, OpKind::Update, Some(fields([(NAME, json!(name))])));
++    }
++
++    pub fn delete_bot_section(&mut self, id: &str) {
++        self.write_section(id, OpKind::Delete, None);
++    }
++
++    fn write_section(&mut self, id: &str, op: OpKind, set: Option<BTreeMap<String, Value>>) {
++        let hlc = self.next_hlc_after_row(KIND_BOT_SECTIONS, id);
++        self.enqueue_ops(vec![RowOp { kind: KIND_BOT_SECTIONS.to_owned(), id: id.to_owned(), op, set, hlc, clocks: None }]);
++    }
+ }
+diff --git a/crates/doc/src/registry/tests.rs b/crates/doc/src/registry/tests.rs
+index 385aa4c5859da7207ef3274aa5a3fc369cfe07a9..b1f9594660ceb4687c31efc379f4cef784d6ffd6 100644
+--- a/crates/doc/src/registry/tests.rs
++++ b/crates/doc/src/registry/tests.rs
+@@ -3152,3 +3152,20 @@ fn a_cloud_agent_choice_made_elsewhere_keeps_the_others() {
+     assert_eq!(choices.zeron_mcp_only, Some(true));
+     assert_eq!(choices.code_mode, Some(false));
+ }
++
++#[test]
++fn a_bot_section_deleted_on_one_device_stays_deleted_when_another_renames_it_meanwhile() {
++    let mut a = RegistryDoc::new("a");
++    let mut b = RegistryDoc::new("b");
++    let mut server = HashMap::new();
++    let mut seq = 0;
++    a.create_bot_section("ops", "Ops");
++    server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
++    b.delete_bot_section("ops");
++    std::thread::sleep(std::time::Duration::from_millis(5));
++    a.rename_bot_section("ops", "Operations");
++    server_round(&mut server, &mut seq, &mut [&mut b, &mut a]);
++    server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
++    assert_eq!(a.bot_sections(), []);
++    assert_eq!(b.bot_sections(), []);
++}
+diff --git a/crates/engine/src/bots.rs b/crates/engine/src/bots.rs
+index 240d8ecbae0651a0c366a547dca492389df64f6a..aba3f60e04d75ca03add5655a16d12289a0c1a95 100644
+--- a/crates/engine/src/bots.rs
++++ b/crates/engine/src/bots.rs
+@@ -9,7 +9,16 @@ use crate::workspace_host::WorkspaceHost;
+ const MAX_NAME_CHARS: usize = 60;
+ 
+ pub fn handles(method: &str) -> bool {
+-    matches!(method, methods::LIST_BOTS | methods::CREATE_BOT | methods::EDIT_BOT)
++    matches!(
++        method,
++        methods::LIST_BOTS
++            | methods::CREATE_BOT
++            | methods::EDIT_BOT
++            | methods::FILE_BOT
++            | methods::CREATE_BOT_SECTION
++            | methods::RENAME_BOT_SECTION
++            | methods::DELETE_BOT_SECTION
++    )
+ }
+ 
+ #[derive(Deserialize)]
+@@ -28,6 +37,29 @@ struct Edit {
+     role: Option<String>,
+ }
+ 
++#[derive(Deserialize)]
++#[serde(rename_all = "camelCase")]
++struct File {
++    chat_id: String,
++    section_id: Option<String>,
++}
++
++#[derive(Deserialize)]
++struct Named {
++    name: String,
++}
++
++#[derive(Deserialize)]
++struct Rename {
++    id: String,
++    name: String,
++}
++
++#[derive(Deserialize)]
++struct Delete {
++    id: String,
++}
++
+ fn checked_name(name: &str) -> Result<&str, String> {
+     let name = name.trim();
+     match name.chars().count() {
+@@ -37,19 +69,33 @@ fn checked_name(name: &str) -> Result<&str, String> {
+     }
+ }
+ 
++fn checked_section_name(name: &str) -> Result<&str, String> {
++    let name = name.trim();
++    match name.chars().count() {
++        0 => Err("A section needs a name".into()),
++        n if n > MAX_NAME_CHARS => Err(format!("A section's name is at most {MAX_NAME_CHARS} characters")),
++        _ => Ok(name),
++    }
++}
++
++fn live_section(workspace: &WorkspaceHost, id: &str) -> Result<(), String> {
++    workspace.bot_section(id).map(|_| ()).ok_or_else(|| "No such section".into())
++}
++
+ fn parsed<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, String> {
+     serde_json::from_value(params).map_err(|e| e.to_string())
+ }
+ 
+ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Value, String> {
+     match method {
+-        methods::LIST_BOTS => Ok(json!({ "bots": workspace.bots() })),
++        methods::LIST_BOTS => Ok(json!({ "bots": workspace.bots(), "sections": workspace.bot_sections() })),
+         methods::CREATE_BOT => {
+             let create: Create = parsed(params)?;
+             let bot = Bot {
+                 chat_id: crate::new_id(),
+                 name: checked_name(&create.name)?.to_owned(),
+                 role: create.role.trim().to_owned(),
++                section_id: None,
+                 created_at: crate::now_ms(),
+             };
+             workspace.create_bot(&bot)?;
+@@ -60,6 +106,35 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+             workspace.rename_chat(&bot.chat_id, &bot.name).map_err(|e| e.to_string())?;
+             Ok(json!({ "bot": bot }))
+         }
++        methods::FILE_BOT => {
++            let file: File = parsed(params)?;
++            if workspace.bot(&file.chat_id).is_none() {
++                return Err("No such bot".into());
++            }
++            if let Some(id) = &file.section_id {
++                live_section(workspace, id)?;
++            }
++            workspace.file_bot(&file.chat_id, file.section_id.as_deref())?;
++            Ok(json!({ "bot": workspace.bot(&file.chat_id) }))
++        }
++        methods::CREATE_BOT_SECTION => {
++            let named: Named = parsed(params)?;
++            let section = workspace.create_bot_section(&crate::new_id(), checked_section_name(&named.name)?);
++            Ok(json!({ "section": section }))
++        }
++        methods::RENAME_BOT_SECTION => {
++            let rename: Rename = parsed(params)?;
++            let name = checked_section_name(&rename.name)?;
++            live_section(workspace, &rename.id)?;
++            workspace.rename_bot_section(&rename.id, name);
++            Ok(json!({ "section": workspace.bot_section(&rename.id) }))
++        }
++        methods::DELETE_BOT_SECTION => {
++            let delete: Delete = parsed(params)?;
++            live_section(workspace, &delete.id)?;
++            workspace.delete_bot_section(&delete.id);
++            Ok(json!({}))
++        }
+         _ => {
+             let edit: Edit = parsed(params)?;
+             if workspace.bot(&edit.chat_id).is_none() {
+diff --git a/crates/engine/src/workspace_host.rs b/crates/engine/src/workspace_host.rs
+index 33dfddbb50a7a503c81efcb1c3b204e8a1a454e8..ad93caf4a4ba9771e6478080c535ab54b5becb76 100644
+--- a/crates/engine/src/workspace_host.rs
++++ b/crates/engine/src/workspace_host.rs
+@@ -938,6 +938,30 @@ impl WorkspaceHost {
+         self.mutate(|doc| doc.edit_bot(chat_id, name, role))
+     }
+ 
++    pub fn file_bot(&self, chat_id: &str, section_id: Option<&str>) -> Result<(), String> {
++        self.mutate(|doc| doc.file_bot(chat_id, section_id))
++    }
++
++    pub fn bot_sections(&self) -> Vec<zeron_doc::BotSection> {
++        self.read(|doc| doc.bot_sections())
++    }
++
++    pub fn bot_section(&self, id: &str) -> Option<zeron_doc::BotSection> {
++        self.read(|doc| doc.bot_section(id))
++    }
++
++    pub fn create_bot_section(&self, id: &str, name: &str) -> zeron_doc::BotSection {
++        self.mutate(|doc| doc.create_bot_section(id, name))
++    }
++
++    pub fn rename_bot_section(&self, id: &str, name: &str) {
++        self.mutate(|doc| doc.rename_bot_section(id, name))
++    }
++
++    pub fn delete_bot_section(&self, id: &str) {
++        self.mutate(|doc| doc.delete_bot_section(id))
++    }
++
+     pub fn change_sidebar_pin(
+         &self,
+         change: &zeron_proto::SidebarPinChange,
+diff --git a/crates/engine/tests/bots.rs b/crates/engine/tests/bots.rs
+index d6604e083bacd09d66d63e5246f3091bed563d11..7027e8afc4786ba8f8792a833ecf28f5409a708a 100644
+--- a/crates/engine/tests/bots.rs
++++ b/crates/engine/tests/bots.rs
+@@ -244,3 +244,95 @@ async fn a_bot_needs_a_name_a_role_that_syncs_and_only_a_bot_can_be_edited() {
+     assert_eq!(bots[0]["role"], "Watch the CI dashboard.");
+     rig.core.sessions.shutdown().await;
+ }
++
++impl Rig {
++    async fn listing(&self) -> Value {
++        self.rpc(methods::LIST_BOTS, json!({})).await.unwrap()
++    }
++
++    async fn create_section(&self, name: &str) -> String {
++        let reply = self.rpc(methods::CREATE_BOT_SECTION, json!({ "name": name })).await.unwrap();
++        reply["section"]["id"].as_str().unwrap().to_owned()
++    }
++
++    async fn file(&self, bot: &str, section: Option<&str>) -> Result<Value, String> {
++        self.rpc(methods::FILE_BOT, json!({ "chatId": bot, "sectionId": section })).await
++    }
++}
++
++fn section_of(listing: &Value, bot: &str) -> Value {
++    listing["bots"].as_array().unwrap().iter().find(|b| b["chatId"] == bot).unwrap()["sectionId"].clone()
++}
++
++fn section_names(listing: &Value) -> Vec<String> {
++    listing["sections"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap().to_owned()).collect()
++}
++
++#[tokio::test]
++async fn a_new_bot_is_unassigned_until_filed_into_a_section() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.create_bot("Atlas", "").await;
++    assert_eq!(section_of(&rig.listing().await, &atlas), Value::Null);
++
++    let ops = rig.create_section("Ops").await;
++    rig.file(&atlas, Some(&ops)).await.unwrap();
++    let listing = rig.listing().await;
++    assert_eq!(section_names(&listing), ["Ops"]);
++    assert_eq!(section_of(&listing, &atlas), ops.as_str());
++
++    rig.file(&atlas, None).await.unwrap();
++    assert_eq!(section_of(&rig.listing().await, &atlas), Value::Null);
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn a_renamed_section_shows_its_new_name_and_a_deleted_ones_bots_go_back_to_unassigned() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.create_bot("Atlas", "").await;
++    let scout = rig.create_bot("Scout", "").await;
++    let ops = rig.create_section("Ops").await;
++    let review = rig.create_section("Review").await;
++    rig.file(&atlas, Some(&ops)).await.unwrap();
++    rig.file(&scout, Some(&review)).await.unwrap();
++
++    rig.rpc(methods::RENAME_BOT_SECTION, json!({ "id": ops, "name": "Operations" })).await.unwrap();
++    assert_eq!(section_names(&rig.listing().await), ["Operations", "Review"]);
++
++    rig.rpc(methods::DELETE_BOT_SECTION, json!({ "id": ops })).await.unwrap();
++    let listing = rig.listing().await;
++    assert_eq!(section_names(&listing), ["Review"]);
++    assert_eq!(section_of(&listing, &atlas), Value::Null);
++    assert_eq!(section_of(&listing, &scout), review.as_str());
++
++    let gone = rig.file(&scout, Some(&ops)).await;
++    assert!(gone.unwrap_err().contains("No such section"));
++    let renamed = rig.rpc(methods::RENAME_BOT_SECTION, json!({ "id": ops, "name": "Back" })).await;
++    assert!(renamed.unwrap_err().contains("No such section"));
++    assert_eq!(section_names(&rig.listing().await), ["Review"]);
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn sections_their_order_and_who_is_in_them_survive_a_restart() {
++    let dir = tempfile::tempdir().unwrap();
++    let (atlas, scout, review) = {
++        let rig = Rig::new(dir.path());
++        let atlas = rig.create_bot("Atlas", "").await;
++        let scout = rig.create_bot("Scout", "").await;
++        let review = rig.create_section("Review").await;
++        rig.create_section("Ops").await;
++        rig.create_section("Archive").await;
++        rig.file(&scout, Some(&review)).await.unwrap();
++        rig.core.shutdown().await;
++        (atlas, scout, review)
++    };
++
++    let rig = Rig::new(dir.path());
++    let listing = rig.listing().await;
++    assert_eq!(section_names(&listing), ["Review", "Ops", "Archive"]);
++    assert_eq!(section_of(&listing, &scout), review.as_str());
++    assert_eq!(section_of(&listing, &atlas), Value::Null);
++    rig.core.sessions.shutdown().await;
++}
+diff --git a/crates/engine/tests/bots_sync.rs b/crates/engine/tests/bots_sync.rs
+index 1607a8e84ca3d08d5b4cb044c7be4750c9ed5666..b8176a50727dba0559ebe64e1d64296da19760f8 100644
+--- a/crates/engine/tests/bots_sync.rs
++++ b/crates/engine/tests/bots_sync.rs
+@@ -220,3 +220,85 @@ async fn an_edit_wins_over_every_edit_its_device_had_seen_even_one_from_a_clock_
+     desk.core.sessions.shutdown().await;
+     laptop.core.sessions.shutdown().await;
+ }
++
++async fn until_listing(device: &Device, what: &str, mut wanted: impl FnMut(&Value) -> bool) -> Value {
++    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
++    loop {
++        let listing = device.rpc(methods::LIST_BOTS, json!({})).await;
++        if wanted(&listing) {
++            return listing;
++        }
++        assert!(tokio::time::Instant::now() < deadline, "never {what}: {listing}");
++        tokio::time::sleep(Duration::from_millis(20)).await;
++    }
++}
++
++fn sections(listing: &Value) -> Vec<(String, String)> {
++    let all = listing["sections"].as_array().unwrap();
++    all.iter().map(|s| (s["id"].as_str().unwrap().to_owned(), s["name"].as_str().unwrap().to_owned())).collect()
++}
++
++fn section_of(listing: &Value, bot: &str) -> Value {
++    listing["bots"].as_array().unwrap().iter().find(|b| b["chatId"] == bot).map_or(Value::Null, |b| b["sectionId"].clone())
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn a_section_made_on_one_device_shows_on_the_other_with_its_bots_and_its_rename_and_delete_come_back() {
++    let room = MockRegistryServer::start().await;
++    let root = tempfile::tempdir().unwrap();
++    let desk = Device::new(root.path(), "desk", &room);
++    let laptop = Device::new(root.path(), "laptop", &room);
++
++    let made = desk.rpc(methods::CREATE_BOT, json!({ "name": "Atlas", "role": "" })).await;
++    let atlas = made["bot"]["chatId"].as_str().unwrap().to_owned();
++    let made = desk.rpc(methods::CREATE_BOT_SECTION, json!({ "name": "Ops" })).await;
++    let ops = made["section"]["id"].as_str().unwrap().to_owned();
++    desk.rpc(methods::FILE_BOT, json!({ "chatId": atlas, "sectionId": ops })).await;
++
++    until_listing(&laptop, "Atlas listed under Ops", |l| {
++        sections(l) == [(ops.clone(), "Ops".to_owned())] && section_of(l, &atlas) == ops.as_str()
++    })
++    .await;
++
++    laptop.rpc(methods::RENAME_BOT_SECTION, json!({ "id": ops, "name": "Operations" })).await;
++    until_listing(&desk, "the rename", |l| sections(l) == [(ops.clone(), "Operations".to_owned())]).await;
++
++    desk.rpc(methods::DELETE_BOT_SECTION, json!({ "id": ops })).await;
++    until_listing(&laptop, "Atlas back in Unassigned", |l| sections(l).is_empty() && section_of(l, &atlas).is_null()).await;
++
++    desk.core.sessions.shutdown().await;
++    laptop.core.sessions.shutdown().await;
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn a_section_rename_wins_over_one_its_device_had_seen_from_a_clock_running_ahead() {
++    let room = MockRegistryServer::start().await;
++    let root = tempfile::tempdir().unwrap();
++    let desk = Device::new(root.path(), "desk", &room);
++    let laptop = Device::new(root.path(), "laptop", &room);
++    let made = desk.rpc(methods::CREATE_BOT_SECTION, json!({ "name": "Ops" })).await;
++    let ops = made["section"]["id"].as_str().unwrap().to_owned();
++    until_listing(&laptop, "Ops", |l| sections(l).len() == 1).await;
++
++    let an_hour_ahead = chrono::Utc::now().timestamp_millis() + 3_600_000;
++    let phone_rename = json!({
++        "batch": "phone-1",
++        "ops": [{
++            "kind": "botSections",
++            "id": ops,
++            "op": "update",
++            "set": { "name": "Phone's name" },
++            "hlc": zeron_doc::encode_hlc(an_hour_ahead, 0, "phone"),
++        }],
++    });
++    assert_eq!(room.http_push("phone", &phone_rename.to_string()).0, 200);
++    until_listing(&laptop, "the phone's rename", |l| sections(l) == [(ops.clone(), "Phone's name".to_owned())]).await;
++
++    laptop.rpc(methods::RENAME_BOT_SECTION, json!({ "id": ops, "name": "Operations" })).await;
++    for device in [&desk, &laptop] {
++        until_listing(device, "the laptop's rename", |l| sections(l) == [(ops.clone(), "Operations".to_owned())]).await;
++    }
++
++    desk.core.sessions.shutdown().await;
++    laptop.core.sessions.shutdown().await;
++}
+diff --git a/crates/rpc/src/lib.rs b/crates/rpc/src/lib.rs
+index e1999e28358452628b7966ded83bb2b1097fb516..54fc1ab919251f224db991f95d99432d4f28f2d4 100644
+--- a/crates/rpc/src/lib.rs
++++ b/crates/rpc/src/lib.rs
+@@ -335,6 +335,10 @@ pub mod methods {
+     pub const LIST_BOTS: &str = "ListBots";
+     pub const CREATE_BOT: &str = "CreateBot";
+     pub const EDIT_BOT: &str = "EditBot";
++    pub const FILE_BOT: &str = "FileBot";
++    pub const CREATE_BOT_SECTION: &str = "CreateBotSection";
++    pub const RENAME_BOT_SECTION: &str = "RenameBotSection";
++    pub const DELETE_BOT_SECTION: &str = "DeleteBotSection";
+     pub const LIST_SCHEDULED_TASKS: &str = "ListScheduledTasks";
+     pub const UPSERT_SCHEDULED_TASK: &str = "UpsertScheduledTask";
+     pub const DELETE_SCHEDULED_TASK: &str = "DeleteScheduledTask";
+-- 
+2.50.1
+
