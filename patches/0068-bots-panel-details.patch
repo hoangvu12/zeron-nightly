@@ -1,0 +1,1336 @@
+From 8060f8b4fba2dab4663f724d1743b0b4a89ae9eb Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Sun, 13 Dec 2026 16:15:00 +0000
+Subject: [PATCH] Bots: bot panel Details tab
+
+---
+ apps/zgx/src/bots.rs                          |   8 +
+ apps/zgx/src/plugins/preview.rs               |   1 +
+ apps/zgx/ui/account/bots.luau                 |  19 +-
+ apps/zgx/ui/bots_stub.luau                    |  26 +-
+ apps/zgx/ui/locales/en.json                   |   9 +-
+ apps/zgx/ui/locales/zh-Hans.json              |   9 +-
+ apps/zgx/ui/screens/bots/panel.luau           | 260 ++++++++++++++++++
+ apps/zgx/ui/screens/panel/init.luau           |  36 +++
+ apps/zgx/ui/screens/panel/state.luau          |   5 +-
+ apps/zgx/ui/screens/settings/chimes.luau      |  13 +-
+ apps/zgx/ui/templates/zeron-v2/.base.json     |   2 +-
+ .../zeron-v2/screens/panel/init.luau          |  36 +++
+ apps/zgx/ui/tests/bots_panel.test.luau        |  71 +++++
+ apps/zgx/ui/tests/chimes.test.luau            |  13 +
+ crates/doc/src/registry.rs                    |   2 +-
+ crates/doc/src/registry/bots.rs               |  37 ++-
+ crates/engine/src/bots.rs                     |  40 ++-
+ crates/engine/src/desktop_notify.rs           |  40 ++-
+ crates/engine/src/sessions.rs                 |  15 +-
+ crates/engine/src/workspace_host.rs           |   4 +-
+ crates/engine/tests/bots.rs                   |  89 +++++-
+ crates/engine/tests/bots_move.rs              |  79 ++++++
+ 22 files changed, 786 insertions(+), 28 deletions(-)
+ create mode 100644 apps/zgx/ui/screens/bots/panel.luau
+ create mode 100644 apps/zgx/ui/tests/bots_panel.test.luau
+ create mode 100644 crates/engine/tests/bots_move.rs
+
+diff --git a/apps/zgx/src/bots.rs b/apps/zgx/src/bots.rs
+index ac1cd98db3f4658487c7b854e27ff9da54bdd49f..141967167a1dad6eb2c8899dc2a9d5722e9d2e48 100644
+--- a/apps/zgx/src/bots.rs
++++ b/apps/zgx/src/bots.rs
+@@ -3,6 +3,7 @@
+ //!
+ //!   bots.list                    `{ bots }`
+ //!   bots.create { name, role }   `{ bot }`, its chat made on this device
++//!   bots.edit { chatId, name?, title?, role?, notifications?, deviceId? }
+ 
+ use zgx_script::{ScriptHost, Value};
+ 
+@@ -23,4 +24,11 @@ pub fn install(host: &ScriptHost) {
+             on("CreateBot", arg).await
+         }
+     });
++    host.async_action("bots.edit", |arg| {
++        let allowed = crate::plugins::preview::refuse("bots.edit");
++        async move {
++            allowed?;
++            on("EditBot", arg).await
++        }
++    });
+ }
+diff --git a/apps/zgx/src/plugins/preview.rs b/apps/zgx/src/plugins/preview.rs
+index efbfc0b3a7ce5dd31306d6a243c651ced14d9d68..cf9c1faa9c82c38277388c87f3adb173136371b0 100644
+--- a/apps/zgx/src/plugins/preview.rs
++++ b/apps/zgx/src/plugins/preview.rs
+@@ -101,6 +101,7 @@ pub const BLOCKED: &[&str] = &[
+     "scheduled.delete",
+     "scheduled.run",
+     "bots.create",
++    "bots.edit",
+     "github.disconnect",
+     "github.forget",
+     "engine.restart",
+diff --git a/apps/zgx/ui/account/bots.luau b/apps/zgx/ui/account/bots.luau
+index 83f29a0e1e1c365459de9455cf0d2e3b5fec30c7..658edb5cc408aee02908593bca1fc35282728fad 100644
+--- a/apps/zgx/ui/account/bots.luau
++++ b/apps/zgx/ui/account/bots.luau
+@@ -7,10 +7,19 @@
+ --   bots.refresh()            read them again
+ --   bots.watch()              keep reading them while the app runs
+ --   bots.create(name, role)   a promise of { bot }
++--   bots.edit(chatId, changes)  a promise; changes: any of name, title,
++--                             role, notifications, deviceId (moves its chat)
+ 
+ local M = {}
+ 
+-export type Bot = { chatId: string, name: string, role: string, createdAt: number }
++export type Bot = {
++	chatId: string,
++	name: string,
++	role: string,
++	title: string,
++	notifications: boolean,
++	createdAt: number,
++}
+ 
+ M.now = ui.state("bots", {} :: { Bot })
+ 
+@@ -46,4 +55,12 @@ function M.create(name: string, role: string): any
+ 	return call
+ end
+ 
++function M.edit(chat_id: string, changes: { [string]: any }): any
++	local params = table.clone(changes)
++	params.chatId = chat_id
++	local call = ui.call("bots.edit", params)
++	call:after(M.refresh, function() end)
++	return call
++end
++
+ return M
+diff --git a/apps/zgx/ui/bots_stub.luau b/apps/zgx/ui/bots_stub.luau
+index 5d8764ffce5ab2ebdea112493d9ce13f83ca5bcb..1c525439e7919e427c1d72238e1bbc3f2f8b90f1 100644
+--- a/apps/zgx/ui/bots_stub.luau
++++ b/apps/zgx/ui/bots_stub.luau
+@@ -19,7 +19,7 @@ end
+ 
+ local function add(chat_id: string, name: string, role: string)
+ 	local all = table.clone(bots.now:peek())
+-	local bot = { chatId = chat_id, name = name, role = role, createdAt = #all + 1 }
++	local bot = { chatId = chat_id, name = name, role = role, title = "", notifications = true, createdAt = #all + 1 }
+ 	table.insert(all, bot)
+ 	bots.now:set(all)
+ 	return bot
+@@ -32,6 +32,30 @@ bots.create = function(name: string, role: string): any
+ 	return answered({ bot = add("a3", name, role) })
+ end
+ 
++bots.edit = function(chat_id: string, changes: { [string]: any }): any
++	local said_now: { string } = {}
++	for _, field in { "name", "title", "role", "notifications", "deviceId" } do
++		if changes[field] ~= nil then
++			table.insert(said_now, `{field}={tostring(changes[field])}`)
++		end
++	end
++	note(`edit:{chat_id}:{table.concat(said_now, ";")}`)
++	local all = table.clone(bots.now:peek())
++	for i, bot in all do
++		if bot.chatId == chat_id then
++			local edited = table.clone(bot)
++			for field, value in changes do
++				if field ~= "deviceId" then
++					edited[field] = value
++				end
++			end
++			all[i] = edited
++		end
++	end
++	bots.now:set(all)
++	return answered({})
++end
++
+ ui.command {
+ 	id = "fixture.bots",
+ 	run = function()
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 035c96068d8b8a8a4edaf88884b1235b18883e3e..3185c9768ebf96b5506f83f30ac3ae09df6cd01f 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -4396,6 +4396,13 @@
+     "name": "Name",
+     "role": "Role",
+     "role_placeholder": "What it does for you, and how. It reads this before every reply.",
+-    "couldnt_create": "Couldn't create the bot"
++    "couldnt_create": "Couldn't create the bot",
++    "title": "Title",
++    "details": "Details",
++    "save": "Save",
++    "home_device": "Home device",
++    "model": "Model",
++    "notifications": "Notifications",
++    "couldnt_save": "Couldn't save the bot"
+   }
+ }
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index 397ae5ef3c4e3e67e9d53a7ea60f3ed38679f702..71dfc196653a31fe68ea3728d03ab633069793a9 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -4396,6 +4396,13 @@
+     "name": "名称",
+     "role": "角色",
+     "role_placeholder": "它为你做什么、怎么做。每次回复前它都会读这段。",
+-    "couldnt_create": "无法创建机器人"
++    "couldnt_create": "无法创建机器人",
++    "title": "头衔",
++    "details": "详情",
++    "save": "保存",
++    "home_device": "所在设备",
++    "model": "模型",
++    "notifications": "通知",
++    "couldnt_save": "无法保存机器人"
+   }
+ }
+diff --git a/apps/zgx/ui/screens/bots/panel.luau b/apps/zgx/ui/screens/bots/panel.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..e00a6b603cfa7249dbebed99dd64d55005ba78b0
+--- /dev/null
++++ b/apps/zgx/ui/screens/bots/panel.luau
+@@ -0,0 +1,260 @@
++--   Panel.title(chat_id)    the bot's name, for its tab
++--   Panel.Tab { chat }      the tab's body
++
++local ds = require("@ds")
++local locale = require("@ds/locale")
++local bots = require("@account/bots")
++local sessions = require("@account/sessions")
++local store = require("@app/screens/chat/store")
++local shared = require("@app/screens/chat/shared")
++
++local M = {}
++
++local function bot_of(chat_id: string): bots.Bot?
++	for _, bot in bots.now:get() do
++		if bot.chatId == chat_id then
++			return bot
++		end
++	end
++	return nil
++end
++
++local function chat_of(chat_id: string): any
++	for _, chat in sessions.now:get().chats or {} do
++		if chat.id == chat_id then
++			return chat
++		end
++	end
++	return nil
++end
++
++function M.is_bot(chat_id: string): boolean
++	return bot_of(chat_id) ~= nil
++end
++
++function M.title(chat_id: string): string
++	local bot = bot_of(chat_id)
++	return if bot then bot.name else ""
++end
++
++local function harness_label(chat: any): string
++	local id = chat.harness or chat.agent
++	for _, harness in (store.catalog:get() or {}).harnesses or {} do
++		if harness.id == id or harness.mark == id then
++			return harness.label
++		end
++	end
++	return if id then string.upper(string.sub(id, 1, 1)) .. string.sub(id, 2) else ""
++end
++
++local function model_label(chat: any): string
++	local harness = harness_label(chat)
++	if chat.model and chat.model ~= "" then
++		return `{harness} · {chat.model}`
++	end
++	return harness
++end
++
++local function failed(err: any)
++	ds.toast.show {
++		title = locale.s("bots.couldnt_save"),
++		body = if type(err) == "table" then err.message else tostring(err),
++		tone = "danger",
++	}
++end
++
++local function field(label_key: string, child: Node): Node
++	return ui.column {
++		w_full = true,
++		gap = "$space.1",
++		ui.text { ui.t(label_key), text_size = "$font.size.sm", weight = "$font.weight.medium", color = "$text.secondary" },
++		child,
++	}
++end
++
++local function Header(chat_id: string): Node
++	return ui.column {
++		w_full = true,
++		items = "center",
++		gap = "$space.1",
++		ds.Avatar { seed = chat_id, size = 56 },
++		ui.text {
++			function(): string
++				return M.title(chat_id)
++			end,
++			text_size = "$font.size.lg",
++			weight = "$font.weight.semibold",
++		},
++		ui.presence(function(): string
++			local bot = bot_of(chat_id)
++			return if bot then bot.title else ""
++		end, function(title: string): Node
++			if title == "" then
++				return ui.div {}
++			end
++			return ds.Badge { title }
++		end),
++	}
++end
++
++local Details = ui.component(function(props: { chat: string }): Node
++	local chat_id = props.chat
++	local saved = bot_of(chat_id)
++	local name = ui.use_state(if saved then saved.name else "")
++	local title = ui.use_state(if saved then saved.title else "")
++	local role = ui.use_state(if saved then saved.role else "")
++	local device = ui.use_state((chat_of(chat_id) or {}).device)
++	local notifications = ui.use_state(if saved then saved.notifications ~= false else true)
++	local saving = ui.use_state(false)
++
++	local function changed(): boolean
++		local bot = bot_of(chat_id)
++		return bot ~= nil and (name:get() ~= bot.name or title:get() ~= bot.title or role:get() ~= bot.role)
++	end
++
++	local function save()
++		saving:set(true)
++		bots.edit(chat_id, { name = name:peek(), title = title:peek(), role = role:peek() }):after(function()
++			saving:set(false)
++		end, function(err: any)
++			saving:set(false)
++			failed(err)
++		end)
++	end
++
++	local function edit_now(changes: { [string]: any }, undo: () -> ())
++		bots.edit(chat_id, changes):after(function() end, function(err: any)
++			undo()
++			failed(err)
++		end)
++	end
++
++	return ui.column {
++		id = "bot-details",
++		w_full = true,
++		gap = "$space.4",
++		ui.row {
++			w_full = true,
++			gap = "$space.3",
++			ui.column {
++				grow = 1,
++				min_w = 0,
++				field("bots.name", ds.TextField { value = name, name = locale.s("bots.name"), w_full = true }),
++			},
++			ui.column {
++				grow = 1,
++				min_w = 0,
++				field("bots.title", ds.TextField { value = title, name = locale.s("bots.title"), w_full = true }),
++			},
++		},
++		field(
++			"bots.role",
++			ds.TextArea {
++				value = role,
++				name = locale.s("bots.role"),
++				placeholder = locale.s("bots.role_placeholder"),
++				rows = 4,
++				max_rows = 12,
++				w_full = true,
++				on_submit = function()
++					if changed() then
++						save()
++					end
++				end,
++			}
++		),
++		ui.presence(changed, function(show: boolean): Node
++			if not show then
++				return ui.div {}
++			end
++			return ui.row {
++				w_full = true,
++				justify = "end",
++				ds.Button {
++					locale.s("bots.save"),
++					tone = "primary",
++					size = "sm",
++					disabled = function(): boolean
++						return saving:get() or string.match(name:get(), "%S") == nil
++					end,
++					on_click = save,
++				},
++			}
++		end),
++		ds.Settings.Group {
++			ds.Settings.Row {
++				icon = "laptop",
++				label = ui.t("bots.home_device"),
++				control = ds.Select {
++					value = device,
++					name = locale.s("bots.home_device"),
++					size = "sm",
++					options = function(): { any }
++						local out = {}
++						for _, d in sessions.computers(sessions.devices:get(), true) do
++							table.insert(out, { value = d.id, label = d.name })
++						end
++						return out
++					end,
++					on_change = function(to: string)
++						local from = (chat_of(chat_id) or {}).device
++						edit_now({ deviceId = to }, function()
++							device:set(from)
++						end)
++					end,
++				},
++			},
++			ds.Settings.Row {
++				icon = "magic-stick",
++				label = ui.t("bots.model"),
++				value = function(): string
++					local chat = chat_of(chat_id)
++					return if chat then model_label(chat) else ""
++				end,
++				on_click = function()
++					shared.open_model_picker()
++				end,
++			},
++			ds.Settings.Row {
++				icon = "bell",
++				label = ui.t("bots.notifications"),
++				control = ds.Switch {
++					value = notifications,
++					label = locale.s("bots.notifications"),
++					on_change = function(on: boolean)
++						edit_now({ notifications = on }, function()
++							notifications:set(not on)
++						end)
++					end,
++				},
++			},
++		},
++	}
++end)
++
++function M.Tab(props: { chat: string }): Node
++	return ui.scroll {
++		grow = 1,
++		w_full = true,
++		ui.column {
++			w_full = true,
++			p = "$space.4",
++			gap = "$space.4",
++			Header(props.chat),
++			ds.Tabs {
++				value = ui.state("bot_panel_tab", "details"),
++				options = { { value = "details", label = ui.t("bots.details") } },
++			},
++			ui.presence(function(): boolean
++				return M.is_bot(props.chat)
++			end, function(known: boolean): Node
++				if not known then
++					return ui.div {}
++				end
++				return Details { chat = props.chat }
++			end),
++		},
++	}
++end
++
++return M
+diff --git a/apps/zgx/ui/screens/panel/init.luau b/apps/zgx/ui/screens/panel/init.luau
+index 5d71c81762f8f7367ca190f4c8373884f6850caf..8064173203130376a1c2dff1bef802534aac361e 100644
+--- a/apps/zgx/ui/screens/panel/init.luau
++++ b/apps/zgx/ui/screens/panel/init.luau
+@@ -175,8 +175,27 @@ do
+ 	end
+ end
+ 
++type BotModule = {
++	is_bot: (chat_id: string) -> boolean,
++	title: (chat_id: string) -> string,
++	Tab: (props: { chat: string }) -> Node,
++}
++local Bot: BotModule? = nil
++do
++	local ok, found = pcall(function(): BotModule
++		return (require :: any)("@app/screens/bots/panel")
++	end)
++	if ok then
++		Bot = found
++	else
++		print(`zeron-zgx: the panel's bot tab didn't load: {found}`)
++	end
++end
++
+ type Tab = state.Tab
+ 
++local bot_tab_opened_once = ui.state("panel_bot_tab_opened_once", {} :: { [string]: boolean })
++
+ local M = {}
+ 
+ -- A key nothing took on its way to the window's root (the shell's
+@@ -638,6 +657,9 @@ function M.tab_menu(tab: Tab): { any }
+ end
+ 
+ local function title_of(tab: Tab): (string, boolean)
++	if tab.kind == "bot" and Bot then
++		return Bot.title(tab.chat or ""), false
++	end
+ 	if (tab.kind == "side_chat" or tab.kind == "subagent") and Lanes then
+ 		return Lanes.title(tab), false
+ 	end
+@@ -684,6 +706,16 @@ M.Panel = ui.component(function(props: Props): Node
+ 	local key = ui.computed(function(): string?
+ 		return state.key(read(session), read(project), read(page)) or (if props.no_project then state.NO_PROJECT else nil)
+ 	end)
++	ui.effect(function()
++		local k = key:get()
++		local chat = if k and string.sub(k, 1, 5) == "chat:" then string.sub(k, 6) else nil
++		if not (Bot and chat and Bot.is_bot(chat)) or bot_tab_opened_once:peek()[k :: string] then
++			return
++		end
++		bot_tab_opened_once:set_key(k :: string, true)
++		local id = state.open(k :: string, "bot", { chat = chat })
++		state.move(k :: string, id, 1)
++	end)
+ 	-- The last tab closed, closing the panel with it: still shown, its
+ 	-- chip and its view, until the panel has eased shut (or opens again,
+ 	-- or another session's shows), so the panel shuts on what it showed,
+@@ -850,6 +882,7 @@ M.Panel = ui.component(function(props: Props): Node
+ 					return ui.image { src = path, w = 14, h = 14, fit = "contain", rounded = "$radius.sm" }
+ 				end)
+ 			elseif tab.kind == "plugin" then Icon { name = (tab.icon or "widget") :: any, size = 14 }
++			elseif tab.kind == "bot" then ds.Avatar { seed = tab.chat or "", size = 14 }
+ 			elseif (tab.kind == "side_chat" or tab.kind == "subagent") and Lanes then Icon { name = Lanes.icon(tab) :: any, size = 14 }
+ 			else ui.presence(function(): string
+ 				-- (A file tab's file by its name; none yet, "": by the file,
+@@ -1373,6 +1406,9 @@ M.Panel = ui.component(function(props: Props): Node
+ 	-- tab is another view; each keeps its state outside, so coming back
+ 	-- finds it as it was).
+ 	local function body(k: string, tab: Tab): Node
++		if tab.kind == "bot" and Bot then
++			return Bot.Tab { chat = tab.chat or "" }
++		end
+ 		if (tab.kind == "side_chat" or tab.kind == "subagent") and Lanes then
+ 			return Lanes.Tab { tab = tab }
+ 		end
+diff --git a/apps/zgx/ui/screens/panel/state.luau b/apps/zgx/ui/screens/panel/state.luau
+index c8b91a3fcb979732cbedbf4dcb31673bffbe6ab1..7eae3c5bbe8c206e2d041bcede27eb14eb3c4568 100644
+--- a/apps/zgx/ui/screens/panel/state.luau
++++ b/apps/zgx/ui/screens/panel/state.luau
+@@ -17,7 +17,7 @@
+ 
+ local M = {}
+ 
+-export type Kind = "files" | "terminal" | "plugin" | "browser" | "side_chat" | "subagent"
++export type Kind = "files" | "terminal" | "plugin" | "browser" | "side_chat" | "subagent" | "bot"
+ export type Tab = {
+ 	id: string,
+ 	kind: Kind,
+@@ -180,6 +180,9 @@ function M.open(key: string, kind: Kind, extra: { [string]: any }?): string
+ 	if (kind == "side_chat" or kind == "subagent") and extra then
+ 		tab.chat, tab.title, tab.data = extra.chat, extra.title, extra.data
+ 	end
++	if kind == "bot" and extra then
++		tab.chat = extra.chat
++	end
+ 	if kind == "terminal" and extra then
+ 		-- (A run action's: its name, and what runs it.)
+ 		tab.title, tab.run = extra.title, extra.run
+diff --git a/apps/zgx/ui/screens/settings/chimes.luau b/apps/zgx/ui/screens/settings/chimes.luau
+index 28dfc4aa064707f71de72e3ef1dca4f91e7d48b0..dd84de6390b794f5d7051fe2e40a5b21463e6f56 100644
+--- a/apps/zgx/ui/screens/settings/chimes.luau
++++ b/apps/zgx/ui/screens/settings/chimes.luau
+@@ -23,6 +23,7 @@
+ local host = require("@app/screens/settings/host")
+ local sessions = require("@account/sessions")
+ local prefs = require("@app/screens/settings/prefs")
++local bots = require("@account/bots")
+ 
+ local M = {}
+ 
+@@ -75,6 +76,12 @@ ui.effect(function()
+ 		return
+ 	end
+ 	local before = seen:peek()
++	local quiet: { [string]: boolean } = {}
++	for _, bot in bots.now:get() do
++		if bot.notifications == false then
++			quiet[bot.chatId] = true
++		end
++	end
+ 	local after: { [string]: Seen } = {}
+ 	local waits = table.clone(settling:peek())
+ 	local moved = false
+@@ -89,7 +96,7 @@ ui.effect(function()
+ 			waits[c.id] = nil
+ 			moved = true
+ 		end
+-		if was ~= nil then
++		if was ~= nil and not quiet[c.id] then
+ 			if was.status ~= status and SOUND[status] then
+ 				ring = louder(ring, SOUND[status])
+ 			end
+@@ -99,12 +106,12 @@ ui.effect(function()
+ 			end
+ 		end
+ 	end
+-	for _, list in now.children or {} do
++	for parent, list in now.children or {} do
+ 		for _, c in list do
+ 			local status = c.status or ""
+ 			local was = before[c.id]
+ 			after[c.id] = { status = status }
+-			if was ~= nil and was.status ~= status and rings_below(c, status) then
++			if was ~= nil and not quiet[parent] and was.status ~= status and rings_below(c, status) then
+ 				ring = louder(ring, SOUND[status])
+ 			end
+ 		end
+diff --git a/apps/zgx/ui/templates/zeron-v2/.base.json b/apps/zgx/ui/templates/zeron-v2/.base.json
+index d01a410d43aa98f9a5551dce4ca13c1efeee6388..9aedb32aabb7650d4a5a53da3e32ebef3ba082c3 100644
+--- a/apps/zgx/ui/templates/zeron-v2/.base.json
++++ b/apps/zgx/ui/templates/zeron-v2/.base.json
+@@ -3,7 +3,7 @@
+   "ds/tokens.luau": "0575770327f5e5f2",
+   "screens/chat/composer.luau": "c100b0614026fa33",
+   "screens/chat/lane_tab.luau": "a9de653312018e30",
+-  "screens/panel/init.luau": "a0df0db6e977845f",
++  "screens/panel/init.luau": "1ca546c3deea78b2",
+   "screens/shell/init.luau": "a537b2952cca2cfb",
+   "screens/shell/page.luau": "c60a2e8010d8068e",
+   "screens/shell/view.luau": "95dec891b31add1d"
+diff --git a/apps/zgx/ui/templates/zeron-v2/screens/panel/init.luau b/apps/zgx/ui/templates/zeron-v2/screens/panel/init.luau
+index 25ad27e9d8a6b8be8bf8abf6b96284c75940a6f3..908279696e71a43e65472a6c14642f49cbed40a2 100644
+--- a/apps/zgx/ui/templates/zeron-v2/screens/panel/init.luau
++++ b/apps/zgx/ui/templates/zeron-v2/screens/panel/init.luau
+@@ -153,8 +153,27 @@ do
+ 	end
+ end
+ 
++type BotModule = {
++	is_bot: (chat_id: string) -> boolean,
++	title: (chat_id: string) -> string,
++	Tab: (props: { chat: string }) -> Node,
++}
++local Bot: BotModule? = nil
++do
++	local ok, found = pcall(function(): BotModule
++		return (require :: any)("@app/screens/bots/panel")
++	end)
++	if ok then
++		Bot = found
++	else
++		print(`zeron-zgx: the panel's bot tab didn't load: {found}`)
++	end
++end
++
+ type Tab = state.Tab
+ 
++local bot_tab_opened_once = ui.state("panel_bot_tab_opened_once", {} :: { [string]: boolean })
++
+ local M = {}
+ 
+ -- A key nothing took on its way to the window's root (the shell's
+@@ -571,6 +590,9 @@ function M.tab_menu(tab: Tab): { any }
+ end
+ 
+ local function title_of(tab: Tab): (string, boolean)
++	if tab.kind == "bot" and Bot then
++		return Bot.title(tab.chat or ""), false
++	end
+ 	if (tab.kind == "side_chat" or tab.kind == "subagent") and Lanes then
+ 		return Lanes.title(tab), false
+ 	end
+@@ -626,6 +648,16 @@ M.Panel = ui.component(function(props: Props): Node
+ 	local key = ui.computed(function(): string?
+ 		return state.key(read(session), read(project), read(page))
+ 	end)
++	ui.effect(function()
++		local k = key:get()
++		local chat = if k and string.sub(k, 1, 5) == "chat:" then string.sub(k, 6) else nil
++		if not (Bot and chat and Bot.is_bot(chat)) or bot_tab_opened_once:peek()[k :: string] then
++			return
++		end
++		bot_tab_opened_once:set_key(k :: string, true)
++		local id = state.open(k :: string, "bot", { chat = chat })
++		state.move(k :: string, id, 1)
++	end)
+ 	local function tabs(): { Tab }
+ 		return state.of(key:get()).tabs
+ 	end
+@@ -746,6 +778,7 @@ M.Panel = ui.component(function(props: Props): Node
+ 					return ui.image { src = path, w = 14, h = 14, fit = "contain", rounded = "$radius.sm" }
+ 				end)
+ 			elseif tab.kind == "plugin" then Icon { name = (tab.icon or "widget") :: any, size = 14 }
++			elseif tab.kind == "bot" then ds.Avatar { seed = tab.chat or "", size = 14 }
+ 			elseif (tab.kind == "side_chat" or tab.kind == "subagent") and Lanes then Icon { name = Lanes.icon(tab) :: any, size = 14 }
+ 			else ui.presence(function(): string
+ 				-- (A file tab's file by its name; none yet, "": by the file,
+@@ -1260,6 +1293,9 @@ M.Panel = ui.component(function(props: Props): Node
+ 	-- tab is another view; each keeps its state outside, so coming back
+ 	-- finds it as it was).
+ 	local function body(k: string, tab: Tab): Node
++		if tab.kind == "bot" and Bot then
++			return Bot.Tab { chat = tab.chat or "" }
++		end
+ 		if (tab.kind == "side_chat" or tab.kind == "subagent") and Lanes then
+ 			return Lanes.Tab { tab = tab }
+ 		end
+diff --git a/apps/zgx/ui/tests/bots_panel.test.luau b/apps/zgx/ui/tests/bots_panel.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..05661978c4a7efeccedb33b6c8bfa534e8280ad1
+--- /dev/null
++++ b/apps/zgx/ui/tests/bots_panel.test.luau
+@@ -0,0 +1,71 @@
++local PANEL = "#bot-details"
++
++local function open_scout(): any
++	local app = mount("shell_fixture.luau")
++	app:resize(1400, 900)
++	app:frames(30)
++	app:command("fixture.bots")
++	app:frames(20)
++	app:click('#shell-sidebar >> role:button "Scout"')
++	app:frames(20)
++	app:click('#titlebar >> role:button "Panel"')
++	expect(app:wait(PANEL, { timeout_ms = 15000 })).to_be(true)
++	app:frames(30)
++	return app
++end
++
++local function shows(app: any, text: string): boolean
++	return string.find(app:tree(PANEL), text, 1, true) ~= nil
++end
++
++test("bot panel: a bot chat's panel opens on the bot's Details: its name, role, home device, model and notifications", function()
++	local app = open_scout()
++	expect(app:has('#shell-files >> role:tab "Scout"')).to_be(true)
++	expect(shows(app, "Review pull requests.")).to_be(true)
++	expect(app:tree(`{PANEL} >> role:button "Home device"`)).to_contain("devbox")
++	expect(app:tree(`{PANEL} >> role:button "Model"`)).to_contain("Cursor")
++	expect(app:tree(`{PANEL} >> role:switch "Notifications"`)).never.to_contain("unchecked")
++	expect(app:has(`{PANEL} >> role:button "Save"`)).to_be(false)
++	expect(app:error()).to_be(nil)
++end)
++
++test("bot panel: a normal chat's panel has no bot tab", function()
++	local app = mount("shell_fixture.luau")
++	app:resize(1400, 900)
++	app:frames(30)
++	app:command("fixture.bots")
++	app:frames(20)
++	app:click('#shell-sidebar >> role:button "Tidy the tests"')
++	app:frames(20)
++	app:click('#titlebar >> role:button "Panel"')
++	app:frames(60)
++	expect(app:has(PANEL)).to_be(false)
++end)
++
++test("bot panel: a changed name, title and role are saved together with Save", function()
++	local app = open_scout()
++	app:type(`{PANEL} >> role:textbox "Title"`, "Reviewer")
++	app:frames(10)
++	app:click(`{PANEL} >> role:button "Save"`)
++	app:frames(30)
++	expect(app:state("bots_calls")).to_be("edit:b2:name=Scout;title=Reviewer;role=Review pull requests.")
++	expect(app:has(`{PANEL} >> role:button "Save"`)).to_be(false)
++	expect(shows(app, "Reviewer")).to_be(true)
++end)
++
++test("bot panel: a bot is moved to another device as it's picked", function()
++	local app = open_scout()
++	app:click(`{PANEL} >> role:button "Home device"`)
++	app:frames(10)
++	app:click('role:menuitem "MacBook Pro"')
++	app:frames(30)
++	expect(app:state("bots_calls")).to_be("edit:b2:deviceId=mac")
++end)
++
++test("bot panel: the notifications switch saves at once", function()
++	local app = open_scout()
++	app:click(`{PANEL} >> role:switch "Notifications"`)
++	app:frames(20)
++	expect(app:state("bots_calls")).to_be("edit:b2:notifications=false")
++	expect(app:tree(`{PANEL} >> role:switch "Notifications"`)).to_contain("unchecked")
++end)
+diff --git a/apps/zgx/ui/tests/chimes.test.luau b/apps/zgx/ui/tests/chimes.test.luau
+index 78426b0f0c95499e93f24a7c8eb8239647c9ff53..703541fd8fd0da18a3492ccf4a3a29f5b1e457c3 100644
+--- a/apps/zgx/ui/tests/chimes.test.luau
++++ b/apps/zgx/ui/tests/chimes.test.luau
+@@ -139,3 +139,16 @@ test("chimes: a chat under a session rings once as it asks, at any depth; a side
+ 	publish(app, top, under("failed", "failed"))
+ 	expect(table.concat(played(app), ",")).to_be("request,attention")
+ end)
++
++test("chimes: a bot with notifications off never rings, and the other chats still do", function()
++	local app = open({ chat("quiet", "working", "t1"), chat("a", "working", "t1") })
++	app:set_state("bots", { { chatId = "quiet", name = "Patchy", role = "", title = "", notifications = false, createdAt = 1 } })
++	app:frames(2)
++	publish(app, { chat("quiet", "input", "t1"), chat("a", "working", "t1") })
++	publish(app, { chat("quiet", "done", "t2"), chat("a", "working", "t1") })
++	settle(app)
++	expect(#played(app)).to_be(0)
++	publish(app, { chat("quiet", "done", "t2"), chat("a", "done", "t2") })
++	settle(app)
++	expect(table.concat(played(app), ",")).to_be("done")
++end)
+diff --git a/crates/doc/src/registry.rs b/crates/doc/src/registry.rs
+index 8cdc2fc2fa6dbed42cb4beda12794ff3f11c4a03..aa3457ca77bbc8ea5bfe6e1aef4fe8e3c5565bc4 100644
+--- a/crates/doc/src/registry.rs
++++ b/crates/doc/src/registry.rs
+@@ -46,7 +46,7 @@ pub const KIND_SIDEBAR_PINS: &str = "sidebarPins";
+ /// A repository's name and icon, shared by its copies; see `repository_looks`.
+ pub const KIND_REPOSITORY_LOOKS: &str = "repositoryLooks";
+ mod bots;
+-pub use bots::{Bot, KIND_BOTS};
++pub use bots::{Bot, BotEdit, KIND_BOTS};
+ mod cloud_agents;
+ pub use cloud_agents::{CloudAgentChoice, CloudAgentChoices, KIND_CLOUD_AGENTS};
+ mod device_endpoints;
+diff --git a/crates/doc/src/registry/bots.rs b/crates/doc/src/registry/bots.rs
+index 0e847ae34b85d1b5a99ffb80deba3fe0315c5be3..23a1bc1a814edb5a2e097afb9a7aa4563b09f212 100644
+--- a/crates/doc/src/registry/bots.rs
++++ b/crates/doc/src/registry/bots.rs
+@@ -4,6 +4,8 @@ pub const KIND_BOTS: &str = "bots";
+ 
+ const NAME: &str = "name";
+ const ROLE: &str = "role";
++const TITLE: &str = "title";
++const NOTIFICATIONS: &str = "notifications";
+ const CREATED_AT: &str = "createdAt";
+ 
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+@@ -12,9 +14,19 @@ pub struct Bot {
+     pub chat_id: String,
+     pub name: String,
+     pub role: String,
++    pub title: String,
++    pub notifications: bool,
+     pub created_at: i64,
+ }
+ 
++#[derive(Debug, Default)]
++pub struct BotEdit<'a> {
++    pub name: Option<&'a str>,
++    pub role: Option<&'a str>,
++    pub title: Option<&'a str>,
++    pub notifications: Option<bool>,
++}
++
+ impl Bot {
+     fn of_row(row: &RegistryRow) -> Self {
+         let text = |field: &str| row.fields.get(field).and_then(Value::as_str).unwrap_or_default().to_owned();
+@@ -22,6 +34,8 @@ impl Bot {
+             chat_id: row.id.clone(),
+             name: text(NAME),
+             role: text(ROLE),
++            title: text(TITLE),
++            notifications: row.fields.get(NOTIFICATIONS).and_then(Value::as_bool).unwrap_or(true),
+             created_at: row.fields.get(CREATED_AT).and_then(Value::as_i64).unwrap_or_default(),
+         }
+     }
+@@ -37,17 +51,28 @@ impl RegistryDoc {
+     }
+ 
+     pub fn create_bot(&mut self, bot: &Bot) -> Result<(), String> {
+-        let set = fields([(NAME, json!(bot.name)), (ROLE, json!(bot.role)), (CREATED_AT, json!(bot.created_at))]);
++        let set = fields([
++            (NAME, json!(bot.name)),
++            (ROLE, json!(bot.role)),
++            (TITLE, json!(bot.title)),
++            (NOTIFICATIONS, json!(bot.notifications)),
++            (CREATED_AT, json!(bot.created_at)),
++        ]);
+         self.write_bot(&bot.chat_id, OpKind::Upsert, set)
+     }
+ 
+     /// Writes only the fields given, so an edit of the role made on one
+     /// device never undoes a rename made on another.
+-    pub fn edit_bot(&mut self, chat_id: &str, name: Option<&str>, role: Option<&str>) -> Result<(), String> {
+-        let set: BTreeMap<String, Value> = [(NAME, name), (ROLE, role)]
+-            .into_iter()
+-            .filter_map(|(field, value)| Some((field.to_owned(), json!(value?))))
+-            .collect();
++    pub fn edit_bot(&mut self, chat_id: &str, edit: &BotEdit) -> Result<(), String> {
++        let set: BTreeMap<String, Value> = [
++            (NAME, edit.name.map(|v| json!(v))),
++            (ROLE, edit.role.map(|v| json!(v))),
++            (TITLE, edit.title.map(|v| json!(v))),
++            (NOTIFICATIONS, edit.notifications.map(|v| json!(v))),
++        ]
++        .into_iter()
++        .filter_map(|(field, value)| Some((field.to_owned(), value?)))
++        .collect();
+         if set.is_empty() {
+             return Ok(());
+         }
+diff --git a/crates/engine/src/bots.rs b/crates/engine/src/bots.rs
+index 070a626c2c5c53453335f5ffb90301190f4876ed..b4dede399c5a04c8fdeba7ef49547d47a4c51631 100644
+--- a/crates/engine/src/bots.rs
++++ b/crates/engine/src/bots.rs
+@@ -1,11 +1,12 @@
+ use serde::Deserialize;
+ use serde_json::{Value, json};
+-use zeron_doc::Bot;
++use zeron_doc::{Bot, BotEdit};
+ use zeron_rpc::methods;
+ 
+ use crate::workspace_host::WorkspaceHost;
+ 
+ const MAX_NAME_CHARS: usize = 60;
++const MAX_TITLE_CHARS: usize = 40;
+ 
+ pub fn handles(method: &str) -> bool {
+     matches!(method, methods::LIST_BOTS | methods::CREATE_BOT | methods::EDIT_BOT)
+@@ -25,6 +26,9 @@ struct Edit {
+     chat_id: String,
+     name: Option<String>,
+     role: Option<String>,
++    title: Option<String>,
++    notifications: Option<bool>,
++    device_id: Option<String>,
+ }
+ 
+ fn checked_name(name: &str) -> Result<&str, String> {
+@@ -36,6 +40,14 @@ fn checked_name(name: &str) -> Result<&str, String> {
+     }
+ }
+ 
++fn checked_title(title: &str) -> Result<&str, String> {
++    let title = title.trim();
++    if title.chars().count() > MAX_TITLE_CHARS {
++        return Err(format!("A bot's title is at most {MAX_TITLE_CHARS} characters"));
++    }
++    Ok(title)
++}
++
+ fn parsed<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, String> {
+     serde_json::from_value(params).map_err(|e| e.to_string())
+ }
+@@ -49,6 +61,8 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+                 chat_id: crate::new_id(),
+                 name: checked_name(&create.name)?.to_owned(),
+                 role: create.role.trim().to_owned(),
++                title: String::new(),
++                notifications: true,
+                 created_at: crate::now_ms(),
+             };
+             workspace.create_bot(&bot)?;
+@@ -65,7 +79,16 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+                 return Err("No such bot".into());
+             }
+             let name = edit.name.as_deref().map(checked_name).transpose()?;
+-            workspace.edit_bot(&edit.chat_id, name, edit.role.as_deref().map(str::trim))?;
++            let changes = BotEdit {
++                name,
++                role: edit.role.as_deref().map(str::trim),
++                title: edit.title.as_deref().map(checked_title).transpose()?,
++                notifications: edit.notifications,
++            };
++            if let Some(device) = &edit.device_id {
++                move_to(workspace, &edit.chat_id, device)?;
++            }
++            workspace.edit_bot(&edit.chat_id, &changes)?;
+             if let Some(name) = name {
+                 workspace.rename_chat(&edit.chat_id, name).map_err(|e| e.to_string())?;
+             }
+@@ -74,6 +97,19 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+     }
+ }
+ 
++fn move_to(workspace: &WorkspaceHost, chat_id: &str, device: &str) -> Result<(), String> {
++    let chat = workspace.chat(chat_id).map_err(|e| e.to_string())?.ok_or("No such bot")?;
++    if chat.device_id == device {
++        return Ok(());
++    }
++    let devices = workspace.read_devices().map_err(|e| e.to_string())?;
++    if !devices.iter().any(|known| known.id == device) {
++        return Err("A bot can only move to one of your devices".into());
++    }
++    workspace.set_chat_host(chat_id, device).map_err(|e| e.to_string())?;
++    Ok(())
++}
++
+ pub fn instructions(workspace: &WorkspaceHost, chat_id: &str) -> Option<String> {
+     let bot = workspace.bot(chat_id)?;
+     let mut text = format!("You are {}, a bot in Zeron: a teammate the person talks to in this chat.", bot.name);
+diff --git a/crates/engine/src/desktop_notify.rs b/crates/engine/src/desktop_notify.rs
+index 331d2d1544331bc8f7b18100f84d9ecca00259ab..aaf64c2c7eb1a3727adb9a8f86c01ffa78cbee3b 100644
+--- a/crates/engine/src/desktop_notify.rs
++++ b/crates/engine/src/desktop_notify.rs
+@@ -387,6 +387,7 @@ struct Notifier {
+     device: String,
+     focus: ViewportFocus,
+     post: Post,
++    muted: Box<dyn Fn(&str) -> bool + Send>,
+     baselines: HashMap<String, SessionNotificationState>,
+     /// Finishes waiting to stand ([`DONE_SETTLE`]): chat → its title and
+     /// when it rings.
+@@ -402,6 +403,7 @@ impl Notifier {
+             device,
+             focus,
+             post,
++            muted: Box::new(|_| false),
+             baselines: HashMap::new(),
+             settling: HashMap::new(),
+             connectivity: ConnectivityNotificationState::default(),
+@@ -492,7 +494,8 @@ impl Notifier {
+         self.post_due(due);
+     }
+ 
+-    fn post_due(&mut self, due: Vec<(String, String, String)>) {
++    fn post_due(&mut self, mut due: Vec<(String, String, String)>) {
++        due.retain(|(_, _, chat_id)| !(self.muted)(chat_id));
+         if due.is_empty() || self.allowed().is_none() {
+             return;
+         }
+@@ -575,6 +578,8 @@ pub(crate) fn spawn(core: &crate::EngineCore, data_dir: PathBuf) -> tokio::task:
+         core.viewport_focus.clone(),
+         Box::new(zeron_notify::post),
+     );
++    let workspace = core.workspace.clone();
++    notifier.muted = Box::new(move |chat| workspace.bot(chat).is_some_and(|bot| !bot.notifications));
+     tokio::spawn(async move {
+         const UPDATE_DEBOUNCE: Duration = Duration::from_secs(1);
+         // Seed every baseline silently.
+@@ -1005,6 +1010,39 @@ mod tests {
+     }
+ 
+     /// A question or a failure doesn't wait: it rings at once.
++    #[test]
++    fn a_bot_with_notifications_off_never_banners_and_the_others_still_do() {
++        let dir = tempfile::tempdir().unwrap();
++        let (mut notifier, posted, _) = notifier(dir.path());
++        notifier.muted = Box::new(|chat| chat == "quiet-bot");
++        let chats = [
++            chat("quiet-bot", "Patchy", None),
++            chat("its-side", "Side", Some("quiet-bot")),
++            chat("b", "Fix the build", None),
++        ];
++        let now = chrono::Utc::now();
++        let all = |turn: &str| {
++            [
++                session("quiet-bot", Some(turn), now),
++                session("its-side", Some(turn), now),
++                session("b", Some(turn), now),
++            ]
++        };
++        notifier.sessions(&all("t1"), &chats, now);
++        notifier.sessions(&all("t2"), &chats, now);
++        notifier.flush(now + DONE_SETTLE);
++        let mut asking = [working("quiet-bot", Some("t2"), now), working("its-side", Some("t2"), now)];
++        notifier.sessions(&asking, &chats, now);
++        for row in &mut asking {
++            row.status = zeron_proto::SessionStatus::AwaitingInput;
++        }
++        notifier.sessions(&asking, &chats, now);
++        assert_eq!(
++            *posted.lock().unwrap(),
++            vec![("Fix the build".into(), "Run finished".into(), Some("b".into()))]
++        );
++    }
++
+     #[test]
+     fn a_question_or_failure_rings_at_once() {
+         let dir = tempfile::tempdir().unwrap();
+diff --git a/crates/engine/src/sessions.rs b/crates/engine/src/sessions.rs
+index b91ca9af1e3d887512037f471aa32fad731a37d9..d0dfcd4ee6bd8aa8708e62b6dffb5184d35bab7d 100644
+--- a/crates/engine/src/sessions.rs
++++ b/crates/engine/src/sessions.rs
+@@ -4556,10 +4556,21 @@ impl Inner {
+             .and_then(|ws| ws.chat(chat_id).ok().flatten())
+             .is_some_and(|chat| chat.parent_chat_id.is_some());
+         let switched = doc.provider_switched();
+-        if native_command(prompt, harness_id) || !(side_chat || switched) {
++        if native_command(prompt, harness_id) {
++            return None;
++        }
++        let fresh = matches!(provider, ProviderSession::Fresh);
++        if !(side_chat || switched || fresh) {
+             return None;
+         }
+         let mut entries = doc.read_entries().unwrap_or_default();
++        let moved = fresh
++            && entries
++                .iter()
++                .any(|entry| entry.role == MessageRole::Assistant && entry.device_id != self.device_id);
++        if !(side_chat || switched || moved) {
++            return None;
++        }
+         // A session this switched chat recorded, resumed: what it has seen.
+         let watermark = match provider {
+             ProviderSession::Continued(session) if switched => doc
+@@ -4597,6 +4608,8 @@ impl Inner {
+         };
+         let intro = if watermark.is_some() {
+             "While you were away, this conversation continued with a different AI provider. The messages you missed are below; answer the final request as the continuation of the whole conversation. Tool calls listed below ran on the other provider — do not assume their state is still live."
++        } else if moved && !switched && !side_chat {
++            "This conversation was moved here from another computer and continues in a fresh session. The earlier messages are below as context; answer the final request as the continuation of that conversation. Tool calls listed below ran on the other computer — do not assume their state is still live here."
+         } else if switched {
+             "This conversation was started with a different AI provider and you are now taking over. The earlier messages are below as context; answer the final request as the continuation of that conversation. Tool calls listed below ran on the previous provider — do not assume their state is still live."
+         } else {
+diff --git a/crates/engine/src/workspace_host.rs b/crates/engine/src/workspace_host.rs
+index 33dfddbb50a7a503c81efcb1c3b204e8a1a454e8..568f3b430d907b47bcf0de93ee9c41b000c44c34 100644
+--- a/crates/engine/src/workspace_host.rs
++++ b/crates/engine/src/workspace_host.rs
+@@ -934,8 +934,8 @@ impl WorkspaceHost {
+         self.mutate(|doc| doc.create_bot(bot))
+     }
+ 
+-    pub fn edit_bot(&self, chat_id: &str, name: Option<&str>, role: Option<&str>) -> Result<(), String> {
+-        self.mutate(|doc| doc.edit_bot(chat_id, name, role))
++    pub fn edit_bot(&self, chat_id: &str, edit: &zeron_doc::BotEdit) -> Result<(), String> {
++        self.mutate(|doc| doc.edit_bot(chat_id, edit))
+     }
+ 
+     pub fn change_sidebar_pin(
+diff --git a/crates/engine/tests/bots.rs b/crates/engine/tests/bots.rs
+index d6604e083bacd09d66d63e5246f3091bed563d11..7f66a8cc05a97a7dcf79996b1b3c5fb8b1cccd44 100644
+--- a/crates/engine/tests/bots.rs
++++ b/crates/engine/tests/bots.rs
+@@ -21,6 +21,8 @@ use zeron_rpc::methods;
+ struct Turn {
+     prompt: String,
+     launched_with: Option<String>,
++    harness: HarnessId,
++    model: Option<String>,
+ }
+ 
+ #[derive(Default)]
+@@ -29,7 +31,7 @@ struct Ledger {
+     turns: Mutex<Vec<Turn>>,
+ }
+ 
+-struct SteeredProcess(Arc<Ledger>);
++struct SteeredProcess(Arc<Ledger>, HarnessId);
+ 
+ fn done() -> AgentEvent {
+     AgentEvent::Done {
+@@ -43,7 +45,7 @@ fn done() -> AgentEvent {
+ #[async_trait]
+ impl Harness for SteeredProcess {
+     fn id(&self) -> HarnessId {
+-        HarnessId::Mock
++        self.1
+     }
+     fn display_name(&self) -> &str {
+         "Steered process"
+@@ -74,10 +76,16 @@ impl Harness for SteeredProcess {
+         let ledger = self.0.clone();
+         ledger.spawns.fetch_add(1, Ordering::SeqCst);
+         let launched_with = request.system_instructions.clone();
++        let (harness, model) = (self.1, request.model.clone());
+         let (tx, rx) = mpsc::channel(64);
+         tokio::spawn(async move {
+             let turn = |prompt: &str| {
+-                ledger.turns.lock().unwrap().push(Turn { prompt: prompt.to_owned(), launched_with: launched_with.clone() })
++                ledger.turns.lock().unwrap().push(Turn {
++                    prompt: prompt.to_owned(),
++                    launched_with: launched_with.clone(),
++                    harness,
++                    model: model.clone(),
++                })
+             };
+             let _ = tx
+                 .send(Ok(AgentEvent::SessionStarted {
+@@ -144,7 +152,8 @@ impl Rig {
+     fn new(dir: &std::path::Path) -> Self {
+         let ledger = Arc::new(Ledger::default());
+         let registry = HarnessRegistry::new();
+-        registry.register(Arc::new(SteeredProcess(ledger.clone())));
++        registry.register(Arc::new(SteeredProcess(ledger.clone(), HarnessId::Mock)));
++        registry.register(Arc::new(SteeredProcess(ledger.clone(), HarnessId::Codex)));
+         let core = EngineCore::assemble(dir, Arc::new(registry), HarnessId::Mock, None).unwrap();
+         core.sessions.set_no_ipc_port();
+         Self { core, ledger }
+@@ -162,12 +171,21 @@ impl Rig {
+     async fn turn(&self, chat: &str, prompt: &str) -> Option<String> {
+         let payload = SessionCommandPayload::Run { request: request(prompt), message_id: uuid::Uuid::new_v4().to_string() };
+         self.core.doc_host.queue_command(chat, payload).unwrap();
++        self.turn_seen(chat, prompt).await.launched_with
++    }
++
++    async fn sent(&self, chat: &str, prompt: &str) -> Turn {
++        self.core.doc_host.queue_message(chat, prompt, Vec::new()).unwrap();
++        self.turn_seen(chat, prompt).await
++    }
++
++    async fn turn_seen(&self, chat: &str, prompt: &str) -> Turn {
+         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+         loop {
+-            let seen = self.ledger.turns.lock().unwrap().iter().find(|t| t.prompt == prompt).cloned();
++            let seen = self.ledger.turns.lock().unwrap().iter().find(|t| t.prompt.contains(prompt)).cloned();
+             let idle = self.core.sessions.session_status(chat).is_some_and(|s| s.status == SessionStatus::Idle);
+             if let (Some(turn), true) = (seen, idle) {
+-                return turn.launched_with;
++                return turn;
+             }
+             assert!(tokio::time::Instant::now() < deadline, "timed out waiting for the turn {prompt:?}");
+             tokio::time::sleep(Duration::from_millis(20)).await;
+@@ -244,3 +262,62 @@ async fn a_bot_needs_a_name_a_role_that_syncs_and_only_a_bot_can_be_edited() {
+     assert_eq!(bots[0]["role"], "Watch the CI dashboard.");
+     rig.core.sessions.shutdown().await;
+ }
++
++#[tokio::test]
++async fn a_bots_details_are_saved_and_read_back_after_a_restart() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.create_bot("Atlas", "Keep the release checklist.").await;
++    let fresh = rig.rpc(methods::LIST_BOTS, json!({})).await.unwrap();
++    assert_eq!(fresh["bots"][0]["title"], "");
++    assert_eq!(fresh["bots"][0]["notifications"], true);
++
++    rig.rpc(
++        methods::EDIT_BOT,
++        json!({ "chatId": atlas, "name": "Atlas Prime", "title": "Chief of staff", "role": "Run the front door.", "notifications": false }),
++    )
++    .await
++    .unwrap();
++    rig.rpc(methods::EDIT_BOT, json!({ "chatId": atlas, "title": "  " })).await.unwrap();
++    rig.rpc(methods::EDIT_BOT, json!({ "chatId": atlas, "title": "Chief of staff" })).await.unwrap();
++    let long_title = rig.rpc(methods::EDIT_BOT, json!({ "chatId": atlas, "title": "x".repeat(41) })).await;
++    assert!(long_title.unwrap_err().contains("title"));
++    rig.core.shutdown().await;
++    drop(rig);
++
++    let rig = Rig::new(dir.path());
++    let listed = rig.rpc(methods::LIST_BOTS, json!({})).await.unwrap();
++    let bot = &listed["bots"][0];
++    assert_eq!(bot["chatId"], atlas.as_str());
++    assert_eq!(bot["name"], "Atlas Prime");
++    assert_eq!(bot["title"], "Chief of staff");
++    assert_eq!(bot["role"], "Run the front door.");
++    assert_eq!(bot["notifications"], false);
++    rig.core.sessions.shutdown().await;
++}
++
++fn config(harness: HarnessId, model: &str) -> Value {
++    json!({ "harness": harness, "model": model, "reasoning": null, "sandbox": "workspace-write", "access": "full-access" })
++}
++
++#[tokio::test]
++async fn a_changed_harness_or_model_is_what_the_bots_next_turn_runs_on() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.create_bot("Atlas", "Keep the release checklist.").await;
++    let set = |config: Value| rig.rpc(methods::MUTATE, json!({ "op": "setChatConfig", "chatId": atlas, "config": config }));
++
++    set(config(HarnessId::Mock, "steady-1")).await.unwrap();
++    let first = rig.sent(&atlas, "what's late?").await;
++    assert_eq!((first.harness, first.model.as_deref()), (HarnessId::Mock, Some("steady-1")));
++
++    set(config(HarnessId::Mock, "steady-2")).await.unwrap();
++    let second = rig.sent(&atlas, "and now?").await;
++    assert_eq!((second.harness, second.model.as_deref()), (HarnessId::Mock, Some("steady-2")));
++
++    set(config(HarnessId::Codex, "other-1")).await.unwrap();
++    let third = rig.sent(&atlas, "over to you").await;
++    assert_eq!((third.harness, third.model.as_deref()), (HarnessId::Codex, Some("other-1")));
++    assert!(third.launched_with.is_some_and(|role| role.contains("Keep the release checklist.")));
++    rig.core.sessions.shutdown().await;
++}
+diff --git a/crates/engine/tests/bots_move.rs b/crates/engine/tests/bots_move.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ab024d068234e08a5e60ba7f73ff8a7aeb59c1b0
+--- /dev/null
++++ b/crates/engine/tests/bots_move.rs
+@@ -0,0 +1,79 @@
++#[path = "support/direct.rs"]
++mod direct;
++#[path = "support/edge.rs"]
++mod edge;
++#[path = "support/engines.rs"]
++mod engines;
++#[path = "support/gate.rs"]
++mod gate;
++#[path = "support/logs.rs"]
++mod logs;
++
++use std::time::Duration;
++
++use engines::{Engines, entries, replies, reply_to, send, serial, text_of, wait_until};
++use serde_json::{Value, json};
++use zeron_doc::MessageRole;
++use zeron_engine::EngineCore;
++use zeron_rpc::methods;
++
++async fn rpc(core: &EngineCore, method: &str, params: Value) -> Result<Value, String> {
++    zeron_rpc::memory_client(core.rpc_service()).call(method, params).await.map_err(|e| e.to_string())
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn a_bot_moved_to_another_device_keeps_its_chat_and_runs_its_next_turns_there() {
++    let _serial = serial().await;
++    let engines = Engines::start("bot-move").await;
++    let (a, b) = (&engines.a, &engines.b);
++    let created = rpc(a, methods::CREATE_BOT, json!({ "name": "Atlas", "role": "Keep the release checklist." }))
++        .await
++        .unwrap();
++    let atlas = created["bot"]["chatId"].as_str().unwrap().to_owned();
++
++    send(a, &atlas, "the codeword is heron", "msg-1").await;
++    wait_until(Duration::from_secs(30), "A answers the first turn", || {
++        replies(a, &atlas) == [reply_to("the codeword is heron")]
++    })
++    .await;
++
++    rpc(a, methods::EDIT_BOT, json!({ "chatId": atlas, "deviceId": engines.b_id })).await.unwrap();
++    wait_until(Duration::from_secs(20), "B's list says B hosts the bot", || {
++        b.workspace.chat(&atlas).ok().flatten().is_some_and(|chat| chat.device_id == engines.b_id)
++    })
++    .await;
++    let listed = rpc(b, methods::LIST_BOTS, json!({})).await.unwrap();
++    assert_eq!(listed["bots"][0]["chatId"], atlas.as_str());
++
++    send(a, &atlas, "what was the codeword?", "msg-2").await;
++    let chat = atlas.as_str();
++    let answered = |n: usize| move || replies(b, chat).get(n).is_some_and(|reply| reply.ends_with(":part-5 "));
++    wait_until(Duration::from_secs(30), "the second turn is answered", answered(1)).await;
++    let transcript = entries(b, &atlas);
++    let answers: Vec<_> = transcript.iter().filter(|e| e.role == MessageRole::Assistant).collect();
++    assert_eq!(answers[0].device_id, engines.a_id, "the first turn stays where it ran");
++    assert_eq!(text_of(answers[0]), reply_to("the codeword is heron"));
++    assert_eq!(answers[1].device_id, engines.b_id, "the next turn ran on B");
++    let second = text_of(answers[1]);
++    assert!(second.contains("what was the codeword?"), "{second}");
++    assert!(second.contains("the codeword is heron"), "B's agent was given the conversation so far: {second}");
++
++    send(a, &atlas, "and after that?", "msg-3").await;
++    wait_until(Duration::from_secs(30), "the third turn is answered", answered(2)).await;
++    let third = text_of(entries(b, &atlas).iter().filter(|e| e.role == MessageRole::Assistant).nth(2).unwrap());
++    assert!(!third.contains("heron"), "the conversation is handed over once: {third}");
++    engines.shutdown().await;
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn a_bot_moves_only_to_a_device_of_the_account() {
++    let _serial = serial().await;
++    let engines = Engines::start("bot-move-nowhere").await;
++    let created = rpc(&engines.a, methods::CREATE_BOT, json!({ "name": "Atlas", "role": "" })).await.unwrap();
++    let atlas = created["bot"]["chatId"].as_str().unwrap().to_owned();
++    let moved = rpc(&engines.a, methods::EDIT_BOT, json!({ "chatId": atlas, "deviceId": "no-such-device" })).await;
++    assert!(moved.unwrap_err().contains("device"));
++    let chat = engines.a.workspace.chat(&atlas).unwrap().unwrap();
++    assert_eq!(chat.device_id, engines.a_id);
++    engines.shutdown().await;
++}
+-- 
+2.50.1
+
