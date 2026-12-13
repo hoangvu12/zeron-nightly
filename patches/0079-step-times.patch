@@ -1,0 +1,1043 @@
+From 65e976850ffa4318c0b754720e8a7fd8d77c77c1 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Sun, 13 Dec 2026 17:05:31 +0000
+Subject: [PATCH] Steps: each tool call and thought keeps when it began and
+ ended
+
+The transcript kept only a turn's total (durationMs), so the app could
+time a step only while it watched it live. Each tool part and reasoning
+part now carries startedAt and endedAt (epoch ms) in the chat doc,
+stamped by the host as the events arrive (zeron_doc::fold_event_at): a
+thought ends when anything follows it or the turn is done, a call when
+its result arrives, a subagent's spawn when its subagent finishes. Parts
+written before this carry neither and load as before.
+
+zgx passes them on each tool row as started_at_ms and ended_at_ms, and a
+timed thought's row reads "Thought for 6s" instead of "Thought process".
+---
+ apps/zgx/src/chat.rs                    |  52 ++++++-
+ apps/zgx/ui/ds/activity.luau            |   2 +
+ crates/client/src/demo/mod.rs           |   2 +
+ crates/client/src/demo/transcripts.rs   |   4 +
+ crates/client/src/session/mod.rs        |   2 +
+ crates/client/src/session/transcript.rs |  12 +-
+ crates/client/src/subagents.rs          |   2 +
+ crates/doc/src/parts.rs                 |  96 ++++++++++++-
+ crates/doc/src/rebuild.rs               |   2 +
+ crates/doc/src/schema.rs                |  57 +++++++-
+ crates/doc/src/transcript_delta.rs      |  20 ++-
+ crates/engine/src/rpc.rs                |   2 +-
+ crates/engine/src/runner.rs             |   2 +
+ crates/engine/src/sessions.rs           |  10 +-
+ crates/engine/tests/e2e.rs              |   2 +
+ crates/engine/tests/side_chats.rs       |   2 +
+ crates/engine/tests/step_times.rs       | 177 ++++++++++++++++++++++++
+ crates/mcp/src/transcript.rs            |   4 +
+ crates/mobile/src/layout/tests.rs       |  12 +-
+ 19 files changed, 432 insertions(+), 30 deletions(-)
+ create mode 100644 crates/engine/tests/step_times.rs
+
+diff --git a/apps/zgx/src/chat.rs b/apps/zgx/src/chat.rs
+index da576e61ff41bc985964ba419756827940919b0e..dd60419fc9977b839353de4d9e5435b4a78c1a21 100644
+--- a/apps/zgx/src/chat.rs
++++ b/apps/zgx/src/chat.rs
+@@ -6844,6 +6844,16 @@ fn cloud_setup_step(part: &Json) -> Option<&str> {
+     call["input"][zeron_proto::CLOUD_SETUP_KEY].as_str()
+ }
+ 
++fn step_times(part: &Json) -> (Option<f64>, Option<f64>) {
++    (part["startedAt"].as_f64(), part["endedAt"].as_f64())
++}
++
++fn push_step_times(fields: &mut Vec<(&'static str, Value)>, part: &Json) {
++    let (started, ended) = step_times(part);
++    fields.extend(started.map(|ms| ("started_at_ms", Value::Num(ms))));
++    fields.extend(ended.map(|ms| ("ended_at_ms", Value::Num(ms))));
++}
++
+ fn tool_row(part: &Json, live: bool) -> Option<Value> {
+     let id = part["id"].as_str()?;
+     let (kind, verb, target): (&str, String, Option<String>) = match part["kind"].as_str()? {
+@@ -6852,16 +6862,22 @@ fn tool_row(part: &Json, live: bool) -> Option<Value> {
+             if words.trim().is_empty() {
+                 return None;
+             }
++            let verb = match step_times(part) {
++                (Some(start), Some(end)) => format!("Thought for {}", elapsed(((end - start) / 1000.).round().max(1.) as i64)),
++                _ => "Thought process".into(),
++            };
+             // Its row opens to its words, as prose.
+-            return Some(Value::record([
++            let mut fields = vec![
+                 ("id", Value::from(id)),
+                 ("kind", Value::from("thought")),
+-                ("verb", Value::from("Thought process")),
++                ("verb", Value::from(verb.as_str())),
+                 ("call", Value::from(thought_words(words).as_str())),
+                 ("prose", Value::Bool(true)),
+                 // (Its row opens itself while it's written.)
+                 ("live", Value::Bool(live)),
+-            ]));
++            ];
++            push_step_times(&mut fields, part);
++            return Some(Value::record(fields));
+         }
+         "tool" => {
+             let call = &part["call"];
+@@ -6921,6 +6937,7 @@ fn tool_row(part: &Json, live: bool) -> Option<Value> {
+     if part["isError"].as_bool() == Some(true) {
+         fields.push(("failed", Value::Bool(true)));
+     }
++    push_step_times(&mut fields, part);
+     // Auto's reviewer on it: reviewing, approved, denied or timed-out, its
+     // risk and why (as the agent's reviewer said). A status this build
+     // doesn't know (a newer peer's) shows nothing rather than a bare key.
+@@ -8226,6 +8243,35 @@ mod tests {
+         assert!(super::snapshot_frame(&serde_json::json!({})).is_none());
+     }
+ 
++    #[test]
++    fn a_timed_step_s_row_says_when_it_began_and_ended() {
++        let num = |row: &Value, key: &str| match row.field(key) {
++            Some(Value::Num(n)) => Some(*n),
++            _ => None,
++        };
++        let thought = json!({ "id": "r", "kind": "reasoning", "text": "Weigh it.", "startedAt": 1_000, "endedAt": 7_400 });
++        let row = super::tool(&thought).unwrap();
++        assert!(matches!(row.field("verb"), Some(Value::Str(s)) if s.as_ref() == "Thought for 6s"));
++        assert_eq!((num(&row, "started_at_ms"), num(&row, "ended_at_ms")), (Some(1_000.), Some(7_400.)));
++
++        let command = |end: Option<i64>| {
++            let mut part = json!({ "id": "c", "kind": "tool", "call": { "kind": "exec", "command": "cargo test" }, "startedAt": 2_000 });
++            if let Some(end) = end {
++                part["endedAt"] = json!(end);
++                part["isError"] = json!(false);
++            }
++            super::tool(&part).unwrap()
++        };
++        let ran = command(Some(4_500));
++        assert_eq!((num(&ran, "started_at_ms"), num(&ran, "ended_at_ms")), (Some(2_000.), Some(4_500.)));
++        let running = command(None);
++        assert_eq!((num(&running, "started_at_ms"), num(&running, "ended_at_ms")), (Some(2_000.), None));
++
++        let untimed = super::tool(&json!({ "id": "r", "kind": "reasoning", "text": "Weigh it." })).unwrap();
++        assert!(matches!(untimed.field("verb"), Some(Value::Str(s)) if s.as_ref() == "Thought process"));
++        assert_eq!((num(&untimed, "started_at_ms"), num(&untimed, "ended_at_ms")), (None, None));
++    }
++
+     #[test]
+     fn a_thought_s_row_gets_all_its_words_and_folds_them_itself() {
+         let part = json!({ "id": "r", "kind": "reasoning", "text": "Look at the parser.\nThen the host." });
+diff --git a/apps/zgx/ui/ds/activity.luau b/apps/zgx/ui/ds/activity.luau
+index 777dfbcb60cc9ebda445b249b533d49435238fac..c67224b42bc507e8a9be86878d41381318766907 100644
+--- a/apps/zgx/ui/ds/activity.luau
++++ b/apps/zgx/ui/ds/activity.luau
+@@ -74,6 +74,8 @@ export type Tool = {
+ 	-- engine keeps them: copies on the chat's host, which the row opens to
+ 	-- (Zeron's chip previews, crates/ui tool_images.rs).
+ 	pictures: { { path: string, name: string? } }?,
++	started_at_ms: number?,
++	ended_at_ms: number?,
+ }
+ 
+ export type Writing = { words: (id: string) -> string?, seeded: () -> boolean }
+diff --git a/crates/client/src/demo/mod.rs b/crates/client/src/demo/mod.rs
+index 0e89af1bf1f6a79c1136b90f2b790a7f1549041f..1facdb4ef3bf551cb792470bfef91ad0970e5075 100644
+--- a/crates/client/src/demo/mod.rs
++++ b/crates/client/src/demo/mod.rs
+@@ -650,6 +650,8 @@ impl DemoHost {
+                     parts.push(MessagePart::Reasoning {
+                         id: format!("r{}", parts.len()),
+                         text: String::new(),
++                        started_at: None,
++                        ended_at: None,
+                     });
+                     for word in words(&body) {
+                         if token.is_cancelled() {
+diff --git a/crates/client/src/demo/transcripts.rs b/crates/client/src/demo/transcripts.rs
+index fe598fbb9dd9954742d73258b76b9085548dcd3a..9e5a3afd9cbda2ea55e6ef31d95967957eaf12dc 100644
+--- a/crates/client/src/demo/transcripts.rs
++++ b/crates/client/src/demo/transcripts.rs
+@@ -20,6 +20,8 @@ fn reasoning(id: &str, body: &str) -> MessagePart {
+     MessagePart::Reasoning {
+         id: id.into(),
+         text: body.into(),
++        started_at: None,
++        ended_at: None,
+     }
+ }
+ 
+@@ -44,6 +46,8 @@ pub(crate) fn tool(id: &str, call: ToolCall, is_error: bool, output: Option<&str
+         output_lines: None,
+         review: None,
+         chats: Vec::new(),
++        started_at: None,
++        ended_at: None,
+     }
+ }
+ 
+diff --git a/crates/client/src/session/mod.rs b/crates/client/src/session/mod.rs
+index 4ece01e927103c43cd497ab3bf14009fcebf0382..cef6fccae2266bcb131e414675dba29550ff77f3 100644
+--- a/crates/client/src/session/mod.rs
++++ b/crates/client/src/session/mod.rs
+@@ -1210,6 +1210,8 @@ fn refresh_setup_placeholder(st: &mut CoreState, machine: MachineWait) -> bool {
+                     output_lines: None,
+                     review: None,
+                     chats: Vec::new(),
++                    started_at: None,
++                    ended_at: None,
+                 }],
+                 created_at: created_at + 1,
+                 device_id: String::new(),
+diff --git a/crates/client/src/session/transcript.rs b/crates/client/src/session/transcript.rs
+index 96fddfeeb9d4c7d1cc8a79e9545e7ab29af0ef70..7e6fa62ebda1949bcaea1c3e23a83fda083ba46f 100644
+--- a/crates/client/src/session/transcript.rs
++++ b/crates/client/src/session/transcript.rs
+@@ -317,11 +317,13 @@ fn append_hint(prev: &Entry, next: &SessionMessageEntry) -> Option<AppendHint> {
+             continue;
+         }
+         let ok = match (a, b) {
+-            (MessagePart::Text { id: ia, text: ta }, MessagePart::Text { id: ib, text: tb })
+-            | (
+-                MessagePart::Reasoning { id: ia, text: ta },
+-                MessagePart::Reasoning { id: ib, text: tb },
+-            ) => ia == ib && tb.len() > ta.len() && tb.starts_with(ta.as_str()),
++            (MessagePart::Text { id: ia, text: ta }, MessagePart::Text { id: ib, text: tb }) => {
++                ia == ib && tb.len() > ta.len() && tb.starts_with(ta.as_str())
++            }
++            (
++                MessagePart::Reasoning { id: ia, text: ta, started_at: sa, ended_at: ea },
++                MessagePart::Reasoning { id: ib, text: tb, started_at: sb, ended_at: eb },
++            ) => ia == ib && (sa, ea) == (sb, eb) && tb.len() > ta.len() && tb.starts_with(ta.as_str()),
+             _ => false,
+         };
+         if !ok || grown.is_some() {
+diff --git a/crates/client/src/subagents.rs b/crates/client/src/subagents.rs
+index 5e1e042a70270003b35b68c546b1d97941847663..0624744855d564db11db62222ffac5c223ba832a 100644
+--- a/crates/client/src/subagents.rs
++++ b/crates/client/src/subagents.rs
+@@ -355,6 +355,8 @@ mod tests {
+             output_lines: None,
+             review: None,
+             chats: Vec::new(),
++            started_at: None,
++            ended_at: None,
+         }
+     }
+ 
+diff --git a/crates/doc/src/parts.rs b/crates/doc/src/parts.rs
+index 3a9aa5f97349e6650832aaf9c09c2f795c4fb45d..fff24f5c0c7b1ac5dc97439852ca3137e4f58636 100644
+--- a/crates/doc/src/parts.rs
++++ b/crates/doc/src/parts.rs
+@@ -251,9 +251,16 @@ pub enum MessagePart {
+     /// fallback renders `text` as prose — degrade to an invisible empty text
+     /// part instead of leaking raw thinking into the transcript. iOS drops
+     /// unknown kinds entirely.
++    #[serde(rename_all = "camelCase")]
+     Reasoning {
+         id: String,
+         text: String,
++        /// When the thinking began and ended (epoch ms): [`fold_event_at`].
++        /// Absent on parts written before steps were timed.
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        started_at: Option<i64>,
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        ended_at: Option<i64>,
+     },
+     #[serde(rename_all = "camelCase")]
+     Tool {
+@@ -331,6 +338,12 @@ pub enum MessagePart {
+         /// isn't there yet).
+         #[serde(default, skip_serializing_if = "Vec::is_empty")]
+         chats: Vec<String>,
++        /// When the call began and ended (epoch ms): [`fold_event_at`]. A
++        /// subagent's spawn ends with the subagent, not its eager result.
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        started_at: Option<i64>,
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        ended_at: Option<i64>,
+     },
+     #[serde(rename_all = "camelCase")]
+     Input {
+@@ -464,6 +477,44 @@ impl MessagePart {
+     }
+ }
+ 
++/// [`fold_event_into_parts`], keeping when each step (a tool call, a
++/// thought) began and ended, `at` being the event's time in epoch ms. A
++/// thought ends when anything follows it or the turn is done; a call when its
++/// result arrives, or a subagent's spawn when its subagent finishes.
++pub fn fold_event_at(out: &mut Vec<MessagePart>, event: &AgentEvent, at: i64) {
++    let parts_before = out.len();
++    fold_event_into_parts(out, event);
++    let streamed = matches!(event, AgentEvent::TextDelta { .. } | AgentEvent::ReasoningDelta { .. });
++    if streamed && out.len() == parts_before {
++        return;
++    }
++    let done = matches!(event, AgentEvent::Done { .. });
++    let last = out.len().saturating_sub(1);
++    for (ix, part) in out.iter_mut().enumerate() {
++        match part {
++            MessagePart::Reasoning { started_at, ended_at, .. } => {
++                started_at.get_or_insert(at);
++                if ix < last || done {
++                    ended_at.get_or_insert(at);
++                }
++            }
++            MessagePart::Tool { call, resolved, subagent_status, started_at, ended_at, .. } => {
++                started_at.get_or_insert(at);
++                let running = match subagent_status {
++                    Some(status) if call.is_subagent_spawn() => *status == SubagentStatus::Running,
++                    _ => !*resolved,
++                };
++                if running {
++                    *ended_at = None;
++                } else {
++                    ended_at.get_or_insert(at);
++                }
++            }
++            _ => {}
++        }
++    }
++}
++
+ /// Fold one agent event into a parts accumulator, in place.
+ ///
+ /// In place because the fold runs once per streamed event: rebuilding the
+@@ -537,6 +588,8 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
+                 out.push(MessagePart::Reasoning {
+                     id,
+                     text: text.clone(),
++                    started_at: None,
++                    ended_at: None,
+                 });
+             }
+         }
+@@ -569,6 +622,8 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
+                     output_lines: None,
+                     review: None,
+                     chats: Vec::new(),
++                    started_at: None,
++                    ended_at: None,
+                 });
+             }
+         }
+@@ -1054,7 +1109,7 @@ pub fn split_parts(parts: &[MessagePart]) -> Vec<Vec<MessagePart>> {
+         // exceed the cap just as easily as a long reply.
+         let (id, text, reasoning) = match part {
+             MessagePart::Text { id, text } if text.len() > MSG_INLINE_MAX => (id, text, false),
+-            MessagePart::Reasoning { id, text } if text.len() > MSG_INLINE_MAX => (id, text, true),
++            MessagePart::Reasoning { id, text, .. } if text.len() > MSG_INLINE_MAX => (id, text, true),
+             other => {
+                 push_part(&mut chunks, &mut current_bytes, other.clone());
+                 continue;
+@@ -1082,6 +1137,8 @@ pub fn split_parts(parts: &[MessagePart]) -> Vec<Vec<MessagePart>> {
+                 MessagePart::Reasoning {
+                     id: sub_id,
+                     text: body,
++                    started_at: None,
++                    ended_at: None,
+                 }
+             } else {
+                 MessagePart::Text {
+@@ -1208,7 +1265,9 @@ mod tests {
+             parts[0],
+             MessagePart::Reasoning {
+                 id: "r0".into(),
+-                text: "let me think".into()
++                text: "let me think".into(),
++                started_at: None,
++                ended_at: None,
+             }
+         );
+         // Text breaks the reasoning block; a later thought starts a new part.
+@@ -1222,7 +1281,7 @@ mod tests {
+         assert_eq!(parts.len(), 3);
+         assert!(matches!(
+             &parts[2],
+-            MessagePart::Reasoning { id, text } if id == "r2" && text == "more"
++            MessagePart::Reasoning { id, text, .. } if id == "r2" && text == "more"
+         ));
+     }
+ 
+@@ -1297,6 +1356,8 @@ mod tests {
+         let parts = vec![MessagePart::Reasoning {
+             id: "r0".into(),
+             text: big,
++            started_at: None,
++            ended_at: None,
+         }];
+         let chunks = split_parts(&parts);
+         let flat = join_continuations(chunks);
+@@ -1617,6 +1678,8 @@ mod tests {
+                 output_lines: None,
+                 review: None,
+                 chats: Vec::new(),
++                started_at: None,
++                ended_at: None,
+             },
+         ];
+         let chunks = split_parts(&parts);
+@@ -2043,6 +2106,33 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn a_subagent_s_spawn_ends_when_its_subagent_does_not_at_its_eager_result() {
++        let mut parts = Vec::new();
++        let spawn = ToolCall::Unknown { name: "Agent".into(), input: None };
++        fold_event_at(&mut parts, &AgentEvent::ToolCall { id: "toolu_sub".into(), call: spawn }, 1_000);
++        let tagged = |event: AgentEvent| AgentEvent::Subagent { parent_tool_use_id: "toolu_sub".into(), event: Box::new(event) };
++        fold_event_at(&mut parts, &tagged(AgentEvent::TextDelta { text: "scanning".into() }), 1_200);
++        let eager_result = AgentEvent::ToolResult {
++            id: "toolu_sub".into(),
++            is_error: false,
++            output: Some("started".into()),
++            diff: None,
++            preview_paths: vec![],
++            image_payloads: vec![],
++            exit_code: None,
++        };
++        fold_event_at(&mut parts, &eager_result, 1_500);
++        let times = |parts: &[MessagePart]| match &parts[0] {
++            MessagePart::Tool { started_at, ended_at, .. } => (*started_at, *ended_at),
++            other => panic!("{other:?}"),
++        };
++        assert_eq!(times(&parts), (Some(1_000), None));
++        let done = AgentEvent::Done { status: zeron_proto::DoneStatus::Completed, result: None, error: None, session_id: None };
++        fold_event_at(&mut parts, &tagged(done), 9_000);
++        assert_eq!(times(&parts), (Some(1_000), Some(9_000)));
++    }
++
+     #[test]
+     fn subagent_events_refresh_the_spawn_chip_in_place() {
+         use zeron_proto::DoneStatus;
+diff --git a/crates/doc/src/rebuild.rs b/crates/doc/src/rebuild.rs
+index 5c6ed0574b9158b8a388b5dd7a2027b89752e70a..13ad0a1bbb4af018072e647dabb6d7b778e1e464 100644
+--- a/crates/doc/src/rebuild.rs
++++ b/crates/doc/src/rebuild.rs
+@@ -189,6 +189,8 @@ mod tests {
+                     output_lines: None,
+                     review: None,
+                     chats: Vec::new(),
++                    started_at: None,
++                    ended_at: None,
+                 },
+             ],
+             created_at: 5,
+diff --git a/crates/doc/src/schema.rs b/crates/doc/src/schema.rs
+index e296b29c722835652726e0fc90666b08959ce20e..197589e2ba59d4d0b602e898b5a700f93aefcba6 100644
+--- a/crates/doc/src/schema.rs
++++ b/crates/doc/src/schema.rs
+@@ -173,6 +173,10 @@ struct DocPartJson {
+     review: Option<serde_json::Value>,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     chats: Option<Vec<String>>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    started_at: Option<i64>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    ended_at: Option<i64>,
+ }
+ 
+ /// App parts → doc part json (mirror of `toDocParts`).
+@@ -205,10 +209,17 @@ fn to_doc_part(part: &MessagePart) -> Result<DocPartJson, DocError> {
+             text: Some(text.clone()),
+             ..Default::default()
+         },
+-        MessagePart::Reasoning { id, text } => DocPartJson {
++        MessagePart::Reasoning {
++            id,
++            text,
++            started_at,
++            ended_at,
++        } => DocPartJson {
+             id: id.clone(),
+             kind: "reasoning".into(),
+             reasoning: Some(text.clone()),
++            started_at: *started_at,
++            ended_at: *ended_at,
+             ..Default::default()
+         },
+         MessagePart::Tool {
+@@ -231,6 +242,8 @@ fn to_doc_part(part: &MessagePart) -> Result<DocPartJson, DocError> {
+             output_lines,
+             review,
+             chats,
++            started_at,
++            ended_at,
+         } => DocPartJson {
+             id: id.clone(),
+             kind: "tool".into(),
+@@ -260,6 +273,8 @@ fn to_doc_part(part: &MessagePart) -> Result<DocPartJson, DocError> {
+             output_lines: *output_lines,
+             review: review.as_ref().map(serde_json::to_value).transpose()?,
+             chats: (!chats.is_empty()).then(|| chats.clone()),
++            started_at: *started_at,
++            ended_at: *ended_at,
+             ..Default::default()
+         },
+         MessagePart::Input {
+@@ -367,6 +382,8 @@ fn from_doc_part(p: DocPartJson) -> MessagePart {
+                     .review
+                     .and_then(|value| serde_json::from_value(value).ok()),
+                 chats: p.chats.unwrap_or_default(),
++                started_at: p.started_at,
++                ended_at: p.ended_at,
+             },
+             None => MessagePart::Text {
+                 id: p.id,
+@@ -390,6 +407,8 @@ fn from_doc_part(p: DocPartJson) -> MessagePart {
+         "reasoning" => MessagePart::Reasoning {
+             id: p.id,
+             text: p.reasoning.unwrap_or_default(),
++            started_at: p.started_at,
++            ended_at: p.ended_at,
+         },
+         "fork" => MessagePart::Fork {
+             id: p.id,
+@@ -1757,11 +1776,23 @@ fn push_part(parts: &LoroList, part: &MessagePart) -> Result<(), DocError> {
+         map.insert("chats", loro_value_from_json(&serde_json::json!(chats)))?;
+     }
+     write_compaction_fields(&map, &doc_part)?;
++    write_step_times(&map, &doc_part)?;
+     Ok(())
+ }
+ 
+ /// A compaction divider's fields: written as they become known (its start
+ /// has only `preTokens`).
++fn write_step_times(map: &LoroMap, doc_part: &DocPartJson) -> Result<(), DocError> {
++    for (key, value) in [("startedAt", doc_part.started_at), ("endedAt", doc_part.ended_at)] {
++        match value {
++            Some(ms) => map.insert(key, ms)?,
++            None if map.get(key).is_some() => map.delete(key)?,
++            None => {}
++        }
++    }
++    Ok(())
++}
++
+ fn write_compaction_fields(map: &LoroMap, doc_part: &DocPartJson) -> Result<(), DocError> {
+     if let Some(tokens) = doc_part.pre_tokens {
+         map.insert("preTokens", tokens as i64)?;
+@@ -1897,10 +1928,13 @@ fn salvage_part(part: &serde_json::Value, entry_id: &str, ix: usize) -> Option<M
+             field("mimeType"),
+         ));
+     }
++    let time = |key: &str| obj.get(key).and_then(|x| x.as_i64());
+     if let Some(reasoning) = obj.get("reasoning").and_then(|x| x.as_str()) {
+         return Some(MessagePart::Reasoning {
+             id,
+             text: reasoning.to_owned(),
++            started_at: time("startedAt"),
++            ended_at: time("endedAt"),
+         });
+     }
+     if let Some(text) = obj.get("text").and_then(|x| x.as_str()) {
+@@ -1956,6 +1990,8 @@ fn salvage_part(part: &serde_json::Value, entry_id: &str, ix: usize) -> Option<M
+                 .get("chats")
+                 .and_then(|value| serde_json::from_value(value.clone()).ok())
+                 .unwrap_or_default(),
++            started_at: time("startedAt"),
++            ended_at: time("endedAt"),
+         });
+     }
+     if let Some(message) = obj.get("message").and_then(|x| x.as_str()) {
+@@ -2167,9 +2203,11 @@ impl<'a> SegmentWriter<'a> {
+                             MessagePart::Text { text: new, .. },
+                         ) if new.starts_with(old.as_str()) => Some(("text", old, new)),
+                         (
+-                            MessagePart::Reasoning { text: old, .. },
+-                            MessagePart::Reasoning { text: new, .. },
+-                        ) if new.starts_with(old.as_str()) => Some(("reasoning", old, new)),
++                            MessagePart::Reasoning { text: old, started_at: was_started, ended_at: was_ended, .. },
++                            MessagePart::Reasoning { text: new, started_at, ended_at, .. },
++                        ) if new.starts_with(old.as_str()) && (was_started, was_ended) == (started_at, ended_at) => {
++                            Some(("reasoning", old, new))
++                        }
+                         _ => None,
+                     };
+                     match grown {
+@@ -2323,6 +2361,7 @@ fn update_part_fields(map: &LoroMap, part: &MessagePart) -> Result<(), DocError>
+         map.insert("chats", loro_value_from_json(&serde_json::json!(chats)))?;
+     }
+     write_compaction_fields(map, &doc_part)?;
++    write_step_times(map, &doc_part)?;
+     if let Some(text) = &doc_part.text {
+         // Defensive path only — the fold never rewrites earlier text.
+         if let Some(loro::ValueOrContainer::Container(loro::Container::Text(t))) = map.get("text") {
+@@ -3082,6 +3121,8 @@ mod tests {
+             output_lines: None,
+             review: None,
+             chats: Vec::new(),
++            started_at: None,
++            ended_at: None,
+         };
+         let doc = SessionDoc::init("c1").unwrap();
+         let mut w = SegmentWriter::begin(&doc, "e1", "dev", 1).unwrap();
+@@ -3152,6 +3193,8 @@ mod tests {
+             output_lines: None,
+             review: None,
+             chats: Vec::new(),
++            started_at: None,
++            ended_at: None,
+         };
+         w.sync(std::slice::from_ref(&part)).unwrap();
+         if let MessagePart::Tool {
+@@ -3210,6 +3253,8 @@ mod tests {
+             output_lines: None,
+             review: None,
+             chats: Vec::new(),
++            started_at: None,
++            ended_at: None,
+         };
+         let parts = vec![
+             tool(
+@@ -3523,7 +3568,7 @@ mod tests {
+         assert_eq!(entries.len(), 1);
+         assert_eq!(entries[0].parts.len(), 2);
+         match &entries[0].parts[0] {
+-            MessagePart::Reasoning { id, text } => {
++            MessagePart::Reasoning { id, text, .. } => {
+                 assert_eq!(id, "r0");
+                 assert_eq!(text, "let me think");
+             }
+@@ -3773,6 +3818,8 @@ mod tests {
+                 output_lines: None,
+                 review: None,
+                 chats: Vec::new(),
++                started_at: None,
++                ended_at: None,
+             }],
+             created_at: 1,
+             device_id: "dev-a".into(),
+diff --git a/crates/doc/src/transcript_delta.rs b/crates/doc/src/transcript_delta.rs
+index 0a56645bd8486bdc72ba8799c2d69c6d968a5e26..4faf5ecd07ef05b37c18ea73df1790df239b046c 100644
+--- a/crates/doc/src/transcript_delta.rs
++++ b/crates/doc/src/transcript_delta.rs
+@@ -302,11 +302,11 @@ fn try_text_append(prev: &SessionMessageEntry, next: &SessionMessageEntry) -> Op
+             continue;
+         }
+         let ((pid, pt), (nid, nt)) = match (p, n) {
+-            (MessagePart::Text { id: pid, text: pt }, MessagePart::Text { id: nid, text: nt })
+-            | (
+-                MessagePart::Reasoning { id: pid, text: pt },
+-                MessagePart::Reasoning { id: nid, text: nt },
+-            ) => ((pid, pt), (nid, nt)),
++            (MessagePart::Text { id: pid, text: pt }, MessagePart::Text { id: nid, text: nt }) => ((pid, pt), (nid, nt)),
++            (
++                MessagePart::Reasoning { id: pid, text: pt, started_at: ps, ended_at: pe },
++                MessagePart::Reasoning { id: nid, text: nt, started_at: ns, ended_at: ne },
++            ) if (ps, pe) == (ns, ne) => ((pid, pt), (nid, nt)),
+             _ => return None,
+         };
+         if pid != nid || !nt.starts_with(pt.as_str()) || append.is_some() {
+@@ -659,7 +659,7 @@ pub fn apply_transcript_frame(
+                     return Err(TranscriptDesync(format!("missing append entry {entry}")));
+                 };
+                 let tail = target.parts.iter_mut().find_map(|p| match p {
+-                    MessagePart::Text { id, text } | MessagePart::Reasoning { id, text }
++                    MessagePart::Text { id, text } | MessagePart::Reasoning { id, text, .. }
+                         if *id == part =>
+                     {
+                         Some(text)
+@@ -884,11 +884,15 @@ mod tests {
+         b0.parts = vec![MessagePart::Reasoning {
+             id: "r0".into(),
+             text: "thinking".into(),
++            started_at: None,
++            ended_at: None,
+         }];
+         let mut b1 = b0.clone();
+         b1.parts = vec![MessagePart::Reasoning {
+             id: "r0".into(),
+             text: "thinking more".into(),
++            started_at: None,
++            ended_at: None,
+         }];
+         let frame = diff_transcript(std::slice::from_ref(&b0), std::slice::from_ref(&b1));
+         match &frame {
+@@ -956,6 +960,8 @@ mod tests {
+             output_lines: None,
+             review: None,
+             chats: Vec::new(),
++            started_at: None,
++            ended_at: None,
+             preview_paths: Vec::new(),
+         }
+     }
+@@ -1114,6 +1120,8 @@ mod context_update_tests {
+         entry.parts.push(MessagePart::Reasoning {
+             id: "new".into(),
+             text: "live".into(),
++            started_at: None,
++            ended_at: None,
+         });
+         assert!(!baseline.covers(&entry));
+         let historical = baseline.historical_entry(&entry).unwrap();
+diff --git a/crates/engine/src/rpc.rs b/crates/engine/src/rpc.rs
+index 795b57365154abe87f95321290d7dd38a9a50a86..e53a8c7a50b9c7311f3ee040c3f5f898a1ba8f33 100644
+--- a/crates/engine/src/rpc.rs
++++ b/crates/engine/src/rpc.rs
+@@ -8386,7 +8386,7 @@ mod cold_open_tests {
+                 duration_ms: None,
+             };
+         }
+-        let mut parts = vec![MessagePart::Reasoning { id: format!("{id}-r"), text: words.text(900) }];
++        let mut parts = vec![MessagePart::Reasoning { id: format!("{id}-r"), text: words.text(900), started_at: None, ended_at: None }];
+         parts.push(MessagePart::Text { id: format!("{id}-t0"), text: words.text(1200) });
+         for call in 0..6 {
+             parts.push(
+diff --git a/crates/engine/src/runner.rs b/crates/engine/src/runner.rs
+index 2851aa27d225cf7e2d05c2f9c65af39c2bd31709..4ef49869aa9664b1631a06cc652224cbe373c4d3 100644
+--- a/crates/engine/src/runner.rs
++++ b/crates/engine/src/runner.rs
+@@ -602,6 +602,8 @@ fn setup_parts(
+                 output_lines: None,
+                 review: None,
+                 chats: Vec::new(),
++                started_at: None,
++                ended_at: None,
+             }
+         })
+         .collect()
+diff --git a/crates/engine/src/sessions.rs b/crates/engine/src/sessions.rs
+index 55a3faff8e5005716e35063e7270cc23fd3f386d..ff719e2cfb9b8327bb10e2da012376f8bd772d1e 100644
+--- a/crates/engine/src/sessions.rs
++++ b/crates/engine/src/sessions.rs
+@@ -5399,6 +5399,8 @@ fn render_parts(parts: &[MessagePart]) -> Vec<MessagePart> {
+                 output_lines,
+                 review,
+                 chats,
++                started_at,
++                ended_at,
+             } => MessagePart::Tool {
+                 id: id.clone(),
+                 call: sanitize_tool_call(call),
+@@ -5429,6 +5431,8 @@ fn render_parts(parts: &[MessagePart]) -> Vec<MessagePart> {
+                     ..r.clone()
+                 }),
+                 chats: chats.clone(),
++                started_at: *started_at,
++                ended_at: *ended_at,
+             },
+             other => other.clone(),
+         })
+@@ -6870,7 +6874,7 @@ async fn drive_run(
+                         }
+                     }
+                 }
+-                zeron_doc::fold_event_into_parts(&mut folded, &event);
++                zeron_doc::fold_event_at(&mut folded, &event, now_ms());
+                 if !dirty {
+                     dirty = true;
+                     flush_at = next_commit(last_flush);
+@@ -6933,7 +6937,7 @@ async fn drive_run(
+                     continue;
+                 }
+                 let was_clean = !sink.dirty;
+-                zeron_doc::fold_event_into_parts(&mut sink.folded, sub_event);
++                zeron_doc::fold_event_at(&mut sink.folded, sub_event, now_ms());
+                 sink.dirty = true;
+                 // A sink waking on its own must arm the same commit window
+                 // the parent's dirty flag does — `flush_at` is otherwise only
+@@ -7466,7 +7470,7 @@ async fn drive_run(
+         // background re-invocations) must not wipe the segment being written.
+         let skip_fold = matches!(&event, AgentEvent::SessionStarted { .. }) && !folded.is_empty();
+         if !skip_fold {
+-            fold_event_into_parts(&mut folded, &event);
++            zeron_doc::fold_event_at(&mut folded, &event, now_ms());
+             // R2 sidecar PARKED (2026-08-10, product call): the fold's
+             // summary/stats ARE the doc's whole record — no refs stamped, no
+             // uploads. Full outputs survive only in the host's local run
+diff --git a/crates/engine/tests/e2e.rs b/crates/engine/tests/e2e.rs
+index 0edf59e8187708ff2b400d7a8e903dc1b6f36077..1b8ddb4f9bb77dc19b4050039aa69329735e0acd 100644
+--- a/crates/engine/tests/e2e.rs
++++ b/crates/engine/tests/e2e.rs
+@@ -1394,6 +1394,8 @@ fn spawn_chip(id: &str, status: SubagentStatus) -> MessagePart {
+         output_lines: None,
+         review: None,
+         chats: Vec::new(),
++        started_at: None,
++        ended_at: None,
+     }
+ }
+ 
+diff --git a/crates/engine/tests/side_chats.rs b/crates/engine/tests/side_chats.rs
+index 06367e592db9a8aeaea9d1a45b1b2d9a6b9a9f47..5f3fddc09b110bc5db6912cb3dbcbec0cb244610 100644
+--- a/crates/engine/tests/side_chats.rs
++++ b/crates/engine/tests/side_chats.rs
+@@ -443,6 +443,8 @@ async fn a_fork_settles_the_running_subagent_chips_it_copies() {
+         output_lines: None,
+         review: None,
+         chats: Vec::new(),
++        started_at: None,
++        ended_at: None,
+     };
+     core.doc_host
+         .open("main")
+diff --git a/crates/engine/tests/step_times.rs b/crates/engine/tests/step_times.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0b6c3a2eeebc53981b469d2ad85a40ffb7fd1921
+--- /dev/null
++++ b/crates/engine/tests/step_times.rs
+@@ -0,0 +1,177 @@
++use std::sync::Arc;
++use std::time::Duration;
++
++use async_trait::async_trait;
++use futures::StreamExt;
++use futures::stream::BoxStream;
++
++use zeron_doc::{MessagePart, MessageRole, MessageStatus, SessionCommandPayload, SessionMessageEntry};
++use zeron_engine::{EngineCore, HarnessRegistry};
++use zeron_harness::{Harness, HarnessError, RunControls};
++use zeron_proto::{
++    AccessMode, AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SandboxLevel, SteeringMode,
++    ToolCall,
++};
++
++const CHAT: &str = "chat-steps";
++const THINKING: Duration = Duration::from_millis(400);
++const COMMAND: Duration = Duration::from_millis(700);
++const SLACK_MS: i64 = 2_000;
++
++struct ThinksThenRuns;
++
++#[async_trait]
++impl Harness for ThinksThenRuns {
++    fn id(&self) -> HarnessId {
++        HarnessId::Mock
++    }
++    fn display_name(&self) -> &str {
++        "Thinks then runs"
++    }
++    fn supports_steering(&self) -> bool {
++        false
++    }
++    fn steering_mode(&self) -> SteeringMode {
++        SteeringMode::TurnBoundary
++    }
++    fn reasoning_levels(&self) -> &[ReasoningLevel] {
++        &[]
++    }
++    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
++        Ok(vec![])
++    }
++    async fn run(
++        &self,
++        request: RunRequest,
++        _controls: RunControls,
++    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
++        let script = vec![
++            (Duration::ZERO, AgentEvent::SessionStarted {
++                harness: HarnessId::Mock,
++                model: "mock".into(),
++                tools: vec![],
++                cwd: request.cwd.clone(),
++                session_id: "hs-steps".into(),
++                assistant_message_id: "a-1".into(),
++            }),
++            (Duration::ZERO, AgentEvent::ReasoningDelta { text: "Which test fails first?".into() }),
++            (THINKING, AgentEvent::ToolCall { id: "call-1".into(), call: ToolCall::Exec { command: "cargo test".into() } }),
++            (COMMAND, AgentEvent::ToolResult {
++                id: "call-1".into(),
++                is_error: false,
++                output: Some("ok".into()),
++                diff: None,
++                preview_paths: vec![],
++                image_payloads: vec![],
++                exit_code: Some(0),
++            }),
++            (Duration::ZERO, AgentEvent::TextDelta { text: "All green.".into() }),
++            (Duration::ZERO, AgentEvent::Done {
++                status: DoneStatus::Completed,
++                result: None,
++                error: None,
++                session_id: Some("hs-steps".into()),
++            }),
++        ];
++        Ok(futures::stream::iter(script)
++            .then(|(wait, event)| async move {
++                tokio::time::sleep(wait).await;
++                Ok(event)
++            })
++            .boxed())
++    }
++}
++
++fn assemble(dir: &std::path::Path) -> EngineCore {
++    let registry = HarnessRegistry::new();
++    registry.register(Arc::new(ThinksThenRuns));
++    let core = EngineCore::assemble(dir, Arc::new(registry), HarnessId::Mock, None).unwrap();
++    core.sessions.set_no_ipc_port();
++    core
++}
++
++fn run_request(prompt: &str) -> RunRequest {
++    RunRequest {
++        system_instructions: None,
++        prompt: prompt.into(),
++        harness: Some(HarnessId::Mock),
++        model: None,
++        reasoning: None,
++        model_options: Default::default(),
++        cwd: std::env::temp_dir().display().to_string(),
++        sandbox: SandboxLevel::WorkspaceWrite,
++        auto_approve: false,
++        access: AccessMode::FullAccess,
++        plan: false,
++        code_mode: false,
++        zeron_mcp_only: false,
++        resume: None,
++        attachments: Vec::new(),
++        worktree: None,
++        mcp: None,
++        env: Default::default(),
++        extra_mcp: Vec::new(),
++    }
++}
++
++fn reply(core: &EngineCore) -> Option<SessionMessageEntry> {
++    let entries = core.doc_host.open(CHAT).ok()?.doc().read_entries().ok()?;
++    entries
++        .into_iter()
++        .find(|e| e.role == MessageRole::Assistant && e.status == Some(MessageStatus::Complete))
++}
++
++fn times(part: &MessagePart) -> (Option<i64>, Option<i64>) {
++    match part {
++        MessagePart::Reasoning { started_at, ended_at, .. } | MessagePart::Tool { started_at, ended_at, .. } => {
++            (*started_at, *ended_at)
++        }
++        _ => (None, None),
++    }
++}
++
++fn duration_of(part: &MessagePart) -> i64 {
++    let (Some(start), Some(end)) = times(part) else { panic!("step without both times: {part:#?}") };
++    end - start
++}
++
++#[tokio::test]
++async fn a_finished_turn_read_back_after_a_restart_gives_each_steps_duration() {
++    let tmp = tempfile::tempdir().unwrap();
++    let dir = tmp.path().join("data");
++    {
++        let core = assemble(&dir);
++        core.workspace.create_chat(CHAT, None, Some(&core.device_id), None, None).unwrap();
++        core.workspace.rename_chat(CHAT, "Steps").unwrap();
++        let payload = SessionCommandPayload::Run { request: run_request("run the tests"), message_id: "u-1".into() };
++        core.doc_host.queue_command(CHAT, payload).unwrap();
++        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
++        while reply(&core).is_none() {
++            assert!(tokio::time::Instant::now() < deadline, "the turn never completed");
++            tokio::time::sleep(Duration::from_millis(20)).await;
++        }
++        core.shutdown().await;
++    }
++
++    let core = assemble(&dir);
++    let reply = reply(&core).expect("the finished turn survives the restart");
++    let thought = reply.parts.iter().find(|p| matches!(p, MessagePart::Reasoning { .. })).expect("a thought");
++    let command = reply.parts.iter().find(|p| matches!(p, MessagePart::Tool { .. })).expect("a command");
++    let text = reply.parts.iter().find(|p| matches!(p, MessagePart::Text { .. })).expect("the answer");
++
++    let thinking_ms = THINKING.as_millis() as i64;
++    let command_ms = COMMAND.as_millis() as i64;
++    let thought_took = duration_of(thought);
++    let command_took = duration_of(command);
++    assert!(
++        (thinking_ms..thinking_ms + SLACK_MS).contains(&thought_took),
++        "the thought took {thought_took} ms, thinking ran {thinking_ms} ms"
++    );
++    assert!(
++        (command_ms..command_ms + SLACK_MS).contains(&command_took),
++        "the command took {command_took} ms, it ran {command_ms} ms"
++    );
++    assert!(times(thought).1 <= times(command).0, "the command started before the thought ended");
++    assert_eq!(times(text), (None, None), "a reply's text is not a step");
++    core.shutdown().await;
++}
+diff --git a/crates/mcp/src/transcript.rs b/crates/mcp/src/transcript.rs
+index 22aff4451189a0669fc258be7f2cbff1feafa76b..ab77f235b054c1736a2119915ede0a4c76e847de 100644
+--- a/crates/mcp/src/transcript.rs
++++ b/crates/mcp/src/transcript.rs
+@@ -281,6 +281,8 @@ mod tests {
+                     MessagePart::Reasoning {
+                         id: "r".into(),
+                         text: "thinking".into(),
++                        started_at: None,
++                        ended_at: None,
+                     },
+                     MessagePart::Tool {
+                         id: "x".into(),
+@@ -304,6 +306,8 @@ mod tests {
+                         output_lines: None,
+                         review: None,
+                         chats: Vec::new(),
++                        started_at: None,
++                        ended_at: None,
+                     },
+                     MessagePart::Text {
+                         id: "t2".into(),
+diff --git a/crates/mobile/src/layout/tests.rs b/crates/mobile/src/layout/tests.rs
+index 72c10b93478f02ec0cafef69f5acce8b45d748b4..9239574f5a276d4e06993169462fcc0164c847be 100644
+--- a/crates/mobile/src/layout/tests.rs
++++ b/crates/mobile/src/layout/tests.rs
+@@ -201,6 +201,8 @@ fn messages_the_agent_sent_show_as_one_line_naming_the_recipient() {
+         output_lines: None,
+         review: None,
+         chats: Vec::new(),
++        started_at: None,
++        ended_at: None,
+     };
+     let mut w = worker(390.0);
+     w.input = TranscriptInput {
+@@ -414,7 +416,7 @@ fn thinking_renders_styled_markdown_not_markers() {
+         entries: vec![Arc::new(SessionMessageEntry {
+             id: "a".into(),
+             role: MessageRole::Assistant,
+-            parts: vec![MessagePart::Reasoning { id: "r0".into(), text: reasoning.into() }],
++            parts: vec![MessagePart::Reasoning { id: "r0".into(), text: reasoning.into(), started_at: None, ended_at: None }],
+             created_at: 0,
+             device_id: String::new(),
+             status: Some(MessageStatus::Complete),
+@@ -454,7 +456,7 @@ fn thinking_renders_styled_markdown_not_markers() {
+             entries: vec![Arc::new(SessionMessageEntry {
+                 id: "a".into(),
+                 role: MessageRole::Assistant,
+-                parts: vec![MessagePart::Reasoning { id: "r0".into(), text: reasoning.into() }],
++                parts: vec![MessagePart::Reasoning { id: "r0".into(), text: reasoning.into(), started_at: None, ended_at: None }],
+                 created_at: 0,
+                 device_id: String::new(),
+                 status: Some(MessageStatus::Complete),
+@@ -487,7 +489,7 @@ fn streaming_thought_markdown_settles_to_the_fresh_parse() {
+         Arc::new(SessionMessageEntry {
+             id: "a".into(),
+             role: MessageRole::Assistant,
+-            parts: vec![MessagePart::Reasoning { id: "r0".into(), text: text.to_owned() }],
++            parts: vec![MessagePart::Reasoning { id: "r0".into(), text: text.to_owned(), started_at: None, ended_at: None }],
+             created_at: 0,
+             device_id: String::new(),
+             status: Some(status),
+@@ -537,7 +539,7 @@ fn thought_input(text: &str, streaming: bool) -> TranscriptInput {
+         entries: vec![Arc::new(SessionMessageEntry {
+             id: "a".into(),
+             role: MessageRole::Assistant,
+-            parts: vec![MessagePart::Reasoning { id: "r0".into(), text: text.to_owned() }],
++            parts: vec![MessagePart::Reasoning { id: "r0".into(), text: text.to_owned(), started_at: None, ended_at: None }],
+             created_at: 0,
+             device_id: String::new(),
+             status: Some(if streaming { MessageStatus::Streaming } else { MessageStatus::Complete }),
+@@ -811,6 +813,8 @@ fn running_subagent_shows_a_spinner_after_its_spawn_resolves() {
+         output_lines: None,
+         review: None,
+         chats: Vec::new(),
++        started_at: None,
++        ended_at: None,
+     };
+     let frame_for = |status: SubagentStatus| {
+         let mut w = worker(390.0);
+-- 
+2.50.1
+
