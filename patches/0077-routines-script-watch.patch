@@ -1,0 +1,830 @@
+From 372e401c8576b53017c3802e2debe0906e8ac595 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Sun, 13 Dec 2026 15:52:46 +0000
+Subject: [PATCH] Routines: script-watch triggers, a command checked on a
+ schedule that wakes the bot when its output changes or matches
+
+---
+ apps/zgx/ui/account/scheduled.luau        |   1 +
+ apps/zgx/ui/locales/en.json               |   4 +
+ apps/zgx/ui/locales/zh-Hans.json          |   4 +
+ apps/zgx/ui/scheduled_stub.luau           |   3 +
+ apps/zgx/ui/screens/scheduled/dialog.luau |   6 +
+ apps/zgx/ui/screens/scheduled/watch.luau  |  48 +++++
+ apps/zgx/ui/tests/routine_watch.test.luau |  34 ++++
+ crates/engine/src/lib.rs                  |   1 +
+ crates/engine/src/rpc.rs                  |   2 +-
+ crates/engine/src/scheduled.rs            | 132 ++++++++++++-
+ crates/engine/tests/scheduled_tasks.rs    |   1 +
+ crates/engine/tests/script_watch.rs       | 218 ++++++++++++++++++++++
+ crates/mcp/src/tools/scheduled.rs         |  24 ++-
+ crates/proto/src/scheduled.rs             |  27 +++
+ 14 files changed, 495 insertions(+), 10 deletions(-)
+ create mode 100644 apps/zgx/ui/screens/scheduled/watch.luau
+ create mode 100644 apps/zgx/ui/tests/routine_watch.test.luau
+ create mode 100644 crates/engine/tests/script_watch.rs
+
+diff --git a/apps/zgx/ui/account/scheduled.luau b/apps/zgx/ui/account/scheduled.luau
+index a72a62f4214b76635cf483a498e62fb797f8a2f5..6f976fda39fc495c386f224c580ad1bc98098b3e 100644
+--- a/apps/zgx/ui/account/scheduled.luau
++++ b/apps/zgx/ui/account/scheduled.luau
+@@ -45,6 +45,7 @@ export type Task = {
+ 	nextRunAt: number?,
+ 	runs: { Run },
+ 	lastChatId: string?,
++	watch: { command: string, contains: string? }?,
+ 	-- The device's offset from UTC, in minutes, as it last said.
+ 	offset: number,
+ }
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index ce2a3562182fb09d2c4737050524b6f7b3ec243c..b11db92a56d7b25eb8a16fc22284921464fa4b04 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -4391,6 +4391,10 @@
+     "row_tomorrow": "Tomorrow {time}",
+     "row_on": "{day} {time}",
+     "next_run": "Next run {when}",
++    "script_watch": "Script watch",
++    "watch_command": "Watch command",
++    "watch_contains": "Only when the output contains",
++    "watch_hint": "Runs the command on the bot's device at each time; the bot is woken only when the output changes, or contains that text, or the command fails.",
+     "routine_line": "{schedule} · {title}",
+     "routine_title": "Routine",
+     "instruction": "Instruction",
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index 12a15acac263128f6e5de6e42ba4c8c0df8178cc..58e1198d3821f08d6446db03a219fc9cb9ccb212 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -4391,6 +4391,10 @@
+     "row_tomorrow": "Tomorrow {time}",
+     "row_on": "{day} {time}",
+     "next_run": "Next run {when}",
++    "script_watch": "脚本监视",
++    "watch_command": "监视命令",
++    "watch_contains": "仅当输出包含",
++    "watch_hint": "每次到点在机器人所在设备上运行该命令；只有输出变化、包含该文本或命令失败时才唤醒机器人。",
+     "routine_line": "{schedule} · {title}",
+     "routine_title": "Routine",
+     "instruction": "Instruction",
+diff --git a/apps/zgx/ui/scheduled_stub.luau b/apps/zgx/ui/scheduled_stub.luau
+index b458caae3e49f7865ec8accc7f30778845e74718..cf039d0d2e31fa57cefd521e5ad9accee0c7ff86 100644
+--- a/apps/zgx/ui/scheduled_stub.luau
++++ b/apps/zgx/ui/scheduled_stub.luau
+@@ -81,6 +81,9 @@ end
+ 
+ scheduled.save = function(device: string, body: { [string]: any }): any
+ 	note(`save:{body.id or "new"}:{body.title or ""}:{if body.enabled == nil then "" else tostring(body.enabled)}`)
++	if type(body.watch) == "table" then
++		note(`watch:{body.watch.command}|{body.watch.contains or ""}`)
++	end
+ 	local tasks = table.clone(tasks_of(device))
+ 	local found: any = nil
+ 	for i, t in tasks do
+diff --git a/apps/zgx/ui/screens/scheduled/dialog.luau b/apps/zgx/ui/screens/scheduled/dialog.luau
+index f2978e79b835eb7a56b3dec9d73d897aec195f0e..67303d9f531ea43d2c7a269ab423a0c33766034b 100644
+--- a/apps/zgx/ui/screens/scheduled/dialog.luau
++++ b/apps/zgx/ui/screens/scheduled/dialog.luau
+@@ -4,6 +4,7 @@ local sessions = require("@account/sessions")
+ local scheduled = require("@account/scheduled")
+ local store = require("@app/screens/chat/store")
+ local when = require("@app/screens/scheduled/when")
++local watch = require("@app/screens/scheduled/watch")
+ local bots = require("@account/bots")
+ 
+ local M = {}
+@@ -77,6 +78,7 @@ function M.open(opts: { task: scheduled.Task?, chat: string? }?)
+ 	pick:set(when.pick_of(if task then task.schedule else nil, offset))
+ 	reading:set({})
+ 	busy:set(false)
++	watch.load(task)
+ 	if task then
+ 		target:set(key_of(task.target, task.deviceId))
+ 		model:set(if task.model then `{task.model.harness}\t{task.model.model or ""}` else "")
+@@ -223,6 +225,7 @@ local function body(): ({ [string]: any }, string?)
+ 		b.model = ""
+ 	end
+ 	b.access = access:peek()
++	watch.put(b)
+ 	local task = editing:peek()
+ 	if task then
+ 		b.id = task.id
+@@ -536,6 +539,9 @@ function M.view(): Node
+ 				field("scheduled.name", ds.TextField { value = name, name = locale.s("scheduled.name"), w_full = true, autofocus = true }),
+ 				field(instruction, ds.TextArea { value = prompt, name = locale.s(instruction), rows = 3, max_rows = 8, w_full = true }),
+ 				schedule_field(),
++				ui.show(function(): boolean
++					return for_bot
++				end, watch.view(field)),
+ 				if for_bot then run_history() else field("scheduled.sends_to", select_of("scheduled-target", locale.s("scheduled.sends_to"), target, targets, nil, nil, true)),
+ 				if for_bot
+ 					then nil
+diff --git a/apps/zgx/ui/screens/scheduled/watch.luau b/apps/zgx/ui/screens/scheduled/watch.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..4b969d97382d22bc5ce839c6883a2c265282ef37
+--- /dev/null
++++ b/apps/zgx/ui/screens/scheduled/watch.luau
+@@ -0,0 +1,48 @@
++local ds = require("@ds")
++local locale = require("@ds/locale")
++local scheduled = require("@account/scheduled")
++
++local M = {}
++
++local command = ui.state("scheduled_watch_command", "")
++local contains = ui.state("scheduled_watch_contains", "")
++local had = ui.state("scheduled_watch_had", false)
++
++function M.load(task: scheduled.Task?)
++	local watch = task and task.watch
++	command:set(if watch then watch.command else "")
++	contains:set(if watch then watch.contains or "" else "")
++	had:set(watch ~= nil)
++end
++
++function M.put(body: { [string]: any })
++	local c = string.match(command:peek(), "^%s*(.-)%s*$") or ""
++	if c ~= "" then
++		body.watch = { command = c, contains = if contains:peek() ~= "" then contains:peek() else nil }
++	elseif had:peek() then
++		body.watch = ""
++	end
++end
++
++function M.view(field: (label_key: string, child: Node) -> Node): Node
++	return field("scheduled.script_watch", ui.column {
++		id = "routine-watch",
++		w_full = true,
++		gap = "$space.2",
++		ds.TextField {
++			value = command,
++			name = locale.s("scheduled.watch_command"),
++			placeholder = locale.s("scheduled.watch_command"),
++			w_full = true,
++		},
++		ds.TextField {
++			value = contains,
++			name = locale.s("scheduled.watch_contains"),
++			placeholder = locale.s("scheduled.watch_contains"),
++			w_full = true,
++		},
++		ui.text { ui.t("scheduled.watch_hint"), text_size = "$font.size.sm", color = "$text.tertiary" },
++	})
++end
++
++return M
+diff --git a/apps/zgx/ui/tests/routine_watch.test.luau b/apps/zgx/ui/tests/routine_watch.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..ab6014161c888830def61c08c0ae3285c95e6d4f
+--- /dev/null
++++ b/apps/zgx/ui/tests/routine_watch.test.luau
+@@ -0,0 +1,34 @@
++local EDITOR = 'role:dialog "Routine"'
++
++local function editor(): any
++	local app = mount("chat_fixture.luau")
++	app:resize(1000, 800)
++	app:frames(30)
++	app:command("fixture.scheduled_chat")
++	app:frames(30)
++	app:command("routine_card")
++	app:frames(30)
++	app:click('role:button "Created routine Weekdays, 8:00 AM · Morning triage, edit it"')
++	app:frames(30)
++	return app
++end
++
++test("the routine editor saves a script watch's command and what to look for", function()
++	local app = editor()
++	expect(app:tree(EDITOR)).to_contain("Script watch")
++	app:type(`{EDITOR} >> role:textbox "Watch command"`, "curl -s https://ci.example/status")
++	app:type(`{EDITOR} >> role:textbox "Only when the output contains"`, "failed")
++	app:frames(10)
++	app:click(`{EDITOR} >> role:button "Save"`)
++	app:frames(60)
++	expect(app:state("scheduled_calls") :: string).to_contain("watch:curl -s https://ci.example/status|failed")
++end)
++
++test("a routine saved without a command sets no watch", function()
++	local app = editor()
++	app:click(`{EDITOR} >> role:button "Save"`)
++	app:frames(60)
++	local calls = app:state("scheduled_calls") :: string
++	expect(calls).to_contain("save:triage")
++	expect(calls).never.to_contain("watch:")
++end)
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index 07422d4f4249f9a5986f8d043f528a2edb4a2f2b..23f1a2996db457c592001ea8fe42b3536a93f21f 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -562,6 +562,7 @@ impl EngineCore {
+             agent_accounts.clone(),
+             registry.clone(),
+             default_harness,
++            commands.clone(),
+         );
+         scheduler.clone().spawn();
+         let chat_search = chat_search::ChatSearch::new(profile.store_root());
+diff --git a/crates/engine/src/rpc.rs b/crates/engine/src/rpc.rs
+index 51a637ca5712a8312d6a3c45d52058baba1618f3..795b57365154abe87f95321290d7dd38a9a50a86 100644
+--- a/crates/engine/src/rpc.rs
++++ b/crates/engine/src/rpc.rs
+@@ -1120,7 +1120,7 @@ impl EngineRpc {
+                         RpcReply::value(&serde_json::json!({ "deleted": true }))
+                     }
+                     _ => {
+-                        let run = scheduler.fire(&id()?, crate::now_ms(), true).await.map_err(failed)?;
++                        let run = scheduler.fire(&id()?, crate::now_ms(), true, None).await.map_err(failed)?;
+                         RpcReply::value(&serde_json::json!({ "run": run }))
+                     }
+                 }
+diff --git a/crates/engine/src/scheduled.rs b/crates/engine/src/scheduled.rs
+index a9d10f09501c7a78d0bc8f8299356b99529fd9cc..3e7d31fb8361c01d4d6fd11a2a847f3049916b52 100644
+--- a/crates/engine/src/scheduled.rs
++++ b/crates/engine/src/scheduled.rs
+@@ -9,11 +9,12 @@ use serde_json::{Value, json};
+ use zeron_proto::run_errors::ProviderProblem;
+ use zeron_proto::scheduled::{
+     KEPT_RUNS, MIN_EVERY_MINUTES, MISSED_GRACE_MS, RunNotice, RunStatus, Schedule, ScheduledTask, ScheduledTasks,
+-    Target, TaskRun, run_message,
++    ScriptWatch, Target, TaskRun, WatchSeen, run_message,
+ };
+ use zeron_proto::{AccessMode, ChatConfig, DoneStatus, HarnessId, SandboxLevel, Session};
+ 
+ use crate::agent_accounts::AgentAccounts;
++use crate::commands::Commands;
+ use crate::registry::HarnessRegistry;
+ use crate::sessions::SessionsEngine;
+ use crate::workspace_host::WorkspaceHost;
+@@ -22,6 +23,7 @@ use crate::{DocHost, EngineError, new_id, now_ms};
+ const MINUTE_MS: i64 = 60_000;
+ const BLOCKED_FOR_MS: i64 = 60 * MINUTE_MS;
+ const ARCHIVED: &str = "Its chat is archived";
++const WATCH_TIMEOUT: Duration = Duration::from_secs(60);
+ 
+ #[derive(Debug, Clone, Copy)]
+ pub struct Timing {
+@@ -261,6 +263,9 @@ pub struct Upsert {
+     #[serde(default, deserialize_with = "present")]
+     pub access: Option<Value>,
+     pub enabled: Option<bool>,
++    /// `{command, contains?}`; `null` removes it.
++    #[serde(default, deserialize_with = "present")]
++    pub watch: Option<Value>,
+     /// Work it out and answer, saving nothing.
+     #[serde(default)]
+     pub dry_run: bool,
+@@ -329,6 +334,47 @@ fn moment(text: &str) -> Option<i64> {
+     earliest_valid_wall_time(&Local, naive.date(), naive.time())
+ }
+ 
++fn parse_watch(value: &Value, before: Option<ScriptWatch>) -> Result<Option<ScriptWatch>, String> {
++    #[derive(Deserialize)]
++    struct Asked {
++        command: String,
++        contains: Option<String>,
++    }
++    if value.is_null() || value.as_str() == Some("") {
++        return Ok(None);
++    }
++    let asked: Asked =
++        serde_json::from_value(value.clone()).map_err(|e| format!("A watch is {{command, contains?}}: {e}"))?;
++    let command = asked.command.trim().to_owned();
++    if command.is_empty() {
++        return Err("A watch needs a command".into());
++    }
++    let contains = asked.contains.filter(|c| !c.is_empty());
++    let kept = before.filter(|b| b.command == command && b.contains == contains);
++    Ok(Some(kept.unwrap_or(ScriptWatch { command, contains, last_seen: None, checked_at: None })))
++}
++
++fn watch_trigger(watch: &ScriptWatch, seen: &WatchSeen) -> Option<String> {
++    if watch.last_seen.as_ref() == Some(seen) {
++        return None;
++    }
++    let command = &watch.command;
++    match seen {
++        WatchSeen::Failed(why) => Some(format!(
++            "Its watch command `{command}` failed: {why}\n\nIt runs again at its next time and is reported again only if \
++             what it says changes."
++        )),
++        WatchSeen::Output(output) => match &watch.contains {
++            Some(text) if output.contains(text.as_str()) => {
++                Some(format!("Its watch command `{command}` printed {text:?}:\n\n{output}"))
++            }
++            Some(_) => None,
++            None if watch.last_seen.is_none() => None,
++            None => Some(format!("Its watch command `{command}` printed something new:\n\n{output}")),
++        },
++    }
++}
++
+ fn default_title(prompt: &str) -> String {
+     let line = prompt.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("Scheduled task");
+     let mut title: String = line.chars().take(60).collect();
+@@ -379,7 +425,9 @@ pub struct Scheduler {
+     accounts: AgentAccounts,
+     registry: Arc<HarnessRegistry>,
+     default_harness: HarnessId,
++    commands: Commands,
+     sending: Arc<Mutex<HashSet<String>>>,
++    checking: Arc<Mutex<HashSet<String>>>,
+ }
+ 
+ impl Scheduler {
+@@ -391,8 +439,20 @@ impl Scheduler {
+         accounts: AgentAccounts,
+         registry: Arc<HarnessRegistry>,
+         default_harness: HarnessId,
++        commands: Commands,
+     ) -> Self {
+-        Self { store, sessions, doc_host, workspace, accounts, registry, default_harness, sending: Arc::default() }
++        Self {
++            store,
++            sessions,
++            doc_host,
++            workspace,
++            accounts,
++            registry,
++            default_harness,
++            commands,
++            sending: Arc::default(),
++            checking: Arc::default(),
++        }
+     }
+ 
+     pub fn spawn(self) {
+@@ -445,12 +505,16 @@ impl Scheduler {
+                 next = next.min(at);
+                 continue;
+             }
++            if task.watch.is_some() {
++                self.check(&task.id, now);
++                continue;
++            }
+             let started = match due(&task.schedule, &Local, at, now) {
+-                Due::Run(slot) => self.fire(&task.id, slot, false).await,
++                Due::Run(slot) => self.fire(&task.id, slot, false, None).await,
+                 Due::Missed { missed, then } => {
+                     self.miss(&task.id, missed, now);
+                     match then {
+-                        Some(slot) => self.fire(&task.id, slot, false).await,
++                        Some(slot) => self.fire(&task.id, slot, false, None).await,
+                         None => continue,
+                     }
+                 }
+@@ -462,6 +526,47 @@ impl Scheduler {
+         Duration::from_millis((next - now).max(20).min(tick) as u64)
+     }
+ 
++    fn check(&self, id: &str, now: i64) {
++        if !lock(&self.checking).insert(id.to_owned()) {
++            return;
++        }
++        self.store.update_task(id, |t| t.next_run_at = next_run(&t.schedule, &Local, now));
++        let scheduler = self.clone();
++        let id = id.to_owned();
++        tokio::spawn(async move {
++            scheduler.look_at_output(&id).await;
++            lock(&scheduler.checking).remove(&id);
++        });
++    }
++
++    async fn look_at_output(&self, id: &str) {
++        let Some(watch) = self.store.task(id).and_then(|t| t.watch) else { return };
++        let home = crate::repos::home_dir();
++        let seen = match self.commands.run(&home.to_string_lossy(), &watch.command, WATCH_TIMEOUT).await {
++            Ok(ran) if ran.exit_code == Some(0) => WatchSeen::Output(ran.output),
++            Ok(ran) if ran.timed_out => {
++                WatchSeen::Failed(format!("it ran past {} s\n\n{}", WATCH_TIMEOUT.as_secs(), ran.output))
++            }
++            Ok(ran) => WatchSeen::Failed(match ran.exit_code {
++                Some(code) => format!("it exited with code {code}\n\n{}", ran.output),
++                None => format!("it was killed\n\n{}", ran.output),
++            }),
++            Err(error) => WatchSeen::Failed(error),
++        };
++        let now = now_ms();
++        if let Some(trigger) = watch_trigger(&watch, &seen)
++            && let Err(error) = self.fire(id, now, false, Some(trigger)).await
++        {
++            tracing::warn!(task = %id, %error, "a script watch's run didn't start");
++        }
++        self.store.update_task(id, |t| {
++            if let Some(stored) = t.watch.as_mut().filter(|w| w.command == watch.command) {
++                stored.last_seen = Some(seen);
++                stored.checked_at = Some(now);
++            }
++        });
++    }
++
+     fn archived(&self, task: &ScheduledTask) -> bool {
+         task.bound_chat().is_some_and(|c| matches!(self.workspace.chat(c), Ok(Some(chat)) if chat.archived))
+     }
+@@ -493,6 +598,7 @@ impl Scheduler {
+                 reason: Some(reason),
+                 chat_id: None,
+                 manual: false,
++                trigger: None,
+             });
+             t.next_run_at = next_run(&t.schedule, &Local, now);
+             if matches!(t.schedule, Schedule::Once { .. }) {
+@@ -533,8 +639,8 @@ impl Scheduler {
+         limited.then(|| format!("{name} is at its usage limit"))
+     }
+ 
+-    /// Start a run of `id` for `slot` (`manual`: Run now).
+-    pub async fn fire(&self, id: &str, slot: i64, manual: bool) -> Result<TaskRun, String> {
++    /// Start a run of `id` for `slot` (`manual`: Run now), sent with `trigger`.
++    pub async fn fire(&self, id: &str, slot: i64, manual: bool, trigger: Option<String>) -> Result<TaskRun, String> {
+         let now = now_ms();
+         let task = self.store.task(id).ok_or("There's no such scheduled task here")?;
+         if let Some(reason) = self.unrunnable(&task) {
+@@ -560,6 +666,7 @@ impl Scheduler {
+             reason: skip,
+             chat_id,
+             manual,
++            trigger,
+         };
+         self.record_run_before_sending(id, &run, now);
+         if run.status == RunStatus::Skipped {
+@@ -637,7 +744,11 @@ impl Scheduler {
+         if self.doc_host.has_message(&chat, run_id) {
+             return Ok(true);
+         }
+-        let text = run_message(&RunNotice { task_id: task.id.clone(), title: task.title.clone() }, &task.prompt);
++        let prompt = match &run.trigger {
++            Some(trigger) => format!("{}\n\n{trigger}", task.prompt),
++            None => task.prompt.clone(),
++        };
++        let text = run_message(&RunNotice { task_id: task.id.clone(), title: task.title.clone() }, &prompt);
+         self.doc_host.deliver_wake(&chat, run_id, &text).await.map_err(failed)
+     }
+ 
+@@ -766,6 +877,7 @@ impl Scheduler {
+             runs: Vec::new(),
+             last_chat_id: None,
+             blocked_until: None,
++            watch: None,
+         });
+         if let Some(prompt) = &p.prompt {
+             task.prompt = prompt.trim().to_owned();
+@@ -804,6 +916,12 @@ impl Scheduler {
+         if let Some(access) = &p.access {
+             task.access = cleared(access, "access")?;
+         }
++        if let Some(watch) = &p.watch {
++            if watch.is_object() && p.access_ceiling.is_some_and(|c| c != AccessMode::FullAccess) {
++                return Err("Only a chat with full access sets a script watch".into());
++            }
++            task.watch = parse_watch(watch, task.watch.take())?;
++        }
+         let capped = p.access_ceiling.and_then(|ceiling| {
+             let chosen = task.access;
+             let asked = chosen.unwrap_or(match &task.target {
+diff --git a/crates/engine/tests/scheduled_tasks.rs b/crates/engine/tests/scheduled_tasks.rs
+index 3c3d3241695794d00e245fcee313172811e7e207..e72cf74ada211afe20024177e68695ca54345fca 100644
+--- a/crates/engine/tests/scheduled_tasks.rs
++++ b/crates/engine/tests/scheduled_tasks.rs
+@@ -268,6 +268,7 @@ fn simulate_stop_mid_run(dir: &Path, task_id: &str, chat: &str) {
+         reason: None,
+         chat_id: Some(chat.into()),
+         manual: true,
++        trigger: None,
+     });
+     std::fs::write(&file, serde_json::to_vec(&tasks).unwrap()).unwrap();
+ }
+diff --git a/crates/engine/tests/script_watch.rs b/crates/engine/tests/script_watch.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..055c75a131de09db0303fa054158c61a7e13dc88
+--- /dev/null
++++ b/crates/engine/tests/script_watch.rs
+@@ -0,0 +1,218 @@
++use std::path::Path;
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use async_trait::async_trait;
++use futures::StreamExt;
++use futures::stream::BoxStream;
++use serde_json::{Value, json};
++use tokio::sync::mpsc;
++
++use zeron_engine::scheduled::Timing;
++use zeron_engine::{EngineCore, HarnessRegistry};
++use zeron_harness::{Harness, HarnessError, RunControls};
++use zeron_mcp::{Origin, Tools, Zeron};
++use zeron_proto::scheduled::{ScheduledTask, run_notice};
++use zeron_proto::{AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SessionStatus, SteeringMode};
++use zeron_rpc::methods;
++
++#[derive(Default)]
++struct Ledger {
++    prompts: Mutex<Vec<String>>,
++}
++
++struct Agent(Arc<Ledger>);
++
++#[async_trait]
++impl Harness for Agent {
++    fn id(&self) -> HarnessId {
++        HarnessId::Mock
++    }
++    fn display_name(&self) -> &str {
++        "Agent"
++    }
++    fn supports_steering(&self) -> bool {
++        false
++    }
++    fn steering_mode(&self) -> SteeringMode {
++        SteeringMode::TurnBoundary
++    }
++    fn reasoning_levels(&self) -> &[ReasoningLevel] {
++        &[]
++    }
++    fn deterministic_turn_end(&self) -> bool {
++        true
++    }
++    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
++        Ok(vec![])
++    }
++    async fn run(
++        &self,
++        request: RunRequest,
++        _controls: RunControls,
++    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
++        let (tx, rx) = mpsc::channel(4);
++        self.0.prompts.lock().unwrap().push(request.prompt);
++        tokio::spawn(async move {
++            let _ = tx.send(Ok(AgentEvent::TextDelta { text: "Noted.".into() })).await;
++            let done = AgentEvent::Done { status: DoneStatus::Completed, result: None, error: None, session_id: None };
++            let _ = tx.send(Ok(done)).await;
++        });
++        Ok(futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|e| (e, rx)) }).boxed())
++    }
++}
++
++struct Rig {
++    core: EngineCore,
++    ledger: Arc<Ledger>,
++    atlas: String,
++}
++
++impl Rig {
++    async fn new(dir: &Path) -> Self {
++        let ledger = Arc::new(Ledger::default());
++        let registry = HarnessRegistry::new();
++        registry.register(Arc::new(Agent(ledger.clone())));
++        let core = EngineCore::assemble(&dir.join("engine"), Arc::new(registry), HarnessId::Mock, None).unwrap();
++        core.sessions.set_no_ipc_port();
++        core.scheduler.store.set_timing(Timing { tick: Duration::from_millis(100), settle_ms: 300, reattach_ms: 300 });
++        let made = zeron_rpc::memory_client(core.rpc_service())
++            .call(methods::CREATE_BOT, json!({ "name": "Atlas", "role": "Watch the builds." }))
++            .await
++            .unwrap();
++        let atlas = made["bot"]["chatId"].as_str().unwrap().to_owned();
++        Self { core, ledger, atlas }
++    }
++
++    async fn routine(&self, args: Value) -> ScheduledTask {
++        let service = zeron_rpc::agent_service(self.core.rpc_service(), self.atlas.clone());
++        let origin = Origin { chat_id: Some(self.atlas.clone()), ..Default::default() };
++        let tools = Tools::new(Arc::new(Zeron::with_client(zeron_rpc::memory_client(service), origin)));
++        let made = tools.call("schedule_task", args).await.unwrap();
++        self.task(made["scheduled_task_id"].as_str().unwrap())
++    }
++
++    fn task(&self, id: &str) -> ScheduledTask {
++        self.core.scheduler.store.tasks().into_iter().find(|t| t.id == id).expect("the routine")
++    }
++
++    fn runs_sent(&self, task: &str) -> Vec<String> {
++        let handle = self.core.doc_host.open(&self.atlas).unwrap();
++        let entries = handle.doc().read_entries_shared().unwrap();
++        entries
++            .iter()
++            .flat_map(|e| &e.parts)
++            .filter_map(|p| match p {
++                zeron_doc::MessagePart::Text { text, .. } => run_notice(text.as_str())
++                    .filter(|(notice, _)| notice.task_id == task)
++                    .map(|(_, body)| body.to_owned()),
++                _ => None,
++            })
++            .collect()
++    }
++
++    fn idle(&self) -> bool {
++        let session = self.core.sessions.watch_sessions().borrow().iter().find(|s| s.chat_id == self.atlas).cloned();
++        session.is_none_or(|s| s.status == SessionStatus::Idle) && !self.core.sessions.turn_in_flight(&self.atlas)
++    }
++
++    async fn until(&self, what: &str, check: impl Fn(&Rig) -> bool) {
++        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
++        while !check(self) {
++            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {what}");
++            tokio::time::sleep(Duration::from_millis(30)).await;
++        }
++    }
++
++    async fn check_now(&self, task: &str) {
++        let before = self.task(task).watch.and_then(|w| w.checked_at);
++        self.core.scheduler.store.set_next_run(task, now_ms() - 1);
++        self.until("the watch checked", |r| r.task(task).watch.and_then(|w| w.checked_at) > before).await;
++        self.until("the bot idle", Rig::idle).await;
++    }
++}
++
++fn now_ms() -> i64 {
++    chrono::Utc::now().timestamp_millis()
++}
++
++#[tokio::test]
++async fn unchanged_output_does_not_fire_and_changed_or_matching_output_fires_once() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path()).await;
++    let status = dir.path().join("status.txt");
++    let build = dir.path().join("build.txt");
++    std::fs::write(&status, "v1\n").unwrap();
++    std::fs::write(&build, "all green\n").unwrap();
++
++    let changes = rig
++        .routine(json!({
++            "title": "Status watch",
++            "prompt": "tell me what changed",
++            "schedule": { "type": "every", "minutes": 5 },
++            "watch": { "command": format!("cat '{}'", status.display()) },
++        }))
++        .await;
++    let matches = rig
++        .routine(json!({
++            "title": "Build watch",
++            "prompt": "look into the failed build",
++            "schedule": { "type": "every", "minutes": 5 },
++            "watch": { "command": format!("cat '{}'", build.display()), "contains": "FAILED" },
++        }))
++        .await;
++
++    rig.check_now(&changes.id).await;
++    rig.check_now(&changes.id).await;
++    rig.check_now(&matches.id).await;
++    assert!(rig.runs_sent(&changes.id).is_empty(), "the first look and an unchanged output stay quiet");
++    assert!(rig.runs_sent(&matches.id).is_empty(), "output without the pattern stays quiet");
++
++    std::fs::write(&status, "v2\n").unwrap();
++    std::fs::write(&build, "build FAILED at step 3\n").unwrap();
++    rig.check_now(&changes.id).await;
++    rig.check_now(&matches.id).await;
++    rig.check_now(&changes.id).await;
++    rig.check_now(&matches.id).await;
++
++    let changed = rig.runs_sent(&changes.id);
++    assert_eq!(changed.len(), 1, "{changed:?}");
++    assert!(changed[0].contains("tell me what changed") && changed[0].contains("v2"), "{}", changed[0]);
++    let matched = rig.runs_sent(&matches.id);
++    assert_eq!(matched.len(), 1, "{matched:?}");
++    assert!(matched[0].contains("look into the failed build") && matched[0].contains("build FAILED at step 3"), "{}", matched[0]);
++    assert_eq!(rig.ledger.prompts.lock().unwrap().len(), 2);
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn a_failing_command_is_reported_to_the_bot_once_and_checked_again_only_at_its_next_time() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path()).await;
++    let tries = dir.path().join("tries.log");
++    let watch = rig
++        .routine(json!({
++            "title": "Disk watch",
++            "prompt": "check the disk",
++            "schedule": { "type": "every", "minutes": 5 },
++            "watch": { "command": format!("echo try >> '{}'; echo 'no such disk' >&2; exit 3", tries.display()) },
++        }))
++        .await;
++
++    rig.check_now(&watch.id).await;
++    let reported = rig.runs_sent(&watch.id);
++    assert_eq!(reported.len(), 1, "{reported:?}");
++    assert!(reported[0].contains("check the disk") && reported[0].contains("no such disk"), "{}", reported[0]);
++    assert!(reported[0].contains('3'), "the exit code is told: {}", reported[0]);
++
++    tokio::time::sleep(Duration::from_millis(800)).await;
++    let tries_now = || std::fs::read_to_string(&tries).unwrap().lines().count();
++    assert_eq!(tries_now(), 1, "not retried before its next time");
++    assert!(rig.task(&watch.id).next_run_at.unwrap() > now_ms() + 4 * 60_000);
++
++    rig.check_now(&watch.id).await;
++    tokio::time::sleep(Duration::from_millis(800)).await;
++    assert_eq!(tries_now(), 2, "a failure that stays the same isn't retried before its next time either");
++    assert_eq!(rig.runs_sent(&watch.id).len(), 1, "the same failure isn't reported again");
++    rig.core.sessions.shutdown().await;
++}
+diff --git a/crates/mcp/src/tools/scheduled.rs b/crates/mcp/src/tools/scheduled.rs
+index 58e5a77e7d34db477595639e503cdc3a75af5363..a0ca6535e165dbf069b69ceb5754e36ce257ab7e 100644
+--- a/crates/mcp/src/tools/scheduled.rs
++++ b/crates/mcp/src/tools/scheduled.rs
+@@ -19,7 +19,7 @@ wait_on_background: never a schedule. Each run sends `prompt` as a new message o
+ (sends_to \"this_chat\", the default) or to a new chat each run (\"new_chat\", in `project`, or a scratch \
+ folder on `device`). `schedule`: {type:\"every\",minutes} (1 at least), {type:\"daily\",time:\"HH:MM\",\
+ weekdays?:[\"mon\",…]} (every day without weekdays) or {type:\"once\",at:\"2026-12-09T18:00\"}, times on \
+-the clock of the device that runs it. `scheduled_task_id` updates that task: only the fields given change, \
++the clock of the device that runs it. `watch` {command, contains?} makes each due time run `command` on that device instead, and the task runs only when its output changes (or, with `contains`, when new output contains that text), or once when the command fails (until what it says changes). `scheduled_task_id` updates that task: only the fields given change, \
+ enabled=false pauses it. Its runs get your chat's access at most. Tell the person when it runs next.";
+ 
+ const LIST_DESCRIPTION: &str = "\
+@@ -61,7 +61,15 @@ pub(super) fn catalog() -> Vec<ToolDef> {
+                     "model": text("A model of that harness (list_models)."),
+                     "effort": text("Its reasoning effort (low, medium, high…)."),
+                     "access": text("supervised, auto-accept-edits, auto or full-access. Never more than your chat's."),
+-                    "enabled": { "type": "boolean", "description": "false pauses it, true resumes it. Default true." }
++                    "enabled": { "type": "boolean", "description": "false pauses it, true resumes it. Default true." },
++                    "watch": {
++                        "type": ["object", "null"],
++                        "description": "A script watch (see the tool's description); null removes it.",
++                        "properties": {
++                            "command": { "type": "string" },
++                            "contains": { "type": "string" }
++                        }
++                    }
+                 }
+             }),
+         },
+@@ -102,6 +110,12 @@ struct ScheduleArgs {
+     effort: Option<String>,
+     access: Option<String>,
+     enabled: Option<bool>,
++    #[serde(default, deserialize_with = "present")]
++    watch: Option<Value>,
++}
++
++fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
++    Value::deserialize(d).map(Some)
+ }
+ 
+ #[derive(Deserialize)]
+@@ -159,6 +173,9 @@ fn row(task: &ScheduledTask, offset: i32) -> Value {
+     if task.finished {
+         row["finished"] = json!(true);
+     }
++    if let Some(watch) = &task.watch {
++        row["watch"] = json!({ "command": watch.command, "contains": watch.contains });
++    }
+     if let Some(run) = task.last_run() {
+         row["last_run"] = json!({ "status": run.status, "at": when(run.slot, offset), "reason": run.reason });
+     }
+@@ -295,6 +312,9 @@ impl Tools {
+         if let Some(enabled) = args.enabled {
+             params["enabled"] = json!(enabled);
+         }
++        if let Some(watch) = args.watch {
++            params["watch"] = watch;
++        }
+         let reply = self.on(&device, methods::UPSERT_SCHEDULED_TASK, params).await.map_err(anyhow::Error::msg)?;
+         let task: ScheduledTask = serde_json::from_value(reply["task"].clone())?;
+         let offset = reply["utcOffsetMinutes"].as_i64().unwrap_or(0) as i32;
+diff --git a/crates/proto/src/scheduled.rs b/crates/proto/src/scheduled.rs
+index d18dbdcababda07658a91a7db8855056295077a3..7dcb45a54139d11a43e5c3bd0d952448c9ca6fb7 100644
+--- a/crates/proto/src/scheduled.rs
++++ b/crates/proto/src/scheduled.rs
+@@ -91,6 +91,9 @@ pub struct TaskRun {
+     pub chat_id: Option<String>,
+     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+     pub manual: bool,
++    /// What set it off, sent under the task's prompt.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub trigger: Option<String>,
+ }
+ 
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+@@ -135,6 +138,30 @@ pub struct ScheduledTask {
+     /// hit a limit or needs a sign-in.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub blocked_until: Option<i64>,
++    /// Each due time runs this command instead, and the task runs only when
++    /// what it prints changes or matches.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub watch: Option<ScriptWatch>,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct ScriptWatch {
++    pub command: String,
++    /// Runs when the output contains this; `None`: whenever the output changes.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub contains: Option<String>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub last_seen: Option<WatchSeen>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub checked_at: Option<i64>,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub enum WatchSeen {
++    Output(String),
++    Failed(String),
+ }
+ 
+ impl ScheduledTask {
+-- 
+2.50.1
+
