@@ -1,0 +1,1168 @@
+From d3740379bbe22b8509bf714359410121c812e822 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Sun, 13 Dec 2026 20:57:32 +0000
+Subject: [PATCH] Bots: a bot's chat reads as a messaging app: its words, a
+ live step line, bot-to-bot notes and a changes card
+
+---
+ apps/zgx/src/chat.rs                  | 106 ++++++++++
+ apps/zgx/src/main.rs                  |   1 +
+ apps/zgx/src/turn_changes.rs          |  83 ++++++++
+ apps/zgx/ui/chat_fixture.luau         |  58 ++++++
+ apps/zgx/ui/ds/bot_chat.luau          | 267 ++++++++++++++++++++++++++
+ apps/zgx/ui/ds/locale_en.luau         |  22 +++
+ apps/zgx/ui/ds/transcript.luau        | 246 ++++++++++++++++++++----
+ apps/zgx/ui/locales/en.json           |  24 +++
+ apps/zgx/ui/locales/zh-Hans.json      |  24 +++
+ apps/zgx/ui/screens/chat/session.luau |   4 +
+ apps/zgx/ui/tests/bot_chat.test.luau  |  56 ++++++
+ 11 files changed, 852 insertions(+), 39 deletions(-)
+ create mode 100644 apps/zgx/src/turn_changes.rs
+ create mode 100644 apps/zgx/ui/ds/bot_chat.luau
+ create mode 100644 apps/zgx/ui/tests/bot_chat.test.luau
+
+diff --git a/apps/zgx/src/chat.rs b/apps/zgx/src/chat.rs
+index ff99acf015510fc7c7abafe044fe72aa7b2bf04a..d55df71110cbc7b4d59cfbada1f8e681d8f6d1b8 100644
+--- a/apps/zgx/src/chat.rs
++++ b/apps/zgx/src/chat.rs
+@@ -5956,6 +5956,9 @@ pub(crate) fn message(entry: &Json, model: Option<&str>) -> Option<Value> {
+                     fields.push(("at", Value::from(at.as_str())));
+                 }
+                 fields.push(("copy", copy_value(&reply_copy_text(entry))));
++                if let Some(changes) = crate::turn_changes::changes(entry["parts"].as_array().map_or(&[][..], Vec::as_slice)) {
++                    fields.push(("changes", changes));
++                }
+             }
+             if let Some(ms) = entry["durationMs"].as_f64() {
+                 fields.push(("worked", Value::Num((ms / 1000.).round().max(1.))));
+@@ -6962,6 +6965,9 @@ fn tool_row(part: &Json, live: bool) -> Option<Value> {
+     if part["isError"].as_bool() == Some(true) {
+         fields.push(("failed", Value::Bool(true)));
+     }
++    if part["call"]["kind"].as_str() == Some("exec") && part["call"]["command"].as_str().is_some_and(crate::turn_changes::runs_tests) {
++        fields.push(("tests", Value::Bool(true)));
++    }
+     push_step_times(&mut fields, part);
+     // Auto's reviewer on it: reviewing, approved, denied or timed-out, its
+     // risk and why (as the agent's reviewer said). A status this build
+@@ -8297,6 +8303,106 @@ mod tests {
+         assert_eq!((num(&untimed, "started_at_ms"), num(&untimed, "ended_at_ms")), (None, None));
+     }
+ 
++    fn changes_of(parts: Vec<Json>, status: &str) -> Option<Value> {
++        let entry = json!({ "id": "a", "role": "assistant", "status": status, "parts": parts });
++        super::message(&entry, None).unwrap().field("changes").filter(|v| !matches!(v, Value::Nil)).cloned()
++    }
++
++    fn edit(id: &str, path: &str, additions: u64, deletions: u64) -> Json {
++        json!({ "id": id, "kind": "tool", "resolved": true, "call": { "kind": "editFile", "path": path },
++            "diffStats": [{ "path": path, "additions": additions, "deletions": deletions }] })
++    }
++
++    fn run(id: &str, command: &str, exit: i64, output: &str) -> Json {
++        json!({ "id": id, "kind": "tool", "resolved": true, "isError": exit != 0,
++            "call": { "kind": "exec", "command": command }, "exitCode": exit, "output": output })
++    }
++
++    fn files_of(changes: &Value) -> Vec<(String, f64, f64)> {
++        changes.field("files").map_or(Vec::new(), |files| {
++            files
++                .list()
++                .iter()
++                .map(|f| {
++                    let n = |k: &str| match f.field(k) {
++                        Some(Value::Num(n)) => *n,
++                        _ => -1.,
++                    };
++                    let path = match f.field("path") {
++                        Some(Value::Str(s)) => s.to_string(),
++                        _ => String::new(),
++                    };
++                    (path, n("added"), n("removed"))
++                })
++                .collect()
++        })
++    }
++
++    fn tests_of(changes: &Value) -> Option<(bool, Option<f64>, Option<f64>)> {
++        let tests = changes.field("tests").filter(|v| !matches!(v, Value::Nil))?;
++        let n = |k: &str| match tests.field(k) {
++            Some(Value::Num(n)) => Some(*n),
++            _ => None,
++        };
++        Some((matches!(tests.field("ok"), Some(Value::Bool(true))), n("passed"), n("failed")))
++    }
++
++    #[test]
++    fn a_finished_turn_says_each_file_it_changed_and_how_its_tests_ended() {
++        let said = json!({ "id": "t", "kind": "text", "text": "Fixed." });
++        let changes = changes_of(
++            vec![
++                edit("e1", "/home/vu/app/src/auth/refresh.ts", 9, 3),
++                run("c1", "cargo test -p auth", 101, "test result: FAILED. 46 passed; 2 failed; 0 ignored"),
++                edit("e2", "/home/vu/app/src/auth/refresh.ts", 3, 1),
++                edit("e3", "README.md", 1, 0),
++                run("c2", "cd crates/auth && cargo test", 0, "running 40 tests\ntest result: ok. 40 passed; 0 failed; 0 ignored\n\ntest result: ok. 8 passed; 0 failed; 0 ignored\n   Doc-tests auth\ntest result: ok. 0 passed; 0 failed"),
++                said,
++            ],
++            "done",
++        )
++        .expect("a turn that edited files has a changes card");
++        assert_eq!(
++            files_of(&changes),
++            vec![("auth/refresh.ts".to_owned(), 12., 4.), ("README.md".to_owned(), 1., 0.)]
++        );
++        assert_eq!(tests_of(&changes), Some((true, Some(48.), Some(0.))));
++    }
++
++    #[test]
++    fn a_failed_test_run_says_how_many_failed() {
++        let changes = changes_of(vec![run("c", "npx vitest run", 1, "Test Files  1 failed (1)\n     Tests  2 failed | 46 passed (48)")], "done")
++            .expect("a turn that ran tests has a changes card");
++        assert!(files_of(&changes).is_empty());
++        assert_eq!(tests_of(&changes), Some((false, Some(46.), Some(2.))));
++        let pytest = changes_of(vec![run("c", "python -m pytest -q", 1, "...F\n==== 1 failed, 3 passed in 0.20s ====")], "done").unwrap();
++        assert_eq!(tests_of(&pytest), Some((false, Some(3.), Some(1.))));
++        let quiet = changes_of(vec![run("c", "go test ./...", 0, "ok  \texample.com/auth\t0.012s")], "done").unwrap();
++        assert_eq!(tests_of(&quiet), Some((true, None, None)));
++    }
++
++    #[test]
++    fn a_turn_that_only_read_and_talked_or_is_still_running_has_no_changes_card() {
++        let read = json!({ "id": "r", "kind": "tool", "resolved": true, "call": { "kind": "readFile", "path": "a.rs" } });
++        let said = json!({ "id": "t", "kind": "text", "text": "It reads a." });
++        assert!(changes_of(vec![read, run("c", "git status", 0, "clean"), said.clone()], "done").is_none());
++        assert!(changes_of(vec![edit("e", "a.rs", 1, 1), said], "streaming").is_none());
++    }
++
++    #[test]
++    fn a_test_run_s_row_says_it_runs_tests() {
++        let tests = |command: &str| {
++            let row = super::tool(&json!({ "id": "c", "kind": "tool", "call": { "kind": "exec", "command": command } })).unwrap();
++            matches!(row.field("tests"), Some(Value::Bool(true)))
++        };
++        for command in ["cargo test -p zeron-updater", "RUST_LOG=info cargo nextest run", "cd app && npm test", "pnpm run test:unit", "pytest -x", "go test ./...", "zgx test ui"] {
++            assert!(tests(command), "{command}");
++        }
++        for command in ["git status", "cargo build", "echo test", "npm install", "cat tests/a.rs"] {
++            assert!(!tests(command), "{command}");
++        }
++    }
++
+     #[test]
+     fn a_thought_s_row_gets_all_its_words_and_folds_them_itself() {
+         let part = json!({ "id": "r", "kind": "reasoning", "text": "Look at the parser.\nThen the host." });
+diff --git a/apps/zgx/src/main.rs b/apps/zgx/src/main.rs
+index 29b02a2801827cbfdc4dfdb7fdae9df2b7c46292..79c446b849a96705b48e58f8f4f360298e6e0a26 100644
+--- a/apps/zgx/src/main.rs
++++ b/apps/zgx/src/main.rs
+@@ -75,6 +75,7 @@ mod settings;
+ mod system_sound;
+ mod terminal;
+ mod tool_details;
++mod turn_changes;
+ mod themes;
+ mod transparency;
+ mod visuals;
+diff --git a/apps/zgx/src/turn_changes.rs b/apps/zgx/src/turn_changes.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ad7b4a24821b56e55e6ed283e6acf489bf4d1c0
+--- /dev/null
++++ b/apps/zgx/src/turn_changes.rs
+@@ -0,0 +1,83 @@
++use serde_json::Value as Json;
++use zgx_script::Value;
++
++const PAIRED: [&str; 10] = ["cargo", "go", "npm", "pnpm", "yarn", "bun", "deno", "dotnet", "mix", "zgx"];
++const ALONE: [&str; 5] = ["pytest", "jest", "vitest", "rspec", "phpunit"];
++
++pub fn runs_tests(command: &str) -> bool {
++    command.split(['\n', ';', '|', '&']).any(|step| {
++        let words: Vec<&str> = step.split_whitespace().skip_while(|w| w.contains('=')).collect();
++        match words.as_slice() {
++            [tool, ..] if ALONE.contains(&tool.trim_start_matches("./")) => true,
++            ["npx" | "bunx" | "pnpx", tool, ..] => ALONE.contains(tool),
++            ["python" | "python3", "-m", "pytest", ..] => true,
++            ["make", "test" | "check", ..] => true,
++            [tool, "test" | "nextest", ..] if PAIRED.contains(tool) => true,
++            [tool, "run", script, ..] if PAIRED.contains(tool) => script.starts_with("test"),
++            _ => false,
++        }
++    })
++}
++
++fn short_path(path: &str) -> String {
++    let parts: Vec<&str> = path.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
++    parts[parts.len().saturating_sub(2)..].join("/")
++}
++
++fn count_before(line: &str, word: &str) -> Option<u64> {
++    let words: Vec<&str> = line.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '|' | '(' | ')')).filter(|w| !w.is_empty()).collect();
++    words.windows(2).filter(|w| w[1].trim_end_matches('.') == word).find_map(|w| w[0].parse().ok())
++}
++
++fn test_counts(output: &str) -> (Option<u64>, Option<u64>) {
++    let cargo: Vec<&str> = output.lines().filter(|l| l.contains("test result:")).collect();
++    if !cargo.is_empty() {
++        let sum = |word: &str| cargo.iter().filter_map(|l| count_before(l, word)).reduce(|a, b| a + b);
++        return (sum("passed"), sum("failed"));
++    }
++    let Some(line) = output.lines().rev().find(|l| count_before(l, "passed").is_some() || count_before(l, "failed").is_some()) else {
++        return (None, None);
++    };
++    let passed = count_before(line, "passed");
++    let failed = count_before(line, "failed");
++    (passed, failed.or(passed.map(|_| 0)))
++}
++
++fn tests_value(run: &Json) -> Value {
++    let ok = run["exitCode"].as_i64().map_or(run["isError"].as_bool() != Some(true), |code| code == 0);
++    let (passed, failed) = test_counts(run["output"].as_str().unwrap_or_default());
++    let num = |n: Option<u64>| n.map_or(Value::Nil, |n| Value::Num(n as f64));
++    Value::record([("ok", Value::Bool(ok)), ("passed", num(passed)), ("failed", num(failed))])
++}
++
++pub fn changes(parts: &[Json]) -> Option<Value> {
++    let mut files: Vec<(String, u64, u64)> = Vec::new();
++    let mut last_run: Option<&Json> = None;
++    for part in parts.iter().filter(|p| p["kind"].as_str() == Some("tool")) {
++        let call = &part["call"];
++        if call["kind"].as_str() == Some("exec") && call["command"].as_str().is_some_and(runs_tests) && part["resolved"].as_bool() != Some(false) {
++            last_run = Some(part);
++        }
++        for stat in part["diffStats"].as_array().into_iter().flatten() {
++            let path = short_path(stat["path"].as_str().unwrap_or_default());
++            let (added, removed) = (stat["additions"].as_u64().unwrap_or(0), stat["deletions"].as_u64().unwrap_or(0));
++            match files.iter_mut().find(|(p, ..)| *p == path) {
++                Some((_, a, r)) => {
++                    *a += added;
++                    *r += removed;
++                }
++                None => files.push((path, added, removed)),
++            }
++        }
++    }
++    if files.is_empty() && last_run.is_none() {
++        return None;
++    }
++    let files: Vec<Value> = files
++        .iter()
++        .map(|(path, added, removed)| {
++            Value::record([("path", Value::from(path.as_str())), ("added", Value::Num(*added as f64)), ("removed", Value::Num(*removed as f64))])
++        })
++        .collect();
++    Some(Value::record([("files", Value::List(files.into())), ("tests", last_run.map_or(Value::Nil, tests_value))]))
++}
+diff --git a/apps/zgx/ui/chat_fixture.luau b/apps/zgx/ui/chat_fixture.luau
+index 6cd831c21429039f683cf693aa4d78cd3b143558..ede7f9b427b5070da029c19db2d09d05c7c12943 100644
+--- a/apps/zgx/ui/chat_fixture.luau
++++ b/apps/zgx/ui/chat_fixture.luau
+@@ -2948,6 +2948,64 @@ ui.command {
+ 	end,
+ }
+ 
++local TEST_RUN = { id = "bc-x2", kind = "exec", verb = "Ran", target = "npm test", tests = true, started_at_ms = 1 }
++local function bot_turn(bot: boolean)
++	if bot then
++		local bots = require("@account/bots") :: any
++		bots.now:set({
++			{ chatId = "s1", name = "Atlas", role = "", createdAt = 1, color = "violet" },
++			{ chatId = "lint1", name = "Lint", role = "", createdAt = 2, color = "amber" },
++		})
++	end
++	publish("s1", { running = true })
++	local now = ui.now() / 1000
++	local thought = { id = "bc-r", kind = "thought", verb = "Thought for 2s", call = "Saving happens after the read.", prose = true, started_at_ms = 1, ended_at_ms = 2 }
++	local edit = { id = "bc-x1", kind = "edit", verb = "Edited", target = "refresh.ts", added = 12, removed = 4, started_at_ms = 1, ended_at_ms = 2 }
++	store.messages:push { id = "bc-q", role = "user", text = "Login fails after the token refresh. Fix it and run the tests." }
++	store.messages:push {
++		id = "bc-a",
++		role = "assistant",
++		model = "Opus",
++		streaming = true,
++		started = now - 42,
++		text = "",
++		tools = { thought, edit, TEST_RUN },
++		blocks = {
++			{ id = "bc-t1", kind = "text", text = "The refresh token is read before the new one is saved. I'll fix the order and run the tests." },
++			{ id = "g:bc-r", kind = "tools", summary = "Thought process · edited 1 file · ran 1 command", live = true, tools = { thought, edit, TEST_RUN } },
++		},
++	}
++end
++ui.command { id = "bot_turn", title = "A bot runs the tests", run = function() bot_turn(true) end }
++ui.command { id = "bot_turn_not_a_bot", title = "A normal chat runs the tests", run = function() bot_turn(false) end }
++ui.command {
++	id = "bot_turn_done",
++	title = "The bot asks Lint, hears back, and finishes",
++	run = function()
++		local n = store.messages:len()
++		local ran = table.clone(TEST_RUN)
++		ran.ended_at_ms = 2
++		local blocks = table.clone(store.messages:peek()[n].blocks)
++		blocks[2] = table.clone(blocks[2])
++		blocks[2].live = false
++		blocks[2].tools = { blocks[2].tools[1], blocks[2].tools[2], ran }
++		table.insert(blocks, { id = "d:bc-m", kind = "delegated", what = "message", live = false, tasks = { { title = "Lint", chat = "lint1", pending = false } } })
++		store.messages:set_key({ n, "blocks" }, blocks)
++		store.messages:set_key({ n, "streaming" }, false)
++		publish("s1", { running = false, settled_turn = "t-bot" })
++		store.messages:push { id = "bc-from", role = "user", text = "Approved, one naming nit.", sender = { chat = "lint1", title = "Lint" } }
++		store.messages:push {
++			id = "bc-b",
++			role = "assistant",
++			model = "Opus",
++			text = "",
++			at = "Dec 14, 9:12 AM",
++			blocks = { { id = "bc-t2", kind = "text", text = "Fixed: refresh.ts now saves first, then reads. All 48 tests pass, and Lint approved the change." } },
++			changes = { files = { { path = "auth/refresh.ts", added = 12, removed = 4 } }, tests = { ok = true, passed = 48, failed = 0 } },
++		}
++	end,
++}
++
+ return ui.overlay {
+ 	w_full = true,
+ 	h_full = true,
+diff --git a/apps/zgx/ui/ds/bot_chat.luau b/apps/zgx/ui/ds/bot_chat.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..27f46b575584fbaa82ddfba395d8d841953ecb4f
+--- /dev/null
++++ b/apps/zgx/ui/ds/bot_chat.luau
+@@ -0,0 +1,267 @@
++local Activity = require("@self/activity")
++local Character = require("@self/character")
++local CharacterView = require("@self/character_view")
++local Icon = require("@self/icon")
++local Mark = require("@self/mark")
++local locale = require("@self/locale")
++
++export type Bot = { name: string, look: Character.Look }
++export type Changes = {
++	files: { { path: string, added: number, removed: number } },
++	tests: { ok: boolean, passed: number?, failed: number? }?,
++}
++
++local M = {}
++
++local DOING: { [string]: string } = {
++	exec = "ds.bot_chat.running",
++	read = "ds.bot_chat.reading",
++	edit = "ds.bot_chat.editing",
++	write = "ds.bot_chat.writing",
++	search = "ds.bot_chat.searching",
++	glob = "ds.bot_chat.listing",
++	web = "ds.bot_chat.fetching",
++}
++
++local function doing(t: Activity.Tool): string
++	if t.kind == "thought" then
++		return locale.s("ds.bot_chat.thinking")
++	elseif (t :: any).tests then
++		return locale.s("ds.bot_chat.running_tests")
++	elseif t.kind == "todo" then
++		return locale.s("ds.bot_chat.planning")
++	elseif t.kind == "agent" then
++		return locale.s("ds.bot_chat.subagent")
++	elseif t.kind == "web" and t.verb == "Searched the web" then
++		return locale.s("ds.bot_chat.searching_web")
++	elseif t.kind == "cloud" or t.kind == "git" then
++		return t.verb
++	elseif t.kind == "exec" and t.verb == "Used" then
++		return locale.s("ds.bot_chat.using", { target = t.target or "" })
++	end
++	return locale.s(DOING[t.kind] or "ds.bot_chat.running", { target = t.target or "" })
++end
++
++function M.step_of(tools: { Activity.Tool }?): string
++	local last = if tools then tools[#tools] else nil
++	if last and last.ended_at_ms == nil and (last.kind ~= "thought" or last.live) then
++		return doing(last)
++	end
++	return locale.s("ds.bot_chat.working")
++end
++
++function M.clock(seconds: number): string
++	local s = math.max(0, math.floor(seconds))
++	local h, m = s // 3600, (s // 60) % 60
++	if h > 0 then
++		return string.format("%d:%02d:%02d", h, m, s % 60)
++	end
++	return string.format("%d:%02d", m, s % 60)
++end
++
++local function face(look: () -> Character.Look, seed: string, size: number, state: Character.State): Node
++	return ui.div {
++		w = size,
++		h = size,
++		shrink = 0,
++		aria_hidden = true,
++		CharacterView.Still {
++			look = look,
++			state = function(): Character.State
++				return state
++			end,
++			size = size,
++			seed = Character.seed_of(seed),
++		},
++	}
++end
++
++export type LiveLineProps = { bot: () -> Bot?, seed: string, step: () -> string, since: () -> number }
++
++M.LiveLine = ui.component(function(props: LiveLineProps): Node
++	local now = ui.use_state(ui.now() / 1000)
++	ui.every(1000, function()
++		now:set(ui.now() / 1000)
++	end)
++	local function name(): string
++		local b = props.bot()
++		return if b then b.name else ""
++	end
++	local function time(): string
++		return M.clock(now:get() - props.since())
++	end
++	return ui.row {
++		class = "bot-live-line",
++		h = 26,
++		gap = "$space.2",
++		items = "center",
++		min_w = 0,
++		role = "status",
++		selectable = false,
++		label = function(): string
++			return locale.s("ds.bot_chat.live", { bot = name(), step = props.step(), time = time() })
++		end,
++		face(function(): Character.Look
++			local b = props.bot()
++			return if b then b.look else Character.look(props.seed, nil, nil)
++		end, props.seed, 14, "working"),
++		ui.text { name, literal = true, shrink = 0, text_size = "$font.size.sm", color = "$text.primary" },
++		ui.text {
++			function(): string
++				return `· {props.step()}`
++			end,
++			literal = true,
++			truncate = true,
++			min_w = 0,
++			text_size = "$font.size.sm",
++			color = "$text.secondary",
++		},
++		ui.text {
++			function(): string
++				return `· {time()}`
++			end,
++			literal = true,
++			tabular = true,
++			shrink = 0,
++			text_size = "$font.size.sm",
++			color = "$text.secondary",
++		},
++	}
++end)
++
++export type Who = { name: string, look: Character.Look?, mark: Mark.Name?, id: string }
++export type NoteProps = { lead: string, who: () -> Who, on_click: (() -> ())?, class: string? }
++
++M.Note = ui.component(function(props: NoteProps): Node
++	local function who(): Who
++		return props.who()
++	end
++	return ui.row {
++		class = props.class or "bot-note",
++		w_full = true,
++		justify = "center",
++		ui.button {
++			label = function(): string
++				return `{props.lead} {who().name}`
++			end,
++			h = "auto" :: any,
++			px = 0,
++			py = 0,
++			gap = "$space.2",
++			items = "center",
++			max_w = "80%",
++			min_w = 0,
++			bg = "#00000000",
++			text_size = "$font.size.sm",
++			color = "$text.secondary",
++			selectable = false,
++			cursor = if props.on_click then "pointer" else nil,
++			hover = if props.on_click then { color = "$text.primary" } else nil,
++			on_click = props.on_click,
++			ui.text { props.lead, shrink = 0 },
++			ui.presence(function(): string
++				local w = who()
++				return if w.look then "face" elseif w.mark then `mark:{w.mark}` else "chat"
++			end, function(kind: string): Node
++				if kind == "face" then
++					return face(function(): Character.Look
++						return who().look or Character.look(who().id, nil, nil)
++					end, who().id, 14, "idle")
++				end
++				local mark = who().mark
++				return ui.div {
++					aria_hidden = true,
++					if mark then Mark { name = mark, size = 14, bare = true } else Icon { name = "chat-round-line", size = 14 },
++				}
++			end),
++			ui.text {
++				function(): string
++					return who().name
++				end,
++				literal = true,
++				truncate = true,
++				min_w = 0,
++				color = "$text.primary",
++			},
++		},
++	}
++end)
++
++local SHOWN_FILES = 4
++
++local function file_row(f: { path: string, added: number, removed: number }): Node
++	return ui.row {
++		class = "bot-changes-file",
++		gap = "$space.2",
++		items = "center",
++		min_w = 0,
++		Icon { name = "document", size = 14, color = "$text.secondary" },
++		ui.text { f.path, literal = true, truncate = true, min_w = 0, font = "$font.mono", text_size = "$font.size.sm" },
++		ui.text { `+{f.added}`, literal = true, shrink = 0, tabular = true, text_size = "$font.size.sm", color = "$success" },
++		ui.text { `−{f.removed}`, literal = true, shrink = 0, tabular = true, text_size = "$font.size.sm", color = "$danger" },
++	}
++end
++
++local function tests_detail(t: { ok: boolean, passed: number?, failed: number? }): string?
++	if t.passed == nil and t.failed == nil then
++		return nil
++	end
++	local passed, failed = t.passed or 0, t.failed or 0
++	local total = tostring(passed + failed)
++	if failed > 0 then
++		return locale.s("ds.bot_chat.tests_failed_of", { failed = tostring(failed), total = total })
++	end
++	return locale.s("ds.bot_chat.tests_of", { passed = tostring(passed), total = total })
++end
++
++local function tests_row(t: { ok: boolean, passed: number?, failed: number? }): Node
++	local detail = tests_detail(t)
++	return ui.row {
++		class = "bot-changes-tests",
++		gap = "$space.2",
++		items = "center",
++		min_w = 0,
++		Icon { name = if t.ok then "check-circle" else "close-circle", size = 14, color = if t.ok then "$success" else "$danger" },
++		ui.text { locale.t(if t.ok then "ds.bot_chat.tests_passed" else "ds.bot_chat.tests_failed"), shrink = 0, text_size = "$font.size.sm" },
++		if detail
++			then ui.text { `· {detail}`, literal = true, truncate = true, min_w = 0, text_size = "$font.size.sm", color = "$text.tertiary" }
++			else nil,
++	}
++end
++
++M.ChangesCard = ui.component(function(props: { changes: Changes }): Node
++	local c = props.changes
++	local rows: { Node } = {}
++	for i, f in c.files do
++		if i > SHOWN_FILES then
++			table.insert(rows, ui.text {
++				locale.s("ds.bot_chat.more_files", { n = tostring(#c.files - SHOWN_FILES) }),
++				text_size = "$font.size.sm",
++				color = "$text.tertiary",
++			})
++			break
++		end
++		table.insert(rows, file_row(f))
++	end
++	if c.tests then
++		table.insert(rows, tests_row(c.tests))
++	end
++	local card: { [any]: any } = {
++		class = "bot-changes",
++		role = "group",
++		label = locale.t("ds.bot_chat.changes"),
++		w_full = true,
++		max_w = "85%",
++		gap = "$space.1",
++		px = "$space.4",
++		py = "$space.3",
++		rounded = "$radius.xl",
++		bg = "$zeron.prose.bubble.bg",
++	}
++	for _, r in rows do
++		table.insert(card, r)
++	end
++	return ui.column(card)
++end)
++
++return M
+diff --git a/apps/zgx/ui/ds/locale_en.luau b/apps/zgx/ui/ds/locale_en.luau
+index 8ecf49bd4f6b2024745305802d0986633050322e..c65c74b5017eae8763e2a2f001e9bd56c7a36d47 100644
+--- a/apps/zgx/ui/ds/locale_en.luau
++++ b/apps/zgx/ui/ds/locale_en.luau
+@@ -607,6 +607,28 @@ return {
+ 	["ds.transcript.group_round_ended"] = "Nobody had more to add · round ended",
+ 	["ds.transcript.group_wrap_up"] = "Wrap-up",
+ 	["ds.transcript.group_lead"] = "Lead",
++	["ds.bot_chat.live"] = "{bot} is working: {step}, {time}",
++	["ds.bot_chat.working"] = "Working",
++	["ds.bot_chat.thinking"] = "Thinking",
++	["ds.bot_chat.running_tests"] = "Running the tests",
++	["ds.bot_chat.running"] = "Running {target}",
++	["ds.bot_chat.reading"] = "Reading {target}",
++	["ds.bot_chat.editing"] = "Editing {target}",
++	["ds.bot_chat.writing"] = "Writing {target}",
++	["ds.bot_chat.searching"] = "Searching for {target}",
++	["ds.bot_chat.listing"] = "Listing {target}",
++	["ds.bot_chat.fetching"] = "Fetching {target}",
++	["ds.bot_chat.searching_web"] = "Searching the web",
++	["ds.bot_chat.planning"] = "Updating the plan",
++	["ds.bot_chat.subagent"] = "Running a subagent",
++	["ds.bot_chat.using"] = "Using {target}",
++	["ds.bot_chat.messaged"] = "Messaged",
++	["ds.bot_chat.changes"] = "What changed",
++	["ds.bot_chat.tests_passed"] = "Tests passed",
++	["ds.bot_chat.tests_failed"] = "Tests failed",
++	["ds.bot_chat.tests_of"] = "{passed} of {total}",
++	["ds.bot_chat.tests_failed_of"] = "{failed} of {total} failed",
++	["ds.bot_chat.more_files"] = "{n} more files",
+ 	["ds.transcript.several_messages"] = "Several messages",
+ 	["ds.transcript.two_names"] = "{first} and {final}",
+ 	["ds.transcript.n_messages"] = "{n} messages",
+diff --git a/apps/zgx/ui/ds/transcript.luau b/apps/zgx/ui/ds/transcript.luau
+index a46239046f9d748d5bf51078cdda50aa8952562f..8f0fbc0c14de389e267a66dc7f3e070c7313f6e1 100644
+--- a/apps/zgx/ui/ds/transcript.luau
++++ b/apps/zgx/ui/ds/transcript.luau
+@@ -53,6 +53,7 @@ local Visual = require("@self/visual")
+ local Activity = require("@self/activity")
+ local Delegation = require("@self/delegation")
+ local WorkerRows = require("@self/worker_rows")
++local BotChat = require("@self/bot_chat")
+ local tree_line = require("@self/tree_line")
+ local status = require("@self/status")
+ local Working = require("@self/working")
+@@ -130,6 +131,7 @@ export type Message = {
+ 	to_mark: Mark.Name?,
+ 	-- A person's that another chat sent: which, and its title when it was sent.
+ 	sender: { chat: string, title: string }?,
++	changes: BotChat.Changes?,
+ 	-- A compaction's (role "compaction", or a block of kind "compaction").
+ 	pre: number?,
+ 	post: number?,
+@@ -238,6 +240,7 @@ export type Props = {
+ 	-- isn't a bot's): drawn as handoff rows in place of the tree.
+ 	workers: ((chats: { string }) -> { WorkerRows.Worker }?)?,
+ 	speaker: ((bot: string) -> { name: string, look: Character.Look }?)?,
++	bot: (() -> BotChat.Bot?)?,
+ 	-- Those links' context menus where they aren't the web's (ds/markdown's
+ 	-- `link_menu`).
+ 	link_menu: ((target: string) -> { Markdown.LinkEntry }?)?,
+@@ -681,6 +684,82 @@ local function sender_line(m: Message, props: Props): Node
+ 	end, { w_full = true, pb = ui.raw(6, "Zeron's USER_CAPTION_GAP") })
+ end
+ 
++type Speaker = ((bot: string) -> { name: string, look: Character.Look }?)?
++
++local function who_of(chat: string, title: string?, speaker: Speaker, chat_of: ChatOf): BotChat.Who
++	local bot = if speaker then speaker(chat) else nil
++	if bot then
++		return { id = chat, name = bot.name, look = bot.look }
++	end
++	local live = if chat_of then chat_of(chat) else nil
++	return { id = chat, name = (live and live.title) or title or locale.s("ds.transcript.delegated.untitled"), mark = live and live.mark }
++end
++
++local function message_from_note(m: Message, props: Props): Node
++	local from = m.sender :: { chat: string, title: string }
++	local function who(): BotChat.Who
++		return who_of(from.chat, from.title, props.speaker, props.chat_of)
++	end
++	return BotChat.Note {
++		class = "bot-note-from",
++		lead = locale.s("ds.transcript.message_from"),
++		who = who,
++		on_click = function()
++			if props.open_sender then
++				props.open_sender(from.chat, who().name)
++			elseif props.open_link then
++				props.open_link(`zeron-chat:{from.chat}`)
++			end
++		end,
++	}
++end
++
++local function messaged_notes(now: () -> Block, view: View): Node
++	return ui.each(ui.computed(function(): { Handed }
++		return now().tasks or {}
++	end), function(t: Handed): Node
++		local function who(): BotChat.Who
++			return who_of(t.chat or "", t.title, view.speaker, view.chat_of)
++		end
++		return BotChat.Note {
++			class = "bot-note-messaged",
++			lead = locale.s("ds.bot_chat.messaged"),
++			who = who,
++			on_click = if t.chat and view.open_chat
++				then function()
++					(view.open_chat :: any)(t.chat, who().name)
++				end
++				else nil,
++		}
++	end, { w_full = true, gap = "$space.1" })
++end
++
++local function said_only(blocks: { Block }): { Block }
++	local out = {}
++	for _, b in blocks do
++		if b.kind ~= "tools" and b.kind ~= "work" then
++			table.insert(out, b)
++		end
++	end
++	return out
++end
++
++local function bubble(body: Node): Node
++	return ui.row {
++		w_full = true,
++		ui.column {
++			class = "bot-bubble",
++			max_w = "85%",
++			min_w = 0,
++			px = "$space.4",
++			py = "$space.3",
++			rounded = "$radius.xl",
++			bg = "$zeron.prose.bubble.bg",
++			body,
++		},
++	}
++end
++
+ local FACE = 22
+ 
+ local function group_turn(m: Message, speaker: ((bot: string) -> { name: string, look: Character.Look }?)?): Node
+@@ -840,7 +919,13 @@ end
+ -- word and clock, as Zeron's working trailer (transcript.rs); not
+ -- delivered, a line to send it again or let it go, and why when that's
+ -- known. The reply's own row takes over once it comes.
+-local function waiting_line(row: State<Message>, on_retry: ((id: string) -> ())?, on_discard: ((id: string) -> ())?, turn_state: ((m: Message, sending: boolean) -> TurnLine?)?): Node
++local function waiting_line(
++	row: State<Message>,
++	on_retry: ((id: string) -> ())?,
++	on_discard: ((id: string) -> ())?,
++	turn_state: ((m: Message, sending: boolean) -> TurnLine?)?,
++	bot: (() -> BotChat.Bot?)?
++): Node
+ 	local function said(): TurnLine?
+ 		local m = row:get()
+ 		return if turn_state and m.waiting and m.waiting ~= "failed" then turn_state(m, m.waiting == "sending") else nil
+@@ -851,8 +936,32 @@ local function waiting_line(row: State<Message>, on_retry: ((id: string) -> ())?
+ 			return "failed"
+ 		end
+ 		local s = if w then said() else nil
+-		return if s and s.step then "step" elseif s then "said" elseif w then "waiting" else nil
++		if s and s.step then
++			return "step"
++		elseif s then
++			return "said"
++		elseif w == "working" and bot and bot() then
++			return "bot"
++		end
++		return if w then "waiting" else nil
+ 	end, function(kind: string): Node
++		if kind == "bot" then
++			local id = row:peek().id
++			return ui.row {
++				w_full = true,
++				mt = "$space.4",
++				BotChat.LiveLine {
++					bot = bot :: () -> BotChat.Bot?,
++					seed = id,
++					step = function(): string
++						return BotChat.step_of(nil)
++					end,
++					since = function(): number
++						return row:get().since or ui.now() / 1000
++					end,
++				},
++			}
++		end
+ 		if kind == "said" then
+ 			return ui.row { w_full = true, mt = "$space.4", turn_line(said) }
+ 		end
+@@ -1024,6 +1133,8 @@ type View = {
+ 	edit_scheduled: ((device: string?, task: string) -> ())?,
+ 	routine: ((device: string?, task: string) -> string?)?,
+ 	workers: ((chats: { string }) -> { WorkerRows.Worker }?)?,
++	speaker: ((bot: string) -> { name: string, look: Character.Look }?)?,
++	bot: (() -> BotChat.Bot?)?,
+ 	-- A message text's find (its key: `<id>:u`, `<id>:<block>`, `<id>:r`).
+ 	find: ((key: string) -> any)?,
+ }
+@@ -1191,6 +1302,11 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message,
+ 					else nil,
+ 			}
+ 		end
++		if b.kind == "delegated" and view and view.bot and b.what == "message" then
++			return messaged_notes(function(): Block
++				return brow:get()
++			end, view)
++		end
+ 		if b.kind == "delegated" then
+ 			return delegated_row(function(): Block
+ 				return brow:get()
+@@ -1349,7 +1465,7 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message,
+ 			return brow:get().text or ""
+ 		end
+ 		local streaming = now().streaming == true
+-		return Markdown {
++		local said = Markdown {
+ 			text = words,
+ 			-- Parsed incrementally only while it can grow.
+ 			key = if streaming then `reply:{m.id}:{b.id}` else nil,
+@@ -1375,6 +1491,13 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message,
+ 			find = if view and view.find then view.find(`{m.id}:{b.id}`) else nil,
+ 			group = `reply:{m.id}`,
+ 		}
++		return if view and view.bot then bubble(said) else said
++	end
++	if view and view.bot then
++		local all = list
++		list = function(): { Block }
++			return said_only(all())
++		end
+ 	end
+ 	local function key(b: Block): string
+ 		return b.id
+@@ -1423,7 +1546,8 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message,
+ 		end
+ 		local got = fetched[run.key]
+ 		if got == nil or got.sum ~= run.sum then
+-			got = { sum = run.sum, blocks = run_blocks(m.id, run.key) }
++			local blocks = run_blocks(m.id, run.key)
++			got = { sum = run.sum, blocks = if w.bot then said_only(blocks) else blocks }
+ 			fetched[run.key] = got
+ 		end
+ 		return got.blocks
+@@ -1642,6 +1766,13 @@ local function reply(
+ 	local function now(): Message
+ 		return row:get()
+ 	end
++	local bot = view and view.bot
++	if bot then
++		compact = nil
++	end
++	local function framed(said: Node): Node
++		return if bot then bubble(said) else said
++	end
+ 	-- Its text: the draft's while it's being written, then its own.
+ 	local function text(): string
+ 		local n = now()
+@@ -1688,6 +1819,7 @@ local function reply(
+ 				end
+ 				return n.blocks or {}
+ 			end, m, now, draft, view)
++			elseif bot then nil
+ 			else ui.show(
+ 			function()
+ 				local tools = now().tools
+@@ -1709,7 +1841,7 @@ local function reply(
+ 				end,
+ 			}
+ 		),
+-		if m.blocks ~= nil or m.runs ~= nil then nil else Markdown {
++		if m.blocks ~= nil or m.runs ~= nil then nil else framed(Markdown {
+ 			text = text,
+ 			-- Parsed incrementally only while it can grow.
+ 			key = if row:peek().streaming == true then `reply:{m.id}` else nil,
+@@ -1722,7 +1854,15 @@ local function reply(
+ 			find = if view and view.find then view.find(`{m.id}:r`) else nil,
+ 			group = `reply:{m.id}`,
+ 			track = track(m.id),
+-		},
++		}),
++		if bot
++			then ui.presence(function(): string?
++				local n = now()
++				return if n.changes and not n.streaming then "changes" else nil
++			end, function(): Node
++				return BotChat.ChangesCard { changes = now().changes :: BotChat.Changes }
++			end, { w_full = true })
++			else nil,
+ 		-- Its foot, one lane: while the turn runs, that it's working and how
+ 		-- long; once it settles, its time and Copy on hover. The lane keeps
+ 		-- its height through the change, so the end of a turn moves nothing.
+@@ -1746,17 +1886,24 @@ local function reply(
+ 						end),
+ 					}
+ 				end
++				local function since(): number
++					local m = now()
++					return m.turn_from or m.started or ui.now() / 1000
++				end
+ 				return ui.column {
+ 					-- (Where it stood as a slot of its own: the block gap less
+ 					-- the 4 its own line height already gives.)
+ 					mt = ui.raw(8, "the block gap less the indicator's own line spacing"),
+-					Working {
+-						since = function(): number
+-							local m = now()
+-							return m.turn_from or m.started or ui.now() / 1000
+-						end,
+-						seed = seed_of(m.id),
+-					},
++					if bot
++						then BotChat.LiveLine {
++							bot = bot,
++							seed = m.id,
++							step = function(): string
++								return BotChat.step_of(now().tools)
++							end,
++							since = since,
++						}
++						else Working { since = since, seed = seed_of(m.id) },
+ 				}
+ 			end, { exit = { opacity = 0, duration = 160 } }),
+ 			strip(m, row, hovered),
+@@ -1828,6 +1975,9 @@ local function Transcript(props: Props): Node
+ 	-- A find's: each text's marks, and its current match brought into view
+ 	-- (its message scrolled to, if it's away; then the block holding it).
+ 	local find_for: ((key: string) -> any)? = nil
++	local function bot_now(): BotChat.Bot?
++		return if props.bot then props.bot() else nil
++	end
+ 	local find = props.find
+ 	if find then
+ 		local f = find :: TranscriptFind
+@@ -2990,6 +3140,29 @@ local function Transcript(props: Props): Node
+ 		ui.on_cleanup(function()
+ 			runways[m.id] = nil
+ 		end)
++		local function prompt(): Node
++			return ui.column {
++				hook = "chat.message.prompt",
++				class = "message message-user",
++				provide = { message = m.id },
++				w_full = true,
++				if m.sender then sender_line(m, props) else nil,
++				UserMessage {
++					id = m.id,
++					text = m.text,
++					attachments = m.attachments,
++					now = function(): any
++						return state:get()
++					end,
++					open = props.open_link,
++					link_menu = props.link_menu,
++					pictures = props.sent_pictures,
++					find = if find_for then find_for(`{m.id}:u`) else nil,
++				},
++				strip(m, state, hovered),
++				waiting_line(state, props.on_retry, props.on_discard, props.turn_state, bot_now),
++			}
++		end
+ 		return ui.row {
+ 			ref = outer,
+ 			on_wheel = wheeled,
+@@ -3066,32 +3239,27 @@ local function Transcript(props: Props): Node
+ 							return state:get()
+ 						end,
+ 					}
+-					elseif mine then ui.column {
+-						hook = "chat.message.prompt",
+-						-- What it is, for a plugin's selector (and the
+-						-- message it's in, for what lands in it).
+-						class = "message message-user",
+-						provide = { message = m.id },
+-						w_full = true,
+-						if m.sender then sender_line(m, props) else nil,
+-						UserMessage {
+-							id = m.id,
+-							text = m.text,
+-							attachments = m.attachments,
+-							-- (Its pictures follow the message: sent from here,
+-							-- this Mac's files, then the chat's copies.)
+-							now = function(): any
+-								return state:get()
+-							end,
+-							open = props.open_link,
+-							link_menu = props.link_menu,
+-							pictures = props.sent_pictures,
+-							find = if find_for then find_for(`{m.id}:u`) else nil,
+-						},
+-						strip(m, state, hovered),
+-						waiting_line(state, props.on_retry, props.on_discard, props.turn_state),
+-					}
+-					else reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = props.open_link, link_menu = props.link_menu, link_chip = props.link_chip, open_subagent = props.on_open_subagent, chat_of = props.chat_of, open_chat = props.open_sender, scheduled_line = props.scheduled_line, edit_scheduled = props.edit_scheduled, routine = props.routine, workers = props.workers, find = find_for }),
++					elseif mine and m.sender and props.bot then ui.presence(function(): string
++						return if bot_now() then "note" else "prompt"
++					end, function(kind: string): Node
++						if kind == "note" then
++							return ui.column {
++								hook = "chat.message.prompt",
++								class = "message message-user message-from-chat",
++								provide = { message = m.id },
++								w_full = true,
++								message_from_note(m, props),
++								waiting_line(state, props.on_retry, props.on_discard, props.turn_state, bot_now),
++							}
++						end
++						return prompt()
++					end, { w_full = true })
++					elseif mine then prompt()
++					else ui.presence(function(): string
++						return if bot_now() then "bot" else "plain"
++					end, function(kind: string): Node
++						return reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = props.open_link, link_menu = props.link_menu, link_chip = props.link_chip, open_subagent = props.on_open_subagent, chat_of = props.chat_of, open_chat = props.open_sender, scheduled_line = props.scheduled_line, edit_scheduled = props.edit_scheduled, routine = props.routine, workers = props.workers, speaker = props.speaker, bot = if kind == "bot" then bot_now else nil, find = find_for })
++					end, { w_full = true }),
+ 			},
+ 		}
+ 	end
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 36f6f84f68a0f95b8b916d10875f89c28f723d2e..20e242a71ff849c9fa2f7528d2ce1576c5cc8d9b 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -820,6 +820,30 @@
+       "group_wrap_up": "Wrap-up",
+       "group_lead": "Lead"
+     },
++    "bot_chat": {
++      "live": "{bot} is working: {step}, {time}",
++      "working": "Working",
++      "thinking": "Thinking",
++      "running_tests": "Running the tests",
++      "running": "Running {target}",
++      "reading": "Reading {target}",
++      "editing": "Editing {target}",
++      "writing": "Writing {target}",
++      "searching": "Searching for {target}",
++      "listing": "Listing {target}",
++      "fetching": "Fetching {target}",
++      "searching_web": "Searching the web",
++      "planning": "Updating the plan",
++      "subagent": "Running a subagent",
++      "using": "Using {target}",
++      "messaged": "Messaged",
++      "changes": "What changed",
++      "tests_passed": "Tests passed",
++      "tests_failed": "Tests failed",
++      "tests_of": "{passed} of {total}",
++      "tests_failed_of": "{failed} of {total} failed",
++      "more_files": "{n} more files"
++    },
+     "user_message": {
+       "open_named": "Open {name}",
+       "appshot_label": "{app} Appshot: {title}",
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index 8bacb0277b52f5d1c44254e531c4129ab24bb262..f8ba8b88dcda7d10527ad78000d35c5b5bad2b1d 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -820,6 +820,30 @@
+       "group_wrap_up": "总结",
+       "group_lead": "主持"
+     },
++    "bot_chat": {
++      "live": "{bot} 正在工作：{step}，{time}",
++      "working": "工作中",
++      "thinking": "思考中",
++      "running_tests": "正在运行测试",
++      "running": "正在运行 {target}",
++      "reading": "正在读取 {target}",
++      "editing": "正在编辑 {target}",
++      "writing": "正在写入 {target}",
++      "searching": "正在搜索 {target}",
++      "listing": "正在列出 {target}",
++      "fetching": "正在获取 {target}",
++      "searching_web": "正在搜索网络",
++      "planning": "正在更新计划",
++      "subagent": "正在运行子代理",
++      "using": "正在使用 {target}",
++      "messaged": "已发消息给",
++      "changes": "改动",
++      "tests_passed": "测试通过",
++      "tests_failed": "测试失败",
++      "tests_of": "{passed} / {total}",
++      "tests_failed_of": "{total} 个中 {failed} 个失败",
++      "more_files": "另外 {n} 个文件"
++    },
+     "user_message": {
+       "open_named": "打开 {name}",
+       "appshot_label": "{app} Appshot：{title}",
+diff --git a/apps/zgx/ui/screens/chat/session.luau b/apps/zgx/ui/screens/chat/session.luau
+index 7dbaaf96a451e280097a9b00e31333d18583e43e..1b10fabbb7dd91afd6df9a6c5caa4a0993511c2c 100644
+--- a/apps/zgx/ui/screens/chat/session.luau
++++ b/apps/zgx/ui/screens/chat/session.luau
+@@ -322,6 +322,10 @@ local function Session(id: Id?): Node
+ 							return bot_workers.rows(which(), chats)
+ 						end,
+ 						speaker = group_speaker.of,
++						bot = function(): any
++							local s = which()
++							return if s then group_speaker.of(s) else nil
++						end,
+ 						open_sender = function(chat: string, title: string)
+ 							local s = which()
+ 							if s then
+diff --git a/apps/zgx/ui/tests/bot_chat.test.luau b/apps/zgx/ui/tests/bot_chat.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..63d40ac4df7462b8a3404d2cebbb9a8b9f7eb49e
+--- /dev/null
++++ b/apps/zgx/ui/tests/bot_chat.test.luau
+@@ -0,0 +1,56 @@
++local function chat(command: string): any
++	local app = mount("chat_fixture.luau")
++	app:resize(1200, 900)
++	app:frames(30)
++	app:command(command)
++	app:frames(60)
++	return app
++end
++
++test("a bot's turn shows only what it said, and a live line naming its step and time", function()
++	local app = chat("bot_turn")
++	local transcript = app:tree("#transcript")
++	expect(transcript).to_contain("The refresh token is read before the new one is saved")
++	expect(transcript).never.to_contain("npm test")
++	expect(transcript).never.to_contain("refresh.ts")
++	expect(transcript).never.to_contain("Thought process")
++	local live = app:tree(".bot-live-line")
++	expect(live).to_contain("Atlas")
++	expect(live).to_contain("· Running the tests")
++	expect(live).to_contain("· 0:4")
++end)
++
++test("a finished bot turn drops the live line, notes its messages with Lint and ends on its changes card", function()
++	local app = chat("bot_turn")
++	app:command("bot_turn_done")
++	app:frames(60)
++	expect(app:has(".bot-live-line")).to_be(false)
++	expect(app:tree(".bot-note-messaged")).to_contain("Messaged")
++	expect(app:tree(".bot-note-messaged")).to_contain("Lint")
++	expect(app:tree(".bot-note-from")).to_contain("Message from")
++	expect(app:tree(".bot-note-from")).to_contain("Lint")
++	expect(app:tree("#transcript")).never.to_contain("Approved, one naming nit.")
++	local card = app:tree(".bot-changes")
++	expect(card).to_contain("auth/refresh.ts")
++	expect(card).to_contain("+12")
++	expect(card).to_contain("−4")
++	expect(card).to_contain("Tests passed")
++	expect(card).to_contain("48 of 48")
++	expect(app:count(".bot-changes")).to_be(1)
++	app:click(".bot-note-messaged")
++	app:frames(20)
++	expect(app:state("calls")).to_contain("open_lane:s1:side_chat:lint1")
++end)
++
++test("a normal chat's turn keeps its steps and working line", function()
++	local app = chat("bot_turn_not_a_bot")
++	local transcript = app:tree("#transcript")
++	expect(transcript).to_contain("npm test")
++	expect(app:has(".bot-live-line")).to_be(false)
++	app:command("bot_turn_done")
++	app:frames(60)
++	expect(app:has(".bot-changes")).to_be(false)
++	expect(app:has(".bot-note-from")).to_be(false)
++	expect(app:tree("#transcript")).to_contain("Approved, one naming nit.")
++	expect(app:tree("#transcript")).to_contain("Messaged a chat")
++end)
+-- 
+2.50.1
+
