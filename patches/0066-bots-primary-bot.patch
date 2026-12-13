@@ -1,4 +1,4 @@
-From 93b68c74734e6abdac2ad59eca4df0e7f7fb128d Mon Sep 17 00:00:00 2001
+From 56918dd34ebfb01bdfaa296f6c41ac04393a7bb9 Mon Sep 17 00:00:00 2001
 From: hoangvu12 <hggaming91@gmail.com>
 Date: Sun, 13 Dec 2026 15:34:40 +0000
 Subject: [PATCH] Bots: primary bot
@@ -38,10 +38,10 @@ off.
  20 files changed, 524 insertions(+), 36 deletions(-)
 
 diff --git a/apps/zgx/src/bots.rs b/apps/zgx/src/bots.rs
-index dff6a09f5cf6a5ff7c19481cf033c1935e503e79..a9d604502dbb93e3647a40a0e0adbe25a39f1099 100644
+index 63ef6f9f27bdaa8b57a068582f0f2b30ff72015a..a6e6a2d1a0e052b95d51b9e85b76a00d4f35d577 100644
 --- a/apps/zgx/src/bots.rs
 +++ b/apps/zgx/src/bots.rs
-@@ -3,11 +3,12 @@
+@@ -3,7 +3,7 @@
  //! account shares.
  //!
  //!   bots.list                               `{ bots, sections }`
@@ -50,17 +50,22 @@ index dff6a09f5cf6a5ff7c19481cf033c1935e503e79..a9d604502dbb93e3647a40a0e0adbe25
  //!   bots.file { chatId, sectionId? }        `{ bot }`, no section: Unassigned
  //!   bots.create_section { name }            `{ section }`
  //!   bots.rename_section { id, name }        `{ section }`
- //!   bots.delete_section { id }              its bots go back to Unassigned
+@@ -11,6 +11,7 @@
+ //!   bots.workers { chatId, targetDeviceId? }
+ //!                                           `{ workers }`: the chats bot `chatId` handed
+ //!                                           work to, from its host's delegated tasks
 +//!   bots.set_primary { chatId }             `{ bot }`
  
+ use serde_json::{Value as Json, json};
  use zgx_script::{ScriptHost, Value};
- 
-@@ -37,4 +38,5 @@ pub fn install(host: &ScriptHost) {
+@@ -66,6 +67,7 @@ pub fn install(host: &ScriptHost) {
      change(host, "bots.create_section", "CreateBotSection", || refuse("bots.create_section"));
      change(host, "bots.rename_section", "RenameBotSection", || refuse("bots.rename_section"));
      change(host, "bots.delete_section", "DeleteBotSection", || refuse("bots.delete_section"));
 +    change(host, "bots.set_primary", "SetPrimaryBot", || refuse("bots.set_primary"));
  }
+ 
+ #[cfg(test)]
 diff --git a/apps/zgx/src/plugins/preview.rs b/apps/zgx/src/plugins/preview.rs
 index 107375eb44c8c14989517a5f7f14d1202859f624..a70fd570d9409c89ed999a9f9a37fba81a17a10e 100644
 --- a/apps/zgx/src/plugins/preview.rs
@@ -74,7 +79,7 @@ index 107375eb44c8c14989517a5f7f14d1202859f624..a70fd570d9409c89ed999a9f9a37fba8
      "github.forget",
      "engine.restart",
 diff --git a/apps/zgx/ui/account/bots.luau b/apps/zgx/ui/account/bots.luau
-index 900a6f540142e9b6e17a788790003d4a428c8c7e..ac705276095372d07c6c79d43795365c3d84d9ff 100644
+index 0123d93e140105c3b9ca1c01133fa96a0931cfce..4c0e67dd3669726c49f49769a05de293aadb00a8 100644
 --- a/apps/zgx/ui/account/bots.luau
 +++ b/apps/zgx/ui/account/bots.luau
 @@ -7,7 +7,9 @@
@@ -88,16 +93,16 @@ index 900a6f540142e9b6e17a788790003d4a428c8c7e..ac705276095372d07c6c79d43795365c
  --   bots.file(chatId, sectionId?)      into a section, or (nil) Unassigned
  --   bots.create_section(name)          a promise of { section }
  --   bots.rename_section(id, name)
-@@ -15,7 +17,7 @@
+@@ -18,7 +20,7 @@
  
  local M = {}
  
 -export type Bot = { chatId: string, name: string, role: string, sectionId: string?, createdAt: number, shape: string?, color: string? }
 +export type Bot = { chatId: string, name: string, role: string, sectionId: string?, createdAt: number, shape: string?, color: string?, primary: boolean? }
  export type Section = { id: string, name: string }
- 
- M.now = ui.state("bots", {} :: { Bot })
-@@ -53,8 +55,21 @@ local function refreshed(call: any): any
+ export type TaskStatus = "queued" | "running" | "awaitingInput" | "completed" | "failed" | "cancelled"
+ export type Worker = { chat: string, title: string, status: TaskStatus, step: string?, result: string?, started: number, settled: number? }
+@@ -72,8 +74,21 @@ local function refreshed(call: any): any
  	return call
  end
  
@@ -122,7 +127,7 @@ index 900a6f540142e9b6e17a788790003d4a428c8c7e..ac705276095372d07c6c79d43795365c
  
  function M.file(chat_id: string, section_id: string?): any
 diff --git a/apps/zgx/ui/bots_stub.luau b/apps/zgx/ui/bots_stub.luau
-index 04394bc035bfe909c50c77691d046bb3b8643807..c4a54e95c8e92e45b4d2c18680b8ee3cf46bf86b 100644
+index 72eae09fe37b1b1df5c1f2a852807e5db3b47b33..b30b31cc1296c515a06623425d782265c3eec306 100644
 --- a/apps/zgx/ui/bots_stub.luau
 +++ b/apps/zgx/ui/bots_stub.luau
 @@ -17,9 +17,9 @@ local function answered(value: any): any
@@ -137,7 +142,7 @@ index 04394bc035bfe909c50c77691d046bb3b8643807..c4a54e95c8e92e45b4d2c18680b8ee3c
  	table.insert(all, bot)
  	bots.now:set(all)
  	return bot
-@@ -79,17 +79,43 @@ bots.delete_section = function(id: string): any
+@@ -79,18 +79,44 @@ bots.delete_section = function(id: string): any
  	return answered({})
  end
  
@@ -153,6 +158,7 @@ index 04394bc035bfe909c50c77691d046bb3b8643807..c4a54e95c8e92e45b4d2c18680b8ee3c
 +
  bots.refresh = function() end
  bots.watch = function() end
+ bots.read_workers = function() end
 -bots.create = function(name: string, role: string): any
 -	note(`create:{name}:{role}`)
 -	return answered({ bot = add("a3", name, role) })
@@ -221,10 +227,10 @@ index 7e69f931e42ad5dd9033998c652dbc2f1fc7252e..f492d540df9a1d648f9fdeed0ade9e44
  		-- `.session-title`: the row's title, what plugins place beside (a
  		-- badge after it stays in the row, outside the title's fade).
 diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
-index 365a4e12f91511fe6f0ac14dbf28dd4caac05206..46cf836703b8d347c430bff6919520aef27b12c7 100644
+index 23c4a88b845f1b14d48d3538f27401000b14df93..ef36c22ca4b626e9d3932072d139fdd1c60a97d2 100644
 --- a/apps/zgx/ui/locales/en.json
 +++ b/apps/zgx/ui/locales/en.json
-@@ -4412,6 +4412,17 @@
+@@ -4422,6 +4422,17 @@
      "name": "Name",
      "role": "Role",
      "role_placeholder": "What it does for you, and how. It reads this before every reply.",
@@ -244,10 +250,10 @@ index 365a4e12f91511fe6f0ac14dbf28dd4caac05206..46cf836703b8d347c430bff6919520ae
    }
  }
 diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
-index 993d6bf3ed7e766fe6459fb6c1c57a52a8c36dbc..a6dfc2c372c2c84537a11bb5beedca9c2ae3bd87 100644
+index a1e554780c293430a1212ceb0bdec340d9c01249..948124327ecb0b6469c3cafe68e18c6901256044 100644
 --- a/apps/zgx/ui/locales/zh-Hans.json
 +++ b/apps/zgx/ui/locales/zh-Hans.json
-@@ -4412,6 +4412,17 @@
+@@ -4422,6 +4422,17 @@
      "name": "名称",
      "role": "角色",
      "role_placeholder": "它为你做什么、怎么做。每次回复前它都会读这段。",

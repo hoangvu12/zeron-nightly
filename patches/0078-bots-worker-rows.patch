@@ -1,0 +1,935 @@
+From f2f65003d85b7e18aeb5d11890efa5478a230b09 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Sun, 13 Dec 2026 16:47:34 +0000
+Subject: [PATCH] Bots: workers show as handoff rows in the bot's chat
+
+---
+ apps/zgx/src/bots.rs                    |  54 +++++
+ apps/zgx/src/sessions.rs                |   1 +
+ apps/zgx/ui/account/bots.luau           |  19 ++
+ apps/zgx/ui/account/sessions.luau       |   1 +
+ apps/zgx/ui/bots_stub.luau              |   1 +
+ apps/zgx/ui/chat_fixture.luau           |  67 ++++++
+ apps/zgx/ui/ds/locale_en.luau           |   8 +
+ apps/zgx/ui/ds/transcript.luau          |  44 +++-
+ apps/zgx/ui/ds/worker_rows.luau         | 281 ++++++++++++++++++++++++
+ apps/zgx/ui/locales/en.json             |  12 +-
+ apps/zgx/ui/locales/zh-Hans.json        |  12 +-
+ apps/zgx/ui/screens/bots/workers.luau   |  83 +++++++
+ apps/zgx/ui/screens/chat/session.luau   |   7 +
+ apps/zgx/ui/tests/bot_workers.test.luau |  75 +++++++
+ 14 files changed, 660 insertions(+), 5 deletions(-)
+ create mode 100644 apps/zgx/ui/ds/worker_rows.luau
+ create mode 100644 apps/zgx/ui/screens/bots/workers.luau
+ create mode 100644 apps/zgx/ui/tests/bot_workers.test.luau
+
+diff --git a/apps/zgx/src/bots.rs b/apps/zgx/src/bots.rs
+index dff6a09f5cf6a5ff7c19481cf033c1935e503e79..63ef6f9f27bdaa8b57a068582f0f2b30ff72015a 100644
+--- a/apps/zgx/src/bots.rs
++++ b/apps/zgx/src/bots.rs
+@@ -8,7 +8,11 @@
+ //!   bots.create_section { name }            `{ section }`
+ //!   bots.rename_section { id, name }        `{ section }`
+ //!   bots.delete_section { id }              its bots go back to Unassigned
++//!   bots.workers { chatId, targetDeviceId? }
++//!                                           `{ workers }`: the chats bot `chatId` handed
++//!                                           work to, from its host's delegated tasks
+ 
++use serde_json::{Value as Json, json};
+ use zgx_script::{ScriptHost, Value};
+ 
+ use crate::engine;
+@@ -29,12 +33,62 @@ fn change(host: &ScriptHost, action: &str, method: &'static str, allowed: fn() -
+     });
+ }
+ 
++fn workers_of(tasks: &Json) -> Json {
++    let at = |v: &Json| v.as_str().and_then(crate::sessions::unix_seconds);
++    let workers: Vec<Json> = tasks
++        .as_array()
++        .into_iter()
++        .flatten()
++        .map(|t| {
++            json!({
++                "chat": t["childChatId"],
++                "title": t["title"],
++                "status": t["status"],
++                "step": t["step"],
++                "result": t["result"],
++                "started": at(&t["createdAt"]),
++                "settled": at(&t["settledAt"]),
++            })
++        })
++        .collect();
++    json!({ "workers": workers })
++}
++
+ pub fn install(host: &ScriptHost) {
+     use crate::plugins::preview::refuse;
+     host.async_action("bots.list", |arg| on("ListBots", arg));
++    host.async_action("bots.workers", |arg| async move {
++        let tasks = engine::get().call("ListDelegatedTasks", value_json(&arg)).await?;
++        Ok(json_value(&workers_of(&tasks)))
++    });
+     change(host, "bots.create", "CreateBot", || refuse("bots.create"));
+     change(host, "bots.file", "FileBot", || refuse("bots.file"));
+     change(host, "bots.create_section", "CreateBotSection", || refuse("bots.create_section"));
+     change(host, "bots.rename_section", "RenameBotSection", || refuse("bots.rename_section"));
+     change(host, "bots.delete_section", "DeleteBotSection", || refuse("bots.delete_section"));
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_bot_s_workers_carry_their_step_result_and_times() {
++        let tasks = json!([
++            { "taskId": "t1", "childChatId": "w1", "title": "Rebase", "status": "running", "step": "Running cargo test",
++              "createdAt": "2026-12-13T10:00:00Z", "updatedAt": "2026-12-13T10:02:00Z" },
++            { "taskId": "t2", "childChatId": "w2", "title": "Fix the link", "status": "failed", "result": "undefined symbol",
++              "createdAt": "2026-12-13T10:00:00Z", "settledAt": "2026-12-13T10:03:40Z" },
++        ]);
++        let got = workers_of(&tasks);
++        assert_eq!(
++            got,
++            json!({ "workers": [
++                { "chat": "w1", "title": "Rebase", "status": "running", "step": "Running cargo test", "result": null,
++                  "started": 1_797_156_000, "settled": null },
++                { "chat": "w2", "title": "Fix the link", "status": "failed", "step": null, "result": "undefined symbol",
++                  "started": 1_797_156_000, "settled": 1_797_156_220 },
++            ] })
++        );
++    }
++}
+diff --git a/apps/zgx/src/sessions.rs b/apps/zgx/src/sessions.rs
+index a982b249ff3b37e84bbbad536d74a4d4c33e5259..513a7d4692032075bb34f7d4ab993c84452e4691 100644
+--- a/apps/zgx/src/sessions.rs
++++ b/apps/zgx/src/sessions.rs
+@@ -674,6 +674,7 @@ fn child_row(rows: &mut HashMap<String, Row>, c: &Json, id: &str, parent: &str,
+         // Started by a Zeron chat through Zeron's tools ("subagent" or
+         // "side"); none for a side chat the person started.
+         ("child_kind", opt(c["childKind"].as_str())),
++        ("branch", opt(c["branch"].as_str())),
+         ("harness_name", opt(harness.map(crate::chat::known_harness_name))),
+         ("model", opt(c["config"]["model"].as_str())),
+         // At work (or asking): since when, in Unix seconds.
+diff --git a/apps/zgx/ui/account/bots.luau b/apps/zgx/ui/account/bots.luau
+index 900a6f540142e9b6e17a788790003d4a428c8c7e..0123d93e140105c3b9ca1c01133fa96a0931cfce 100644
+--- a/apps/zgx/ui/account/bots.luau
++++ b/apps/zgx/ui/account/bots.luau
+@@ -12,14 +12,20 @@
+ --   bots.create_section(name)          a promise of { section }
+ --   bots.rename_section(id, name)
+ --   bots.delete_section(id)            its bots go back to Unassigned
++--   bots.workers:get()                 { [chatId] = Worker }: the chats a bot
++--                                      handed work to, as its engine keeps them
++--   bots.read_workers(chat, device)    read bot `chat`'s workers again
+ 
+ local M = {}
+ 
+ export type Bot = { chatId: string, name: string, role: string, sectionId: string?, createdAt: number, shape: string?, color: string? }
+ export type Section = { id: string, name: string }
++export type TaskStatus = "queued" | "running" | "awaitingInput" | "completed" | "failed" | "cancelled"
++export type Worker = { chat: string, title: string, status: TaskStatus, step: string?, result: string?, started: number, settled: number? }
+ 
+ M.now = ui.state("bots", {} :: { Bot })
+ M.sections = ui.state("bots_sections", {} :: { Section })
++M.workers = ui.state("bot_workers", {} :: { [string]: Worker })
+ 
+ function M.refresh()
+ 	ui.call("bots.list", {}):after(function(listing: any)
+@@ -40,6 +46,19 @@ function M.watch()
+ 	ui.every(5000, M.refresh)
+ end
+ 
++function M.read_workers(chat: string, device: string?)
++	ui.call("bots.workers", { chatId = chat, targetDeviceId = device }):after(function(reply: any)
++		if type(reply) ~= "table" then
++			return
++		end
++		local all = table.clone(M.workers:peek())
++		for _, w in reply.workers or {} do
++			all[w.chat] = w
++		end
++		M.workers:set(all)
++	end, function() end)
++end
++
+ function M.ids(): { [string]: boolean }
+ 	local out: { [string]: boolean } = {}
+ 	for _, bot in M.now:get() do
+diff --git a/apps/zgx/ui/account/sessions.luau b/apps/zgx/ui/account/sessions.luau
+index 13a9d7703e1234239509bea9e6c3552b2ddf76bb..61d605bd1e47bde7aab717d1a035345ea46b9366 100644
+--- a/apps/zgx/ui/account/sessions.luau
++++ b/apps/zgx/ui/account/sessions.luau
+@@ -102,6 +102,7 @@ export type Child = {
+ 	-- Started by a Zeron chat (through Zeron's tools), as a subagent or a
+ 	-- side chat: "subagent" | "side"; nil for one the person started.
+ 	child_kind: string?,
++	branch: string?,
+ 	harness_name: string?,
+ 	model: string?,
+ 	-- At work (or asking): since when, in Unix seconds.
+diff --git a/apps/zgx/ui/bots_stub.luau b/apps/zgx/ui/bots_stub.luau
+index 04394bc035bfe909c50c77691d046bb3b8643807..72eae09fe37b1b1df5c1f2a852807e5db3b47b33 100644
+--- a/apps/zgx/ui/bots_stub.luau
++++ b/apps/zgx/ui/bots_stub.luau
+@@ -81,6 +81,7 @@ end
+ 
+ bots.refresh = function() end
+ bots.watch = function() end
++bots.read_workers = function() end
+ bots.create = function(name: string, role: string): any
+ 	note(`create:{name}:{role}`)
+ 	return answered({ bot = add("a3", name, role) })
+diff --git a/apps/zgx/ui/chat_fixture.luau b/apps/zgx/ui/chat_fixture.luau
+index e7d2e4dd777667ddaca33b397248f7bec9a279e8..f7e13f108987e25d97d792711cd14bafb1a4f75f 100644
+--- a/apps/zgx/ui/chat_fixture.luau
++++ b/apps/zgx/ui/chat_fixture.luau
+@@ -16,6 +16,8 @@ local files = require("@app/screens/files/api")
+ -- Cloud for the new chat's Work in (none until `cloud_stub.offer`).
+ require("./cloud_stub")
+ require("./scheduled_stub")
++local bots_stub = require("@account/bots") :: any
++bots_stub.read_workers = function() end
+ 
+ local EFFORT = {
+ 	{ value = "low", label = "Low" },
+@@ -2864,6 +2866,70 @@ do
+ 	}
+ end
+ 
++local function bot_workers(bot: boolean)
++	local bots = require("@account/bots") :: any
++	if bot then
++		bots.now:set({ { chatId = "s1", name = "Atlas", role = "", createdAt = 1 } })
++	end
++	local now = os.time()
++	local all = table.clone(sessions.now:peek() :: any)
++	local children = table.clone(all.children or {})
++	children.s1 = {
++		{ id = "w1", parent = "s1", title = "Rebase 0056-update-feed onto feed_url", device = "mac", status = "working", updated = 30, created = 10, since = now - 134, child_kind = "subagent", branch = "zeron/update-feed" },
++		{ id = "w2", parent = "s1", title = "Fix arm64 link error in zeron-engine", device = "mac", status = "failed", updated = 30, created = 20, child_kind = "subagent", branch = "zeron/arm64-glibc" },
++		{ id = "w3", parent = "s1", title = "Bump ame changelog for v1.20.1", device = "mac", updated = 30, created = 30, child_kind = "side", branch = "ame/changelog" },
++	}
++	all.children = children
++	sessions.now:set(all)
++	bots.workers:set({
++		w1 = { chat = "w1", title = "Rebase 0056-update-feed onto feed_url", status = "running", step = "Running cargo test -p zeron-updater", started = now - 134 },
++		w2 = { chat = "w2", title = "Fix arm64 link error in zeron-engine", status = "failed", result = "undefined symbol __libc_single_threaded in libzeron_engine.so", started = now - 300, settled = now - 60 },
++		w3 = { chat = "w3", title = "Bump ame changelog for v1.20.1", status = "completed", result = "Opened the changelog pull request\nand tagged Lint to review it.", started = now - 400, settled = now - 180 },
++	})
++	store.messages:push { id = "workers1", role = "assistant", text = "", model = "Opus", blocks = {
++		{ id = "t1", kind = "text", text = "I'll hand these out." },
++		{ id = "d:workers", kind = "delegated", what = "subagents", live = false, tasks = {
++			{ title = "Rebase 0056-update-feed onto feed_url", chat = "w1", pending = false },
++			{ title = "Fix arm64 link error in zeron-engine", chat = "w2", pending = false },
++			{ title = "Bump ame changelog for v1.20.1", chat = "w3", pending = false },
++		} },
++	} }
++end
++ui.command { id = "bot_workers", title = "A bot's three workers", run = function() bot_workers(true) end }
++ui.command { id = "bot_workers_not_a_bot", title = "A normal chat's three workers", run = function() bot_workers(false) end }
++ui.command {
++	id = "bot_workers_progress",
++	title = "The bot's running worker reports progress",
++	run = function()
++		local bots = require("@account/bots") :: any
++		local all = table.clone(bots.workers:peek())
++		all.w1 = table.clone(all.w1)
++		all.w1.step = "Running clippy on zeron-updater"
++		bots.workers:set(all)
++	end,
++}
++ui.command {
++	id = "bot_workers_settle",
++	title = "The bot's running worker is done",
++	run = function()
++		local bots = require("@account/bots") :: any
++		local all = table.clone(bots.workers:peek())
++		all.w1 = table.clone(all.w1)
++		all.w1.status = "completed"
++		all.w1.result = "Rebased cleanly."
++		all.w1.settled = os.time()
++		bots.workers:set(all)
++		local now = table.clone(sessions.now:peek() :: any)
++		local children = table.clone(now.children)
++		local list = table.clone(children.s1)
++		list[1] = table.clone(list[1])
++		list[1].status = nil
++		children.s1 = list
++		now.children = children
++		sessions.now:set(now)
++	end,
++}
++
+ return ui.overlay {
+ 	w_full = true,
+ 	h_full = true,
+@@ -2916,3 +2982,4 @@ return ui.overlay {
+ 		},
+ 	},
+ }
++
+diff --git a/apps/zgx/ui/ds/locale_en.luau b/apps/zgx/ui/ds/locale_en.luau
+index 4acdf020d65a29fc39d062cc35d48a08cfa81721..7dc8f7f2e1c7f6b78f58ac03e5ad43a3bc3ffaed 100644
+--- a/apps/zgx/ui/ds/locale_en.luau
++++ b/apps/zgx/ui/ds/locale_en.luau
+@@ -638,6 +638,14 @@ return {
+ 	["ds.transcript.scheduled_edit"] = "Edit…",
+ 	["ds.transcript.created_routine"] = "Created routine",
+ 	["ds.transcript.created_routine_label"] = "Created routine {routine}, edit it",
++	["ds.transcript.worker.subagent"] = "Subagent",
++	["ds.transcript.worker.side"] = "Side chat",
++	["ds.transcript.worker.running"] = "Running",
++	["ds.transcript.worker.done"] = "Done",
++	["ds.transcript.worker.error"] = "Error",
++	["ds.transcript.worker.stopped"] = "Stopped",
++	["ds.transcript.worker.working"] = "Working",
++	["ds.transcript.worker.open_chat"] = "Open chat",
+ 	["ds.user_message.open_named"] = "Open {name}",
+ 	["ds.user_message.appshot_label"] = "{app} Appshot: {title}",
+ 	["ds.user_message.appshot"] = "{app} · Appshot",
+diff --git a/apps/zgx/ui/ds/transcript.luau b/apps/zgx/ui/ds/transcript.luau
+index 742b7290cfe72859722554a87da1dbef42b2ec16..e384fdf56e0dcd300b4eef91939b46c447ad9519 100644
+--- a/apps/zgx/ui/ds/transcript.luau
++++ b/apps/zgx/ui/ds/transcript.luau
+@@ -50,6 +50,7 @@ local ReplyPicture = require("@self/reply_picture")
+ local Visual = require("@self/visual")
+ local Activity = require("@self/activity")
+ local Delegation = require("@self/delegation")
++local WorkerRows = require("@self/worker_rows")
+ local tree_line = require("@self/tree_line")
+ local status = require("@self/status")
+ local Working = require("@self/working")
+@@ -229,6 +230,9 @@ export type Props = {
+ 	-- A bot's scheduled task is its routine: its schedule and title, for
+ 	-- the centred "Created routine" line in place of the card.
+ 	routine: ((device: string?, task: string) -> string?)?,
++	-- A bot's chats it handed work to, as its workers (nil in a chat that
++	-- isn't a bot's): drawn as handoff rows in place of the tree.
++	workers: ((chats: { string }) -> { WorkerRows.Worker }?)?,
+ 	-- Those links' context menus where they aren't the web's (ds/markdown's
+ 	-- `link_menu`).
+ 	link_menu: ((target: string) -> { Markdown.LinkEntry }?)?,
+@@ -493,6 +497,7 @@ end
+ type Listed = { title: string, mark: Mark.Name?, status: string?, detail: string? }
+ type ChatOf = ((id: string) -> Listed?)?
+ type OpenChat = ((chat: string, title: string) -> ())?
++type Workers = ((chats: { string }) -> { WorkerRows.Worker }?)?
+ 
+ -- How many of these there are, said: "2 running", "1 needs you".
+ local function standing_note(rows: { Delegation.Row }): string?
+@@ -533,7 +538,16 @@ local function handed_state(t: Handed, live: Listed?): Delegation.Standing
+ 	end
+ 	return st :: any
+ end
+-local function delegated_row(now: () -> Block, chat_of: ChatOf, open: OpenChat): Node
++local function handed_chats(b: Block): { string }
++	local out = {}
++	for _, t in b.tasks or {} do
++		if t.chat then
++			table.insert(out, t.chat)
++		end
++	end
++	return out
++end
++local function delegated_tree(now: () -> Block, chat_of: ChatOf, open: OpenChat): Node
+ 	local rows = ui.computed(function(): { Delegation.Row }
+ 		local out: { Delegation.Row } = {}
+ 		for i, t in now().tasks or {} do
+@@ -570,6 +584,29 @@ local function delegated_row(now: () -> Block, chat_of: ChatOf, open: OpenChat):
+ 		on_open = open,
+ 	}
+ end
++local function delegated_row(now: () -> Block, chat_of: ChatOf, open: OpenChat, workers: Workers): Node
++	if not workers then
++		return delegated_tree(now, chat_of, open)
++	end
++	local function rows(): { WorkerRows.Worker }?
++		local b = now()
++		return if b.what == "message" then nil else workers(handed_chats(b))
++	end
++	return ui.presence(function(): string
++		return if rows() then "workers" else "tree"
++	end, function(kind: string): Node
++		if kind == "tree" then
++			return delegated_tree(now, chat_of, open)
++		end
++		return WorkerRows.WorkerRows {
++			key = now().id,
++			rows = function(): { WorkerRows.Worker }
++				return rows() or {}
++			end,
++			on_open = open,
++		}
++	end)
++end
+ 
+ -- A message another chat sent: `Message from [mark] Chat`, muted, on the right
+ -- over its bubble (Zeron's `render_agent_sender`). The chat's title as it is
+@@ -905,6 +942,7 @@ type View = {
+ 	scheduled_line: ((device: string?, task: string) -> string?)?,
+ 	edit_scheduled: ((device: string?, task: string) -> ())?,
+ 	routine: ((device: string?, task: string) -> string?)?,
++	workers: ((chats: { string }) -> { WorkerRows.Worker }?)?,
+ 	-- A message text's find (its key: `<id>:u`, `<id>:<block>`, `<id>:r`).
+ 	find: ((key: string) -> any)?,
+ }
+@@ -1075,7 +1113,7 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message,
+ 		if b.kind == "delegated" then
+ 			return delegated_row(function(): Block
+ 				return brow:get()
+-			end, if view then view.chat_of else nil, if view then view.open_chat else nil)
++			end, if view then view.chat_of else nil, if view then view.open_chat else nil, if view then view.workers else nil)
+ 		end
+ 		-- Its context compacted partway through (the agent's own): the
+ 		-- divider, as between turns.
+@@ -2971,7 +3009,7 @@ local function Transcript(props: Props): Node
+ 						strip(m, state, hovered),
+ 						waiting_line(state, props.on_retry, props.on_discard, props.turn_state),
+ 					}
+-					else reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = props.open_link, link_menu = props.link_menu, link_chip = props.link_chip, open_subagent = props.on_open_subagent, chat_of = props.chat_of, open_chat = props.open_sender, scheduled_line = props.scheduled_line, edit_scheduled = props.edit_scheduled, routine = props.routine, find = find_for }),
++					else reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = props.open_link, link_menu = props.link_menu, link_chip = props.link_chip, open_subagent = props.on_open_subagent, chat_of = props.chat_of, open_chat = props.open_sender, scheduled_line = props.scheduled_line, edit_scheduled = props.edit_scheduled, routine = props.routine, workers = props.workers, find = find_for }),
+ 			},
+ 		}
+ 	end
+diff --git a/apps/zgx/ui/ds/worker_rows.luau b/apps/zgx/ui/ds/worker_rows.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..9ba63da7477c7358354e3d429033f331bd7b63ac
+--- /dev/null
++++ b/apps/zgx/ui/ds/worker_rows.luau
+@@ -0,0 +1,281 @@
++local Badge = require("@self/badge")
++local Button = require("@self/button")
++local FadeText = require("@self/fade_text")
++local Icon = require("@self/icon")
++local Mark = require("@self/mark")
++local control = require("@self/control")
++local locale = require("@self/locale")
++local status = require("@self/status")
++
++local M = {}
++
++export type Standing = "running" | "done" | "error" | "stopped"
++export type Worker = {
++	chat: string,
++	title: string,
++	agent: Mark.Name?,
++	kind: ("subagent" | "side")?,
++	standing: Standing,
++	step: string?,
++	result: string?,
++	branch: string?,
++	started: number?,
++	settled: number?,
++}
++export type Props = {
++	key: string,
++	rows: () -> { Worker },
++	on_open: ((chat: string, title: string) -> ())?,
++}
++
++local PILL: { [Standing]: { key: string, tone: Badge.Tone } } = {
++	running = { key = "ds.transcript.worker.running", tone = "info" },
++	done = { key = "ds.transcript.worker.done", tone = "success" },
++	error = { key = "ds.transcript.worker.error", tone = "danger" },
++	stopped = { key = "ds.transcript.worker.stopped", tone = "neutral" },
++}
++local OPENED = ui.state("worker_rows_opened", {} :: { [string]: boolean })
++
++local function first_line(text: string?): string?
++	local line = if text then string.match(text, "^%s*([^\n]*)") else nil
++	return if line and line ~= "" then line else nil
++end
++
++local function took(w: Worker, now: number): string?
++	if not w.started then
++		return nil
++	end
++	return status.elapsed((w.settled or now) - w.started)
++end
++
++local function doing(w: Worker, now: number): string
++	local what = if w.standing == "running"
++		then w.step or locale.s("ds.transcript.worker.working")
++		elseif w.standing == "done" then first_line(w.result)
++		else nil
++	local time = took(w, now)
++	if what and time then
++		return `{what} · {time}`
++	end
++	return what or time or ""
++end
++
++local function title_line(w: Worker): string
++	local kind = if w.kind then locale.s(`ds.transcript.worker.{w.kind}`) else nil
++	return if kind then `{w.title} · {kind}` else w.title
++end
++
++local function card(key: string, now_row: () -> Worker, clock: () -> number, on_open: ((chat: string, title: string) -> ())?): Node
++	local function is_open(): boolean
++		local set = OPENED:get()[key]
++		if set ~= nil then
++			return set
++		end
++		return now_row().standing == "error"
++	end
++	local function toggle()
++		local all = table.clone(OPENED:peek())
++		all[key] = not is_open()
++		OPENED:set(all)
++	end
++	local head = ui.button {
++		label = function(): string
++			return now_row().title
++		end,
++		expanded = is_open,
++		w_full = true,
++		items = "center",
++		gap = "$space.3",
++		p = 0,
++		bg = "#00000000",
++		hover = { bg = "#00000000" },
++		active = { bg = "#00000000" },
++		focus = control.ring,
++		cursor = "pointer",
++		selectable = false,
++		on_click = toggle,
++		ui.div {
++			w = 20,
++			h = 20,
++			shrink = 0,
++			items = "center",
++			justify = "center",
++			color = "$text.secondary",
++			ui.presence(function(): string
++				return now_row().agent or ""
++			end, function(agent: string): Node
++				return if agent ~= "" then Mark { name = agent :: any, size = 20 } else Icon { name = "side-chat", size = 18 }
++			end),
++		},
++		ui.column {
++			grow = 1,
++			min_w = 0,
++			gap = ui.raw(2, "a title and the line under it, as one"),
++			FadeText {
++				function(): string
++					return title_line(now_row())
++				end,
++				literal = true,
++				text_size = "$font.size.md",
++				color = "$text.primary",
++			},
++			ui.show(
++				function(): boolean
++					return not is_open() and doing(now_row(), clock()) ~= ""
++				end,
++				FadeText {
++					function(): string
++						return doing(now_row(), clock())
++					end,
++					literal = true,
++					text_size = "$font.size.sm",
++					color = "$text.secondary",
++				}
++			),
++		},
++		ui.presence(function(): string
++			return now_row().standing
++		end, function(standing: string): Node
++			local pill = PILL[standing :: Standing]
++			return Badge.Badge { locale.s(pill.key), tone = pill.tone, dot = true, shape = "pill", size = "md" }
++		end),
++		ui.div {
++			shrink = 0,
++			color = "$text.tertiary",
++			rotate = function(): number
++				return if is_open() then 180 else 0
++			end,
++			Icon { name = "alt-arrow-down", size = 16 },
++		},
++	}
++	local body = ui.column {
++		w_full = true,
++		gap = "$space.2",
++		pl = ui.raw(32, "under the title, past the mark"),
++		pt = "$space.2",
++		ui.show(
++			function(): boolean
++				return now_row().branch ~= nil
++			end,
++			ui.row {
++				gap = "$space.1",
++				items = "center",
++				color = "$text.secondary",
++				Icon { name = "git-branch", size = 14 },
++				ui.text {
++					function(): string
++						return now_row().branch or ""
++					end,
++					font = "$font.mono",
++					text_size = "$font.size.sm",
++				},
++			}
++		),
++		ui.show(
++			function(): boolean
++				local w = now_row()
++				return w.standing == "running" and w.step ~= nil
++			end,
++			ui.text {
++				function(): string
++					return doing(now_row(), clock())
++				end,
++				text_size = "$font.size.sm",
++				color = "$text.secondary",
++			}
++		),
++		ui.show(
++			function(): boolean
++				local w = now_row()
++				return w.standing == "error" and w.result ~= nil
++			end,
++			ui.div {
++				w_full = true,
++				p = "$space.3",
++				rounded = "$radius.md",
++				bg = "$zeron.secondary.bg",
++				ui.text {
++					function(): string
++						return now_row().result or ""
++					end,
++					font = "$font.mono",
++					text_size = "$font.size.sm",
++					color = "$text.primary",
++					wrap = true,
++				},
++			}
++		),
++		ui.show(
++			function(): boolean
++				return on_open ~= nil
++			end,
++			ui.row {
++				Button {
++					locale.t("ds.transcript.worker.open_chat"),
++					tone = "secondary",
++					size = "sm",
++					on_click = function()
++						local w = now_row()
++						if on_open then
++							on_open(w.chat, w.title)
++						end
++					end,
++					Icon { name = "chat-round-line", size = 14 },
++				},
++			}
++		),
++	}
++	return ui.column {
++		id = `worker-{now_row().chat}`,
++		class = "worker-row",
++		w_full = true,
++		px = "$space.4",
++		py = "$space.3",
++		rounded = "$radius.xl",
++		bg = "$zeron.prose.bubble.bg",
++		head,
++		ui.show(is_open, body),
++	}
++end
++
++M.WorkerRows = ui.component(function(props: Props): Node
++	local rows = ui.computed(props.rows)
++	local now = ui.use_state(os.time())
++	local any_running = ui.computed(function(): boolean
++		for _, w in rows:get() do
++			if w.standing == "running" then
++				return true
++			end
++		end
++		return false
++	end)
++	ui.effect(function()
++		if not any_running:get() then
++			return
++		end
++		now:set(os.time())
++		ui.every(1000, function()
++			now:set(os.time())
++		end)
++	end)
++	return ui.column {
++		hook = "chat.message.workers",
++		class = "workers",
++		w_full = true,
++		gap = "$space.2",
++		ui.each(rows, function(w: Worker, i: number): Node
++			local function now_row(): Worker
++				return rows:get()[i] or w
++			end
++			return card(`{props.key}:{w.chat}`, now_row, function(): number
++				return now:get()
++			end, props.on_open)
++		end, {
++			key = function(w: Worker): string
++				return w.chat
++			end,
++		}),
++	}
++end)
++
++return M
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 365a4e12f91511fe6f0ac14dbf28dd4caac05206..23c4a88b845f1b14d48d3538f27401000b14df93 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -802,7 +802,17 @@
+       "scheduled_run": "Scheduled run of {title} at {time}",
+       "scheduled_edit": "Edit…",
+       "created_routine": "Created routine",
+-      "created_routine_label": "Created routine {routine}, edit it"
++      "created_routine_label": "Created routine {routine}, edit it",
++      "worker": {
++        "subagent": "Subagent",
++        "side": "Side chat",
++        "running": "Running",
++        "done": "Done",
++        "error": "Error",
++        "stopped": "Stopped",
++        "working": "Working",
++        "open_chat": "Open chat"
++      }
+     },
+     "user_message": {
+       "open_named": "Open {name}",
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index 993d6bf3ed7e766fe6459fb6c1c57a52a8c36dbc..a1e554780c293430a1212ceb0bdec340d9c01249 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -802,7 +802,17 @@
+       "scheduled_run": "Scheduled run of {title} at {time}",
+       "scheduled_edit": "Edit…",
+       "created_routine": "Created routine",
+-      "created_routine_label": "Created routine {routine}, edit it"
++      "created_routine_label": "Created routine {routine}, edit it",
++      "worker": {
++        "subagent": "子代理",
++        "side": "侧聊",
++        "running": "运行中",
++        "done": "完成",
++        "error": "出错",
++        "stopped": "已停止",
++        "working": "工作中",
++        "open_chat": "打开聊天"
++      }
+     },
+     "user_message": {
+       "open_named": "打开 {name}",
+diff --git a/apps/zgx/ui/screens/bots/workers.luau b/apps/zgx/ui/screens/bots/workers.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..dc83ac6c155460803d617ff4bec9df37f608903c
+--- /dev/null
++++ b/apps/zgx/ui/screens/bots/workers.luau
+@@ -0,0 +1,83 @@
++--   workers.rows(bot, chats)   { Worker } for ds/worker_rows, nil if `bot`
++--                              isn't a bot's chat
++--   workers.follow(bot)        reads `bot`'s workers every few seconds while
++--                              the effect it's called in stands
++
++local bots = require("@account/bots")
++local sessions = require("@account/sessions")
++
++local M = {}
++
++local EVERY = 2000
++
++local STANDING: { [bots.TaskStatus]: string } = {
++	queued = "running",
++	running = "running",
++	awaitingInput = "running",
++	completed = "done",
++	failed = "error",
++	cancelled = "stopped",
++}
++
++local function standing_of(task: bots.Worker?, child: sessions.Child?): string
++	if task then
++		return STANDING[task.status] or "running"
++	end
++	local st = child and child.status
++	if st == nil or st == "done" then
++		return "done"
++	end
++	return if st == "failed" then "error" else "running"
++end
++
++function M.rows(bot: string?, chats: { string }): { any }?
++	if not bot or not bots.ids()[bot] then
++		return nil
++	end
++	local tasks = bots.workers:get()
++	local kids: { [string]: sessions.Child } = {}
++	for _, c in sessions.children(bot) do
++		kids[c.id] = c
++	end
++	local out = {}
++	for _, chat in chats do
++		local task, child = tasks[chat], kids[chat]
++		if task or child then
++			table.insert(out, {
++				chat = chat,
++				title = if child then child.title else (task :: bots.Worker).title,
++				agent = child and child.agent,
++				kind = child and child.child_kind,
++				standing = standing_of(task, child),
++				step = task and task.step,
++				result = task and task.result,
++				branch = child and child.branch,
++				started = (task and task.started) or (child and child.since),
++				settled = task and task.settled,
++			})
++		end
++	end
++	return out
++end
++
++local function device_of(chat: string): string?
++	for _, c in sessions.now:peek().chats do
++		if c.id == chat then
++			return c.device
++		end
++	end
++	return nil
++end
++
++function M.follow(bot: string?)
++	if not bot or not bots.ids()[bot] then
++		return
++	end
++	local device = device_of(bot)
++	bots.read_workers(bot, device)
++	ui.every(EVERY, function()
++		bots.read_workers(bot, device)
++	end)
++end
++
++return M
+diff --git a/apps/zgx/ui/screens/chat/session.luau b/apps/zgx/ui/screens/chat/session.luau
+index 3ee7cd7c8c596aa374005f341f6558c585cbf4ca..878f71c5e42f231ba73d204bbb69744a66f1b099 100644
+--- a/apps/zgx/ui/screens/chat/session.luau
++++ b/apps/zgx/ui/screens/chat/session.luau
+@@ -10,6 +10,7 @@
+ 
+ local ds = require("@ds")
+ local scheduled_actions = require("@app/screens/scheduled/actions")
++local bot_workers = require("@app/screens/bots/workers")
+ local T = require("@ds/transcript")
+ local store = require("@app/screens/chat/store")
+ local route = require("@app/screens/shell/route")
+@@ -120,6 +121,9 @@ local function Session(id: Id?): Node
+ 	ui.effect(function()
+ 		store.open(which())
+ 	end)
++	ui.effect(function()
++		bot_workers.follow(which())
++	end)
+ 	-- Let go only once the route has left sessions: a page made again (a
+ 	-- reload, a template saved) keeps watching, mid-reply included.
+ 	ui.on_cleanup(function()
+@@ -313,6 +317,9 @@ local function Session(id: Id?): Node
+ 						scheduled_line = scheduled_actions.card_line,
+ 						edit_scheduled = scheduled_actions.edit_by_id,
+ 						routine = scheduled_actions.routine_line,
++						workers = function(chats: { string }): { any }?
++							return bot_workers.rows(which(), chats)
++						end,
+ 						open_sender = function(chat: string, title: string)
+ 							local s = which()
+ 							if s then
+diff --git a/apps/zgx/ui/tests/bot_workers.test.luau b/apps/zgx/ui/tests/bot_workers.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..fc8f00917ce178013726f8357c9ca279e567ed4e
+--- /dev/null
++++ b/apps/zgx/ui/tests/bot_workers.test.luau
+@@ -0,0 +1,75 @@
++local function bot_chat(): any
++	local app = mount("chat_fixture.luau")
++	app:resize(1200, 900)
++	app:frames(30)
++	app:command("bot_workers")
++	app:frames(60)
++	return app
++end
++
++local RUNNING = "#worker-w1"
++local FAILED = "#worker-w2"
++local DONE = "#worker-w3"
++
++local function row(app: any, target: string): string
++	return app:tree(target)
++end
++
++test("a bot's workers are handoff rows: title and kind, current step and timer, a pill", function()
++	local app = bot_chat()
++	local running = row(app, RUNNING)
++	expect(running).to_contain("Subagent")
++	expect(running).to_contain("Running cargo test -p zeron-updater")
++	expect(running).to_contain("2m 14s")
++	expect(running).to_contain("Running")
++	local done = row(app, DONE)
++	expect(done).to_contain("Side chat")
++	expect(done).to_contain("Opened the changelog pull request")
++	expect(done).to_contain("3m 40s")
++	expect(done).to_contain("Done")
++	expect(row(app, FAILED)).to_contain("Error")
++	expect(app:tree("#transcript")).never.to_contain("Delegated to")
++end)
++
++test("a worker's row follows its progress reports", function()
++	local app = bot_chat()
++	app:command("bot_workers_progress")
++	app:frames(30)
++	local running = row(app, RUNNING)
++	expect(running).to_contain("Running clippy on zeron-updater")
++	expect(running).never.to_contain("Running cargo test -p zeron-updater")
++	app:command("bot_workers_settle")
++	app:frames(30)
++	running = row(app, RUNNING)
++	expect(running).to_contain("Done")
++	expect(running).never.to_contain("Running")
++end)
++
++test("an errored worker is open: its error and Open chat; a done one is a line until opened", function()
++	local app = bot_chat()
++	local failed = row(app, FAILED)
++	expect(failed).to_contain("undefined symbol __libc_single_threaded")
++	expect(failed).to_contain("zeron/arm64-glibc")
++	expect(failed).to_contain('"Open chat"')
++	expect(row(app, DONE)).never.to_contain('"Open chat"')
++	expect(row(app, RUNNING)).never.to_contain('"Open chat"')
++	app:click(`{RUNNING} >> role:button "Rebase 0056-update-feed onto feed_url"`)
++	app:frames(40)
++	local running = row(app, RUNNING)
++	expect(running).to_contain("zeron/update-feed")
++	expect(running).to_contain('"Open chat"')
++	app:click(`{FAILED} >> role:button "Open chat"`)
++	app:frames(20)
++	expect(app:state("calls")).to_contain("open_lane:s1:side_chat:w2")
++end)
++
++test("a normal chat's workers stay the delegation tree", function()
++	local app = mount("chat_fixture.luau")
++	app:resize(1200, 900)
++	app:frames(30)
++	app:command("bot_workers_not_a_bot")
++	app:frames(60)
++	expect(app:tree("#transcript")).to_contain("Delegated to 3 subagents")
++	expect(app:has(RUNNING)).to_be(false)
++	expect(app:tree("#transcript")).to_contain("Rebase 0056-update-feed onto feed_url")
++end)
+-- 
+2.50.1
+
