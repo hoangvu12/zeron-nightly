@@ -1,0 +1,934 @@
+From e3786cabf0f89a493338d5d4830602d875b727cd Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Sun, 13 Dec 2026 15:10:06 +0000
+Subject: [PATCH] Routines: a bot's scheduled tasks, run quietly when there's
+ nothing to say
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A routine is a scheduled task (patch 0061's every / daily / once) sent to
+a bot's chat. Each bot turn's instructions now tell the bot to make one
+with schedule_task when the person asks for something on a schedule, and
+that a routine run with nothing worth telling ends with only
+"[nothing to report]" (zeron_proto::scheduled::NOTHING_TO_REPORT).
+
+A scheduled run whose reply ends with exactly that marker completes
+without marking a completed turn, as the engine's own compaction does:
+no desktop banner, no chime, no unread mark. The run itself is recorded
+Completed. A person's own turn answered with the marker still notifies.
+
+In a bot's chat an agent's schedule_task shows as one centred
+"Created routine ⏱ <schedule> · <title>" line instead of the task card,
+and opens the routine editor: the task dialog titled Routine, with Name,
+Instruction, When to run and the last runs, and no destination, model or
+access fields.
+---
+ apps/zgx/ui/chat_fixture.luau                 |  12 +
+ apps/zgx/ui/ds/locale_en.luau                 |   2 +
+ apps/zgx/ui/ds/transcript.luau                | 119 +++++--
+ apps/zgx/ui/locales/en.json                   |  10 +-
+ apps/zgx/ui/locales/zh-Hans.json              |  10 +-
+ apps/zgx/ui/screens/chat/lane_tab.luau        |   1 +
+ apps/zgx/ui/screens/chat/session.luau         |   1 +
+ apps/zgx/ui/screens/scheduled/actions.luau    |  13 +
+ apps/zgx/ui/screens/scheduled/dialog.luau     |  54 +++-
+ .../zeron-v2/screens/chat/lane_tab.luau       |   1 +
+ apps/zgx/ui/tests/routines.test.luau          |  44 +++
+ crates/engine/src/bots.rs                     |  11 +-
+ crates/engine/src/sessions.rs                 |  33 +-
+ crates/engine/tests/routines.rs               | 302 ++++++++++++++++++
+ crates/proto/src/scheduled.rs                 |   3 +
+ 15 files changed, 565 insertions(+), 51 deletions(-)
+ create mode 100644 apps/zgx/ui/tests/routines.test.luau
+ create mode 100644 crates/engine/tests/routines.rs
+
+diff --git a/apps/zgx/ui/chat_fixture.luau b/apps/zgx/ui/chat_fixture.luau
+index 362b36447b4853be5ab25a789eb9d5c0640d5ada..009a3f6d6290df67ce6cbe707bfc8aee0be10a49 100644
+--- a/apps/zgx/ui/chat_fixture.luau
++++ b/apps/zgx/ui/chat_fixture.luau
+@@ -1256,6 +1256,18 @@ ui.command {
+ 	end,
+ }
+ 
++ui.command {
++	id = "routine_card",
++	title = "A bot makes a routine",
++	run = function()
++		require("@account/bots").now:set({ { chatId = "s1", name = "Atlas", role = "", createdAt = 1 } })
++		store.messages:push { id = "sched2", role = "assistant", text = "", model = "Opus", blocks = {
++			{ id = "t1", kind = "text", text = "I'll triage every weekday morning." },
++			{ id = "c1", kind = "scheduled_task", task = "triage", device = "mac", title = "Morning triage", schedule = "weekdays at 08:00" },
++		} }
++	end,
++}
++
+ -- The theme, for captures in both.
+ ui.command { id = "theme_light", title = "Light theme", run = function() ui.theme.follow_system(false); ui.theme.current:set("zeron-light") end }
+ ui.command { id = "theme_dark", title = "Dark theme", run = function() ui.theme.follow_system(false); ui.theme.current:set("zeron-dark") end }
+diff --git a/apps/zgx/ui/ds/locale_en.luau b/apps/zgx/ui/ds/locale_en.luau
+index 091fed836eb31cea0127bfe5e6e23611314613b7..9edf6bdca967ec7cd450a86b681501e204df81d9 100644
+--- a/apps/zgx/ui/ds/locale_en.luau
++++ b/apps/zgx/ui/ds/locale_en.luau
+@@ -635,6 +635,8 @@ return {
+ 	["ds.transcript.scheduled"] = "Scheduled",
+ 	["ds.transcript.scheduled_run"] = "Scheduled run of {title} at {time}",
+ 	["ds.transcript.scheduled_edit"] = "Edit…",
++	["ds.transcript.created_routine"] = "Created routine",
++	["ds.transcript.created_routine_label"] = "Created routine {routine}, edit it",
+ 	["ds.user_message.open_named"] = "Open {name}",
+ 	["ds.user_message.appshot_label"] = "{app} Appshot: {title}",
+ 	["ds.user_message.appshot"] = "{app} · Appshot",
+diff --git a/apps/zgx/ui/ds/transcript.luau b/apps/zgx/ui/ds/transcript.luau
+index 143e0a6445c4b25f39e95a8fb90a65c92827dd1e..742b7290cfe72859722554a87da1dbef42b2ec16 100644
+--- a/apps/zgx/ui/ds/transcript.luau
++++ b/apps/zgx/ui/ds/transcript.luau
+@@ -226,6 +226,9 @@ export type Props = {
+ 	-- where it sends, in a few words as it is now, and its Edit….
+ 	scheduled_line: ((device: string?, task: string) -> string?)?,
+ 	edit_scheduled: ((device: string?, task: string) -> ())?,
++	-- A bot's scheduled task is its routine: its schedule and title, for
++	-- the centred "Created routine" line in place of the card.
++	routine: ((device: string?, task: string) -> string?)?,
+ 	-- Those links' context menus where they aren't the web's (ds/markdown's
+ 	-- `link_menu`).
+ 	link_menu: ((target: string) -> { Markdown.LinkEntry }?)?,
+@@ -901,6 +904,7 @@ type View = {
+ 	open_chat: ((chat: string, title: string) -> ())?,
+ 	scheduled_line: ((device: string?, task: string) -> string?)?,
+ 	edit_scheduled: ((device: string?, task: string) -> ())?,
++	routine: ((device: string?, task: string) -> string?)?,
+ 	-- A message text's find (its key: `<id>:u`, `<id>:<block>`, `<id>:r`).
+ 	find: ((key: string) -> any)?,
+ }
+@@ -1112,46 +1116,91 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message,
+ 		end
+ 		if b.kind == "scheduled_task" then
+ 			local card = b :: any
+-			return ui.row {
+-				class = "scheduled-card",
++			local function routine(): string?
++				return if view and view.routine then view.routine(card.device, card.task) else nil
++			end
++			local function edit()
++				if view and view.edit_scheduled then
++					view.edit_scheduled(card.device, card.task)
++				end
++			end
++			return ui.column {
+ 				w_full = true,
+-				max_w = 420,
+-				gap = "$space.3",
+-				items = "start",
+-				p = "$space.3",
+-				rounded = "$radius.lg",
+-				border = 1,
+-				border_color = "$border",
+-				ui.row { h = "$font.line.md", items = "center", Icon { name = "calendar-clock", size = 16, color = "$text.secondary" } },
+-				ui.column {
+-					grow = 1,
+-					min_w = 0,
+-					gap = "$space.1",
+-					ui.text { card.title or "", literal = true, truncate = true, weight = "$font.weight.medium" },
+-					ui.text {
+-						function(): string
+-							local live = if view and view.scheduled_line then view.scheduled_line(card.device, card.task) else nil
+-							return live or card.schedule or ""
++				ui.show(function(): boolean
++					return routine() ~= nil
++				end, ui.row {
++					w_full = true,
++					justify = "center",
++					ui.button {
++						class = "created-routine",
++						label = function(): string
++							return locale.s("ds.transcript.created_routine_label", { routine = routine() or "" })
+ 						end,
+-						truncate = true,
++						gap = "$space.1",
++						items = "center",
++						max_w = "80%",
++						min_w = 0,
+ 						text_size = "$font.size.sm",
+ 						color = "$text.secondary",
++						bg = "#00000000",
++						cursor = "pointer",
++						hover = { color = "$text.primary" },
++						focus = control.ring,
++						on_click = edit,
++						ui.text { locale.t("ds.transcript.created_routine"), shrink = 0, pr = "$space.1" },
++						Icon { name = "calendar-clock", size = 13 },
++						ui.text {
++							function(): string
++								return routine() or ""
++							end,
++							literal = true,
++							truncate = true,
++							min_w = 0,
++							color = "$text.primary",
++						},
+ 					},
+-				},
+-				if view and view.edit_scheduled
+-					then ui.row {
+-						h = "$font.line.md",
+-						items = "center",
+-						require("@self/button")({
+-							tone = "ghost",
+-							size = "sm",
+-							on_click = function()
+-								(view.edit_scheduled :: any)(card.device, card.task)
++				}),
++				ui.show(function(): boolean
++					return routine() == nil
++				end, ui.row {
++					class = "scheduled-card",
++					w_full = true,
++					max_w = 420,
++					gap = "$space.3",
++					items = "start",
++					p = "$space.3",
++					rounded = "$radius.lg",
++					border = 1,
++					border_color = "$border",
++					ui.row { h = "$font.line.md", items = "center", Icon { name = "calendar-clock", size = 16, color = "$text.secondary" } },
++					ui.column {
++						grow = 1,
++						min_w = 0,
++						gap = "$space.1",
++						ui.text { card.title or "", literal = true, truncate = true, weight = "$font.weight.medium" },
++						ui.text {
++							function(): string
++								local live = if view and view.scheduled_line then view.scheduled_line(card.device, card.task) else nil
++								return live or card.schedule or ""
+ 							end,
+-							ui.text { locale.t("ds.transcript.scheduled_edit") },
+-						}),
+-					}
+-					else nil,
++							truncate = true,
++							text_size = "$font.size.sm",
++							color = "$text.secondary",
++						},
++					},
++					if view and view.edit_scheduled
++						then ui.row {
++							h = "$font.line.md",
++							items = "center",
++							require("@self/button")({
++								tone = "ghost",
++								size = "sm",
++								on_click = edit,
++								ui.text { locale.t("ds.transcript.scheduled_edit") },
++							}),
++						}
++						else nil,
++				}),
+ 			}
+ 		end
+ 		-- A display tool (`show_visual`, `show_image`) that failed: no tool
+@@ -2922,7 +2971,7 @@ local function Transcript(props: Props): Node
+ 						strip(m, state, hovered),
+ 						waiting_line(state, props.on_retry, props.on_discard, props.turn_state),
+ 					}
+-					else reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = props.open_link, link_menu = props.link_menu, link_chip = props.link_chip, open_subagent = props.on_open_subagent, chat_of = props.chat_of, open_chat = props.open_sender, scheduled_line = props.scheduled_line, edit_scheduled = props.edit_scheduled, find = find_for }),
++					else reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = props.open_link, link_menu = props.link_menu, link_chip = props.link_chip, open_subagent = props.on_open_subagent, chat_of = props.chat_of, open_chat = props.open_sender, scheduled_line = props.scheduled_line, edit_scheduled = props.edit_scheduled, routine = props.routine, find = find_for }),
+ 			},
+ 		}
+ 	end
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 035c96068d8b8a8a4edaf88884b1235b18883e3e..ce2a3562182fb09d2c4737050524b6f7b3ec243c 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -799,7 +799,9 @@
+       },
+       "scheduled": "Scheduled",
+       "scheduled_run": "Scheduled run of {title} at {time}",
+-      "scheduled_edit": "Edit…"
++      "scheduled_edit": "Edit…",
++      "created_routine": "Created routine",
++      "created_routine_label": "Created routine {routine}, edit it"
+     },
+     "user_message": {
+       "open_named": "Open {name}",
+@@ -4388,7 +4390,11 @@
+     "unit_name": "Unit",
+     "row_tomorrow": "Tomorrow {time}",
+     "row_on": "{day} {time}",
+-    "next_run": "Next run {when}"
++    "next_run": "Next run {when}",
++    "routine_line": "{schedule} · {title}",
++    "routine_title": "Routine",
++    "instruction": "Instruction",
++    "when_to_run": "When to run"
+   },
+   "bots": {
+     "new_title": "New bot",
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index 397ae5ef3c4e3e67e9d53a7ea60f3ed38679f702..12a15acac263128f6e5de6e42ba4c8c0df8178cc 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -799,7 +799,9 @@
+       },
+       "scheduled": "Scheduled",
+       "scheduled_run": "Scheduled run of {title} at {time}",
+-      "scheduled_edit": "Edit…"
++      "scheduled_edit": "Edit…",
++      "created_routine": "Created routine",
++      "created_routine_label": "Created routine {routine}, edit it"
+     },
+     "user_message": {
+       "open_named": "打开 {name}",
+@@ -4388,7 +4390,11 @@
+     "unit_name": "Unit",
+     "row_tomorrow": "Tomorrow {time}",
+     "row_on": "{day} {time}",
+-    "next_run": "Next run {when}"
++    "next_run": "Next run {when}",
++    "routine_line": "{schedule} · {title}",
++    "routine_title": "Routine",
++    "instruction": "Instruction",
++    "when_to_run": "When to run"
+   },
+   "bots": {
+     "new_title": "新建机器人",
+diff --git a/apps/zgx/ui/screens/chat/lane_tab.luau b/apps/zgx/ui/screens/chat/lane_tab.luau
+index 572bc645ef553e3e5fb217b71bba8732c6c2f16b..3f6a73f66b3cd37a2dfba843dfe0ded349ce58ae 100644
+--- a/apps/zgx/ui/screens/chat/lane_tab.luau
++++ b/apps/zgx/ui/screens/chat/lane_tab.luau
+@@ -1318,6 +1318,7 @@ M.Tab = ui.component(function(props: { tab: any }): Node
+ 		chat_of = Shared.chat_of,
+ 		scheduled_line = scheduled_actions.card_line,
+ 		edit_scheduled = scheduled_actions.edit_by_id,
++		routine = scheduled_actions.routine_line,
+ 		-- (The chat this lane is beside is already on show: to it, as ever.)
+ 		open_sender = function(chat: string, title: string)
+ 			local home = home_session()
+diff --git a/apps/zgx/ui/screens/chat/session.luau b/apps/zgx/ui/screens/chat/session.luau
+index ec4c143a9dab5aec34ff2975348bb6c2eecf2e24..3ee7cd7c8c596aa374005f341f6558c585cbf4ca 100644
+--- a/apps/zgx/ui/screens/chat/session.luau
++++ b/apps/zgx/ui/screens/chat/session.luau
+@@ -312,6 +312,7 @@ local function Session(id: Id?): Node
+ 						chat_of = shared.chat_of,
+ 						scheduled_line = scheduled_actions.card_line,
+ 						edit_scheduled = scheduled_actions.edit_by_id,
++						routine = scheduled_actions.routine_line,
+ 						open_sender = function(chat: string, title: string)
+ 							local s = which()
+ 							if s then
+diff --git a/apps/zgx/ui/screens/scheduled/actions.luau b/apps/zgx/ui/screens/scheduled/actions.luau
+index 16f4abf722da5d67a7e213e44bdd360bf0045ebd..1611545a0a9defd9c8717102248d2156e7fdb4b6 100644
+--- a/apps/zgx/ui/screens/scheduled/actions.luau
++++ b/apps/zgx/ui/screens/scheduled/actions.luau
+@@ -5,6 +5,7 @@ local sessions = require("@account/sessions")
+ local scheduled = require("@account/scheduled")
+ local route = require("@app/screens/shell/route")
+ local when = require("@app/screens/scheduled/when")
++local bots = require("@account/bots")
+ 
+ local M = {}
+ 
+@@ -303,6 +304,18 @@ function M.card_line(device: string?, id: string): string?
+ 	return locale.s(if t.target.kind == "chat" then "scheduled.card_here" else "scheduled.card_new", { schedule = schedule })
+ end
+ 
++function M.is_routine(task: scheduled.Task): boolean
++	return task.target.kind == "chat" and bots.ids()[task.target.chatId] == true
++end
++
++function M.routine_line(device: string?, id: string): string?
++	local t = M.find(device, id)
++	if not t or not M.is_routine(t) then
++		return nil
++	end
++	return locale.s("scheduled.routine_line", { schedule = M.schedule(t), title = t.title })
++end
++
+ function M.edit_by_id(device: string?, id: string)
+ 	local t = M.find(device, id)
+ 	if t then
+diff --git a/apps/zgx/ui/screens/scheduled/dialog.luau b/apps/zgx/ui/screens/scheduled/dialog.luau
+index 30a3f05a3fde02e74e331ab4f4d0f46804186f7d..f2978e79b835eb7a56b3dec9d73d897aec195f0e 100644
+--- a/apps/zgx/ui/screens/scheduled/dialog.luau
++++ b/apps/zgx/ui/screens/scheduled/dialog.luau
+@@ -4,6 +4,7 @@ local sessions = require("@account/sessions")
+ local scheduled = require("@account/scheduled")
+ local store = require("@app/screens/chat/store")
+ local when = require("@app/screens/scheduled/when")
++local bots = require("@account/bots")
+ 
+ local M = {}
+ 
+@@ -94,6 +95,20 @@ function M.open(opts: { task: scheduled.Task?, chat: string? }?)
+ 	open:set(true)
+ end
+ 
++local function goes_to_bot(task: scheduled.Task?, chat: string?, list: { bots.Bot }): boolean
++	local to = if task then (if task.target.kind == "chat" then task.target.chatId else nil) else chat
++	for _, bot in list do
++		if bot.chatId == to then
++			return true
++		end
++	end
++	return false
++end
++
++local function routine(): boolean
++	return goes_to_bot(editing:get(), from_chat:get(), bots.now:get())
++end
++
+ local function bound(): boolean
+ 	return string.sub(target:get(), 1, 5) == "chat:"
+ end
+@@ -429,7 +444,8 @@ local function schedule_field(): Node
+ 			end)
+ 		end
+ 	end)
+-	return field("scheduled.schedule", ui.column {
++	local for_bot = goes_to_bot(editing:peek(), from_chat:peek(), bots.now:peek())
++	return field(if for_bot then "scheduled.when_to_run" else "scheduled.schedule", ui.column {
+ 		w_full = true,
+ 		gap = "$space.2",
+ 		ui.row { w_full = true, gap = "$space.3", items = "center", ui.div { grow = 1, min_w = 0, repeat_select }, date_select, time_select },
+@@ -467,11 +483,27 @@ local function save()
+ 	end)
+ end
+ 
++local function run_history(): Node?
++	local task = editing:peek()
++	if not task or #task.runs == 0 then
++		return nil
++	end
++	local actions = require("@app/screens/scheduled/actions")
++	local rows: { Node } = {}
++	for i = #task.runs, math.max(1, #task.runs - 4), -1 do
++		table.insert(rows, actions.run_row(task.runs[i]))
++	end
++	return field("scheduled.run_history", ui.column { id = "routine-history", w_full = true, gap = "$space.2", rows })
++end
++
+ function M.view(): Node
+ 	return ds.Dialog {
+ 		open = open,
+ 		size = "md",
+ 		title = function(): string
++			if routine() then
++				return locale.s("scheduled.routine_title")
++			end
+ 			if editing:get() then
+ 				return locale.s("scheduled.edit_title")
+ 			end
+@@ -495,20 +527,24 @@ function M.view(): Node
+ 			on_click = save,
+ 		},
+ 		build = function(): Node
++			local for_bot = goes_to_bot(editing:peek(), from_chat:peek(), bots.now:peek())
++			local instruction = if for_bot then "scheduled.instruction" else "scheduled.prompt"
+ 			return ui.column {
+ 				id = "scheduled-dialog",
+ 				w_full = true,
+ 				gap = "$space.4",
+ 				field("scheduled.name", ds.TextField { value = name, name = locale.s("scheduled.name"), w_full = true, autofocus = true }),
+-				field("scheduled.prompt", ds.TextArea { value = prompt, name = locale.s("scheduled.prompt"), rows = 3, max_rows = 8, w_full = true }),
++				field(instruction, ds.TextArea { value = prompt, name = locale.s(instruction), rows = 3, max_rows = 8, w_full = true }),
+ 				schedule_field(),
+-				field("scheduled.sends_to", select_of("scheduled-target", locale.s("scheduled.sends_to"), target, targets, nil, nil, true)),
+-				ui.row {
+-					w_full = true,
+-					gap = "$space.3",
+-					ui.div { grow = 1, basis = 0, min_w = 0, field("scheduled.model", select_of("scheduled-model", locale.s("scheduled.model"), model, models, nil, nil, true)) },
+-					ui.div { grow = 1, basis = 0, min_w = 0, field("scheduled.access", select_of("scheduled-access", locale.s("scheduled.access"), access, accesses, nil, nil, true)) },
+-				},
++				if for_bot then run_history() else field("scheduled.sends_to", select_of("scheduled-target", locale.s("scheduled.sends_to"), target, targets, nil, nil, true)),
++				if for_bot
++					then nil
++					else ui.row {
++						w_full = true,
++						gap = "$space.3",
++						ui.div { grow = 1, basis = 0, min_w = 0, field("scheduled.model", select_of("scheduled-model", locale.s("scheduled.model"), model, models, nil, nil, true)) },
++						ui.div { grow = 1, basis = 0, min_w = 0, field("scheduled.access", select_of("scheduled-access", locale.s("scheduled.access"), access, accesses, nil, nil, true)) },
++					},
+ 			}
+ 		end,
+ 	}
+diff --git a/apps/zgx/ui/templates/zeron-v2/screens/chat/lane_tab.luau b/apps/zgx/ui/templates/zeron-v2/screens/chat/lane_tab.luau
+index 4d7a422e3aa81e5efcffebe6a4fb1d438caab745..0f0f43bf7b90d61fa1f6a6e2bbdf5b840c0802c7 100644
+--- a/apps/zgx/ui/templates/zeron-v2/screens/chat/lane_tab.luau
++++ b/apps/zgx/ui/templates/zeron-v2/screens/chat/lane_tab.luau
+@@ -974,6 +974,7 @@ M.Tab = ui.component(function(props: { tab: any }): Node
+ 		chat_of = Shared.chat_of,
+ 		scheduled_line = scheduled_actions.card_line,
+ 		edit_scheduled = scheduled_actions.edit_by_id,
++		routine = scheduled_actions.routine_line,
+ 		-- (The chat this lane is beside is already on show: to it, as ever.)
+ 		open_sender = function(chat: string, title: string)
+ 			local home = home_session()
+diff --git a/apps/zgx/ui/tests/routines.test.luau b/apps/zgx/ui/tests/routines.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..3a02242912e9b5d5bfe384927f7efda4e8a7411b
+--- /dev/null
++++ b/apps/zgx/ui/tests/routines.test.luau
+@@ -0,0 +1,44 @@
++local function bot_chat(): any
++	local app = mount("chat_fixture.luau")
++	app:resize(1000, 800)
++	app:frames(30)
++	app:command("fixture.scheduled_chat")
++	app:frames(30)
++	app:command("routine_card")
++	app:frames(30)
++	return app
++end
++
++local function box(app: any, target: string): (number, number)
++	local line = string.match(app:tree(target), "[^\n]+") or ""
++	local x, w = line:match(" (%-?[%d.]+),%-?[%d.]+ ([%d.]+)x[%d.]+")
++	return tonumber(x) or 0, tonumber(w) or 0
++end
++
++local LINE = 'role:button "Created routine Weekdays, 8:00 AM · Morning triage, edit it"'
++
++test("a bot's routine shows as one centred Created routine line, not a task card", function()
++	local app = bot_chat()
++	expect(app:has(LINE)).to_be(true)
++	local transcript = app:tree("#transcript")
++	expect(transcript).never.to_contain("in this chat")
++	expect(app:has('#transcript >> role:button "Edit…"')).to_be(false)
++	local lx, lw = box(app, LINE)
++	local px, pw = box(app, "#transcript")
++	expect(math.abs((lx - px) - ((px + pw) - (lx + lw))) <= 24).to_be(true)
++end)
++
++test("the line opens the routine editor: name, instruction, when to run and its runs, no destination", function()
++	local app = bot_chat()
++	app:click(LINE)
++	app:frames(30)
++	expect(app:has('role:dialog "Routine"')).to_be(true)
++	local editor = app:tree('role:dialog "Routine"')
++	expect(editor).to_contain("Instruction")
++	expect(editor).to_contain("Read the new issues and sort them by area.")
++	expect(editor).to_contain("When to run")
++	expect(editor).to_contain("Run history")
++	expect(editor).to_contain("Missed")
++	expect(editor).never.to_contain("Sends to")
++	expect(editor).never.to_contain("Access")
++end)
+diff --git a/crates/engine/src/bots.rs b/crates/engine/src/bots.rs
+index 070a626c2c5c53453335f5ffb90301190f4876ed..240d8ecbae0651a0c366a547dca492389df64f6a 100644
+--- a/crates/engine/src/bots.rs
++++ b/crates/engine/src/bots.rs
+@@ -1,6 +1,7 @@
+ use serde::Deserialize;
+ use serde_json::{Value, json};
+ use zeron_doc::Bot;
++use zeron_proto::scheduled::NOTHING_TO_REPORT;
+ use zeron_rpc::methods;
+ 
+ use crate::workspace_host::WorkspaceHost;
+@@ -76,7 +77,15 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+ 
+ pub fn instructions(workspace: &WorkspaceHost, chat_id: &str) -> Option<String> {
+     let bot = workspace.bot(chat_id)?;
+-    let mut text = format!("You are {}, a bot in Zeron: a teammate the person talks to in this chat.", bot.name);
++    let mut text = format!(
++        "You are {}, a bot in Zeron: a teammate the person talks to in this chat.\n\n\
++         Routines: when the person asks for something on a schedule (\"every weekday at 9, ...\"), make it a \
++         routine with schedule_task, sending to this chat, and say when it runs. A message headed \
++         [Zeron scheduled ...] is one of your routines running: do what it says. If it found nothing worth \
++         telling the person, answer with only {NOTHING_TO_REPORT} and the run ends quietly; otherwise say \
++         what you found, and the person is notified.",
++        bot.name
++    );
+     if !bot.role.is_empty() {
+         text.push_str("\n\nYour role, as the person wrote it:\n\n");
+         text.push_str(&bot.role);
+diff --git a/crates/engine/src/sessions.rs b/crates/engine/src/sessions.rs
+index b91ca9af1e3d887512037f471aa32fad731a37d9..55a3faff8e5005716e35063e7270cc23fd3f386d 100644
+--- a/crates/engine/src/sessions.rs
++++ b/crates/engine/src/sessions.rs
+@@ -3756,6 +3756,25 @@ impl Inner {
+             .is_some_and(|handle| handle.continues_with_sent_message())
+     }
+ 
++    fn ends_quiet_routine_run(&self, chat_id: &str, reply: &[MessagePart]) -> bool {
++        reply_is_nothing_to_report(reply) && self.last_ask_was_scheduled_run(chat_id)
++    }
++
++    fn last_ask_was_scheduled_run(&self, chat_id: &str) -> bool {
++        let Some(entries) = self
++            .doc_host()
++            .and_then(|host| host.open(chat_id).ok())
++            .and_then(|handle| handle.doc().read_entries_shared().ok())
++        else {
++            return false;
++        };
++        entries.iter().rev().find(|e| e.role == MessageRole::User).is_some_and(|asked| {
++            asked.parts.iter().any(|p| {
++                matches!(p, MessagePart::Text { text, .. } if zeron_proto::scheduled::run_notice(text.as_str()).is_some())
++            })
++        })
++    }
++
+     /// Whether a run of `harness_id` gets only Zeron's MCP servers, its own
+     /// hidden: the person's choice in Settings → Providers (off until then).
+     pub(super) fn zeron_mcp_only(&self, harness_id: HarnessId) -> bool {
+@@ -5433,6 +5452,14 @@ fn confirm_oldest_steer(
+     lock(ledger).pop_front()
+ }
+ 
++fn reply_is_nothing_to_report(reply: &[MessagePart]) -> bool {
++    let last_text = reply.iter().rev().find_map(|part| match part {
++        MessagePart::Text { text, .. } => Some(text.as_str().trim()),
++        _ => None,
++    });
++    last_text == Some(zeron_proto::scheduled::NOTHING_TO_REPORT)
++}
++
+ /// The persisted assistant text of a folded segment (workspace preview source).
+ fn folded_text(parts: &[MessagePart]) -> String {
+     parts
+@@ -6723,7 +6750,8 @@ async fn drive_run(
+                     // or while an accepted steer still awaits delivery.
+                     let completed_turn = ((!folded.is_empty() || writer.is_some())
+                         && !inner.has_pending_steers(&chat_id, &run_id)
+-                        && !inner.continues_with_sent_message(&chat_id))
++                        && !inner.continues_with_sent_message(&chat_id)
++                        && !inner.ends_quiet_routine_run(&chat_id, &folded))
+                         .then(|| entry_id.clone());
+                     if !folded.is_empty() || writer.is_some() {
+                         if let Err(err) = finish_segment(
+@@ -7570,7 +7598,8 @@ async fn drive_run(
+                 && turn_was_active
+                 && !pending_steer
+                 && compacted != COMPACTING_OWN
+-                && !inner.continues_with_sent_message(&chat_id))
++                && !inner.continues_with_sent_message(&chat_id)
++                && !inner.ends_quiet_routine_run(&chat_id, &folded))
+             .then(|| entry_id.clone());
+             // PERSISTENT SESSION: a cleanly completed turn on a steerable
+             // harness PARKS instead of ending — child + mailbox stay warm for
+diff --git a/crates/engine/tests/routines.rs b/crates/engine/tests/routines.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1305736abefbac45c980b24a7368efe4939945c5
+--- /dev/null
++++ b/crates/engine/tests/routines.rs
+@@ -0,0 +1,302 @@
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use async_trait::async_trait;
++use chrono::{Datelike, Local, TimeZone, Timelike, Weekday};
++use futures::StreamExt;
++use futures::stream::BoxStream;
++use serde_json::{Value, json};
++use tokio::sync::mpsc;
++
++use zeron_engine::desktop_notify::{Ping, SessionNotificationState};
++use zeron_engine::scheduled::Timing;
++use zeron_engine::{EngineCore, HarnessRegistry};
++use zeron_harness::{Harness, HarnessError, RunControls};
++use zeron_mcp::{Origin, Tools, Zeron};
++use zeron_proto::scheduled::{NOTHING_TO_REPORT, RunStatus, ScheduledTask, run_notice};
++use zeron_proto::{
++    AccessMode, AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SandboxLevel, Session,
++    SessionStatus, SteeringMode, ToolCall,
++};
++use zeron_rpc::methods;
++
++#[derive(Clone)]
++struct Turn {
++    prompt: String,
++    instructions: Option<String>,
++}
++
++#[derive(Default)]
++struct Ledger {
++    turns: Mutex<Vec<Turn>>,
++}
++
++impl Ledger {
++    fn turn(&self, words: &str) -> Option<Turn> {
++        self.turns.lock().unwrap().iter().find(|t| t.prompt.contains(words)).cloned()
++    }
++}
++
++struct Agent(Arc<Ledger>);
++
++fn done() -> AgentEvent {
++    AgentEvent::Done { status: DoneStatus::Completed, result: None, error: None, session_id: Some("provider-session".into()) }
++}
++
++#[async_trait]
++impl Harness for Agent {
++    fn id(&self) -> HarnessId {
++        HarnessId::Mock
++    }
++    fn display_name(&self) -> &str {
++        "Agent"
++    }
++    fn supports_steering(&self) -> bool {
++        false
++    }
++    fn steering_mode(&self) -> SteeringMode {
++        SteeringMode::TurnBoundary
++    }
++    fn reasoning_levels(&self) -> &[ReasoningLevel] {
++        &[]
++    }
++    fn deterministic_turn_end(&self) -> bool {
++        true
++    }
++    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
++        Ok(vec![])
++    }
++    async fn run(
++        &self,
++        request: RunRequest,
++        _controls: RunControls,
++    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
++        let (tx, rx) = mpsc::channel(16);
++        let ledger = self.0.clone();
++        tokio::spawn(async move {
++            let reply = if request.prompt.contains("nothing new") {
++                NOTHING_TO_REPORT.to_owned()
++            } else {
++                "The deploy is red.".to_owned()
++            };
++            ledger
++                .turns
++                .lock()
++                .unwrap()
++                .push(Turn { prompt: request.prompt.clone(), instructions: request.system_instructions.clone() });
++            let _ = tx.send(Ok(AgentEvent::TextDelta { text: "Looking.".into() })).await;
++            let call = ToolCall::Unknown { name: "Bash".into(), input: Some(json!({ "command": "gh run list" })) };
++            let _ = tx.send(Ok(AgentEvent::ToolCall { id: "t1".into(), call })).await;
++            let result = AgentEvent::ToolResult {
++                id: "t1".into(),
++                is_error: false,
++                output: Some("ok".into()),
++                diff: None,
++                preview_paths: Vec::new(),
++                image_payloads: Vec::new(),
++                exit_code: None,
++            };
++            let _ = tx.send(Ok(result)).await;
++            let _ = tx.send(Ok(AgentEvent::TextDelta { text: reply })).await;
++            let _ = tx.send(Ok(done())).await;
++        });
++        Ok(futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|e| (e, rx)) }).boxed())
++    }
++}
++
++fn request(prompt: &str) -> RunRequest {
++    RunRequest {
++        system_instructions: None,
++        prompt: prompt.into(),
++        harness: Some(HarnessId::Mock),
++        model: None,
++        reasoning: None,
++        model_options: Default::default(),
++        cwd: std::env::temp_dir().display().to_string(),
++        sandbox: SandboxLevel::WorkspaceWrite,
++        auto_approve: false,
++        access: AccessMode::FullAccess,
++        plan: false,
++        code_mode: false,
++        zeron_mcp_only: false,
++        resume: None,
++        attachments: Vec::new(),
++        worktree: None,
++        mcp: None,
++        env: Default::default(),
++        extra_mcp: Vec::new(),
++    }
++}
++
++struct Rig {
++    core: EngineCore,
++    ledger: Arc<Ledger>,
++}
++
++impl Rig {
++    fn new(dir: &std::path::Path) -> Self {
++        let ledger = Arc::new(Ledger::default());
++        let registry = HarnessRegistry::new();
++        registry.register(Arc::new(Agent(ledger.clone())));
++        let core = EngineCore::assemble(dir, Arc::new(registry), HarnessId::Mock, None).unwrap();
++        core.sessions.set_no_ipc_port();
++        core.scheduler.store.set_timing(Timing { tick: Duration::from_millis(100), settle_ms: 300, reattach_ms: 300 });
++        Self { core, ledger }
++    }
++
++    async fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
++        zeron_rpc::memory_client(self.core.rpc_service()).call(method, params).await.map_err(|e| e.to_string())
++    }
++
++    async fn bot(&self, name: &str) -> String {
++        let reply = self.rpc(methods::CREATE_BOT, json!({ "name": name, "role": "Look after the releases." })).await.unwrap();
++        reply["bot"]["chatId"].as_str().unwrap().to_owned()
++    }
++
++    fn tools_of(&self, chat: &str) -> Tools {
++        let service = zeron_rpc::agent_service(self.core.rpc_service(), chat.to_owned());
++        let origin = Origin { chat_id: Some(chat.to_owned()), ..Default::default() };
++        Tools::new(Arc::new(Zeron::with_client(zeron_rpc::memory_client(service), origin)))
++    }
++
++    async fn routine(&self, bot: &str, args: Value) -> ScheduledTask {
++        let made = self.tools_of(bot).call("schedule_task", args).await.unwrap();
++        self.task(made["scheduled_task_id"].as_str().unwrap())
++    }
++
++    fn task(&self, id: &str) -> ScheduledTask {
++        self.core.scheduler.store.tasks().into_iter().find(|t| t.id == id).expect("the routine")
++    }
++
++    fn session(&self, chat: &str) -> Option<Session> {
++        self.core.sessions.watch_sessions().borrow().iter().find(|s| s.chat_id == chat).cloned()
++    }
++
++    fn idle(&self, chat: &str) -> bool {
++        self.session(chat).is_some_and(|s| s.status == SessionStatus::Idle) && !self.core.sessions.turn_in_flight(chat)
++    }
++
++    fn runs_in(&self, chat: &str) -> usize {
++        let handle = self.core.doc_host.open(chat).unwrap();
++        let entries = handle.doc().read_entries_shared().unwrap();
++        entries
++            .iter()
++            .filter(|e| {
++                e.parts.iter().any(|p| matches!(p, zeron_doc::MessagePart::Text { text, .. } if run_notice(text.as_str()).is_some()))
++            })
++            .count()
++    }
++
++    async fn until(&self, what: &str, check: impl Fn(&Rig) -> bool) {
++        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
++        while !check(self) {
++            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {what}");
++            tokio::time::sleep(Duration::from_millis(30)).await;
++        }
++    }
++
++    async fn woken(&self, words: &str, chat: &str) -> Turn {
++        self.until(words, |r| r.ledger.turn(words).is_some() && r.idle(chat)).await;
++        self.ledger.turn(words).unwrap()
++    }
++}
++
++fn now_ms() -> i64 {
++    chrono::Utc::now().timestamp_millis()
++}
++
++#[tokio::test]
++async fn every_daily_and_once_routines_wake_the_bot_that_made_them_at_their_time() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.bot("Atlas").await;
++    let scout = rig.bot("Scout").await;
++
++    let made_at = now_ms();
++    let every = rig
++        .routine(&atlas, json!({ "title": "CI watch", "prompt": "check CI", "schedule": { "type": "every", "minutes": 30 } }))
++        .await;
++    let daily = rig
++        .routine(
++            &scout,
++            json!({
++                "title": "Morning brief",
++                "prompt": "write the brief",
++                "schedule": { "type": "daily", "time": "09:00", "weekdays": ["mon", "tue", "wed", "thu", "fri"] },
++            }),
++        )
++        .await;
++    let once = rig
++        .routine(
++            &scout,
++            json!({ "title": "Release ping", "prompt": "ping the release", "schedule": { "type": "once", "at": now_ms() + 1500 } }),
++        )
++        .await;
++    assert_eq!(every.bound_chat(), Some(atlas.as_str()));
++    assert_eq!(daily.bound_chat(), Some(scout.as_str()));
++    assert_eq!(once.bound_chat(), Some(scout.as_str()));
++
++    let every_next = every.next_run_at.unwrap();
++    assert!((made_at + 30 * 60_000..=now_ms() + 30 * 60_000).contains(&every_next), "{every:?}");
++    let nine = Local.timestamp_millis_opt(daily.next_run_at.unwrap()).unwrap();
++    assert_eq!((nine.hour(), nine.minute()), (9, 0), "{nine}");
++    assert!(!matches!(nine.weekday(), Weekday::Sat | Weekday::Sun), "{nine}");
++    assert!(nine.timestamp_millis() > made_at && nine.timestamp_millis() - made_at <= 3 * 24 * 3_600_000 + 3_600_000, "{nine}");
++
++    assert!(rig.ledger.turn("ping the release").is_none(), "a once routine waits for its time");
++    let pinged = rig.woken("ping the release", &scout).await;
++    assert!(pinged.instructions.as_deref().unwrap().contains("You are Scout"), "{:?}", pinged.instructions);
++    assert!(rig.task(&once.id).finished);
++
++    rig.core.scheduler.store.set_next_run(&every.id, now_ms() - 1);
++    let checked = rig.woken("check CI", &atlas).await;
++    assert!(checked.instructions.as_deref().unwrap().contains("You are Atlas"), "{:?}", checked.instructions);
++
++    rig.core.scheduler.store.set_next_run(&daily.id, now_ms() - 1);
++    let briefed = rig.woken("write the brief", &scout).await;
++    assert!(briefed.instructions.as_deref().unwrap().contains("You are Scout"), "{:?}", briefed.instructions);
++
++    assert_eq!(rig.runs_in(&atlas), 1);
++    assert_eq!(rig.runs_in(&scout), 2);
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn a_routine_with_nothing_to_report_stays_quiet_and_one_with_news_notifies() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.bot("Atlas").await;
++    let quiet = rig
++        .routine(&atlas, json!({ "title": "Idle check", "prompt": "check, nothing new", "schedule": { "type": "every", "minutes": 60 } }))
++        .await;
++    let news = rig
++        .routine(&atlas, json!({ "title": "Deploy check", "prompt": "check the deploy", "schedule": { "type": "every", "minutes": 60 } }))
++        .await;
++
++    let payload = zeron_doc::SessionCommandPayload::Run { request: request("hello"), message_id: uuid::Uuid::new_v4().to_string() };
++    rig.core.doc_host.queue_command(&atlas, payload).unwrap();
++    rig.woken("hello", &atlas).await;
++
++    let ping_of_run = async |task: &ScheduledTask| {
++        let before = SessionNotificationState::new(&rig.session(&atlas).unwrap(), chrono::Utc::now());
++        rig.rpc(methods::RUN_SCHEDULED_TASK, json!({ "id": task.id })).await.unwrap();
++        rig.until("the run completed", |r| r.task(&task.id).runs.last().is_some_and(|run| run.status == RunStatus::Completed))
++            .await;
++        rig.until("the chat idle", |r| r.idle(&atlas)).await;
++        SessionNotificationState::new(&rig.session(&atlas).unwrap(), chrono::Utc::now()).ping_since(&before, false)
++    };
++
++    assert_eq!(ping_of_run(&quiet).await, None, "nothing to report: no banner, no chime");
++    let told = rig.ledger.turn("nothing new").unwrap().instructions.unwrap();
++    assert!(told.contains(NOTHING_TO_REPORT), "the bot was told how to stay quiet: {told}");
++    assert_eq!(ping_of_run(&news).await, Some(Ping::Done), "news notifies");
++
++    let before = SessionNotificationState::new(&rig.session(&atlas).unwrap(), chrono::Utc::now());
++    let payload =
++        zeron_doc::SessionCommandPayload::Run { request: request("anything nothing new?"), message_id: uuid::Uuid::new_v4().to_string() };
++    rig.core.doc_host.queue_command(&atlas, payload).unwrap();
++    rig.woken("anything nothing new?", &atlas).await;
++    let after = SessionNotificationState::new(&rig.session(&atlas).unwrap(), chrono::Utc::now());
++    assert_eq!(after.ping_since(&before, false), Some(Ping::Done), "the person's own question is answered out loud");
++    rig.core.sessions.shutdown().await;
++}
+diff --git a/crates/proto/src/scheduled.rs b/crates/proto/src/scheduled.rs
+index 99f675e841a0b82e2687b64d52ae844f736f2e6d..d18dbdcababda07658a91a7db8855056295077a3 100644
+--- a/crates/proto/src/scheduled.rs
++++ b/crates/proto/src/scheduled.rs
+@@ -11,6 +11,9 @@ pub const MIN_EVERY_MINUTES: u32 = 1;
+ /// A fixed-time run this late is missed instead of run.
+ pub const MISSED_GRACE_MS: i64 = 10 * 60_000;
+ pub const KEPT_RUNS: usize = 20;
++/// A bot's whole answer to a routine run that has nothing worth telling:
++/// the run ends without a banner, a chime or an unread mark.
++pub const NOTHING_TO_REPORT: &str = "[nothing to report]";
+ 
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(tag = "type", rename_all = "camelCase")]
+-- 
+2.50.1
+

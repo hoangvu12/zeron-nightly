@@ -1,0 +1,319 @@
+From 208da90f28c837aede9382135cdce8515c418c49 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Sun, 13 Dec 2026 14:24:21 +0000
+Subject: [PATCH] Bots: profiles on every device
+
+A bot made on one device is listed on the others, and an edit made on
+any of them reaches the bot's next turn on the device it runs on: the
+profile is a workspace registry row, synced field by field.
+
+An edit to a bot now always beats every value of that profile its device
+had seen: the registry clock takes in the newest clock on the row before
+stamping the edit. Before, a device whose clock ran behind lost its later
+edit to one made earlier on a device whose clock ran ahead, and saw its
+edit flip back. Of two edits made without seeing each other, the later by
+wall clock wins (then the device id that sorts last); edits to different
+fields both stay.
+---
+ crates/doc/src/registry.rs       |  21 +++
+ crates/doc/src/registry/bots.rs  |   8 +-
+ crates/engine/tests/bots_sync.rs | 222 +++++++++++++++++++++++++++++++
+ 3 files changed, 249 insertions(+), 2 deletions(-)
+ create mode 100644 crates/engine/tests/bots_sync.rs
+
+diff --git a/crates/doc/src/registry.rs b/crates/doc/src/registry.rs
+index 8cdc2fc2fa6dbed42cb4beda12794ff3f11c4a03..a317d00271bad48c6a77fe07559990f108bb7063 100644
+--- a/crates/doc/src/registry.rs
++++ b/crates/doc/src/registry.rs
+@@ -100,6 +100,19 @@ impl HlcClock {
+         }
+         encode_hlc(self.last_ms, self.counter, device)
+     }
++
++    fn witness(&mut self, seen: &str) {
++        let mut parts = seen.splitn(3, '-');
++        let (Some(Ok(ms)), Some(Ok(counter))) =
++            (parts.next().map(str::parse::<i64>), parts.next().map(str::parse::<u32>))
++        else {
++            return;
++        };
++        if (ms, counter) > (self.last_ms, self.counter) {
++            self.last_ms = ms;
++            self.counter = counter;
++        }
++    }
+ }
+ 
+ // ── rows and ops (wire-compatible with edge/src/registry-core.ts) ───────────
+@@ -1004,6 +1017,14 @@ impl RegistryDoc {
+         self.clock.next(Self::now_ms(), &device)
+     }
+ 
++    fn next_hlc_after_row(&mut self, kind: &str, id: &str) -> String {
++        let row = self.overlay_row_or_tombstone(kind, id);
++        if let Some(seen) = row.as_ref().and_then(RegistryRow::max_clock) {
++            self.clock.witness(seen);
++        }
++        self.next_hlc()
++    }
++
+     fn enqueue_ops(&mut self, mut ops: Vec<RowOp>) {
+         if ops.is_empty() {
+             return;
+diff --git a/crates/doc/src/registry/bots.rs b/crates/doc/src/registry/bots.rs
+index 0e847ae34b85d1b5a99ffb80deba3fe0315c5be3..cf7ed17b0135c5b23dff6c941cca295d8adaaf27 100644
+--- a/crates/doc/src/registry/bots.rs
++++ b/crates/doc/src/registry/bots.rs
+@@ -42,7 +42,11 @@ impl RegistryDoc {
+     }
+ 
+     /// Writes only the fields given, so an edit of the role made on one
+-    /// device never undoes a rename made on another.
++    /// device never undoes a rename made on another. Each field keeps its
++    /// last write: an edit beats every value of the profile this device had
++    /// seen, whatever the clocks of the devices that wrote them; of two edits
++    /// made without seeing each other, the later by wall clock wins, and on
++    /// the same millisecond, the device id that sorts last.
+     pub fn edit_bot(&mut self, chat_id: &str, name: Option<&str>, role: Option<&str>) -> Result<(), String> {
+         let set: BTreeMap<String, Value> = [(NAME, name), (ROLE, role)]
+             .into_iter()
+@@ -60,7 +64,7 @@ impl RegistryDoc {
+             id: chat_id.to_owned(),
+             op,
+             set: Some(set),
+-            hlc: self.next_hlc(),
++            hlc: self.next_hlc_after_row(KIND_BOTS, chat_id),
+             clocks: None,
+         };
+         if !fits_op_budget(&op) {
+diff --git a/crates/engine/tests/bots_sync.rs b/crates/engine/tests/bots_sync.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1607a8e84ca3d08d5b4cb044c7be4750c9ed5666
+--- /dev/null
++++ b/crates/engine/tests/bots_sync.rs
+@@ -0,0 +1,222 @@
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use async_trait::async_trait;
++use futures::StreamExt;
++use futures::stream::BoxStream;
++use serde_json::{Value, json};
++
++use zeron_doc::SessionCommandPayload;
++use zeron_engine::{EngineCore, HarnessRegistry};
++use zeron_harness::{Harness, HarnessError, RunControls};
++use zeron_proto::{
++    AccessMode, AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SandboxLevel, SessionStatus,
++    SteeringMode,
++};
++use zeron_rpc::methods;
++use zeron_sync::registry::mock_server::MockRegistryServer;
++
++type Runs = Arc<Mutex<Vec<(String, Option<String>)>>>;
++
++struct Recorder(Runs);
++
++#[async_trait]
++impl Harness for Recorder {
++    fn id(&self) -> HarnessId {
++        HarnessId::Mock
++    }
++    fn display_name(&self) -> &str {
++        "Recorder"
++    }
++    fn supports_steering(&self) -> bool {
++        false
++    }
++    fn steering_mode(&self) -> SteeringMode {
++        SteeringMode::TurnBoundary
++    }
++    fn reasoning_levels(&self) -> &[ReasoningLevel] {
++        &[]
++    }
++    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
++        Ok(vec![])
++    }
++    async fn run(
++        &self,
++        request: RunRequest,
++        _controls: RunControls,
++    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
++        self.0.lock().unwrap().push((request.prompt.clone(), request.system_instructions.clone()));
++        let events = [
++            AgentEvent::SessionStarted {
++                harness: HarnessId::Mock,
++                model: "recorder".into(),
++                tools: vec![],
++                cwd: request.cwd.clone(),
++                session_id: "provider-session".into(),
++                assistant_message_id: uuid::Uuid::new_v4().to_string(),
++            },
++            AgentEvent::Done {
++                status: DoneStatus::Completed,
++                result: None,
++                error: None,
++                session_id: Some("provider-session".into()),
++            },
++        ];
++        Ok(futures::stream::iter(events.map(Ok)).boxed())
++    }
++}
++
++fn request(prompt: &str) -> RunRequest {
++    RunRequest {
++        system_instructions: None,
++        prompt: prompt.into(),
++        harness: Some(HarnessId::Mock),
++        model: None,
++        reasoning: None,
++        model_options: Default::default(),
++        cwd: std::env::temp_dir().display().to_string(),
++        sandbox: SandboxLevel::WorkspaceWrite,
++        auto_approve: false,
++        access: AccessMode::FullAccess,
++        plan: false,
++        code_mode: false,
++        zeron_mcp_only: false,
++        resume: None,
++        attachments: Vec::new(),
++        worktree: None,
++        mcp: None,
++        env: Default::default(),
++        extra_mcp: Vec::new(),
++    }
++}
++
++struct Device {
++    core: EngineCore,
++    runs: Runs,
++}
++
++impl Device {
++    fn new(root: &std::path::Path, id: &str, room: &MockRegistryServer) -> Self {
++        let dir = root.join(id);
++        std::fs::create_dir_all(&dir).unwrap();
++        std::fs::write(dir.join("device-id"), id).unwrap();
++        let runs = Runs::default();
++        let registry = HarnessRegistry::new();
++        registry.register(Arc::new(Recorder(runs.clone())));
++        let core = EngineCore::assemble(&dir, Arc::new(registry), HarnessId::Mock, None).unwrap();
++        core.sessions.set_no_ipc_port();
++        core.workspace.connect_registry_url(&room.url());
++        Self { core, runs }
++    }
++
++    async fn rpc(&self, method: &str, params: Value) -> Value {
++        zeron_rpc::memory_client(self.core.rpc_service()).call(method, params).await.unwrap()
++    }
++
++    async fn listed(&self, chat: &str) -> Option<Value> {
++        let listing = self.rpc(methods::LIST_BOTS, json!({})).await;
++        listing["bots"].as_array().unwrap().iter().find(|bot| bot["chatId"] == chat).cloned()
++    }
++
++    async fn turn(&self, chat: &str, prompt: &str) -> String {
++        let payload = SessionCommandPayload::Run { request: request(prompt), message_id: uuid::Uuid::new_v4().to_string() };
++        self.core.doc_host.queue_command(chat, payload).unwrap();
++        let mut seen = None;
++        eventually(&format!("the turn {prompt:?}"), || {
++            seen = self.runs.lock().unwrap().iter().find(|(p, _)| p == prompt).map(|(_, i)| i.clone());
++            seen.is_some() && self.core.sessions.session_status(chat).is_some_and(|s| s.status == SessionStatus::Idle)
++        })
++        .await;
++        seen.flatten().expect("a bot's turn has instructions")
++    }
++}
++
++async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
++    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
++    while !done() {
++        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {what}");
++        tokio::time::sleep(Duration::from_millis(20)).await;
++    }
++}
++
++async fn until_listed(device: &Device, chat: &str, field: &str, value: &str) {
++    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
++    loop {
++        let bot = device.listed(chat).await;
++        if bot.as_ref().is_some_and(|bot| bot[field] == value) {
++            return;
++        }
++        assert!(tokio::time::Instant::now() < deadline, "{field} never became {value:?}: {bot:?}");
++        tokio::time::sleep(Duration::from_millis(20)).await;
++    }
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn a_bot_made_on_one_device_is_listed_on_the_other_and_an_edit_there_reaches_its_next_turn() {
++    let room = MockRegistryServer::start().await;
++    let root = tempfile::tempdir().unwrap();
++    let desk = Device::new(root.path(), "desk", &room);
++    let laptop = Device::new(root.path(), "laptop", &room);
++
++    let made = desk.rpc(methods::CREATE_BOT, json!({ "name": "Atlas", "role": "Keep the release checklist." })).await;
++    let atlas = made["bot"]["chatId"].as_str().unwrap().to_owned();
++    until_listed(&laptop, &atlas, "role", "Keep the release checklist.").await;
++    assert_eq!(laptop.listed(&atlas).await.unwrap()["name"], "Atlas");
++    let first = desk.turn(&atlas, "what's late?").await;
++    assert!(first.contains("Keep the release checklist."), "{first}");
++
++    laptop.rpc(methods::EDIT_BOT, json!({ "chatId": atlas, "role": "Chase the late items." })).await;
++    until_listed(&desk, &atlas, "role", "Chase the late items.").await;
++    let next = desk.turn(&atlas, "and now?").await;
++    assert!(next.contains("Chase the late items."), "{next}");
++    assert!(!next.contains("Keep the release checklist."), "{next}");
++
++    room.hold_pushes(true);
++    desk.rpc(methods::EDIT_BOT, json!({ "chatId": atlas, "name": "Atlas Prime" })).await;
++    laptop.rpc(methods::EDIT_BOT, json!({ "chatId": atlas, "role": "Write the release notes." })).await;
++    room.hold_pushes(false);
++    for device in [&desk, &laptop] {
++        until_listed(device, &atlas, "name", "Atlas Prime").await;
++        until_listed(device, &atlas, "role", "Write the release notes.").await;
++    }
++
++    desk.core.sessions.shutdown().await;
++    laptop.core.sessions.shutdown().await;
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn an_edit_wins_over_every_edit_its_device_had_seen_even_one_from_a_clock_running_ahead() {
++    let room = MockRegistryServer::start().await;
++    let root = tempfile::tempdir().unwrap();
++    let desk = Device::new(root.path(), "desk", &room);
++    let laptop = Device::new(root.path(), "laptop", &room);
++    let made = desk.rpc(methods::CREATE_BOT, json!({ "name": "Scout", "role": "Watch the CI dashboard." })).await;
++    let scout = made["bot"]["chatId"].as_str().unwrap().to_owned();
++    until_listed(&laptop, &scout, "role", "Watch the CI dashboard.").await;
++
++    let an_hour_ahead = chrono::Utc::now().timestamp_millis() + 3_600_000;
++    let phone_edit = json!({
++        "batch": "phone-1",
++        "ops": [{
++            "kind": "bots",
++            "id": scout,
++            "op": "update",
++            "set": { "role": "Triage new issues." },
++            "hlc": zeron_doc::encode_hlc(an_hour_ahead, 0, "phone"),
++        }],
++    });
++    assert_eq!(room.http_push("phone", &phone_edit.to_string()).0, 200);
++    until_listed(&laptop, &scout, "role", "Triage new issues.").await;
++
++    laptop.rpc(methods::EDIT_BOT, json!({ "chatId": scout, "role": "Review open pull requests." })).await;
++    for device in [&desk, &laptop] {
++        until_listed(device, &scout, "role", "Review open pull requests.").await;
++    }
++    let roomed = room.row("bots", &scout).unwrap();
++    assert_eq!(roomed.fields["role"], "Review open pull requests.");
++    let turn = desk.turn(&scout, "anything red?").await;
++    assert!(turn.contains("Review open pull requests."), "{turn}");
++
++    desk.core.sessions.shutdown().await;
++    laptop.core.sessions.shutdown().await;
++}
+-- 
+2.50.1
+
