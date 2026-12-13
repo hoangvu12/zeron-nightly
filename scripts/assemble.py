@@ -57,6 +57,17 @@ def github(path: str) -> dict | None:
         return None
 
 
+
+NOTE_CHARS = 400
+
+
+def shorten(note: str) -> str:
+    """GitHub caps a release body at 125,000 characters; the full note stays in the patch list."""
+    if len(note) <= NOTE_CHARS:
+        return note
+    return note[:NOTE_CHARS].rsplit(" ", 1)[0] + "…"
+
+
 @dataclass
 class Run:
     included: list[str] = field(default_factory=list)
@@ -176,7 +187,7 @@ def main() -> None:
 
     for patch in patches:
         name = patch["name"]
-        note = f" — {patch['note']}" if patch.get("note") else ""
+        note = f" — {shorten(patch['note'])}" if patch.get("note") else ""
         if "pr" in patch:
             number, sha = patch["pr"], patch.get("sha", "")
             link = f"[#{number}](https://github.com/{upstream['repo']}/pull/{number})"
