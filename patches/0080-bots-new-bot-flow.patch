@@ -1,0 +1,1226 @@
+From 114b44a2e9619cdef58a1608a2181b783e697fc6 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Sun, 13 Dec 2026 18:05:23 +0000
+Subject: [PATCH] Bots: the full New Bot flow: suggestions, one onboarding
+ question, a title, shape then colour, and the new bot's entrance
+
+---
+ apps/zgx/src/bots.rs                      |   2 +-
+ apps/zgx/ui/account/bots.luau             |  10 +-
+ apps/zgx/ui/bots_stub.luau                |  10 +-
+ apps/zgx/ui/ds/character.luau             |  16 +
+ apps/zgx/ui/ds/character_view.luau        |   8 +-
+ apps/zgx/ui/locales/en.json               |  79 +++-
+ apps/zgx/ui/locales/zh-Hans.json          |  79 +++-
+ apps/zgx/ui/screens/bots/dialog.luau      | 459 +++++++++++++++++++---
+ apps/zgx/ui/screens/bots/suggestions.luau |  45 +++
+ apps/zgx/ui/tests/bots.test.luau          | 126 +++++-
+ apps/zgx/ui/tests/character.test.luau     |  23 ++
+ crates/doc/src/registry/bots.rs           |  23 +-
+ crates/engine/src/bots.rs                 |  20 +
+ crates/engine/tests/bots.rs               |  28 ++
+ 14 files changed, 850 insertions(+), 78 deletions(-)
+ create mode 100644 apps/zgx/ui/screens/bots/suggestions.luau
+
+diff --git a/apps/zgx/src/bots.rs b/apps/zgx/src/bots.rs
+index 63ef6f9f27bdaa8b57a068582f0f2b30ff72015a..5c46b5b97e899002c2e665bda88bb3826dd18af6 100644
+--- a/apps/zgx/src/bots.rs
++++ b/apps/zgx/src/bots.rs
+@@ -3,7 +3,7 @@
+ //! account shares.
+ //!
+ //!   bots.list                               `{ bots, sections }`
+-//!   bots.create { name, role }              `{ bot }`, its chat made on this device
++//!   bots.create { name, title, role, shape, color }   `{ bot }`, its chat made on this device
+ //!   bots.file { chatId, sectionId? }        `{ bot }`, no section: Unassigned
+ //!   bots.create_section { name }            `{ section }`
+ //!   bots.rename_section { id, name }        `{ section }`
+diff --git a/apps/zgx/ui/account/bots.luau b/apps/zgx/ui/account/bots.luau
+index 0123d93e140105c3b9ca1c01133fa96a0931cfce..33c06690c229070d504df36829d1b412b4595dc5 100644
+--- a/apps/zgx/ui/account/bots.luau
++++ b/apps/zgx/ui/account/bots.luau
+@@ -7,7 +7,8 @@
+ --   bots.ids()                         { [chatId] = true }
+ --   bots.refresh()                     read them again
+ --   bots.watch()                       keep reading them while the app runs
+---   bots.create(name, role)            a promise of { bot }
++--   bots.create(profile)               a promise of { bot }; profile: name,
++--                                      title, role, shape, color
+ --   bots.file(chatId, sectionId?)      into a section, or (nil) Unassigned
+ --   bots.create_section(name)          a promise of { section }
+ --   bots.rename_section(id, name)
+@@ -18,10 +19,11 @@
+ 
+ local M = {}
+ 
+-export type Bot = { chatId: string, name: string, role: string, sectionId: string?, createdAt: number, shape: string?, color: string? }
++export type Bot = { chatId: string, name: string, title: string?, role: string, sectionId: string?, createdAt: number, shape: string?, color: string? }
+ export type Section = { id: string, name: string }
+ export type TaskStatus = "queued" | "running" | "awaitingInput" | "completed" | "failed" | "cancelled"
+ export type Worker = { chat: string, title: string, status: TaskStatus, step: string?, result: string?, started: number, settled: number? }
++export type Profile = { name: string, title: string, role: string, shape: string, color: string }
+ 
+ M.now = ui.state("bots", {} :: { Bot })
+ M.sections = ui.state("bots_sections", {} :: { Section })
+@@ -72,8 +74,8 @@ local function refreshed(call: any): any
+ 	return call
+ end
+ 
+-function M.create(name: string, role: string): any
+-	return refreshed(ui.call("bots.create", { name = name, role = role }))
++function M.create(profile: Profile): any
++	return refreshed(ui.call("bots.create", profile))
+ end
+ 
+ function M.file(chat_id: string, section_id: string?): any
+diff --git a/apps/zgx/ui/bots_stub.luau b/apps/zgx/ui/bots_stub.luau
+index 72eae09fe37b1b1df5c1f2a852807e5db3b47b33..2c91bcb1fccebca4c4f7ed07b4a4c1e14a687ddd 100644
+--- a/apps/zgx/ui/bots_stub.luau
++++ b/apps/zgx/ui/bots_stub.luau
+@@ -17,9 +17,9 @@ local function answered(value: any): any
+ 	}
+ end
+ 
+-local function add(chat_id: string, name: string, role: string)
++local function add(chat_id: string, name: string, role: string, look: { [string]: string }?)
+ 	local all = table.clone(bots.now:peek())
+-	local bot = { chatId = chat_id, name = name, role = role, createdAt = #all + 1 }
++	local bot = { chatId = chat_id, name = name, role = role, createdAt = #all + 1, title = look and look.title, shape = look and look.shape, color = look and look.color }
+ 	table.insert(all, bot)
+ 	bots.now:set(all)
+ 	return bot
+@@ -82,9 +82,9 @@ end
+ bots.refresh = function() end
+ bots.watch = function() end
+ bots.read_workers = function() end
+-bots.create = function(name: string, role: string): any
+-	note(`create:{name}:{role}`)
+-	return answered({ bot = add("a3", name, role) })
++bots.create = function(p: any): any
++	note(`create:{p.name}|{p.title}|{p.role}|{p.shape}|{p.color}`)
++	return answered({ bot = add("a3", p.name, p.role, p) })
+ end
+ 
+ ui.command {
+diff --git a/apps/zgx/ui/ds/character.luau b/apps/zgx/ui/ds/character.luau
+index 7c318be6b6059cb680fd1726e04b4d39bdeb2610..cd161aa0449a30040f2fa371a302eec0ac810db0 100644
+--- a/apps/zgx/ui/ds/character.luau
++++ b/apps/zgx/ui/ds/character.luau
+@@ -479,6 +479,10 @@ clip("blocked", 2.6, {
+ 	{ 0.55, "out", { yaw = 0, scale = 0.88 } }, { 0.7, "out", { yaw = 38, scale = 0.88 } }, { 0.9, "ov", { yaw = 18, scale = 0.86 } },
+ 	{ 1.9, "hold" }, { 2.6, "ov", {} },
+ }, { face = "overwhelmed", faces = { { 1.7, "neutral" } } })
++clip("entrance", 1.4, {
++	{ 0, "io", { scale = 0.05, yaw = -180 } }, { 0.55, "out", { scale = 1.12, yaw = -20, py = 0.18, sqx = 0.94, sqy = 1.08 } },
++	{ 0.8, "in", { sqx = 1.08, sqy = 0.9 } }, { 1.0, "out", {} }, { 1.4, "hold" },
++}, { face = "happy", faces = { { 1.25, "neutral" } } })
+ 
+ local POOLS: { [string]: { string } } = {
+ 	idle = { "idle", "idle_b", "idle_c" },
+@@ -640,6 +644,18 @@ function M.frame(state: State, seed: number, t: number, change: { from: State, a
+ 	return f
+ end
+ 
++M.ENTRANCE = CLIPS.entrance.len
++
++-- A new bot arriving, `t` seconds after it was made: it grows in with a
++-- half turn and lands, then goes on into its idle motion.
++function M.entrance(seed: number, t: number, look_at: { yaw: number, pitch: number }?): Frame
++	if t >= M.ENTRANCE then
++		return M.frame("idle", seed, t - M.ENTRANCE, nil, look_at)
++	end
++	local pose, face, lid = sample(CLIPS.entrance, t)
++	return { pose = pose, face = face, lid = lid, u = t, hide_body = false, k = 1 }
++end
++
+ local STILL: { [string]: { pose: { [string]: number }, face: string, speed: boolean? } } = {
+ 	idle = { pose = {}, face = "neutral" },
+ 	thinking = { pose = { yaw = 44, pitch = 16 }, face = "neutral" },
+diff --git a/apps/zgx/ui/ds/character_view.luau b/apps/zgx/ui/ds/character_view.luau
+index 05c7e870956f7ce12653a8beaa2ca8f4958df27b..8901706ef6c48ed35d7cde842458d6518b2a3b94 100644
+--- a/apps/zgx/ui/ds/character_view.luau
++++ b/apps/zgx/ui/ds/character_view.luau
+@@ -2,6 +2,8 @@
+ --
+ --   CharacterView.Live { look, state, size }    moving: each state its clips,
+ --                                               shuffled, with its overlay
++--                                               (`entering`: a new bot's
++--                                               entrance, then idle)
+ --   CharacterView.Still { look, state, size }   sitting still: it blinks, and
+ --                                               reacts once as its state changes
+ --
+@@ -24,6 +26,7 @@ export type Props = {
+ 	state: () -> State,
+ 	size: number,
+ 	seed: number?,
++	entering: boolean?,
+ }
+ 
+ local FPS = 30
+@@ -98,7 +101,10 @@ M.Live = ui.component(function(props: Props): Node
+ 				end
+ 				last = state
+ 				if moving() then
+-					Character.paint_into(c, Character.marks(props.look(), Character.frame(state, seed, t, change, follow:get()), size, "live"))
++					local f = if props.entering
++						then Character.entrance(seed, t, follow:get())
++						else Character.frame(state, seed, t, change, follow:get())
++					Character.paint_into(c, Character.marks(props.look(), f, size, "live"))
+ 				else
+ 					local still_box = (box - size) / 2
+ 					local marks = Character.marks(props.look(), Character.still(state, seed, 0, nil), size, "still")
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 23c4a88b845f1b14d48d3538f27401000b14df93..0341649a3c1ecedd1861b843c471385a561c779b 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -4422,6 +4422,83 @@
+     "name": "Name",
+     "role": "Role",
+     "role_placeholder": "What it does for you, and how. It reads this before every reply.",
+-    "couldnt_create": "Couldn't create the bot"
++    "couldnt_create": "Couldn't create the bot",
++    "get_started": "Get started",
++    "back": "Back",
++    "shape": "Shape",
++    "colour": "Colour",
++    "name_placeholder": "New Bot",
++    "look": "{color} {shape}",
++    "shapes": {
++      "ball": "Ball",
++      "egg": "Egg",
++      "drop": "Drop",
++      "capsule": "Capsule",
++      "gem": "Gem",
++      "pebble": "Pebble",
++      "square": "Square",
++      "house": "House",
++      "hexagon": "Hexagon",
++      "tablet": "Tablet",
++      "wedge": "Wedge",
++      "leaf": "Leaf",
++      "cloud": "Cloud",
++      "flower": "Flower",
++      "clover": "Clover",
++      "heart": "Heart",
++      "sparkle": "Sparkle",
++      "star": "Star"
++    },
++    "colors": {
++      "violet": "Violet",
++      "rose": "Rose",
++      "orange": "Orange",
++      "amber": "Amber",
++      "green": "Green",
++      "teal": "Teal",
++      "sky": "Sky",
++      "blue": "Blue",
++      "pink": "Pink"
++    },
++    "suggestions": {
++      "title": "Suggestions",
++      "own": {
++        "label": "Create my own",
++        "blurb": "Start blank and tell it what to do"
++      },
++      "nightly": {
++        "label": "Nightly keeper",
++        "blurb": "Watches the nightly build and fixes dropped patches"
++      },
++      "reviewer": {
++        "label": "PR reviewer",
++        "blurb": "Reviews every PR before you do"
++      },
++      "scout": {
++        "label": "Release scout",
++        "blurb": "Tracks upstream releases and drafts changelogs"
++      }
++    },
++    "greeting": "Hey, I'm {name}. Fresh start on my end.",
++    "question": "What's the main thing you want me handling?",
++    "jobs": {
++      "daily": {
++        "label": "Something I check every day",
++        "hint": "The nightly, open PRs, failing builds"
++      },
++      "project": {
++        "label": "A specific project",
++        "hint": "One repo and one goal, shipped"
++      },
++      "lane": {
++        "label": "A lane of my work",
++        "hint": "Own an area like releases or reviews"
++      }
++    },
++    "own_answer": "Your own answer",
++    "own_answer_placeholder": "Type your own answer",
++    "title": "Title",
++    "title_placeholder": "A short title, like Reviewer",
++    "meet": "Meet {name}"
+   }
+ }
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index a1e554780c293430a1212ceb0bdec340d9c01249..046c7dc50d606ff80220e1195b3067b5b93ae7fa 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -4422,6 +4422,83 @@
+     "name": "名称",
+     "role": "角色",
+     "role_placeholder": "它为你做什么、怎么做。每次回复前它都会读这段。",
+-    "couldnt_create": "无法创建机器人"
++    "couldnt_create": "无法创建机器人",
++    "get_started": "开始",
++    "back": "返回",
++    "shape": "形状",
++    "colour": "颜色",
++    "name_placeholder": "新机器人",
++    "look": "{color}{shape}",
++    "shapes": {
++      "ball": "球",
++      "egg": "蛋",
++      "drop": "水滴",
++      "capsule": "胶囊",
++      "gem": "宝石",
++      "pebble": "卵石",
++      "square": "方块",
++      "house": "小屋",
++      "hexagon": "六边形",
++      "tablet": "平板",
++      "wedge": "楔形",
++      "leaf": "叶子",
++      "cloud": "云朵",
++      "flower": "花朵",
++      "clover": "四叶草",
++      "heart": "爱心",
++      "sparkle": "闪光",
++      "star": "星星"
++    },
++    "colors": {
++      "violet": "紫罗兰",
++      "rose": "玫红",
++      "orange": "橙色",
++      "amber": "琥珀",
++      "green": "绿色",
++      "teal": "青色",
++      "sky": "天蓝",
++      "blue": "蓝色",
++      "pink": "粉色"
++    },
++    "suggestions": {
++      "title": "推荐",
++      "own": {
++        "label": "自己创建",
++        "blurb": "从空白开始，告诉它做什么"
++      },
++      "nightly": {
++        "label": "夜间构建看守",
++        "blurb": "盯着夜间构建，修复掉队的补丁"
++      },
++      "reviewer": {
++        "label": "PR 审查员",
++        "blurb": "在你之前审查每个 PR"
++      },
++      "scout": {
++        "label": "版本侦察员",
++        "blurb": "跟踪上游版本并起草更新日志"
++      }
++    },
++    "greeting": "嗨，我是 {name}。我这边是全新开始。",
++    "question": "你最想让我负责的是什么？",
++    "jobs": {
++      "daily": {
++        "label": "每天都要查看的事",
++        "hint": "夜间构建、待审 PR、失败的构建"
++      },
++      "project": {
++        "label": "一个具体项目",
++        "hint": "一个仓库、一个目标，交付上线"
++      },
++      "lane": {
++        "label": "我工作中的一块",
++        "hint": "负责一个领域，比如发布或审查"
++      }
++    },
++    "own_answer": "你自己的回答",
++    "own_answer_placeholder": "输入你自己的回答",
++    "title": "头衔",
++    "title_placeholder": "简短头衔，比如审查员",
++    "meet": "认识一下 {name}"
+   }
+ }
+diff --git a/apps/zgx/ui/screens/bots/dialog.luau b/apps/zgx/ui/screens/bots/dialog.luau
+index 6122b3e9055837142d15d07f8bb7057b467cfde7..9d30a308ed64f361dab760a2d62ade66aa93694c 100644
+--- a/apps/zgx/ui/screens/bots/dialog.luau
++++ b/apps/zgx/ui/screens/bots/dialog.luau
+@@ -1,84 +1,453 @@
+ local ds = require("@ds")
+ local locale = require("@ds/locale")
++local control = require("@ds/control")
++local Character = require("@ds/character")
++local CharacterView = require("@ds/character_view")
+ local bots = require("@account/bots")
+ local route = require("@app/screens/shell/route")
++local suggestions = require("./suggestions")
+ 
+ local M = {}
+ 
++type Step = "create" | "onboarding" | "hello"
++
+ local open = ui.state("bot_dialog_open", false)
++local step = ui.state("bot_dialog_step", "create" :: Step)
+ local name = ui.state("bot_dialog_name", "")
++local title = ui.state("bot_dialog_title", "")
+ local role = ui.state("bot_dialog_role", "")
++local shape = ui.state("bot_dialog_shape", suggestions.FIRST_LOOK.shape)
++local color = ui.state("bot_dialog_color", suggestions.FIRST_LOOK.color)
++local job = ui.state("bot_dialog_job", "")
++local own_answer = ui.state("bot_dialog_own_answer", "")
+ local busy = ui.state("bot_dialog_busy", false)
+ 
++local PREVIEW, SHAPE_FACE, SHAPE_CELL, SUGGESTION_FACE, GREETING_FACE, HELLO_FACE = 72, 26, 40, 36, 32, 96
++local SHAPES_PER_ROW = 9
++local SWATCH, SWATCH_RING = 22, 30
++
++local function pick(profile: { name: string, title: string, role: string, shape: string, color: string })
++	name:set(profile.name)
++	title:set(profile.title)
++	role:set(profile.role)
++	shape:set(profile.shape)
++	color:set(profile.color)
++end
++
++local function create_my_own()
++	pick({ name = "", title = "", role = "", shape = suggestions.FIRST_LOOK.shape, color = suggestions.FIRST_LOOK.color })
++end
++
+ function M.open()
+-	name:set("")
+-	role:set("")
++	create_my_own()
++	job:set("")
++	own_answer:set("")
+ 	busy:set(false)
++	step:set("create")
+ 	open:set(true)
+ end
+ 
+-local function field(label_key: string, child: Node): Node
++local function look(): Character.Look
++	return Character.look("new-bot", shape:get(), color:get())
++end
++
++local function idle(): Character.State
++	return "idle"
++end
++
++local function look_label(): string
++	return locale.s("bots.look", {
++		color = locale.s(`bots.colors.{color:get()}`),
++		shape = string.lower(locale.s(`bots.shapes.{shape:get()}`)),
++	})
++end
++
++local function trimmed(text: string): string
++	return (string.match(text, "^%s*(.-)%s*$") :: string)
++end
++
++local function answer(): string
++	local typed = trimmed(own_answer:get())
++	if typed ~= "" then
++		return typed
++	end
++	local picked = job:get()
++	if picked == "" then
++		return ""
++	end
++	return `{locale.s(`bots.jobs.{picked}.label`)} ({locale.s(`bots.jobs.{picked}.hint`)})`
++end
++
++local function caption(key: string): Node
++	return ui.text { ui.t(key), text_size = "$font.size.sm", weight = "$font.weight.medium", color = "$text.secondary" }
++end
++
++local function pressed(choose: () -> ()): (e: any) -> boolean
++	return function(e: any): boolean
++		if e.key == " " or e.key == "Enter" then
++			choose()
++			return true
++		end
++		return false
++	end
++end
++
++type Swatch = { label: () -> string, on: () -> boolean, choose: () -> (), size: number, rounded: string, child: Node }
++
++local function swatch(props: Swatch): Node
++	return ui.row {
++		role = "radio",
++		checked = props.on,
++		label = props.label,
++		focusable = true,
++		cursor = "pointer",
++		w = props.size,
++		h = props.size,
++		shrink = 0,
++		items = "center",
++		justify = "center",
++		rounded = props.rounded,
++		border = 2,
++		border_color = function(): string
++			return if props.on() then "$text.primary" else "transparent"
++		end,
++		hover = { bg = "$hover" },
++		focus = control.ring,
++		on_click = props.choose,
++		on_key = pressed(props.choose),
++		props.child,
++	}
++end
++
++local function shape_choice(each: string): Node
++	return swatch {
++		label = function(): string
++			return locale.s(`bots.shapes.{each}`)
++		end,
++		on = function(): boolean
++			return shape:get() == each
++		end,
++		choose = function()
++			shape:set(each)
++		end,
++		size = SHAPE_CELL,
++		rounded = "$radius.lg",
++		child = CharacterView.Still {
++			look = function(): Character.Look
++				return Character.look("new-bot", each, color:get())
++			end,
++			state = idle,
++			size = SHAPE_FACE,
++		},
++	}
++end
++
++local function colour_choice(each: string): Node
++	return swatch {
++		label = function(): string
++			return locale.s(`bots.colors.{each}`)
++		end,
++		on = function(): boolean
++			return color:get() == each
++		end,
++		choose = function()
++			color:set(each)
++		end,
++		size = SWATCH_RING,
++		rounded = "$radius.full",
++		child = ui.div { w = SWATCH, h = SWATCH, rounded = "$radius.full", bg = `$palette.{each}.500` },
++	}
++end
++
++local function suggestion_card(key: string, choose: () -> (), face: Node): Node
++	local label = `bots.suggestions.{key}.label`
++	return ui.row {
++		role = "button",
++		label = function(): string
++			return locale.s(label)
++		end,
++		focusable = true,
++		cursor = "pointer",
++		grow = 1,
++		basis = 0,
++		min_w = 0,
++		gap = "$space.3",
++		items = "center",
++		p = "$space.4",
++		rounded = "$radius.xl",
++		border = 1,
++		border_color = "$zeron.option.edge",
++		bg = "$zeron.option.bg",
++		hover = { bg = "$hover" },
++		focus = control.ring,
++		on_click = choose,
++		on_key = pressed(choose),
++		face,
++		ui.column {
++			grow = 1,
++			min_w = 0,
++			ui.text { ui.t(label), weight = "$font.weight.medium", color = "$text.primary" },
++			ui.text { ui.t(`bots.suggestions.{key}.blurb`), text_size = "$font.size.sm", color = "$text.secondary", wrap = true },
++		},
++	}
++end
++
++local function rows_of(cells: { Node }, per_row: number, gap: string): Node
++	local rows: { [any]: any } = { w_full = true, gap = gap, items = "center" }
++	for first = 1, #cells, per_row do
++		local row: { [any]: any } = { w_full = true, gap = gap, justify = "center" }
++		for i = first, math.min(first + per_row - 1, #cells) do
++			table.insert(row, cells[i])
++		end
++		table.insert(rows, ui.row(row))
++	end
++	return ui.column(rows)
++end
++
++local function create_step(): Node
++	local shape_cells, colour_cells = {}, {}
++	for _, each in Character.SHAPES do
++		table.insert(shape_cells, shape_choice(each))
++	end
++	for _, each in Character.COLORS do
++		table.insert(colour_cells, colour_choice(each))
++	end
++	local plus = ui.row {
++		w = SUGGESTION_FACE,
++		h = SUGGESTION_FACE,
++		shrink = 0,
++		items = "center",
++		justify = "center",
++		rounded = "$radius.full",
++		bg = "$hover",
++		ds.Icon { name = "plus", size = 18 },
++	}
++	local cards = { suggestion_card("own", create_my_own, plus) }
++	for _, s in suggestions.SUGGESTIONS do
++		local face = CharacterView.Still {
++			look = function(): Character.Look
++				return Character.look(s.key, s.shape, s.color)
++			end,
++			state = idle,
++			size = SUGGESTION_FACE,
++		}
++		table.insert(cards, suggestion_card(s.key, function()
++			pick(s)
++		end, face))
++	end
+ 	return ui.column {
+ 		w_full = true,
+-		gap = "$space.1",
+-		ui.text { ui.t(label_key), text_size = "$font.size.sm", weight = "$font.weight.medium", color = "$text.secondary" },
+-		child,
++		gap = "$space.3",
++		items = "center",
++		ui.div { role = "img", label = look_label, CharacterView.Live { look = look, state = idle, size = PREVIEW } },
++		caption("bots.shape"),
++		rows_of(shape_cells, SHAPES_PER_ROW, "$space.1"),
++		caption("bots.colour"),
++		rows_of(colour_cells, #colour_cells, "$space.1"),
++		ui.column {
++			w = 360,
++			gap = "$space.1",
++			caption("bots.name"),
++			ds.TextField { value = name, name = locale.s("bots.name"), placeholder = locale.t("bots.name_placeholder"), w_full = true, autofocus = true },
++		},
++		ds.Button {
++			ui.t("bots.get_started"),
++			tone = "secondary",
++			disabled = function(): boolean
++				return trimmed(name:get()) == ""
++			end,
++			on_click = function()
++				step:set("onboarding")
++			end,
++		},
++		ui.column {
++			w_full = true,
++			gap = "$space.2",
++			pt = "$space.3",
++			caption("bots.suggestions.title"),
++			rows_of(cards, 2, "$space.3"),
++		},
++	}
++end
++
++local function job_choice(index: number, key: string): Node
++	local function on(): boolean
++		return job:get() == key and trimmed(own_answer:get()) == ""
++	end
++	local function choose()
++		own_answer:set("")
++		job:set(key)
++	end
++	return ui.row {
++		role = "radio",
++		checked = on,
++		label = function(): string
++			return locale.s(`bots.jobs.{key}.label`)
++		end,
++		focusable = true,
++		cursor = "pointer",
++		w_full = true,
++		gap = "$space.3",
++		items = "center",
++		px = "$space.3",
++		py = "$space.2",
++		rounded = "$radius.lg",
++		bg = function(): string
++			return if on() then "$hover" else "transparent"
++		end,
++		hover = { bg = "$hover" },
++		focus = control.ring,
++		on_click = choose,
++		on_key = pressed(choose),
++		ui.text { string.char(64 + index), w = 14, text_size = "$font.size.xs", color = "$text.tertiary" },
++		ui.column {
++			grow = 1,
++			min_w = 0,
++			ui.text { ui.t(`bots.jobs.{key}.label`), color = "$text.primary" },
++			ui.text { ui.t(`bots.jobs.{key}.hint`), text_size = "$font.size.sm", color = "$text.secondary" },
++		},
+ 	}
+ end
+ 
+ local function create()
+ 	busy:set(true)
+-	bots.create(name:get(), role:get()):after(function(reply: any)
+-		busy:set(false)
+-		open:set(false)
+-		route.open_session(reply.bot.chatId)
+-	end, function(err: any)
+-		busy:set(false)
+-		ds.toast.show {
+-			title = locale.s("bots.couldnt_create"),
+-			body = if type(err) == "table" then err.message else tostring(err),
+-			tone = "danger",
+-		}
+-	end)
++	bots
++		.create({
++			name = trimmed(name:get()),
++			title = trimmed(title:get()),
++			role = suggestions.folded(role:get(), answer()),
++			shape = shape:get(),
++			color = color:get(),
++		})
++		:after(function(reply: any)
++			busy:set(false)
++			step:set("hello")
++			ui.after(Character.ENTRANCE * 1000, function()
++				open:set(false)
++				route.open_session(reply.bot.chatId)
++			end)
++		end, function(err: any)
++			busy:set(false)
++			ds.toast.show {
++				title = locale.s("bots.couldnt_create"),
++				body = if type(err) == "table" then err.message else tostring(err),
++				tone = "danger",
++			}
++		end)
++end
++
++local function onboarding_step(): Node
++	local choices: { [any]: any } = { role = "radiogroup", w_full = true, gap = "$space.1" }
++	for i, each in suggestions.JOBS do
++		table.insert(choices, job_choice(i, each.key))
++	end
++	return ui.column {
++		w_full = true,
++		gap = "$space.3",
++		ui.row {
++			gap = "$space.2",
++			items = "end",
++			CharacterView.Still { look = look, state = idle, size = GREETING_FACE },
++			ui.column {
++				px = "$space.4",
++				py = "$space.2",
++				rounded = "$radius.xl",
++				bg = "$zeron.option.bg",
++				ui.text {
++					function(): string
++						return locale.s("bots.greeting", { name = trimmed(name:get()) })
++					end,
++					color = "$text.primary",
++				},
++				ui.text { ui.t("bots.question"), color = "$text.primary" },
++			},
++		},
++		ui.column {
++			w_full = true,
++			gap = "$space.3",
++			p = "$space.4",
++			rounded = "$radius.xl",
++			border = 1,
++			border_color = "$zeron.option.edge",
++			ui.text { ui.t("bots.question"), weight = "$font.weight.medium", color = "$text.primary" },
++			ui.column(choices),
++			ds.TextField { value = own_answer, name = locale.s("bots.own_answer"), placeholder = locale.t("bots.own_answer_placeholder"), w_full = true },
++		},
++		ui.column {
++			w_full = true,
++			gap = "$space.1",
++			caption("bots.title"),
++			ds.TextField { value = title, name = locale.s("bots.title"), placeholder = locale.t("bots.title_placeholder"), w_full = true },
++		},
++		ui.row {
++			w_full = true,
++			gap = "$space.2",
++			justify = "end",
++			ds.Button {
++				ui.t("bots.back"),
++				tone = "ghost",
++				on_click = function()
++					step:set("create")
++				end,
++			},
++			ds.Button {
++				ui.t("bots.create"),
++				busy = function(): boolean
++					return busy:get()
++				end,
++				on_click = create,
++			},
++		},
++	}
++end
++
++local function hello_step(): Node
++	return ui.column {
++		w_full = true,
++		gap = "$space.2",
++		items = "center",
++		py = "$space.6",
++		ui.div { role = "img", label = look_label, CharacterView.Live { look = look, state = idle, size = HELLO_FACE, entering = true } },
++		ui.text {
++			function(): string
++				return locale.s("bots.meet", { name = trimmed(name:get()) })
++			end,
++			heading = 2,
++			text_size = "$font.size.lg",
++			weight = "$font.weight.semibold",
++			color = "$text.primary",
++		},
++		ui.show(function(): boolean
++			return trimmed(title:get()) ~= ""
++		end, ds.Badge {
++			function(): string
++				return trimmed(title:get())
++			end,
++		}),
++	}
+ end
+ 
+ function M.view(): Node
+ 	return ds.Dialog {
+ 		open = open,
+-		size = "md",
++		size = "lg",
+ 		title = function(): string
+ 			return locale.s("bots.new_title")
+ 		end,
+-		confirm = {
+-			label = function(): string
+-				return locale.s("bots.create")
+-			end,
+-			keep_open = true,
+-			busy = function(): boolean
+-				return busy:get()
+-			end,
+-			disabled = function(): boolean
+-				return string.match(name:get(), "%S") == nil
+-			end,
+-			on_click = create,
+-		},
++		cancel = false,
+ 		build = function(): Node
+ 			return ui.column {
+ 				id = "bot-dialog",
+ 				w_full = true,
+-				gap = "$space.4",
+-				field("bots.name", ds.TextField { value = name, name = locale.s("bots.name"), w_full = true, autofocus = true }),
+-				field(
+-					"bots.role",
+-					ds.TextArea {
+-						value = role,
+-						name = locale.s("bots.role"),
+-						placeholder = locale.s("bots.role_placeholder"),
+-						rows = 4,
+-						max_rows = 12,
+-						w_full = true,
+-					}
+-				),
++				ui.show(function(): boolean
++					return step:get() == "create"
++				end, create_step()),
++				ui.show(function(): boolean
++					return step:get() == "onboarding"
++				end, onboarding_step()),
++				ui.show(function(): boolean
++					return step:get() == "hello"
++				end, hello_step()),
+ 			}
+ 		end,
+ 	}
+diff --git a/apps/zgx/ui/screens/bots/suggestions.luau b/apps/zgx/ui/screens/bots/suggestions.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..3146a03afa161d94f17b4453dda416128e9642ff
+--- /dev/null
++++ b/apps/zgx/ui/screens/bots/suggestions.luau
+@@ -0,0 +1,45 @@
++local M = {}
++
++export type Suggestion = { key: string, name: string, title: string, role: string, shape: string, color: string }
++export type Job = { key: string }
++
++M.SUGGESTIONS = {
++	{
++		key = "nightly",
++		name = "Patchy",
++		title = "Nightly",
++		role = "Watch the nightly build every morning. When a patch drops or the build fails, find out why, fix what you can and tell me what you couldn't.",
++		shape = "drop",
++		color = "orange",
++	},
++	{
++		key = "reviewer",
++		name = "Lint",
++		title = "Reviewer",
++		role = "Review every pull request before I do: read the change, run what it touches, and leave me a short verdict with anything that needs my eye.",
++		shape = "capsule",
++		color = "amber",
++	},
++	{
++		key = "scout",
++		name = "Scout",
++		title = "Upstream",
++		role = "Track upstream releases and commits. Tell me what changed that matters to us, and draft the changelog for each release.",
++		shape = "house",
++		color = "green",
++	},
++} :: { Suggestion }
++
++M.JOBS = { { key = "daily" }, { key = "project" }, { key = "lane" } } :: { Job }
++
++M.FIRST_LOOK = { shape = "house", color = "teal" }
++
++function M.folded(role: string, answer: string): string
++	if string.match(answer, "%S") == nil then
++		return role
++	end
++	local said = `The main thing I want you handling: {answer}`
++	return if string.match(role, "%S") then `{role}\n\n{said}` else said
++end
++
++return M
+diff --git a/apps/zgx/ui/tests/bots.test.luau b/apps/zgx/ui/tests/bots.test.luau
+index 7a4ca57c0044520812ebd7213ca1fdb06250bffe..b6084644cea3fce105fadf7f9e7c51af7f96815c 100644
+--- a/apps/zgx/ui/tests/bots.test.luau
++++ b/apps/zgx/ui/tests/bots.test.luau
+@@ -40,34 +40,122 @@ test("a pinned bot moves from Bots to Pinned, listed once", function()
+ 	expect(at(tree, "Bots")).to_be_nil()
+ end)
+ 
+-test("New bot makes a bot from its name and role, lists it and opens its chat", function()
+-	local app = open()
++local function new_bot(app: any)
+ 	app:click(`#sidebar-actions >> role:button "New bot"`)
+ 	app:frames(30)
+-	expect(app:has(DIALOG)).to_be(true)
+-	app:type(`{DIALOG} >> role:textbox "Name"`, "Triage")
+-	app:type(`{DIALOG} >> role:textbox "Role"`, "Sort new issues by area.")
++end
++
++local function in_dialog(what: string): string
++	return `{DIALOG} >> {what}`
++end
++
++test("each suggestion makes a bot with its own name, title and role", function()
++	for suggestion, made in
++		{
++			["Nightly keeper"] = { "Patchy", "Nightly", "Watch the nightly build" },
++			["PR reviewer"] = { "Lint", "Reviewer", "Review every pull request" },
++			["Release scout"] = { "Scout", "Upstream", "Track upstream releases" },
++		}
++	do
++		local app = open()
++		new_bot(app)
++		app:click(in_dialog(`role:button "{suggestion}"`))
++		app:frames(10)
++		expect(app:text(in_dialog('role:textbox "Name"'))).to_be(made[1])
++		app:click(in_dialog('role:button "Get started"'))
++		app:frames(20)
++		app:click(in_dialog('role:button "Create bot"'))
++		app:frames(20)
++		local name, title, role = string.match(app:state("bots_calls"), "^create:([^|]*)|([^|]*)|([^|]*)|")
++		expect(name).to_be(made[1])
++		expect(title).to_be(made[2])
++		expect(role).to_contain(made[3])
++	end
++end)
++
++test("the onboarding answer is folded into the role, picked or typed", function()
++	local app = open()
++	new_bot(app)
++	app:click(in_dialog('role:button "PR reviewer"'))
+ 	app:frames(10)
+-	app:click(`{DIALOG} >> role:button "Create bot"`)
+-	app:frames(90)
+-	expect(app:state("bots_calls")).to_be("create:Triage:Sort new issues by area.")
+-	expect(app:state("shell_route_path")).to_be("/session/a3")
+-	local tree = app:tree(SIDE)
+-	expect(at(tree, "Triage") ~= nil).to_be(true)
+-	expect(at(tree, "Tidy the tests")).to_be_nil()
++	app:click(in_dialog('role:button "Get started"'))
++	app:frames(20)
++	expect(app:has(in_dialog('"What\'s the main thing you want me handling?"'))).to_be(true)
++	app:click(in_dialog('role:radio "A specific project"'))
++	app:frames(10)
++	app:click(in_dialog('role:button "Create bot"'))
++	app:frames(20)
++	local role = string.match(app:state("bots_calls"), "^create:[^|]*|[^|]*|([^|]*)|")
++	expect(role).to_contain("Review every pull request")
++	expect(role).to_contain("A specific project")
++
++	local own = open()
++	new_bot(own)
++	own:click(in_dialog('role:button "Create my own"'))
++	own:type(in_dialog('role:textbox "Name"'), "Triage")
++	own:frames(10)
++	own:click(in_dialog('role:button "Get started"'))
++	own:frames(20)
++	own:type(in_dialog('role:textbox "Your own answer"'), "Sort new issues by area")
++	own:type(in_dialog('role:textbox "Title"'), "Triage desk")
++	own:frames(10)
++	own:click(in_dialog('role:button "Create bot"'))
++	own:frames(20)
++	local name, title, own_role = string.match(own:state("bots_calls"), "^create:([^|]*)|([^|]*)|([^|]*)|")
++	expect(name).to_be("Triage")
++	expect(title).to_be("Triage desk")
++	expect(own_role).to_contain("Sort new issues by area")
++end)
++
++test("picking a shape and then a colour changes the live preview, and the bot is made with them", function()
++	local app = open()
++	new_bot(app)
++	app:click(in_dialog('role:button "Create my own"'))
++	app:frames(10)
++	expect(app:has(in_dialog('role:img "Teal house"'))).to_be(true)
++	app:click(in_dialog('role:radio "Star"'))
++	app:frames(10)
++	expect(app:has(in_dialog('role:img "Teal star"'))).to_be(true)
++	expect(app:tree(in_dialog('role:radio "Star"')):match("^[^\n]*")).to_contain("checked")
++	app:click(in_dialog('role:radio "Pink"'))
++	app:frames(10)
++	expect(app:has(in_dialog('role:img "Pink star"'))).to_be(true)
++	app:type(in_dialog('role:textbox "Name"'), "Twinkle")
++	app:frames(10)
++	app:click(in_dialog('role:button "Get started"'))
++	app:frames(20)
++	app:click(in_dialog('role:button "Create bot"'))
++	app:frames(20)
++	expect(app:state("bots_calls")).to_contain("|star|pink")
++end)
++
++test("a new bot makes its entrance, then its chat opens and the bot is listed", function()
++	local app = open()
++	new_bot(app)
++	app:click(in_dialog('role:button "Release scout"'))
++	app:frames(10)
++	app:click(in_dialog('role:button "Get started"'))
++	app:frames(20)
++	app:click(in_dialog('role:button "Create bot"'))
++	app:frames(10)
++	expect(app:has(in_dialog('"Meet Scout"'))).to_be(true)
++	expect(app:has(in_dialog('role:img "Green house"'))).to_be(true)
++	expect(app:state("shell_route_path")).never.to_be("/session/a3")
++	app:frames(150)
+ 	expect((app:tree(DIALOG):match("^[^\n]*"))).to_contain("hidden")
++	expect(app:state("shell_route_path")).to_be("/session/a3")
++	expect(at(app:tree(SIDE), "Scout") ~= nil).to_be(true)
+ end)
+ 
+-test("New bot can't be made without a name", function()
++test("New bot can't get started without a name", function()
+ 	local app = open()
+-	app:click(`#sidebar-actions >> role:button "New bot"`)
+-	app:frames(30)
+-	app:type(`{DIALOG} >> role:textbox "Role"`, "Sort new issues by area.")
++	new_bot(app)
++	app:click(in_dialog('role:button "Create my own"'))
+ 	app:frames(10)
+-	app:click(`{DIALOG} >> role:button "Create bot"`)
+-	app:frames(30)
++	app:click(in_dialog('role:button "Get started"'))
++	app:frames(20)
++	expect(app:has(in_dialog('role:button "Create bot"'))).to_be(false)
+ 	expect(app:state("bots_calls")).to_be("")
+-	expect((app:tree(DIALOG):match("^[^\n]*"))).never.to_contain("hidden")
+ end)
+ 
+ test("a bot's row leads with its face in place of its harness's mark", function()
+diff --git a/apps/zgx/ui/tests/character.test.luau b/apps/zgx/ui/tests/character.test.luau
+index da86fb2f1d66d4080344bbf53244745f3cbb041c..a3dd45e6da3a272c5c1f95325198206c769582f6 100644
+--- a/apps/zgx/ui/tests/character.test.luau
++++ b/apps/zgx/ui/tests/character.test.luau
+@@ -214,3 +214,26 @@ test("Character: a bot keeps the shape and colour it was given; with none it get
+ 	end
+ 	expect(n > 15).to_be(true)
+ end)
++
++test("Character: a new bot enters from nothing with a half turn, never clipping, and goes on into its idle motion", function()
++	local box = Character.box(PROFILE, "live")
++	expect(Character.entrance(4, 0).pose.scale < 0.2).to_be(true)
++	local turned = false
++	for _, shape in Character.SHAPES do
++		local look = Character.look("seed", shape, "teal")
++		local t = 0
++		while t < Character.ENTRANCE do
++			local f = Character.entrance(4, t)
++			turned = turned or math.abs(f.pose.yaw) >= 90
++			local bad = outside(Character.marks(look, f, PROFILE, "live"), box)
++			expect(bad and `{shape} at {t}s: {bad}`).to_be_nil()
++			t += 0.05
++		end
++	end
++	expect(turned).to_be(true)
++	local look = Character.look("seed", "house", "teal")
++	for _, after in { 0, 0.7, 3 } do
++		local entering = Character.entrance(4, Character.ENTRANCE + after)
++		expect(picture(Character.marks(look, entering, PROFILE, "live"))).to_be(picture(Character.marks(look, Character.frame("idle", 4, after), PROFILE, "live")))
++	end
++end)
+diff --git a/crates/doc/src/registry/bots.rs b/crates/doc/src/registry/bots.rs
+index 7ab83decf5dbf4728f7ac6dab7edf7dff7e2f9fa..36424fd34dfdea97cab191b8bf91ae06571594bf 100644
+--- a/crates/doc/src/registry/bots.rs
++++ b/crates/doc/src/registry/bots.rs
+@@ -6,6 +6,9 @@ const KIND_BOT_SECTIONS: &str = "botSections";
+ const NAME: &str = "name";
+ const ROLE: &str = "role";
+ const SECTION: &str = "section";
++const TITLE: &str = "title";
++const SHAPE: &str = "shape";
++const COLOR: &str = "color";
+ const CREATED_AT: &str = "createdAt";
+ const ORDER: &str = "order";
+ 
+@@ -16,6 +19,11 @@ pub struct Bot {
+     pub name: String,
+     pub role: String,
+     pub section_id: Option<String>,
++    pub title: String,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub shape: Option<String>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub color: Option<String>,
+     pub created_at: i64,
+ }
+ 
+@@ -46,6 +54,9 @@ impl RegistryDoc {
+             name: text(row, NAME),
+             role: text(row, ROLE),
+             section_id: Some(text(row, SECTION)).filter(|id| self.bot_section(id).is_some()),
++            title: text(row, TITLE),
++            shape: Some(text(row, SHAPE)).filter(|shape| !shape.is_empty()),
++            color: Some(text(row, COLOR)).filter(|color| !color.is_empty()),
+             created_at: number(row, CREATED_AT),
+         }
+     }
+@@ -59,7 +70,17 @@ impl RegistryDoc {
+     }
+ 
+     pub fn create_bot(&mut self, bot: &Bot) -> Result<(), String> {
+-        let set = fields([(NAME, json!(bot.name)), (ROLE, json!(bot.role)), (CREATED_AT, json!(bot.created_at))]);
++        let mut set = fields([
++            (NAME, json!(bot.name)),
++            (ROLE, json!(bot.role)),
++            (TITLE, json!(bot.title)),
++            (CREATED_AT, json!(bot.created_at)),
++        ]);
++        for (field, value) in [(SHAPE, &bot.shape), (COLOR, &bot.color)] {
++            if let Some(value) = value {
++                set.insert(field.to_owned(), json!(value));
++            }
++        }
+         self.write_bot(&bot.chat_id, OpKind::Upsert, set)
+     }
+ 
+diff --git a/crates/engine/src/bots.rs b/crates/engine/src/bots.rs
+index 0bf73c52990050bbe2d48263cca7772d3046723a..9dcdbd3a5400acf5bd8bb7aa02a704f290bd435c 100644
+--- a/crates/engine/src/bots.rs
++++ b/crates/engine/src/bots.rs
+@@ -7,6 +7,7 @@ use zeron_rpc::methods;
+ use crate::workspace_host::WorkspaceHost;
+ 
+ const MAX_NAME_CHARS: usize = 60;
++const MAX_TITLE_CHARS: usize = 40;
+ 
+ pub fn handles(method: &str) -> bool {
+     matches!(
+@@ -26,6 +27,10 @@ pub fn handles(method: &str) -> bool {
+ struct Create {
+     name: String,
+     role: String,
++    #[serde(default)]
++    title: String,
++    shape: Option<String>,
++    color: Option<String>,
+     device_id: Option<String>,
+ }
+ 
+@@ -82,6 +87,18 @@ fn live_section(workspace: &WorkspaceHost, id: &str) -> Result<(), String> {
+     workspace.bot_section(id).map(|_| ()).ok_or_else(|| "No such section".into())
+ }
+ 
++fn checked_title(title: &str) -> Result<&str, String> {
++    let title = title.trim();
++    if title.chars().count() > MAX_TITLE_CHARS {
++        return Err(format!("A bot's title is at most {MAX_TITLE_CHARS} characters"));
++    }
++    Ok(title)
++}
++
++fn look(choice: Option<String>) -> Option<String> {
++    choice.map(|value| value.trim().to_owned()).filter(|value| !value.is_empty())
++}
++
+ fn parsed<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, String> {
+     serde_json::from_value(params).map_err(|e| e.to_string())
+ }
+@@ -96,6 +113,9 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+                 name: checked_name(&create.name)?.to_owned(),
+                 role: create.role.trim().to_owned(),
+                 section_id: None,
++                title: checked_title(&create.title)?.to_owned(),
++                shape: look(create.shape),
++                color: look(create.color),
+                 created_at: crate::now_ms(),
+             };
+             workspace.create_bot(&bot)?;
+diff --git a/crates/engine/tests/bots.rs b/crates/engine/tests/bots.rs
+index 7027e8afc4786ba8f8792a833ecf28f5409a708a..5765d71d315eba7dc8c1a1f53c0917ee65d57f69 100644
+--- a/crates/engine/tests/bots.rs
++++ b/crates/engine/tests/bots.rs
+@@ -336,3 +336,31 @@ async fn sections_their_order_and_who_is_in_them_survive_a_restart() {
+     assert_eq!(section_of(&listing, &atlas), Value::Null);
+     rig.core.sessions.shutdown().await;
+ }
++
++#[tokio::test]
++async fn a_new_bot_keeps_the_title_shape_and_colour_it_was_made_with() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let made = rig
++        .rpc(
++            methods::CREATE_BOT,
++            json!({ "name": "Scout", "title": " Release scout ", "role": "Track upstream releases.", "shape": "house", "color": "green" }),
++        )
++        .await
++        .unwrap();
++    assert_eq!(made["bot"]["title"], "Release scout", "{made}");
++    let plain = rig.create_bot("Atlas", "").await;
++    let long_title = rig
++        .rpc(methods::CREATE_BOT, json!({ "name": "Lint", "role": "", "title": "A title far longer than any pill can hold" }))
++        .await;
++    assert!(long_title.unwrap_err().contains("title"));
++
++    let listed = rig.rpc(methods::LIST_BOTS, json!({})).await.unwrap();
++    let bots = listed["bots"].as_array().unwrap();
++    assert_eq!(bots.len(), 2, "{listed}");
++    let scout = bots.iter().find(|bot| bot["name"] == "Scout").unwrap();
++    assert_eq!((&scout["title"], &scout["shape"], &scout["color"]), (&json!("Release scout"), &json!("house"), &json!("green")));
++    let atlas = bots.iter().find(|bot| bot["chatId"] == plain.as_str()).unwrap();
++    assert_eq!((&atlas["title"], atlas.get("shape"), atlas.get("color")), (&json!(""), None, None), "{atlas}");
++    rig.core.sessions.shutdown().await;
++}
+-- 
+2.50.1
+
