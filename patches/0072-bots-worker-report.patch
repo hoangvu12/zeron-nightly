@@ -1,0 +1,1034 @@
+From 19c9a2003b692d3d55609cdf148a4093c1b999b5 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Sun, 13 Dec 2026 14:57:33 +0000
+Subject: [PATCH] Bots: workers report to their bot
+
+A worker chat's report tool: progress is its current step on the bot's
+waiting row and wakes nobody; done, blocked, failed and message wake the
+bot once with the report through the delegation wake path.
+---
+ apps/zgx/src/sessions.rs              |  18 ++
+ apps/zgx/ui/account/sessions.luau     |   2 +-
+ crates/client/src/demo/fixtures.rs    |   1 +
+ crates/engine/src/delegation.rs       | 111 +++++++-
+ crates/engine/src/rpc.rs              |  34 +++
+ crates/engine/src/rpc/agent_gate.rs   |   1 +
+ crates/engine/tests/worker_reports.rs | 381 ++++++++++++++++++++++++++
+ crates/mcp/src/tools.rs               |  76 ++++-
+ crates/proto/src/delegation.rs        |  32 +++
+ crates/proto/src/entities.rs          |   4 +
+ crates/proto/src/lib.rs               |   4 +-
+ crates/rpc/src/lib.rs                 |   5 +
+ crates/rpc/src/server.rs              |   3 +-
+ 13 files changed, 658 insertions(+), 14 deletions(-)
+ create mode 100644 crates/engine/tests/worker_reports.rs
+
+diff --git a/apps/zgx/src/sessions.rs b/apps/zgx/src/sessions.rs
+index a9776d1b05399682579b7be8b39d0176c95bf6cc..a982b249ff3b37e84bbbad536d74a4d4c33e5259 100644
+--- a/apps/zgx/src/sessions.rs
++++ b/apps/zgx/src/sessions.rs
+@@ -1990,6 +1990,7 @@ fn waiting_value(on: &[zeron_proto::WaitingOn]) -> Value {
+             ("device", opt(w.device_id.as_deref())),
+             ("harness_name", opt(w.harness.as_ref().map(|h| crate::chat::known_harness_name(h.as_str())))),
+             ("since", w.started_at.map_or(Value::Nil, |at| Value::from(at.timestamp() as f64))),
++            ("step", opt(w.step.as_deref())),
+         ])
+     }).collect())
+ }
+@@ -2540,6 +2541,23 @@ mod tests {
+         v.field("chats").unwrap().list().iter().find(|c| c.field("id").map(crate::auth::text).as_deref() == Some(id)).unwrap()
+     }
+ 
++    #[test]
++    fn a_waiting_chat_shows_the_step_each_worker_last_reported() {
++        let s = with_children("2099-01-01T00:00:00Z");
++        s.heard(
++            super::Slot::Live,
++            serde_json::json!([{ "chatId": "p", "deviceId": "d", "status": "idle", "updatedAt": "2099-01-01T00:00:00Z",
++                "waiting": { "since": "2099-01-01T00:00:00Z", "on": [
++                    { "id": "t1", "kind": "subagentChat", "label": "Tests", "childChatId": "a", "step": "Running cargo test" },
++                    { "id": "t2", "kind": "subagentChat", "label": "Docs", "childChatId": "b" },
++                ] } }]),
++        );
++        let v = s.value();
++        let on = chat(&v, "p").field("waiting").expect("it waits on its workers").list();
++        assert_eq!(on[0].field("step").map(crate::auth::text).as_deref(), Some("Running cargo test"));
++        assert!(on[1].field("step").is_none_or(|step| matches!(step, zgx_script::Value::Nil)));
++    }
++
+     #[test]
+     fn side_chats_are_their_parent_s_and_counted_on_its_row() {
+         let v = with_children("2099-01-01T00:00:00Z").value();
+diff --git a/apps/zgx/ui/account/sessions.luau b/apps/zgx/ui/account/sessions.luau
+index 06d26be730754a43dcded3ed156956a75a1a5ee1..13a9d7703e1234239509bea9e6c3552b2ddf76bb 100644
+--- a/apps/zgx/ui/account/sessions.luau
++++ b/apps/zgx/ui/account/sessions.luau
+@@ -87,7 +87,7 @@ export type Chat = {
+ }
+ -- ("agent" and "process": its own runtime's; "chat": a child chat it
+ -- delegated to, with which, where, on what agent, and since when.)
+-export type WaitingOn = { id: string, kind: string, label: string, chat: string?, device: string?, harness_name: string?, since: number? }
++export type WaitingOn = { id: string, kind: string, label: string, chat: string?, device: string?, harness_name: string?, since: number?, step: string? }
+ -- A side chat: a chat under another (its `parent`).
+ export type Child = {
+ 	id: string,
+diff --git a/crates/client/src/demo/fixtures.rs b/crates/client/src/demo/fixtures.rs
+index 8a46de38bc8cd0acb4124d145a97b27607df6a0a..bd65cd148f0fe846352a3afd103011f9ae58ad3a 100644
+--- a/crates/client/src/demo/fixtures.rs
++++ b/crates/client/src/demo/fixtures.rs
+@@ -66,6 +66,7 @@ fn waiting_on_children(parent: &str, all: &[DemoChat], now: i64) -> Option<Sessi
+                 device_id: Some(c.device.into()),
+                 harness: Some(c.harness),
+                 started_at: Some(ms(now - c.created_ago_ms)),
++                step: None,
+             })
+             .collect(),
+     })
+diff --git a/crates/engine/src/delegation.rs b/crates/engine/src/delegation.rs
+index 4f65338cb76a7f1ef490f819166e1b2367439811..56e53562cf8a8c60ce84c98bf8033eba11ee03c1 100644
+--- a/crates/engine/src/delegation.rs
++++ b/crates/engine/src/delegation.rs
+@@ -22,8 +22,8 @@ use chrono::{DateTime, Utc};
+ use serde::{Deserialize, Serialize};
+ use zeron_doc::{MessagePart, MessageRole, MessageStatus, SessionCommandPayload};
+ use zeron_proto::{
+-    Chat, CohortDisposition, CompletionWake, DelegatedInput, DelegatedStatus, DelegatedTask, DelegatedTaskView,
+-    DelegationBaseline, DelegationMode, DeliveryState, DoneStatus, HarnessId, Session, SessionStatus, WaitingKind,
++    Chat, ChildReport, CohortDisposition, CompletionWake, DelegatedInput, DelegatedStatus, DelegatedTask, DelegatedTaskView,
++    DelegationBaseline, DelegationMode, DeliveryState, DoneStatus, HarnessId, ReportKind, Session, SessionStatus, WaitingKind,
+     WaitingOn, WakeItem, WakeKind, WakeNotice, delegation,
+ };
+ 
+@@ -239,6 +239,8 @@ impl Delegations {
+                 settled_at: None,
+                 result: None,
+                 input: None,
++                step: None,
++                reports: Vec::new(),
+             };
+             state.tasks.push(task.clone());
+             Ok(task)
+@@ -367,6 +369,38 @@ impl Delegations {
+         })
+     }
+ 
++    /// `child` reports on the open task `parent` handed it.
++    pub fn report(&self, parent: &str, child: &str, kind: ReportKind, text: String) -> Result<(), String> {
++        let task = self
++            .of_parent(parent)
++            .into_iter()
++            .rev()
++            .find(|t| t.child_chat_id == child && t.is_open())
++            .ok_or_else(|| "Nothing handed to this chat is still open: there's nothing to report on".to_owned())?;
++        if matches!(kind, ReportKind::Done | ReportKind::Failed) {
++            lock(&self.inner.asked).remove(&task.task_id);
++        }
++        self.update_task(&task.task_id, |task| match kind {
++            ReportKind::Progress => task.step = Some(text),
++            ReportKind::Done | ReportKind::Failed => {
++                task.status = if kind == ReportKind::Done {
++                    DelegatedStatus::Completed
++                } else {
++                    DelegatedStatus::Failed
++                };
++                task.settled_at = Some(Utc::now());
++                task.result = Some(text);
++                task.input = None;
++            }
++            ReportKind::Blocked | ReportKind::Message => task.reports.push(ChildReport {
++                kind,
++                text,
++                message_id: None,
++            }),
++        });
++        Ok(())
++    }
++
+     // ---- what the parent's chat reads ---------------------------------------
+ 
+     /// What holds `parent`'s completion back: `None` when nothing does, else
+@@ -389,6 +423,7 @@ impl Delegations {
+                     device_id: Some(t.target_device_id.clone()),
+                     harness: Some(t.harness),
+                     started_at: Some(t.created_at),
++                    step: t.step.clone(),
+                 })
+                 .collect(),
+         )
+@@ -573,6 +608,11 @@ impl Supervisor {
+     /// Wakes a stop cut off between being recorded and reaching the chat.
+     async fn redeliver(&self) {
+         for task in self.tasks.held() {
++            for message in task.reports.iter().filter_map(|r| r.message_id.clone()) {
++                let there = self.in_transcript(&task.parent_chat_id, &message);
++                self.tasks
++                    .update_task(&task.task_id, |task| settle_report_wake(task, &message, there));
++            }
+             let Some(message) = task
+                 .delivery_message_id
+                 .clone()
+@@ -580,12 +620,7 @@ impl Supervisor {
+             else {
+                 continue;
+             };
+-            let there = self
+-                .doc_host
+-                .open(&task.parent_chat_id)
+-                .ok()
+-                .and_then(|handle| handle.doc().read_entries_shared().ok())
+-                .is_some_and(|entries| entries.iter().any(|e| e.id == message));
++            let there = self.in_transcript(&task.parent_chat_id, &message);
+             self.tasks.update_task(&task.task_id, |task| {
+                 task.delivery_state = if there {
+                     DeliveryState::Acknowledged
+@@ -596,6 +631,14 @@ impl Supervisor {
+         }
+     }
+ 
++    fn in_transcript(&self, chat: &str, message: &str) -> bool {
++        self.doc_host
++            .open(chat)
++            .ok()
++            .and_then(|handle| handle.doc().read_entries_shared().ok())
++            .is_some_and(|entries| entries.iter().any(|e| e.id == message))
++    }
++
+     /// One look at everything held. Returns how soon the next is due, when
+     /// that's sooner than a tick.
+     async fn look(&self, sessions: &[Session], chats: &[Chat]) -> Option<Duration> {
+@@ -798,6 +841,15 @@ impl Supervisor {
+             self.deliver(parent, WakeKind::Results, results, held);
+             return None;
+         }
++        let reported: Vec<DelegatedTask> = held
++            .iter()
++            .filter(|t| t.is_open() && t.reports.iter().any(|r| r.message_id.is_none()))
++            .cloned()
++            .collect();
++        if !reported.is_empty() {
++            self.deliver(parent, WakeKind::Report, reported, held);
++            return None;
++        }
+         let mut due: Option<Duration> = None;
+         let asked = lock(&self.tasks.inner.asked).clone();
+         let questions: Vec<DelegatedTask> = held
+@@ -826,7 +878,7 @@ impl Supervisor {
+         let told: HashSet<&str> = tasks.iter().map(|t| t.task_id.as_str()).collect();
+         let open: Vec<&DelegatedTask> = held
+             .iter()
+-            .filter(|t| t.is_open() && (kind == WakeKind::Question || !told.contains(t.task_id.as_str())))
++            .filter(|t| t.is_open() && (kind != WakeKind::Results || !told.contains(t.task_id.as_str())))
+             .collect();
+         let notice = WakeNotice {
+             kind,
+@@ -836,6 +888,7 @@ impl Supervisor {
+         let body = match kind {
+             WakeKind::Results => results_body(&tasks, &open),
+             WakeKind::Question => questions_body(&self.doc_host, &tasks),
++            WakeKind::Report => reports_body(&tasks),
+         };
+         let text = delegation::wake_message(&notice, &body);
+         // Recorded first: a stop between the two finds it and looks.
+@@ -850,6 +903,11 @@ impl Supervisor {
+                         input.message_id = Some(message_id.clone());
+                     }
+                 }
++                WakeKind::Report => {
++                    for report in task.reports.iter_mut().filter(|r| r.message_id.is_none()) {
++                        report.message_id = Some(message_id.clone());
++                    }
++                }
+             });
+         }
+         let this = self.clone();
+@@ -894,6 +952,7 @@ impl Supervisor {
+                             input.message_id = None;
+                         }
+                     }
++                    WakeKind::Report => settle_report_wake(task, &message_id, sent),
+                 });
+             }
+             lock(&this.tasks.inner.waking).remove(&parent);
+@@ -962,6 +1021,40 @@ fn results_body(tasks: &[DelegatedTask], open: &[&DelegatedTask]) -> String {
+     body
+ }
+ 
++fn settle_report_wake(task: &mut DelegatedTask, message: &str, delivered: bool) {
++    if delivered {
++        task.reports.retain(|r| r.message_id.as_deref() != Some(message));
++    } else {
++        for report in task.reports.iter_mut().filter(|r| r.message_id.as_deref() == Some(message)) {
++            report.message_id = None;
++        }
++    }
++}
++
++fn reports_body(tasks: &[DelegatedTask]) -> String {
++    let mut body = "A chat you delegated to reports while it works. This is Zeron, not the person: nobody wrote \
++                    this message. Each report below is the child chat's own words, quoted. It's still running: \
++                    you're woken when it reports again or settles. A blocked chat waits for help: send it what it \
++                    needs with send_message, or ask the person in your reply.\n"
++        .to_owned();
++    for task in tasks {
++        for report in task.reports.iter().filter(|r| r.message_id.is_none()) {
++            let kind = match report.kind {
++                ReportKind::Blocked => "blocked",
++                _ => "message",
++            };
++            body.push_str(&format!(
++                "\n<result task=\"{}\" chat=\"{}\" report=\"{kind}\" title=\"{}\">\n{}\n</result>\n",
++                task.task_id,
++                task.child_chat_id,
++                delegation::quoted_result(&task.title).replace('"', "'"),
++                delegation::quoted_result(&clip(&report.text)),
++            ));
++        }
++    }
++    body
++}
++
+ fn questions_body(doc_host: &DocHost, tasks: &[DelegatedTask]) -> String {
+     let mut body = "A chat you delegated to asks something before it can go on. This is Zeron, not the person. \
+                     Answer with respond_to_input if you can from what you know; if only the person can, ask them \
+diff --git a/crates/engine/src/rpc.rs b/crates/engine/src/rpc.rs
+index ce746a473bf0a3f54d3648166251de1b0c461795..51a637ca5712a8312d6a3c45d52058baba1618f3 100644
+--- a/crates/engine/src/rpc.rs
++++ b/crates/engine/src/rpc.rs
+@@ -385,6 +385,15 @@ struct UpdateDelegatedParams {
+     status: Option<zeron_proto::DelegatedStatus>,
+ }
+ 
++#[derive(Debug, Deserialize)]
++#[serde(rename_all = "camelCase")]
++struct ReportParams {
++    chat_id: String,
++    kind: zeron_proto::ReportKind,
++    text: String,
++    target_device_id: Option<String>,
++}
++
+ #[derive(Debug, Deserialize)]
+ #[serde(rename_all = "camelCase")]
+ struct NoteHandedParams {
+@@ -3740,6 +3749,30 @@ impl crate::remote_terminals::Relay for EngineRpc {
+ }
+ 
+ impl EngineRpc {
++    async fn report_to_parent(&self, params: serde_json::Value) -> Result<RpcReply, RpcError> {
++        let p: ReportParams = parse_params(params.clone())?;
++        let failed = |e: crate::EngineError| RpcError::Failed(e.to_string());
++        let parent = self
++            .workspace
++            .chat(&p.chat_id)
++            .map_err(failed)?
++            .and_then(|child| child.parent_chat_id)
++            .ok_or_else(|| RpcError::Failed("No chat started this one: there's nobody to report to".into()))?;
++        let parent_device = self.workspace.chat(&parent).map_err(failed)?.map(|chat| chat.device_id);
++        if p.target_device_id.is_none()
++            && let Some(device) = parent_device.filter(|device| device != self.doc_host.device_id())
++        {
++            let mut params = params;
++            params["targetDeviceId"] = serde_json::json!(device);
++            return self.forward(&device, methods::REPORT_TO_PARENT, params).await;
++        }
++        self.sessions
++            .delegations()
++            .report(&parent, &p.chat_id, p.kind, p.text)
++            .map_err(RpcError::Failed)?;
++        RpcReply::value(&serde_json::json!({ "ok": true }))
++    }
++
+     /// Delegated work and whether it's on ([`crate::delegation`]). Not async,
+     /// and out of `handle`'s match: every arm's locals are that future's, and
+     /// a debug build's threads run near their end in it.
+@@ -4762,6 +4795,7 @@ impl RpcService for EngineRpc {
+             | methods::LIST_DELEGATED_TASKS
+             | methods::GET_ASYNC_DELEGATION
+             | methods::SET_ASYNC_DELEGATION => self.delegation(method, params),
++            methods::REPORT_TO_PARENT => Box::pin(self.report_to_parent(params)).await,
+             methods::STOP_WAITING => {
+                 let p: StopWaitingParams = parse_params(params)?;
+                 let stopped = self.sessions.stop_waiting(&p.chat_id);
+diff --git a/crates/engine/src/rpc/agent_gate.rs b/crates/engine/src/rpc/agent_gate.rs
+index 2f7ce6674a7b324b182c44b5601ce92794cd5835..024ee3064551b3e81cfd7f0fd711dbd87895c875 100644
+--- a/crates/engine/src/rpc/agent_gate.rs
++++ b/crates/engine/src/rpc/agent_gate.rs
+@@ -90,6 +90,7 @@ impl EngineRpc {
+                 | methods::UPDATE_DELEGATED_TASK
+                 | methods::NOTE_HANDED
+                 | methods::LIST_DELEGATED_TASKS
++                | methods::REPORT_TO_PARENT
+         ) {
+             let Some(chat) = chat else {
+                 return Err(refused("Only an agent running in a Zeron chat waits on its work"));
+diff --git a/crates/engine/tests/worker_reports.rs b/crates/engine/tests/worker_reports.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f40a63fe4cae354fab7177166c1c09addd3ab31e
+--- /dev/null
++++ b/crates/engine/tests/worker_reports.rs
+@@ -0,0 +1,381 @@
++use std::collections::HashMap;
++use std::path::Path;
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use async_trait::async_trait;
++use futures::StreamExt;
++use futures::stream::BoxStream;
++use serde_json::{Value, json};
++use tokio::sync::{mpsc, watch};
++
++use zeron_doc::{MessagePart, MessageRole, SessionCommandPayload};
++use zeron_engine::delegation::Timing;
++use zeron_engine::{EngineCore, HarnessRegistry};
++use zeron_harness::{Harness, HarnessError, RunControls};
++use zeron_proto::delegation::wake_notice;
++use zeron_proto::{
++    AccessMode, AgentEvent, ChatConfig, ChildKind, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest,
++    SandboxLevel, Session, SessionStatus, SteeringMode, WakeNotice,
++};
++use zeron_rpc::methods;
++
++#[derive(Default)]
++struct Stage {
++    gates: Mutex<HashMap<String, watch::Sender<bool>>>,
++}
++
++impl Stage {
++    fn gate(&self, name: &str) -> watch::Receiver<bool> {
++        self.gates
++            .lock()
++            .unwrap()
++            .entry(name.to_owned())
++            .or_insert_with(|| watch::channel(false).0)
++            .subscribe()
++    }
++
++    fn open(&self, name: &str) {
++        drop(self.gate(name));
++        self.gates.lock().unwrap()[name].send_replace(true);
++    }
++}
++
++const HOLD: &str = "hold ";
++
++fn hold(name: &str) -> String {
++    format!("{HOLD}{name}")
++}
++
++const TIMING: Timing = Timing {
++    coalesce: Duration::from_millis(150),
++    question_grace: Duration::from_millis(100),
++    tick: Duration::from_millis(100),
++    reply_local: Duration::from_secs(2),
++    reply_remote: Duration::from_millis(300),
++};
++
++struct Scripted {
++    id: HarnessId,
++    stage: Arc<Stage>,
++}
++
++fn done() -> AgentEvent {
++    AgentEvent::Done {
++        status: DoneStatus::Completed,
++        result: None,
++        error: None,
++        session_id: Some("provider-session".into()),
++    }
++}
++
++async fn play(stage: &Stage, prompt: &str, tx: &mpsc::Sender<Result<AgentEvent, HarnessError>>, controls: &RunControls) -> bool {
++    let mut reply = "ok".to_owned();
++    if let Some(name) = prompt.strip_prefix(HOLD) {
++        let mut gate = stage.gate(name);
++        tokio::select! {
++            () = async { drop(gate.wait_for(|open| *open).await) } => {}
++            _ = controls.interrupt.cancelled() => {
++                let _ = tx.send(Ok(AgentEvent::Done {
++                    status: DoneStatus::Interrupted, result: None, error: None, session_id: None,
++                })).await;
++                return false;
++            }
++        }
++        reply = format!("result {name}");
++    }
++    let _ = tx.send(Ok(AgentEvent::TextDelta { text: reply })).await;
++    let _ = tx.send(Ok(done())).await;
++    true
++}
++
++#[async_trait]
++impl Harness for Scripted {
++    fn id(&self) -> HarnessId {
++        self.id
++    }
++    fn display_name(&self) -> &str {
++        "Scripted"
++    }
++    fn supports_steering(&self) -> bool {
++        true
++    }
++    fn steering_mode(&self) -> SteeringMode {
++        SteeringMode::TurnBoundary
++    }
++    fn reasoning_levels(&self) -> &[ReasoningLevel] {
++        &[]
++    }
++    fn deterministic_turn_end(&self) -> bool {
++        true
++    }
++    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
++        Ok(vec![])
++    }
++    async fn run(
++        &self,
++        request: RunRequest,
++        mut controls: RunControls,
++    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
++        let (tx, rx) = mpsc::channel(16);
++        let stage = self.stage.clone();
++        tokio::spawn(async move {
++            if !play(&stage, &request.prompt, &tx, &controls).await {
++                return;
++            }
++            loop {
++                tokio::select! {
++                    steer = controls.steering.recv() => {
++                        let Some(steer) = steer else { return };
++                        let _ = tx
++                            .send(Ok(AgentEvent::Steered { assistant_message_id: None, next_assistant_message_id: None }))
++                            .await;
++                        if !play(&stage, &steer.prompt, &tx, &controls).await {
++                            return;
++                        }
++                    }
++                    _ = controls.interrupt.cancelled() => {
++                        let _ = tx.send(Ok(AgentEvent::Done {
++                            status: DoneStatus::Interrupted, result: None, error: None, session_id: None,
++                        })).await;
++                        return;
++                    }
++                }
++            }
++        });
++        Ok(futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|e| (e, rx)) }).boxed())
++    }
++}
++
++fn config(harness: HarnessId) -> ChatConfig {
++    ChatConfig {
++        harness,
++        model: None,
++        reasoning: None,
++        model_options: Default::default(),
++        sandbox: SandboxLevel::WorkspaceWrite,
++        access: AccessMode::FullAccess,
++        plan: false,
++    }
++}
++
++fn run_request(harness: HarnessId, prompt: &str) -> RunRequest {
++    RunRequest {
++        system_instructions: None,
++        prompt: prompt.into(),
++        harness: Some(harness),
++        model: None,
++        reasoning: None,
++        model_options: Default::default(),
++        cwd: std::env::temp_dir().display().to_string(),
++        sandbox: SandboxLevel::WorkspaceWrite,
++        auto_approve: false,
++        access: AccessMode::FullAccess,
++        plan: false,
++        code_mode: false,
++        zeron_mcp_only: false,
++        resume: None,
++        attachments: Vec::new(),
++        worktree: None,
++        mcp: None,
++        env: Default::default(),
++        extra_mcp: Vec::new(),
++    }
++}
++
++struct Rig {
++    core: EngineCore,
++    stage: Arc<Stage>,
++    bot: String,
++}
++
++impl Rig {
++    async fn new(dir: &Path) -> Self {
++        let stage = Arc::new(Stage::default());
++        let registry = HarnessRegistry::new();
++        for id in [HarnessId::Mock, HarnessId::Codex] {
++            registry.register(Arc::new(Scripted { id, stage: stage.clone() }));
++        }
++        let core = EngineCore::assemble(dir, Arc::new(registry), HarnessId::Mock, None).unwrap();
++        core.sessions.delegations().set_timing(TIMING);
++        core.sessions.set_no_ipc_port();
++        let mut rig = Self { core, stage, bot: String::new() };
++        let created = rig
++            .rpc(methods::CREATE_BOT, json!({ "name": "Atlas", "role": "Run the release." }))
++            .await
++            .unwrap();
++        rig.bot = created["bot"]["chatId"].as_str().unwrap().to_owned();
++        rig
++    }
++
++    async fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
++        zeron_rpc::memory_client(self.core.rpc_service())
++            .call(method, params)
++            .await
++            .map_err(|e| e.to_string())
++    }
++
++    fn send(&self, chat: &str, harness: HarnessId, prompt: &str) {
++        let payload = SessionCommandPayload::Run {
++            request: run_request(harness, prompt),
++            message_id: uuid::Uuid::new_v4().to_string(),
++        };
++        self.core.doc_host.queue_command(chat, payload).unwrap();
++    }
++
++    async fn hand_out_and_wait(&self, workers: &[&str]) {
++        self.send(&self.bot, HarnessId::Mock, &hold("bot"));
++        self.until("the bot works", |r| r.row().is_some_and(|row| row.status == SessionStatus::Working)).await;
++        for worker in workers {
++            self.core
++                .workspace
++                .create_chat_hosted(
++                    worker,
++                    None,
++                    Some(&self.core.device_id),
++                    None,
++                    Some(config(HarnessId::Codex)),
++                    Some(std::env::temp_dir().display().to_string()),
++                    Some(self.bot.clone()),
++                    Some(ChildKind::Subagent),
++                )
++                .unwrap();
++            let message_id = uuid::Uuid::new_v4().to_string();
++            self.rpc(
++                methods::REGISTER_DELEGATED_TASK,
++                json!({ "chatId": self.bot, "childChatId": worker, "messageId": message_id, "title": worker }),
++            )
++            .await
++            .unwrap();
++            let payload = SessionCommandPayload::Run { request: run_request(HarnessId::Codex, &hold(worker)), message_id };
++            self.core.doc_host.queue_command(worker, payload).unwrap();
++        }
++        self.until("the workers run", |r| {
++            workers.iter().all(|w| r.core.sessions.session_status(w).is_some_and(|s| s.status == SessionStatus::Working))
++        })
++        .await;
++        self.stage.open("bot");
++        self.waits().await;
++    }
++
++    async fn waits(&self) {
++        self.until("the bot waits on its workers", |r| {
++            r.row().is_some_and(|row| row.status == SessionStatus::Idle && row.waiting.is_some())
++        })
++        .await;
++    }
++
++    async fn report(&self, worker: &str, kind: &str, text: &str) -> Result<Value, String> {
++        self.rpc(methods::REPORT_TO_PARENT, json!({ "chatId": worker, "kind": kind, "text": text })).await
++    }
++
++    fn row(&self) -> Option<Session> {
++        self.core.sessions.session_status(&self.bot)
++    }
++
++    fn wakes(&self) -> Vec<(WakeNotice, String)> {
++        self.core
++            .doc_host
++            .open(&self.bot)
++            .unwrap()
++            .doc()
++            .read_entries()
++            .unwrap()
++            .iter()
++            .filter(|e| e.role == MessageRole::User)
++            .filter_map(|e| match &e.parts[0] {
++                MessagePart::Text { text, .. } => wake_notice(text).map(|(n, body)| (n, body.to_owned())),
++                _ => None,
++            })
++            .collect()
++    }
++
++    fn step_of(&self, worker: &str) -> Option<String> {
++        self.row()?.waiting?.on.into_iter().find(|w| w.child_chat_id.as_deref() == Some(worker))?.step
++    }
++
++    async fn until(&self, what: &str, done: impl Fn(&Self) -> bool) {
++        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
++        while !done(self) {
++            assert!(
++                tokio::time::Instant::now() < deadline,
++                "never: {what}\nbot: {:?}\ntasks: {:#?}",
++                self.row(),
++                self.core.sessions.delegations().of_parent(&self.bot),
++            );
++            tokio::time::sleep(Duration::from_millis(10)).await;
++        }
++    }
++
++    async fn past_every_wake_timer(&self) {
++        tokio::time::sleep(TIMING.coalesce + 4 * TIMING.tick).await;
++    }
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn progress_is_the_workers_current_step_and_never_wakes_the_bot() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path()).await;
++    rig.hand_out_and_wait(&["tests", "docs"]).await;
++
++    rig.report("tests", "progress", "Reading the failing logs").await.unwrap();
++    rig.until("the step shows", |r| r.step_of("tests").as_deref() == Some("Reading the failing logs")).await;
++    rig.report("tests", "progress", "Running cargo test").await.unwrap();
++    rig.until("the latest step shows", |r| r.step_of("tests").as_deref() == Some("Running cargo test")).await;
++    rig.past_every_wake_timer().await;
++
++    assert!(rig.wakes().is_empty(), "progress woke the bot: {:?}", rig.wakes());
++    let row = rig.row().unwrap();
++    assert_eq!(row.status, SessionStatus::Idle);
++    assert_eq!(rig.step_of("docs"), None, "only the worker that reported has a step");
++    rig.core.shutdown().await;
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn blocked_message_done_and_failed_each_wake_the_bot_once_with_the_report() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path()).await;
++    rig.hand_out_and_wait(&["tests", "docs"]).await;
++    let reports = [
++        ("tests", "blocked", "I need the staging password"),
++        ("tests", "message", "Three tests are flaky; carrying on"),
++        ("tests", "done", "All green on main"),
++        ("docs", "failed", "The docs site is down"),
++    ];
++    for (n, (worker, kind, text)) in reports.iter().enumerate() {
++        rig.report(worker, kind, text).await.unwrap();
++        rig.until(&format!("the {kind} report wakes the bot"), |r| r.wakes().len() == n + 1).await;
++        rig.until("the bot's wake turn ends", |r| r.row().is_some_and(|row| row.status == SessionStatus::Idle)).await;
++    }
++    rig.stage.open("tests");
++    rig.stage.open("docs");
++    rig.until("the workers' turns end", |r| {
++        ["tests", "docs"].iter().all(|w| r.core.sessions.session_status(w).is_some_and(|s| s.status == SessionStatus::Idle))
++    })
++    .await;
++    rig.past_every_wake_timer().await;
++
++    let wakes = rig.wakes();
++    assert_eq!(wakes.len(), reports.len(), "one wake per report, none after: {wakes:#?}");
++    for ((notice, body), (worker, kind, text)) in wakes.iter().zip(reports) {
++        assert!(body.contains(text), "the {kind} wake lacks its report: {body}");
++        assert_eq!(notice.tasks.len(), 1, "{kind}");
++        assert_eq!(notice.tasks[0].chat_id, worker, "{kind}");
++    }
++    let row = rig.row().unwrap();
++    assert!(row.waiting.is_none(), "done and failed end what the bot waits on: {row:?}");
++    rig.core.shutdown().await;
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_chat_nobody_handed_work_to_has_nobody_to_report_to() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path()).await;
++    let refused = rig.report(&rig.bot, "done", "Finished").await.unwrap_err();
++    assert!(refused.contains("nobody to report to"), "{refused}");
++    rig.hand_out_and_wait(&["tests"]).await;
++    rig.report("tests", "done", "All green").await.unwrap();
++    let again = rig.report("tests", "progress", "Still here").await.unwrap_err();
++    assert!(again.contains("nothing to report on"), "{again}");
++    rig.core.shutdown().await;
++}
+diff --git a/crates/mcp/src/tools.rs b/crates/mcp/src/tools.rs
+index 101413d3697b4d32e9571e5666cb0d8cdd2b9562..90aee6fce972e86681a17cd31707fc2aa9f73075 100644
+--- a/crates/mcp/src/tools.rs
++++ b/crates/mcp/src/tools.rs
+@@ -323,6 +323,25 @@ fn catalog() -> Vec<ToolDef> {
+             "required": ["task_ids"]
+         }),
+     });
++    tools.push(ToolDef {
++        name: REPORT,
++        description: REPORT_DESCRIPTION,
++        input_schema: json!({
++            "type": "object",
++            "properties": {
++                "kind": {
++                    "type": "string",
++                    "enum": ["progress", "done", "blocked", "failed", "message"],
++                    "description": "progress wakes nobody; every other kind wakes the chat that handed you the work."
++                },
++                "text": {
++                    "type": "string",
++                    "description": "For progress, one short line on what you're doing now; else what your parent needs to know."
++                }
++            },
++            "required": ["kind", "text"]
++        }),
++    });
+     tools.extend(plugins::catalog());
+     tools.extend(scheduled::catalog());
+     tools.push(search::catalog());
+@@ -343,6 +362,15 @@ const SHOW_IMAGE: &str = "show_image";
+ /// `show_visual`.
+ const WAIT_ON_BACKGROUND: &str = "wait_on_background";
+ 
++const REPORT: &str = "report";
++
++const REPORT_DESCRIPTION: &str = "\
++Tell the chat that handed you this work how it's going, without ending your turn. progress: what you're \
++doing now, one short line, shown as your current step; it wakes nobody, so use it as often as you like. \
++blocked: you can't go on without help; say exactly what you need. message: something it should know now. \
++done or failed: the work is finished, or can't be; say the outcome. Every kind but progress wakes it with \
++your text. Only a chat another chat handed work to has someone to report to.";
++
+ const WAIT_ON_BACKGROUND_DESCRIPTION: &str = "\
+ Say that you'll wait on background work you started, so this chat reads as waiting (not finished) \
+ after your turn ends, until that work ends and you're woken to carry on. Pass the ids your tools \
+@@ -599,6 +627,12 @@ struct ShowImageArgs {
+     path: String,
+ }
+ 
++#[derive(Deserialize)]
++struct ReportArgs {
++    kind: zeron_proto::ReportKind,
++    text: String,
++}
++
+ #[derive(Deserialize)]
+ struct WaitOnBackgroundArgs {
+     task_ids: Vec<String>,
+@@ -908,7 +942,7 @@ impl Tools {
+         tools
+             .into_iter()
+             .filter(|tool| match tool.name {
+-                SHOW_VISUAL | SHOW_IMAGE => in_chat,
++                SHOW_VISUAL | SHOW_IMAGE | REPORT => in_chat,
+                 WAIT_ON_BACKGROUND => waits,
+                 _ => true,
+             })
+@@ -947,6 +981,7 @@ impl Tools {
+             SHOW_VISUAL => self.show_visual(parse(args)?).await,
+             SHOW_IMAGE => self.show_image(parse(args)?).await,
+             WAIT_ON_BACKGROUND => self.wait_on_background(parse(args)?).await,
++            REPORT => self.report(parse(args)?).await,
+             plugins::CREATE_PLUGIN => return self.create_plugin(args).await,
+             plugins::LIST_PLUGINS => return self.list_plugins().await,
+             plugins::DESCRIBE_ELEMENTS => return self.describe_elements().await,
+@@ -1817,6 +1852,21 @@ impl Tools {
+         }))
+     }
+ 
++    async fn report(&self, args: ReportArgs) -> anyhow::Result<Value> {
++        let chat_id = self.zeron.origin().chat_id.clone().context("Only a chat's agent reports")?;
++        self.zeron
++            .call(
++                zeron_rpc::methods::REPORT_TO_PARENT,
++                json!({ "chatId": chat_id, "kind": args.kind, "text": args.text }),
++            )
++            .await?;
++        let message = match args.kind {
++            zeron_proto::ReportKind::Progress => "Recorded as your current step. Nobody was woken.",
++            _ => "Your parent chat is woken with it.",
++        };
++        Ok(json!({ "message": message }))
++    }
++
+     async fn wait_on_background(&self, args: WaitOnBackgroundArgs) -> anyhow::Result<Value> {
+         let chat_id = self
+             .zeron
+@@ -2338,6 +2388,10 @@ mod tests {
+                     self.writes.lock().unwrap().push((method.into(), params.clone()));
+                     RpcReply::Value(json!({ "ok": params["taskId"] != "nope" }))
+                 }
++                methods::REPORT_TO_PARENT => {
++                    self.writes.lock().unwrap().push((method.into(), params.clone()));
++                    RpcReply::Value(json!({ "ok": true }))
++                }
+                 methods::LIST_DELEGATED_TASKS => RpcReply::Value(json!([{
+                     "taskId": "t1", "parentChatId": "chat-alpha-1", "parentTurnId": "turn",
+                     "childChatId": "chat-beta-2", "targetDeviceId": "dev-remote", "messageId": "m",
+@@ -3229,6 +3283,26 @@ mod tests {
+         tools(world.clone(), origin(chat))
+     }
+ 
++    #[tokio::test]
++    async fn a_worker_reports_to_its_parent_as_its_own_chat() {
++        let world = Arc::new(World::default());
++        let worker = tools_from(&world, "chat-beta-2");
++        worker
++            .call("report", json!({ "kind": "blocked", "text": "I need the staging password" }))
++            .await
++            .unwrap();
++        let writes = world.writes.lock().unwrap().clone();
++        assert_eq!(
++            writes,
++            vec![(
++                methods::REPORT_TO_PARENT.to_owned(),
++                json!({ "chatId": "chat-beta-2", "kind": "blocked", "text": "I need the staging password" })
++            )]
++        );
++        worker.call("report", json!({ "kind": "later", "text": "x" })).await.unwrap_err();
++        assert!(!tools(world, Origin::default()).has("report"), "only an agent in a chat has a parent");
++    }
++
+     #[tokio::test]
+     async fn a_chat_creates_chats_with_no_more_access_than_its_own() {
+         let supervised = json!({
+diff --git a/crates/proto/src/delegation.rs b/crates/proto/src/delegation.rs
+index fca3f9462489ad1e204072d07181edf7c24e8b2a..d77e91d8fe33b7c8c912703e8470f4f950543e13 100644
+--- a/crates/proto/src/delegation.rs
++++ b/crates/proto/src/delegation.rs
+@@ -87,6 +87,29 @@ pub struct DelegationBaseline {
+     pub last_outcome_at: Option<DateTime<Utc>>,
+ }
+ 
++/// What a child's `report` says.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub enum ReportKind {
++    /// Recorded as its current step; wakes nobody.
++    Progress,
++    Done,
++    Blocked,
++    Failed,
++    Message,
++}
++
++/// A `blocked` or `message` report, until its parent is woken with it.
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct ChildReport {
++    pub kind: ReportKind,
++    pub text: String,
++    /// The wake telling the parent, once sent.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub message_id: Option<String>,
++}
++
+ /// A child's open question that a queued wake tells the parent about.
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(rename_all = "camelCase")]
+@@ -136,6 +159,12 @@ pub struct DelegatedTask {
+     pub result: Option<String>,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub input: Option<DelegatedInput>,
++    /// The child's latest progress report.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub step: Option<String>,
++    /// What the child reported that wakes its parent and hasn't yet.
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub reports: Vec<ChildReport>,
+ }
+ 
+ impl DelegatedTask {
+@@ -177,6 +206,8 @@ pub enum WakeKind {
+     Results,
+     /// A child asks something its parent may answer.
+     Question,
++    /// A running child reported it's blocked, or has something to say.
++    Report,
+ }
+ 
+ /// One child a wake message is about.
+@@ -208,6 +239,7 @@ pub fn wake_message(notice: &WakeNotice, body: &str) -> String {
+     let kind = match notice.kind {
+         WakeKind::Results => "results",
+         WakeKind::Question => "question",
++        WakeKind::Report => "report",
+     };
+     let head = serde_json::to_string(notice).unwrap_or_default();
+     format!("{PREFIX}{kind} {head}]\n\n{}", quote_wakes(body))
+diff --git a/crates/proto/src/entities.rs b/crates/proto/src/entities.rs
+index 46fc74d21eb479ca104059063de3a837429c8dfe..b77edab59b0a953a5c70e10f00476bc03674ecb4 100644
+--- a/crates/proto/src/entities.rs
++++ b/crates/proto/src/entities.rs
+@@ -706,6 +706,9 @@ pub struct WaitingOn {
+     /// When it was handed over.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub started_at: Option<DateTime<Utc>>,
++    /// What the child says it's doing now: its latest progress report.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub step: Option<String>,
+ }
+ 
+ impl WaitingOn {
+@@ -719,6 +722,7 @@ impl WaitingOn {
+             device_id: None,
+             harness: None,
+             started_at: None,
++            step: None,
+         }
+     }
+ }
+diff --git a/crates/proto/src/lib.rs b/crates/proto/src/lib.rs
+index 72e02e80caecfd383af4b0f6c71bba5e3233a127..b35a77f6367835c13f3077ffe52686438f2207ae 100644
+--- a/crates/proto/src/lib.rs
++++ b/crates/proto/src/lib.rs
+@@ -35,8 +35,8 @@ pub mod workspace;
+ pub use agent::*;
+ pub use cloud::*;
+ pub use delegation::{
+-    CohortDisposition, CompletionWake, DelegatedInput, DelegatedStatus, DelegatedTask, DelegatedTaskView,
+-    DelegationBaseline, DelegationMode, DeliveryState, WakeItem, WakeKind, WakeNotice,
++    ChildReport, CohortDisposition, CompletionWake, DelegatedInput, DelegatedStatus, DelegatedTask, DelegatedTaskView,
++    DelegationBaseline, DelegationMode, DeliveryState, ReportKind, WakeItem, WakeKind, WakeNotice,
+ };
+ pub use entities::*;
+ pub use mcp::*;
+diff --git a/crates/rpc/src/lib.rs b/crates/rpc/src/lib.rs
+index e1999e28358452628b7966ded83bb2b1097fb516..5eb5f2af0455779e99b251feac1ec1fec0e0db42 100644
+--- a/crates/rpc/src/lib.rs
++++ b/crates/rpc/src/lib.rs
+@@ -371,6 +371,10 @@ pub mod methods {
+     /// `{chatId}` → `[DelegatedTaskView]`, oldest first. Relay-forwardable, to
+     /// the parent's host.
+     pub const LIST_DELEGATED_TASKS: &str = "ListDelegatedTasks";
++    /// `{chatId, kind, text}` → `{ok}`: the child chat `chatId` reports on the
++    /// task its parent handed it (`ReportKind`). An agent's always names its
++    /// own chat. Sent on to the parent's host.
++    pub const REPORT_TO_PARENT: &str = "ReportToParent";
+     /// → `{enabled, chosen}`; `{enabled}` sets it: whether this device's
+     /// agents delegate in the background. Relay-forwardable.
+     pub const GET_ASYNC_DELEGATION: &str = "GetAsyncDelegation";
+@@ -1002,6 +1006,7 @@ pub fn agent_allowed(method: &str) -> bool {
+             | methods::UPDATE_DELEGATED_TASK
+             | methods::NOTE_HANDED
+             | methods::LIST_DELEGATED_TASKS
++            | methods::REPORT_TO_PARENT
+             // Commands on any of the person's devices (Zeron MCP's
+             // run_command & co.): full access only (the engine's agent gate).
+             | methods::RUN_COMMAND
+diff --git a/crates/rpc/src/server.rs b/crates/rpc/src/server.rs
+index 6ce9848764193405289db94fa9656d70d8dfcbfe..ba4cda259d681d72b98a9c9eee0dd95aa44ab447 100644
+--- a/crates/rpc/src/server.rs
++++ b/crates/rpc/src/server.rs
+@@ -303,7 +303,7 @@ pub(crate) struct AgentGuard {
+ 
+ /// Methods that act on the calling chat, named by `chatId`: for a pinned
+ /// agent ([`agent_service`]), only its own.
+-const CALLING_CHAT_METHODS: [&str; 7] = [
++const CALLING_CHAT_METHODS: [&str; 8] = [
+     crate::methods::PUBLISH_VISUAL,
+     crate::methods::PUBLISH_IMAGE,
+     crate::methods::AWAIT_BACKGROUND,
+@@ -311,6 +311,7 @@ const CALLING_CHAT_METHODS: [&str; 7] = [
+     crate::methods::UPDATE_DELEGATED_TASK,
+     crate::methods::NOTE_HANDED,
+     crate::methods::LIST_DELEGATED_TASKS,
++    crate::methods::REPORT_TO_PARENT,
+ ];
+ 
+ /// The service as one run's agent reaches it: only [`crate::agent_allowed`]
+-- 
+2.50.1
+
