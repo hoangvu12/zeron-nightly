@@ -1,0 +1,718 @@
+From ccd6c68a000e2b5d03489271ebb4d765402be96d Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hoangvu12@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 20:22:29 +0000
+Subject: [PATCH] Group chats: the bot answering reacts while the others listen
+ and turn toward it; those that passed rest
+
+---
+ apps/zgx/ui/chat_fixture.luau           |  45 +++++++++
+ apps/zgx/ui/ds/character.luau           |  82 ++++++++++++++--
+ apps/zgx/ui/ds/character_view.luau      |  42 ++++++++
+ apps/zgx/ui/ds/group_room.luau          |  96 ++++++++++++++++++
+ apps/zgx/ui/ds/locale_en.luau           |   5 +
+ apps/zgx/ui/ds/transcript.luau          |   9 ++
+ apps/zgx/ui/locales/en.json             |   7 +-
+ apps/zgx/ui/locales/zh-Hans.json        |   7 +-
+ apps/zgx/ui/screens/chat/session.luau   |   4 +
+ apps/zgx/ui/screens/groups/room.luau    |  74 ++++++++++++++
+ apps/zgx/ui/tests/group_seats.test.luau | 125 ++++++++++++++++++++++++
+ apps/zgx/ui/tests/groups.test.luau      |  20 ++++
+ 12 files changed, 504 insertions(+), 12 deletions(-)
+ create mode 100644 apps/zgx/ui/ds/group_room.luau
+ create mode 100644 apps/zgx/ui/screens/groups/room.luau
+ create mode 100644 apps/zgx/ui/tests/group_seats.test.luau
+
+diff --git a/apps/zgx/ui/chat_fixture.luau b/apps/zgx/ui/chat_fixture.luau
+index 6cd831c21429039f683cf693aa4d78cd3b143558..88bc85352e542f745f0e61851d19ee6754057367 100644
+--- a/apps/zgx/ui/chat_fixture.luau
++++ b/apps/zgx/ui/chat_fixture.luau
+@@ -359,6 +359,51 @@ do
+ 			}
+ 		end,
+ 	}
++	ui.command {
++		id = "group_answering",
++		title = "s2 is a group chat whose round is on Lint's turn",
++		run = function()
++			require("@account/bots").now:set {
++				{ chatId = "atlas", name = "Atlas", role = "", createdAt = 1 },
++				{ chatId = "patchy", name = "Patchy", role = "", createdAt = 2 },
++				{ chatId = "lint", name = "Lint", role = "", createdAt = 3 },
++			}
++			require("@account/groups").now:set {
++				{ chatId = "s2", name = "Nightly plan", members = { "atlas", "patchy", "lint" }, lead = "atlas", seats = { atlas = "x1", patchy = "x2", lint = "x3" }, createdAt = 1 },
++			}
++			local now = table.clone(sessions.now:peek() :: any)
++			local chats = table.clone(now.chats or {})
++			table.insert(chats, { id = "x1", title = "Atlas", device = "mac", status = "done", updated = 10, created = 1 })
++			table.insert(chats, { id = "x2", title = "Patchy", device = "mac", updated = 10, created = 1 })
++			table.insert(chats, { id = "x3", title = "Lint", device = "mac", status = "working", updated = 10, created = 1 })
++			now.chats = chats
++			sessions.now:set(now)
++			store.messages:set {
++				{ id = "g0", role = "user", text = "What breaks in 0.4?" },
++				{ id = "group.said.atlas.1", role = "group", speech = "said", bot = "atlas", text = "The updater moves." },
++				{ id = "group.passed.patchy.2", role = "group", speech = "passed", bot = "patchy", text = "" },
++			}
++		end,
++	}
++	ui.command {
++		id = "group_wrapped_up",
++		title = "s2's round ends and Atlas wraps it up",
++		run = function()
++			local now = table.clone(sessions.now:peek() :: any)
++			local chats = {}
++			for _, c in now.chats do
++				table.insert(chats, if c.id == "x3" then table.clone(c) else c)
++				if c.id == "x3" then
++					chats[#chats].status = "done"
++				end
++			end
++			now.chats = chats
++			sessions.now:set(now)
++			store.messages:push { id = "group.passed.lint.3", role = "group", speech = "passed", bot = "lint", text = "" }
++			store.messages:push { id = "group.ended..4", role = "group", speech = "ended", bot = "", text = "" }
++			store.messages:push { id = "group.wrapup.atlas.5", role = "group", speech = "wrapup", bot = "atlas", text = "Ship Monday." }
++		end,
++	}
+ 	-- s2 was woken with what they came to.
+ 	ui.command {
+ 		id = "delegated_woke",
+diff --git a/apps/zgx/ui/ds/character.luau b/apps/zgx/ui/ds/character.luau
+index cd161aa0449a30040f2fa371a302eec0ac810db0..50223b2fd57a68d05793b4e9266ac75aa631e27a 100644
+--- a/apps/zgx/ui/ds/character.luau
++++ b/apps/zgx/ui/ds/character.luau
+@@ -5,6 +5,7 @@ local rad, sin, cos, abs, max, min, sqrt, pi, exp = math.rad, math.sin, math.cos
+ export type Look = { shape: string, color: string }
+ export type State = "idle" | "thinking" | "working" | "waiting" | "needs_you" | "done" | "failed"
+ export type Mode = "still" | "live"
++export type Seat = "speaking" | "listening" | "passed"
+ export type Pose = { yaw: number, pitch: number, roll: number, px: number, py: number, scale: number, sqx: number, sqy: number }
+ export type Frame = {
+ 	pose: Pose,
+@@ -484,6 +485,16 @@ clip("entrance", 1.4, {
+ 	{ 0.8, "in", { sqx = 1.08, sqy = 0.9 } }, { 1.0, "out", {} }, { 1.4, "hold" },
+ }, { face = "happy", faces = { { 1.25, "neutral" } } })
+ 
++clip("speaking", 2.4, {
++	{ 0, "io", {} }, { 0.3, "ov", { pitch = 16, sqx = 0.97, sqy = 1.05 } }, { 0.6, "io", { pitch = 2, yaw = 10 } },
++	{ 0.9, "ov", { pitch = 14, yaw = 34, sqy = 1.04 } }, { 1.3, "io", { pitch = 4, yaw = 28, roll = 10 } },
++	{ 1.6, "ov", { pitch = 18, yaw = 14, sqx = 1.04, sqy = 0.97 } }, { 2.0, "io", { pitch = 6 } }, { 2.4, "io", {} },
++}, { faces = { { 0.95, "happy" }, { 1.5, "neutral" } }, blinks = { 2.1 } })
++clip("turn_up", 0.62, {
++	{ 0, "io", {} }, { 0.12, "out", { sqx = 1.1, sqy = 0.9 } }, { 0.32, "out", { py = 0.22, pitch = 14, sqx = 0.94, sqy = 1.08 } },
++	{ 0.5, "in", { sqx = 1.06, sqy = 0.94 } }, { 0.62, "out", {} },
++}, { face = "surprised", faces = { { 0.45, "neutral" } }, blinks = {} })
++
+ local POOLS: { [string]: { string } } = {
+ 	idle = { "idle", "idle_b", "idle_c" },
+ 	thinking = { "thinking" },
+@@ -678,6 +689,19 @@ local REACT: { [string]: string } = {
+ M.REACTION = 1.8
+ local REST_IN = 0.4
+ 
++local function to_side(cp: Pose, reach: number): Pose
++	return posed({
++		yaw = cp.yaw - REST.yaw + SIDE_REST.yaw,
++		pitch = cp.pitch - REST.pitch + SIDE_REST.pitch,
++		roll = cp.roll - REST.roll + SIDE_REST.roll,
++		px = cp.px,
++		py = min(cp.py, reach),
++		scale = min(cp.scale, 1.04),
++		sqx = min(cp.sqx, 1.1),
++		sqy = min(cp.sqy, 1.08),
++	}, SIDE_REST)
++end
++
+ local function rest_of(state: State): (Pose, string, boolean)
+ 	local s = STILL[state] or STILL.idle
+ 	return posed(s.pose, SIDE_REST), s.face, s.speed == true
+@@ -706,16 +730,7 @@ function M.still(state: State, seed: number, t: number, since: number?): Frame
+ 	local v = if since then t - since else math.huge
+ 	if v >= 0 and v < M.REACTION then
+ 		local cp, cface, clid = sample(CLIPS[REACT[state]], v)
+-		local reacting = posed({
+-			yaw = cp.yaw - REST.yaw + SIDE_REST.yaw,
+-			pitch = cp.pitch - REST.pitch + SIDE_REST.pitch,
+-			roll = cp.roll - REST.roll + SIDE_REST.roll,
+-			px = cp.px,
+-			py = min(cp.py, 0.16),
+-			scale = min(cp.scale, 1.04),
+-			sqx = min(cp.sqx, 1.1),
+-			sqy = min(cp.sqy, 1.08),
+-		}, SIDE_REST)
++		local reacting = to_side(cp, 0.16)
+ 		local into = (v - (M.REACTION - REST_IN)) / REST_IN
+ 		pose = if into > 0 then blend(reacting, pose, EASE.io(into)) else reacting
+ 		if into <= 0.5 then
+@@ -727,6 +742,53 @@ function M.still(state: State, seed: number, t: number, since: number?): Frame
+ 	return { pose = pose, face = face, lid = lid, u = t, hide_body = false, k = 1, speed = speed }
+ end
+ 
++M.SEATS = { "speaking", "listening", "passed" } :: { Seat }
++
++local NOD_EVERY, NOD, TURN_TO = 5, 0.5, 0.4
++
++local function seated(seat: Seat, seed: number, t: number, toward: number, since: number?): (Pose, string, number)
++	if seat == "speaking" then
++		local v = if since then t - since else math.huge
++		if v >= 0 and v < CLIPS.turn_up.len then
++			local cp, face, lid = sample(CLIPS.turn_up, v)
++			return to_side(cp, 0.22), face, lid
++		end
++		local u = if since then v - CLIPS.turn_up.len else t
++		local cp, face, lid = sample(CLIPS.speaking, u % CLIPS.speaking.len)
++		return to_side(cp, 0.16), face, lid
++	elseif seat == "passed" then
++		return posed({ yaw = 8, pitch = -8, roll = -8, py = -0.04 }, SIDE_REST), "calm", 1
++	end
++	local pose = posed(if toward == 0 then {} else { yaw = 50 * toward, pitch = 10, roll = 10 * toward }, SIDE_REST)
++	local nod = (t + seed * BLINK_SHIFT_PER_SEED) % NOD_EVERY
++	if nod < NOD then
++		pose.pitch -= 12 * sin(pi * nod / NOD)
++	end
++	return pose, "neutral", lid_open(blink_phase(seed, t))
++end
++
++-- A face at its seat in a group chat at `t` seconds: speaking, listening
++-- (turned `toward` the speaker: -1 to its left, 1 to its right, 0 none) or
++-- passed. `change`: the seat and direction it had until `change.at`.
++function M.seat(seat: Seat, seed: number, t: number, toward: number, change: { seat: Seat, toward: number, at: number }?): Frame
++	local since = if change and change.seat ~= seat then change.at else nil
++	local pose, face, lid = seated(seat, seed, t, toward, since)
++	if change then
++		local v = t - change.at
++		local was_pose, was_face = seated(change.seat, seed, change.at, change.toward, nil)
++		if v >= 0 and v < TURN_TO then
++			pose = blend(was_pose, pose, EASE.io(v / TURN_TO))
++			if was_face ~= face then
++				lid = min(lid, lid_open(v))
++				if v < 0.11 then
++					face = was_face
++				end
++			end
++		end
++	end
++	return { pose = pose, face = face, lid = lid, u = t, hide_body = false, k = 1 }
++end
++
+ local STILL_REACH_PER_RADIUS, LIVE_RADIUS_PER_SIZE, LIVE_BOX_PER_SIZE = 1.5, 0.46, 2.7
+ 
+ function M.box(size: number, mode: Mode): number
+diff --git a/apps/zgx/ui/ds/character_view.luau b/apps/zgx/ui/ds/character_view.luau
+index 8901706ef6c48ed35d7cde842458d6518b2a3b94..9ebba0242e246728939331b8beaf7fe70ad24d94 100644
+--- a/apps/zgx/ui/ds/character_view.luau
++++ b/apps/zgx/ui/ds/character_view.luau
+@@ -6,6 +6,10 @@
+ --                                               entrance, then idle)
+ --   CharacterView.Still { look, state, size }   sitting still: it blinks, and
+ --                                               reacts once as its state changes
++--   CharacterView.Seat { look, seat, toward, size }
++--                                               at its seat in a group chat:
++--                                               speaking, listening turned
++--                                               toward the speaker, or passed
+ --
+ -- `look` and `state` are functions, followed. `size` is the face's box in
+ -- points; a live face draws in a larger box centred on it (Character.box),
+@@ -16,6 +20,7 @@ local prefers = require("./prefers")
+ 
+ type Look = Character.Look
+ type State = Character.State
++type Seat = Character.Seat
+ 
+ local max, min = math.max, math.min
+ 
+@@ -171,4 +176,41 @@ M.Still = ui.component(function(props: Props): Node
+ 	}
+ end)
+ 
++export type SeatProps = {
++	look: () -> Look,
++	seat: () -> Seat,
++	toward: () -> number,
++	size: number,
++	seed: number?,
++}
++
++M.Seat = ui.component(function(props: SeatProps): Node
++	local size = props.size
++	local seed = props.seed or 1
++	local tick = frame_clock(function(): boolean
++		return not reduced_motion()
++	end)
++	local born = seconds()
++	local change: { seat: Seat, toward: number, at: number }? = nil
++	local last: { seat: Seat, toward: number }? = nil
++	return ui.canvas {
++		w = size,
++		h = size,
++		shrink = 0,
++		draw = function(c: any)
++			tick:get()
++			local still = reduced_motion()
++			local t = if still then Character.eyes_open_at(seed) else seconds() - born
++			local seat, toward = props.seat(), props.toward()
++			if still then
++				change = nil
++			elseif last and (last.seat ~= seat or last.toward ~= toward) then
++				change = { seat = last.seat, toward = last.toward, at = t }
++			end
++			last = { seat = seat, toward = toward }
++			Character.paint_into(c, Character.marks(props.look(), Character.seat(seat, seed, t, toward, change), size, "still"))
++		end,
++	}
++end)
++
+ return M
+diff --git a/apps/zgx/ui/ds/group_room.luau b/apps/zgx/ui/ds/group_room.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..1fc81d5cdf28a285d868f67a19808a0e12d86291
+--- /dev/null
++++ b/apps/zgx/ui/ds/group_room.luau
+@@ -0,0 +1,96 @@
++local Character = require("@self/character")
++local CharacterView = require("@self/character_view")
++local locale = require("@self/locale")
++
++local M = {}
++
++export type Seat = { bot: string, name: string, look: Character.Look, seat: Character.Seat, toward: number }
++export type Room = { seats: { Seat }, speaker: string?, wrapping: boolean }
++
++local FACE, RING = 22, 2
++
++local LABEL: { [Character.Seat]: string } = {
++	speaking = "ds.transcript.group_seat_speaking",
++	listening = "ds.transcript.group_seat_listening",
++	passed = "ds.transcript.group_seat_passed",
++}
++
++local function face(now: State<Seat>): Node
++	local bot = now:peek().bot
++	local function seat(): Character.Seat
++		return now:get().seat
++	end
++	return ui.div {
++		role = "img",
++		label = function(): string
++			return locale.s(LABEL[seat()], { name = now:get().name })
++		end,
++		p = ui.raw(RING, "the ring's own width, clear of the face"),
++		rounded = "$radius.full",
++		border = RING,
++		border_color = function(): string
++			return if seat() == "speaking" then "$accent" else "transparent"
++		end,
++		opacity = function(): number
++			return if seat() == "passed" then 0.45 else 1
++		end,
++		CharacterView.Seat {
++			look = function(): Character.Look
++				return now:get().look
++			end,
++			seat = seat,
++			toward = function(): number
++				return now:get().toward
++			end,
++			size = FACE,
++			seed = Character.seed_of(bot),
++		},
++	}
++end
++
++M.Room = ui.component(function(props: { room: () -> Room? }): Node
++	local seats = ui.computed(function(): { Seat }
++		local r = props.room()
++		return if r then r.seats else {}
++	end)
++	local function speaking(): string?
++		local r = props.room()
++		if not r or not r.speaker then
++			return nil
++		end
++		return locale.s(if r.wrapping then "ds.transcript.group_wrapping_up" else "ds.transcript.group_answering", { name = r.speaker })
++	end
++	return ui.row {
++		class = "message message-group-room",
++		w_full = true,
++		gap = "$space.2",
++		items = "center",
++		pt = "$space.2",
++		ui.each(seats, function(_: Seat, _i: number, now: State<Seat>): Node
++			return face(now)
++		end, {
++			key = function(s: Seat): string
++				return s.bot
++			end,
++			gap = "$space.1",
++			items = "center",
++		}),
++		ui.show(function(): boolean
++			return speaking() ~= nil
++		end, ui.div {
++			px = "$space.3",
++			py = "$space.1",
++			rounded = "$radius.full",
++			bg = "$zeron.prose.bubble.bg",
++			ui.text {
++				function(): string
++					return speaking() or ""
++				end,
++				text_size = "$font.size.sm",
++				color = "$text.tertiary",
++			},
++		}),
++	}
++end)
++
++return M
+diff --git a/apps/zgx/ui/ds/locale_en.luau b/apps/zgx/ui/ds/locale_en.luau
+index 8ecf49bd4f6b2024745305802d0986633050322e..ceb83227a42b0d49813047c48fbd2d7e03013ecf 100644
+--- a/apps/zgx/ui/ds/locale_en.luau
++++ b/apps/zgx/ui/ds/locale_en.luau
+@@ -607,6 +607,11 @@ return {
+ 	["ds.transcript.group_round_ended"] = "Nobody had more to add · round ended",
+ 	["ds.transcript.group_wrap_up"] = "Wrap-up",
+ 	["ds.transcript.group_lead"] = "Lead",
++	["ds.transcript.group_answering"] = "{name} is answering…",
++	["ds.transcript.group_wrapping_up"] = "{name} is wrapping up…",
++	["ds.transcript.group_seat_speaking"] = "{name}, answering",
++	["ds.transcript.group_seat_listening"] = "{name}, listening",
++	["ds.transcript.group_seat_passed"] = "{name}, passed",
+ 	["ds.transcript.several_messages"] = "Several messages",
+ 	["ds.transcript.two_names"] = "{first} and {final}",
+ 	["ds.transcript.n_messages"] = "{n} messages",
+diff --git a/apps/zgx/ui/ds/transcript.luau b/apps/zgx/ui/ds/transcript.luau
+index a46239046f9d748d5bf51078cdda50aa8952562f..54555a3bda0659c5a98b0d29d29ca44e5a84f44b 100644
+--- a/apps/zgx/ui/ds/transcript.luau
++++ b/apps/zgx/ui/ds/transcript.luau
+@@ -46,6 +46,7 @@ local Icon = require("@self/icon")
+ local Markdown = require("@self/markdown")
+ local Character = require("@self/character")
+ local CharacterView = require("@self/character_view")
++local GroupRoom = require("@self/group_room")
+ local UserMessage = require("@self/user_message")
+ local Lightbox = require("@self/lightbox")
+ local ReplyPicture = require("@self/reply_picture")
+@@ -238,6 +239,7 @@ export type Props = {
+ 	-- isn't a bot's): drawn as handoff rows in place of the tree.
+ 	workers: ((chats: { string }) -> { WorkerRows.Worker }?)?,
+ 	speaker: ((bot: string) -> { name: string, look: Character.Look }?)?,
++	group_room: (() -> GroupRoom.Room?)?,
+ 	-- Those links' context menus where they aren't the web's (ds/markdown's
+ 	-- `link_menu`).
+ 	link_menu: ((target: string) -> { Markdown.LinkEntry }?)?,
+@@ -3092,6 +3094,13 @@ local function Transcript(props: Props): Node
+ 						waiting_line(state, props.on_retry, props.on_discard, props.turn_state),
+ 					}
+ 					else reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = props.open_link, link_menu = props.link_menu, link_chip = props.link_chip, open_subagent = props.on_open_subagent, chat_of = props.chat_of, open_chat = props.open_sender, scheduled_line = props.scheduled_line, edit_scheduled = props.edit_scheduled, routine = props.routine, workers = props.workers, find = find_for }),
++				if props.group_room
++					then ui.show(function(): boolean
++						return last() and (props.group_room :: () -> GroupRoom.Room?)() ~= nil
++					end, function(): Node
++						return GroupRoom.Room { room = props.group_room }
++					end)
++					else nil,
+ 			},
+ 		}
+ 	end
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 695307e1887e28dfb56eae9f046a30b0e1fdf802..b61997c3fcc5d4cd02f16eed24b84bc7f2bdecaf 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -818,7 +818,12 @@
+       "group_passed": "passed",
+       "group_round_ended": "Nobody had more to add · round ended",
+       "group_wrap_up": "Wrap-up",
+-      "group_lead": "Lead"
++      "group_lead": "Lead",
++      "group_answering": "{name} is answering…",
++      "group_wrapping_up": "{name} is wrapping up…",
++      "group_seat_speaking": "{name}, answering",
++      "group_seat_listening": "{name}, listening",
++      "group_seat_passed": "{name}, passed"
+     },
+     "user_message": {
+       "open_named": "Open {name}",
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index ba76ae94a4f30d64e1e091be37643369ed248b14..177c8d6e81ba4372290c2e49186fade9a3a47224 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -818,7 +818,12 @@
+       "group_passed": "跳过",
+       "group_round_ended": "没人要补充 · 本轮结束",
+       "group_wrap_up": "总结",
+-      "group_lead": "主持"
++      "group_lead": "主持",
++      "group_answering": "{name} 正在回答…",
++      "group_wrapping_up": "{name} 正在总结…",
++      "group_seat_speaking": "{name}，正在回答",
++      "group_seat_listening": "{name}，在听",
++      "group_seat_passed": "{name}，已跳过"
+     },
+     "user_message": {
+       "open_named": "打开 {name}",
+diff --git a/apps/zgx/ui/screens/chat/session.luau b/apps/zgx/ui/screens/chat/session.luau
+index 7dbaaf96a451e280097a9b00e31333d18583e43e..d547c4580666c6b14bf5d9fe53b11ca54e136d91 100644
+--- a/apps/zgx/ui/screens/chat/session.luau
++++ b/apps/zgx/ui/screens/chat/session.luau
+@@ -12,6 +12,7 @@ local ds = require("@ds")
+ local scheduled_actions = require("@app/screens/scheduled/actions")
+ local bot_workers = require("@app/screens/bots/workers")
+ local group_speaker = require("@app/screens/groups/speaker")
++local group_room = require("@app/screens/groups/room")
+ local T = require("@ds/transcript")
+ local store = require("@app/screens/chat/store")
+ local route = require("@app/screens/shell/route")
+@@ -322,6 +323,9 @@ local function Session(id: Id?): Node
+ 							return bot_workers.rows(which(), chats)
+ 						end,
+ 						speaker = group_speaker.of,
++						group_room = function(): any
++							return group_room.of(which(), store.messages:get())
++						end,
+ 						open_sender = function(chat: string, title: string)
+ 							local s = which()
+ 							if s then
+diff --git a/apps/zgx/ui/screens/groups/room.luau b/apps/zgx/ui/screens/groups/room.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..723b91db49c53f35fe427fc24b032e92c7b41553
+--- /dev/null
++++ b/apps/zgx/ui/screens/groups/room.luau
+@@ -0,0 +1,74 @@
++local groups = require("@account/groups")
++local sessions = require("@account/sessions")
++local Character = require("@ds/character")
++local GroupRoom = require("@ds/group_room")
++local speaker = require("./speaker")
++
++local M = {}
++
++local ANSWERING = { working = true, connecting = true }
++
++local function round_since_owner(messages: { any }): { any }?
++	for i = #messages, 1, -1 do
++		local m = messages[i]
++		if m.role == "group" and m.speech == "wrapup" then
++			return nil
++		elseif m.role == "user" then
++			return table.move(messages, i + 1, #messages, 1, {})
++		end
++	end
++	return nil
++end
++
++function M.of(chat: string?, messages: { any }): GroupRoom.Room?
++	local group = nil
++	for _, g in groups.now:get() do
++		if g.chatId == chat then
++			group = g
++		end
++	end
++	local round = if group then round_since_owner(messages) else nil
++	if not group or not round then
++		return nil
++	end
++	local last_speech: { [string]: string } = {}
++	local ended = false
++	for _, m in round do
++		if m.role == "group" then
++			if m.speech == "ended" then
++				ended = true
++			elseif m.bot then
++				last_speech[m.bot] = m.speech
++			end
++		end
++	end
++	local status: { [string]: string } = {}
++	for _, c in sessions.now:get().chats do
++		status[c.id] = c.status or ""
++	end
++	local at: number? = nil
++	for i, bot in group.members do
++		local seat = group.seats[bot]
++		if seat and ANSWERING[status[seat] or ""] then
++			at = i
++		end
++	end
++	local seats: { GroupRoom.Seat } = {}
++	for i, bot in group.members do
++		local who = speaker.of(bot)
++		table.insert(seats, {
++			bot = bot,
++			name = if who then who.name else bot,
++			look = if who then who.look else Character.look(bot, nil, nil),
++			seat = if i == at then "speaking" elseif last_speech[bot] == "passed" then "passed" else "listening",
++			toward = if at and i ~= at then math.sign(at - i) else 0,
++		})
++	end
++	return {
++		seats = seats,
++		speaker = if at then seats[at].name else nil,
++		wrapping = ended and at ~= nil and group.members[at] == group.lead,
++	}
++end
++
++return M
+diff --git a/apps/zgx/ui/tests/group_seats.test.luau b/apps/zgx/ui/tests/group_seats.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..f743f7038a580efd3ebefebeaa7e432146c19947
+--- /dev/null
++++ b/apps/zgx/ui/tests/group_seats.test.luau
+@@ -0,0 +1,125 @@
++local Character = require("@ds/character")
++
++local FACE = 26
++local EYE = "#ffffff"
++
++local function centre(marks: { any }, eyes: boolean): (number, number, number)
++	local sx, n, top, bottom = 0, 0, math.huge, -math.huge
++	for _, m in marks do
++		if m.kind == "fill" and (string.sub(tostring(m.color), 1, 7) == EYE) == eyes then
++			for _, p in m.pts do
++				sx += p[1]
++				n += 1
++				top = math.min(top, p[2])
++				bottom = math.max(bottom, p[2])
++			end
++		end
++	end
++	return sx / math.max(n, 1), bottom - top, n
++end
++
++local function gaze(look: Character.Look, f: Character.Frame): number
++	local marks = Character.marks(look, f, FACE, "still")
++	local body_x = centre(marks, false)
++	local eyes_x = centre(marks, true)
++	return eyes_x - body_x
++end
++
++local function picture(marks: { any }): string
++	local out: { string } = {}
++	for _, m in marks do
++		local line = { m.kind, tostring(m.color) }
++		if m.kind == "fill" then
++			for _, p in m.pts do
++				table.insert(line, string.format("%.1f,%.1f", p[1], p[2]))
++			end
++		else
++			table.insert(line, string.format("%.1f,%.1f,%.1f", m.x, m.y, m.r))
++		end
++		table.insert(out, table.concat(line, " "))
++	end
++	return table.concat(out, "\n")
++end
++
++local function eyes_open(look: Character.Look, f: Character.Frame): number
++	local _, height = centre(Character.marks(look, f, FACE, "still"), true)
++	return height
++end
++
++test("Group seats: a listener turns toward whoever is speaking, left or right", function()
++	for _, shape in Character.SHAPES do
++		local look = Character.look("seed", shape, "violet")
++		local to_right = gaze(look, Character.seat("listening", 3, 2, 1, nil))
++		local to_left = gaze(look, Character.seat("listening", 3, 2, -1, nil))
++		expect(if to_right > to_left + FACE * 0.05 then nil else `{shape}: eyes at {to_left} looking left, {to_right} looking right`).to_be_nil()
++	end
++end)
++
++test("Group seats: the speaker keeps moving; a listener holds but for blinks and nods; a bot that passed rests with its eyes shut", function()
++	local look = Character.look("seed", "drop", "amber")
++	local function frames(seat: Character.Seat): (number, number)
++		local seen, distinct, most = {}, 0, 0
++		for step = 0, 60 do
++			local p = picture(Character.marks(look, Character.seat(seat, 2, 10 + step * 0.05, 1, nil), FACE, "still"))
++			if not seen[p] then
++				seen[p] = 0
++				distinct += 1
++			end
++			seen[p] += 1
++			most = math.max(most, seen[p])
++		end
++		return distinct, most
++	end
++	local speaking_frames = frames("speaking")
++	local _, listening_at_rest = frames("listening")
++	expect(speaking_frames > 30).to_be(true)
++	expect(listening_at_rest >= 40).to_be(true)
++	expect(frames("passed")).to_be(1)
++	local listening = eyes_open(look, Character.seat("listening", 2, 10, 1, nil))
++	local passed = eyes_open(look, Character.seat("passed", 2, 10, 1, nil))
++	expect(passed < listening * 0.5).to_be(true)
++end)
++
++test("Group seats: a bot whose turn starts reacts, then goes on speaking", function()
++	local look = Character.look("seed", "drop", "orange")
++	local function top(f: Character.Frame): number
++		local y = math.huge
++		for _, m in Character.marks(look, f, FACE, "still") do
++			if m.kind == "fill" then
++				for _, p in m.pts do
++					y = math.min(y, p[2])
++				end
++			end
++		end
++		return y
++	end
++	local change = { seat = "listening" :: Character.Seat, toward = 1, at = 20 }
++	local before = top(Character.seat("listening", 2, 20, 1, nil))
++	local highest = math.huge
++	for step = 1, 12 do
++		highest = math.min(highest, top(Character.seat("speaking", 2, 20 + step * 0.05, 0, change)))
++	end
++	expect(highest < before - FACE * 0.05).to_be(true)
++end)
++
++test("Group seats: no shape clips in any seat, nor turning from one to another", function()
++	local box = Character.box(FACE, "still")
++	for _, shape in Character.SHAPES do
++		local look = Character.look("seed", shape, "teal")
++		for _, seat in Character.SEATS do
++			for _, from in Character.SEATS do
++				local change = { seat = from, toward = -1, at = 5 }
++				for step = 0, 80 do
++					local t = 5 + step * 0.05
++					for _, m in Character.marks(look, Character.seat(seat, 4, t, 1, change), FACE, "still") do
++						local pts = if m.kind == "fill" then m.pts else { { m.x - m.r, m.y - m.r }, { m.x + m.r, m.y + m.r } }
++						for _, p in pts do
++							local out = p[1] < 0 or p[2] < 0 or p[1] > box or p[2] > box
++							expect(if out then `{shape} {from}->{seat} at {t}: {p[1]},{p[2]}` else nil).to_be_nil()
++						end
++					end
++				end
++			end
++		end
++	end
++end)
+diff --git a/apps/zgx/ui/tests/groups.test.luau b/apps/zgx/ui/tests/groups.test.luau
+index cbc5de7c0ee2e21edcce1f83160e03ef3487a461..8d8094a2f517513e708525c8e7c554f3205cf918 100644
+--- a/apps/zgx/ui/tests/groups.test.luau
++++ b/apps/zgx/ui/tests/groups.test.luau
+@@ -71,3 +71,23 @@ test("a group's round reads as each bot's turn, its passes, the round's end and
+ 	expect(at(tree, "Atlas") ~= nil).to_be(true)
+ 	expect(app:error()).to_be(nil)
+ end)
++
++test("in a round, the bot answering shows its face reacting while the others listen, and those that passed show it", function()
++	local app = mount("chat_fixture.luau")
++	app:resize(900, 700)
++	app:command("go_s2")
++	app:frames(30)
++	app:command("group_answering")
++	app:frames(30)
++	local tree = app:tree("#transcript")
++	expect(at(tree, "Lint is answering…") ~= nil).to_be(true)
++	expect(string.find(tree, 'img "Lint, answering"', 1, true) ~= nil).to_be(true)
++	expect(string.find(tree, 'img "Atlas, listening"', 1, true) ~= nil).to_be(true)
++	expect(string.find(tree, 'img "Patchy, passed"', 1, true) ~= nil).to_be(true)
++	app:command("group_wrapped_up")
++	app:frames(30)
++	tree = app:tree("#transcript")
++	expect(at(tree, "Lint is answering…")).to_be_nil()
++	expect(string.find(tree, "listening", 1, true)).to_be_nil()
++	expect(app:error()).to_be(nil)
++end)
+-- 
+2.50.1
+
