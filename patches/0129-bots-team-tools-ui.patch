@@ -1,0 +1,821 @@
+From b98bc2a97efe80ca0044a964d5f311206b0349c4 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Mon, 14 Dec 2026 16:43:39 +0000
+Subject: [PATCH] Bots: team change event lines and the team plan approval card
+
+---
+ apps/zgx/ui/account/cards.luau       |  34 ++-
+ apps/zgx/ui/cards_stub.luau          |  18 ++
+ apps/zgx/ui/locales/en.json          |  39 +++
+ apps/zgx/ui/locales/zh-Hans.json     |  39 +++
+ apps/zgx/ui/screens/bots/card.luau   | 339 ++++++++++++++++++++++++++-
+ apps/zgx/ui/team_card_fixture.luau   | 128 ++++++++++
+ apps/zgx/ui/tests/bot_team.test.luau |  82 +++++++
+ 7 files changed, 675 insertions(+), 4 deletions(-)
+ create mode 100644 apps/zgx/ui/team_card_fixture.luau
+ create mode 100644 apps/zgx/ui/tests/bot_team.test.luau
+
+diff --git a/apps/zgx/ui/account/cards.luau b/apps/zgx/ui/account/cards.luau
+index 4d60594a57c4bf14641e2359932f11f6010d6b3a..b9d2a46c8ffe22f76d750d0f192b3b3f4cf369c9 100644
+--- a/apps/zgx/ui/account/cards.luau
++++ b/apps/zgx/ui/account/cards.luau
+@@ -13,7 +13,10 @@
+ --                                    "allowOnce", "alwaysAllow", "save" (a
+ --                                    secret's value), "send" (with the draft
+ --                                    as edited), "discard", "takeOver", "done"
+---                                    or "skip"
++--                                    or "skip"; a team change's "apply" or
++--                                    "cancel"
++--   cards.undo(id, line)             take back a team change's "created" or
++--                                    "updated" line
+ --   cards.rules:get()                { Rule }: what each bot may do without
+ --                                    asking (Always allow)
+ --   cards.remove_rule(rule)          the bot asks for that sort again
+@@ -40,13 +43,34 @@ export type Card = {
+ 	state: string,
+ 	answer: string?,
+ 	always: boolean?,
++	steps: { Step }?,
++	sections: { Section }?,
++	bot: Chip?,
++	error: string?,
++	undone: { string }?,
+ }
+ 
++export type Chip = { chatId: string, name: string, color: string?, shape: string? }
++export type Model = { harness: string, model: string, effort: string? }
++export type Facts = {
++	name: string,
++	title: string,
++	instructions: string,
++	color: string?,
++	shape: string?,
++	section: string?,
++	pinned: boolean,
++	model: Model?,
++	primary: boolean,
++}
++export type Step = { chatId: string?, before: Facts?, after: Facts }
++export type Section = { id: string, name: string, new: boolean? }
++
+ export type Draft = { title: string?, body: string }
+ 
+ export type Rule = { chatId: string, key: string }
+ 
+-local NEEDS_YOU: { [string]: boolean } = { question = true, approval = true, actionNeeded = true }
++local NEEDS_YOU: { [string]: boolean } = { question = true, approval = true, actionNeeded = true, team = true, deleteBot = true }
+ 
+ M.now = ui.state("bot_cards", {} :: { Card })
+ M.rules = ui.state("bot_approval_rules", {} :: { Rule })
+@@ -106,6 +130,12 @@ function M.resolve(id: string, outcome: string, answer: string?, value: string?,
+ 	return call
+ end
+ 
++function M.undo(id: string, line: string): any
++	local call = ui.call("cards.resolve", { cardId = id, outcome = "undo", line = line })
++	call:after(M.refresh, function() end)
++	return call
++end
++
+ function M.remove_rule(rule: Rule): any
+ 	local call = ui.call("cards.remove_rule", { chatId = rule.chatId, key = rule.key })
+ 	call:after(M.refresh, function() end)
+diff --git a/apps/zgx/ui/cards_stub.luau b/apps/zgx/ui/cards_stub.luau
+index 230ebd3bb49d811453d679a9b1da1d1588a71387..dd80e822577763941aca202a621e8c0e3a7c1b4e 100644
+--- a/apps/zgx/ui/cards_stub.luau
++++ b/apps/zgx/ui/cards_stub.luau
+@@ -28,6 +28,8 @@ local STATES: { [string]: string } = {
+ 	takeOver = "takenOver",
+ 	done = "done",
+ 	skip = "skipped",
++	apply = "applied",
++	cancel = "cancelled",
+ }
+ 
+ cards.resolve = function(id: string, outcome: string, answer: string?, value: string?, draft: cards.Draft?): any
+@@ -48,6 +50,22 @@ cards.resolve = function(id: string, outcome: string, answer: string?, value: st
+ 	return answered({})
+ end
+ 
++cards.undo = function(id: string, line: string): any
++	table.insert(said, `{id}:undo:{line}`)
++	calls:set(table.concat(said, ","))
++	local all = table.clone(cards.now:peek())
++	for i, card in all do
++		if card.id == id then
++			local next = table.clone(card)
++			next.undone = table.clone(card.undone or {})
++			table.insert(next.undone, line)
++			all[i] = next
++		end
++	end
++	cards.now:set(all)
++	return answered({})
++end
++
+ cards.remove_rule = function(rule: cards.Rule): any
+ 	table.insert(said, `rule:{rule.chatId}:{rule.key}`)
+ 	calls:set(table.concat(said, ","))
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 99391c88b786631314d8dacfbca67faf1cc37a0b..01ecdf7ee9eafe501abe0a63dbdad855b1c6f106 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -4797,6 +4797,45 @@
+       "delete_keeps": "It keeps the worker chats {name} started and the files in its folder.",
+       "couldnt_delete": "Couldn't delete {name}",
+       "unhide_named": "Unhide {name}"
++    },
++    "team": {
++      "and": "and",
++      "and_more": "and {n} more",
++      "created": "Created",
++      "updated": "Updated",
++      "updated_what": "· {what}",
++      "new_section": "New section {name}",
++      "undo": "Undo",
++      "undone": "Undone",
++      "undo_failed": "Couldn't undo",
++      "failed": "Team change not applied: {error}",
++      "cancelled": "Team plan cancelled",
++      "deleted": "Deleted",
++      "kept": "Kept",
++      "plan_title": "Apply this team plan?",
++      "plan_detail": "It's applied as a whole, or not at all.",
++      "new_sections": "New sections: {names}",
++      "chats_keep_models": "Existing chats keep their models.",
++      "apply": "Apply",
++      "cancel": "Cancel",
++      "changes": "Changes",
++      "new": "New",
++      "no_model": "Default model",
++      "yes": "Yes",
++      "no": "No",
++      "field": {
++        "name": "Name",
++        "title": "Title",
++        "instructions": "Instructions",
++        "look": "Face",
++        "section": "Section",
++        "pinned": "Pinned",
++        "model": "Model",
++        "primary": "Primary"
++      },
++      "delete_title": "Delete",
++      "delete_detail": "Its chat and its memory notes are deleted. This can't be undone.",
++      "delete": "Delete"
+     }
+   }
+ }
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index cb75ecb587a72210af0ce74099e879c517bbdf36..0860b22e344c6182565c9e197a6030930d389cbf 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -4797,6 +4797,45 @@
+       "delete_keeps": "保留 {name} 启动的工作聊天，以及其文件夹中的文件。",
+       "couldnt_delete": "无法删除 {name}",
+       "unhide_named": "取消隐藏 {name}"
++    },
++    "team": {
++      "and": "和",
++      "and_more": "等另外 {n} 个",
++      "created": "已创建",
++      "updated": "已更新",
++      "updated_what": "· {what}",
++      "new_section": "新分组 {name}",
++      "undo": "撤销",
++      "undone": "已撤销",
++      "undo_failed": "无法撤销",
++      "failed": "团队变更未应用：{error}",
++      "cancelled": "团队计划已取消",
++      "deleted": "已删除",
++      "kept": "已保留",
++      "plan_title": "应用这个团队计划？",
++      "plan_detail": "整体应用，或者完全不应用。",
++      "new_sections": "新分组：{names}",
++      "chats_keep_models": "现有聊天保留各自的模型。",
++      "apply": "应用",
++      "cancel": "取消",
++      "changes": "变更",
++      "new": "新建",
++      "no_model": "默认模型",
++      "yes": "是",
++      "no": "否",
++      "field": {
++        "name": "名称",
++        "title": "头衔",
++        "instructions": "说明",
++        "look": "外观",
++        "section": "分组",
++        "pinned": "置顶",
++        "model": "模型",
++        "primary": "主 Bot"
++      },
++      "delete_title": "删除",
++      "delete_detail": "它的聊天和记忆笔记会被删除，且无法撤销。",
++      "delete": "删除"
+     }
+   }
+ }
+diff --git a/apps/zgx/ui/screens/bots/card.luau b/apps/zgx/ui/screens/bots/card.luau
+index a7c3739896653cd3a8c659daaec45510d2527bd4..05d51d8c429a624a7b435b3b033cf73ada121ae0 100644
+--- a/apps/zgx/ui/screens/bots/card.luau
++++ b/apps/zgx/ui/screens/bots/card.luau
+@@ -8,8 +8,12 @@
+ 
+ local ds = require("@ds")
+ local locale = require("@ds/locale")
++local Character = require("@ds/character")
++local CharacterView = require("@ds/character_view")
+ local cards = require("@account/cards")
+ local sessions = require("@account/sessions")
++local bots = require("@account/bots")
++local route = require("@app/screens/shell/route")
+ 
+ local M = {}
+ 
+@@ -440,14 +444,341 @@ local function action_needed(card: cards.Card): Node
+ 	}
+ end
+ 
++local FACE = 16
++
++local function face(chip: cards.Chip): Node
++	local look = { shape = chip.shape or "ball", color = chip.color or "violet" }
++	return ui.div {
++		w = FACE,
++		h = FACE,
++		shrink = 0,
++		aria_hidden = true,
++		CharacterView.Still {
++			look = function(): Character.Look
++				return look
++			end,
++			state = function(): Character.State
++				return "idle"
++			end,
++			size = FACE,
++			seed = Character.seed_of(look.shape .. look.color),
++		},
++	}
++end
++
++local function chip(c: cards.Chip, opens: boolean): Node
++	local props: { [any]: any } = {
++		class = "team-chip",
++		gap = "$space.1",
++		items = "center",
++		min_w = 0,
++		selectable = false,
++		face(c),
++		ui.text { c.name, literal = true, truncate = true, weight = "$font.weight.medium", color = "$text.secondary" },
++	}
++	if not opens then
++		return ui.row(props)
++	end
++	props.label = c.name
++	props.cursor = "pointer"
++	props.bg = "#00000000"
++	props.hover = { color = "$text.primary" }
++	props.on_click = function()
++		route.open_session(c.chatId)
++	end
++	return ui.button(props)
++end
++
++local function step_chip(step: cards.Step): cards.Chip
++	return { chatId = step.chatId or "", name = step.after.name, color = step.after.color, shape = step.after.shape }
++end
++
++local function lives(chat_id: string): boolean
++	return bots.ids()[chat_id] == true
++end
++
++local function line(icon: string, words: string, chips: { cards.Chip }, beside: Node?): Node
++	local row: { [any]: any } = {
++		class = "team-line",
++		gap = ui.raw(6, "Zeron's caption gap"),
++		items = "center",
++		min_w = 0,
++		max_w = "80%",
++		text_size = "$font.size.sm",
++		color = "$text.tertiary",
++		ui.div { aria_hidden = true, ds.Icon { name = icon, size = 14 } },
++		ui.text { words, shrink = 0 },
++	}
++	if chips[1] then
++		table.insert(row, chip(chips[1], lives(chips[1].chatId)))
++	end
++	if #chips == 2 then
++		table.insert(row, ui.text { locale.s("bots.team.and"), shrink = 0 })
++		table.insert(row, chip(chips[2], lives(chips[2].chatId)))
++	elseif #chips > 2 then
++		table.insert(row, ui.text { locale.s("bots.team.and_more", { n = #chips - 1 }), shrink = 0 })
++	end
++	table.insert(row, beside)
++	return ui.row { w_full = true, justify = "center", ui.row(row) }
++end
++
++local FIELDS = { "name", "title", "instructions", "look", "section", "pinned", "model", "primary" }
++
++local function model_text(m: cards.Model?): string
++	if not m then
++		return locale.s("bots.team.no_model")
++	end
++	return if m.effort then `{m.harness} · {m.model} · {m.effort}` else `{m.harness} · {m.model}`
++end
++
++local function section_text(card: cards.Card, id: string?): string
++	if not id then
++		return locale.s("ds.sidebar.unassigned")
++	end
++	for _, s in card.sections or {} do
++		if s.id == id then
++			return s.name
++		end
++	end
++	for _, s in bots.sections:get() do
++		if s.id == id then
++			return s.name
++		end
++	end
++	return id
++end
++
++local function field_text(card: cards.Card, f: cards.Facts, field: string): string
++	if field == "look" then
++		return `{f.color or ""} {f.shape or ""}`
++	elseif field == "section" then
++		return section_text(card, f.section)
++	elseif field == "pinned" or field == "primary" then
++		return locale.s(if (f :: any)[field] then "bots.team.yes" else "bots.team.no")
++	elseif field == "model" then
++		return model_text(f.model)
++	end
++	return (f :: any)[field] or ""
++end
++
++local function changed(card: cards.Card, step: cards.Step): { string }
++	local out = {}
++	for _, field in FIELDS do
++		local after = field_text(card, step.after, field)
++		local before = if step.before then field_text(card, step.before, field) else nil
++		if before ~= after and (step.before or after ~= "") then
++			table.insert(out, field)
++		end
++	end
++	return out
++end
++
++local function change_row(card: cards.Card, step: cards.Step, field: string): Node
++	local after = field_text(card, step.after, field)
++	local before = if step.before then field_text(card, step.before, field) else nil
++	return ui.row {
++		class = "team-change",
++		w_full = true,
++		gap = "$space.2",
++		items = "start",
++		text_size = "$font.size.sm",
++		ui.text { locale.s(`bots.team.field.{field}`), w = 88, shrink = 0, color = "$text.tertiary" },
++		if before
++			then ui.text { before, literal = true, wrap = true, grow = 1, basis = 0, min_w = 0, color = "$text.secondary" }
++			else nil,
++		if before then ui.div { aria_hidden = true, ds.Icon { name = "alt-arrow-right", size = 12, color = "$text.tertiary" } } else nil,
++		ui.text { after, literal = true, wrap = true, grow = 1, basis = 0, min_w = 0, color = "$text.primary" },
++	}
++end
++
++local function plan_bot(card: cards.Card, step: cards.Step): Node
++	local rows: { Node } = {}
++	for _, field in changed(card, step) do
++		table.insert(rows, change_row(card, step, field))
++	end
++	return ui.column {
++		w_full = true,
++		gap = "$space.1",
++		px = "$space.3",
++		py = "$space.2",
++		ui.row {
++			gap = "$space.2",
++			items = "center",
++			chip(step_chip(step), false),
++			ds.Badge {
++				locale.s(if step.before then "bots.team.changes" else "bots.team.new"),
++				tone = if step.before then "neutral" else "success",
++				shape = "pill",
++			},
++		},
++		table.unpack(rows),
++	}
++end
++
++local function decide(card: cards.Card, apply_label: string, apply_tone: string): Node
++	return buttons(
++		ds.Button {
++			tone = "secondary",
++			on_click = function()
++				resolve(card, "cancel")
++			end,
++			ui.text { locale.s("bots.team.cancel") },
++		},
++		ds.Button {
++			tone = apply_tone :: any,
++			on_click = function()
++				resolve(card, "apply")
++			end,
++			ui.text { apply_label, literal = true },
++		}
++	)
++end
++
++local function open_plan(card: cards.Card): Node
++	local parts: { Node } = {}
++	for i, step in card.steps or {} do
++		if i > 1 then
++			table.insert(parts, ui.div { w_full = true, h = 1, bg = "$border.subtle" })
++		end
++		table.insert(parts, plan_bot(card, step))
++	end
++	local new_sections = {}
++	for _, s in card.sections or {} do
++		if s.new then
++			table.insert(new_sections, s.name)
++		end
++	end
++	return ui.column {
++		w_full = true,
++		gap = "$space.3",
++		headed(locale.s("bots.team.plan_title"), locale.s("bots.team.plan_detail", { n = #(card.steps or {}) })),
++		inset { overflow = "hidden", table.unpack(parts) },
++		if #new_sections > 0
++			then ui.row {
++				w_full = true,
++				gap = "$space.2",
++				items = "center",
++				ds.Icon { name = "folder", size = 14, color = "$text.tertiary" },
++				quiet(locale.s("bots.team.new_sections", { names = table.concat(new_sections, ", ") })),
++			}
++			else nil,
++		quiet(locale.s("bots.team.chats_keep_models")),
++		decide(card, locale.s("bots.team.apply"), "primary"),
++	}
++end
++
++local function undo(card: cards.Card, which: string): Node
++	for _, done in card.undone or {} do
++		if done == which then
++			return ui.text { locale.s("bots.team.undone"), shrink = 0, color = "$text.tertiary" }
++		end
++	end
++	return ui.button {
++		class = "team-undo",
++		label = locale.s("bots.team.undo"),
++		cursor = "pointer",
++		bg = "#00000000",
++		color = "$text.secondary",
++		hover = { color = "$text.primary" },
++		on_click = function()
++			cards.undo(card.id, which):after(function() end, function(err: any)
++				ds.toast.show {
++					title = locale.s("bots.team.undo_failed"),
++					body = if type(err) == "table" then err.message else tostring(err),
++					tone = "danger",
++				}
++			end)
++		end,
++		ui.text { locale.s("bots.team.undo"), weight = "$font.weight.medium" },
++	}
++end
++
++local function applied_lines(card: cards.Card): Node
++	local made, updated = {}, {}
++	for _, step in card.steps or {} do
++		table.insert(if step.before then updated else made, step)
++	end
++	local rows: { Node } = {}
++	local function chips(steps: { cards.Step }): { cards.Chip }
++		local out = {}
++		for _, step in steps do
++			table.insert(out, step_chip(step))
++		end
++		return out
++	end
++	if #made > 0 then
++		table.insert(rows, line("bot", locale.s("bots.team.created"), chips(made), undo(card, "created")))
++	end
++	if #updated > 0 then
++		local labels = {}
++		for _, field in if #updated == 1 then changed(card, updated[1]) else {} do
++			table.insert(labels, locale.s(`bots.team.field.{field}`))
++		end
++		local what = table.concat(labels, ", ")
++		local beside = ui.row {
++			gap = ui.raw(6, "Zeron's caption gap"),
++			items = "center",
++			if what ~= "" then ui.text { locale.s("bots.team.updated_what", { what = what }), shrink = 0 } else nil,
++			undo(card, "updated"),
++		}
++		table.insert(rows, line("pen", locale.s("bots.team.updated"), chips(updated), beside))
++	end
++	for _, s in card.sections or {} do
++		if s.new then
++			table.insert(rows, line("folder", locale.s("bots.team.new_section", { name = s.name }), {}))
++		end
++	end
++	return ui.column { class = "team-lines", w_full = true, gap = "$space.1", py = "$space.1", table.unpack(rows) }
++end
++
++local function settled_line(card: cards.Card): Node?
++	if card.state == "failed" then
++		return line("danger-triangle", locale.s("bots.team.failed", { error = card.error or "" }), {})
++	end
++	if card.kind == "team" then
++		return if card.state == "applied"
++			then applied_lines(card)
++			else line("close-circle", locale.s("bots.team.cancelled"), {})
++	end
++	local bot = card.bot :: cards.Chip
++	return if card.state == "applied"
++		then line("trash-bin-minimalistic", locale.s("bots.team.deleted"), { bot })
++		else line("close-circle", locale.s("bots.team.kept"), { bot })
++end
++
++local function open_deletion(card: cards.Card): Node
++	local bot = card.bot :: cards.Chip
++	return ui.column {
++		w_full = true,
++		gap = "$space.3",
++		ui.row {
++			w_full = true,
++			gap = "$space.2",
++			items = "center",
++			title(locale.s("bots.team.delete_title")),
++			chip(bot, lives(bot.chatId)),
++		},
++		quiet(locale.s("bots.team.delete_detail")),
++		decide(card, locale.s("bots.team.delete"), "danger"),
++	}
++end
++
++local function team(card: cards.Card): Node
++	return if card.kind == "team" then open_plan(card) else open_deletion(card)
++end
++
+ local BODIES: { [string]: (cards.Card) -> Node } = {
+ 	question = question,
+ 	approval = approval,
+ 	secret = secret,
+ 	draft = draft,
+ 	actionNeeded = action_needed,
++	team = team,
++	deleteBot = team,
+ }
+ 
++local TEAM = { team = true, deleteBot = true }
++
+ M.Card = ui.component(function(props: { card: cards.Card }): Node
+ 	local card = props.card
+ 	local body = BODIES[card.kind]
+@@ -468,12 +799,16 @@ end)
+ function M.by_id(id: string): Node
+ 	return ui.presence(function(): string
+ 		local card = cards.of(id)
+-		return if card then card.state else "gone"
+-	end, function(state: string): Node
++		return if card then `{card.state}:{table.concat(card.undone or {}, ",")}` else "gone"
++	end, function(key: string): Node
++		local state = string.match(key, "^[^:]*") :: string
+ 		local card = cards.of(id)
+ 		if state == "gone" or not card then
+ 			return ui.div {}
+ 		end
++		if TEAM[card.kind] and state ~= "open" then
++			return settled_line(card) :: Node
++		end
+ 		return ui.column { w_full = true, max_w = "85%", M.Card { card = card } }
+ 	end, { w_full = true })
+ end
+diff --git a/apps/zgx/ui/team_card_fixture.luau b/apps/zgx/ui/team_card_fixture.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..f8de27386c07bb31537b6b038d158ede724b3419
+--- /dev/null
++++ b/apps/zgx/ui/team_card_fixture.luau
+@@ -0,0 +1,128 @@
++ui.theme.strict("warn")
++local ds = require("@ds")
++ds.setup()
++require("./cards_stub")
++local cards = require("@account/cards")
++local bots = require("@account/bots")
++local route = require("@app/screens/shell/route")
++local BotCard = require("@screens/bots/card")
++
++for _, scheme in { "light", "dark" } do
++	ui.command {
++		id = `fixture.{scheme}`,
++		title = `Fixture: {scheme}`,
++		run = function()
++			ui.theme.follow_system(false)
++			ui.theme.current:set(`zeron-{scheme}`)
++		end,
++	}
++end
++
++local opened = ui.state("team_opened", "")
++route.open_session = function(id: string)
++	opened:set(id)
++end
++
++local function facts(name: string, more: { [string]: any }?): any
++	local f: { [string]: any } = {
++		name = name,
++		title = "",
++		instructions = "",
++		color = "teal",
++		shape = "gem",
++		pinned = false,
++		model = { harness = "claude-code", model = "claude-sonnet-5-5" },
++		primary = false,
++	}
++	for k, v in more or {} do
++		f[k] = v
++	end
++	return f
++end
++
++bots.now:set({
++	{ chatId = "c-lint", name = "Lint", role = "", createdAt = 1 },
++	{ chatId = "c-docs", name = "Docs", role = "", createdAt = 2 },
++	{ chatId = "c-ship", name = "Ship", role = "", createdAt = 3 },
++	{ chatId = "c-scout", name = "Scout", role = "", createdAt = 4 },
++	{ chatId = "c-ada", name = "Ada", role = "", createdAt = 5 },
++	{ chatId = "c-bo", name = "Bo", role = "", createdAt = 6 },
++} :: any)
++bots.sections:set({ { id = "s-research", name = "Research" } })
++
++cards.now:set({
++	{
++		id = "t1",
++		chatId = "c-atlas",
++		createdAt = 4,
++		kind = "team",
++		state = "applied",
++		steps = {
++			{ chatId = "c-lint", after = facts("Lint", { color = "sky", shape = "drop" }) },
++			{ chatId = "c-docs", after = facts("Docs", { color = "violet", shape = "capsule" }) },
++			{ chatId = "c-ship", after = facts("Ship", { color = "orange", shape = "star" }) },
++			{
++				chatId = "c-scout",
++				before = facts("Scout", { color = "green", shape = "house" }),
++				after = facts("Scout", { color = "green", shape = "house", title = "Upstream watch", section = "s-code" }),
++			},
++		},
++		sections = { { id = "s-code", name = "Code", new = true } },
++	},
++	{
++		id = "t2",
++		chatId = "c-atlas",
++		createdAt = 3,
++		kind = "team",
++		state = "applied",
++		steps = {
++			{ chatId = "c-ada", after = facts("Ada", { color = "pink", shape = "heart" }) },
++			{ chatId = "c-bo", after = facts("Bo", { color = "amber", shape = "cloud" }) },
++		},
++		sections = {},
++	},
++	{
++		id = "t3",
++		chatId = "c-atlas",
++		createdAt = 2,
++		kind = "team",
++		state = "open",
++		steps = {
++			{
++				after = facts("Reviewer", {
++					title = "Pull request review",
++					instructions = "Review each pull request and run the tests.",
++					section = "s-review",
++					color = "rose",
++					shape = "flower",
++					model = { harness = "codex", model = "gpt-5.5-codex", effort = "high" },
++				}),
++			},
++			{
++				chatId = "c-scout",
++				before = facts("Scout", { color = "green", shape = "house", section = "s-research" }),
++				after = facts("Scout", { color = "green", shape = "house", section = "s-review", pinned = true, model = { harness = "claude-code", model = "claude-opus-5-5" } }),
++			},
++		},
++		sections = { { id = "s-research", name = "Research" }, { id = "s-review", name = "Review", new = true } },
++	},
++	{
++		id = "t4",
++		chatId = "c-atlas",
++		createdAt = 1,
++		kind = "deleteBot",
++		state = "applied",
++		bot = { chatId = "c-old", name = "Old Helper", color = "blue", shape = "ball" },
++	},
++} :: any)
++
++return ui.column {
++	w = 640,
++	p = "$space.4",
++	gap = "$space.4",
++	bg = "$bg",
++	BotCard.by_id("t1"),
++	BotCard.by_id("t2"),
++	BotCard.by_id("t4"),
++	BotCard.by_id("t3"),
++}
+diff --git a/apps/zgx/ui/tests/bot_team.test.luau b/apps/zgx/ui/tests/bot_team.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..9e7851ffa1b79fff547e652ecb4e4d5d0f5f41a2
+--- /dev/null
++++ b/apps/zgx/ui/tests/bot_team.test.luau
+@@ -0,0 +1,82 @@
++local function open(): any
++	local app = mount("team_card_fixture.luau")
++	app:resize(700, 1200)
++	app:frames(30)
++	return app
++end
++
++local function has(tree: string, text: string): boolean
++	return string.find(tree, `"{text}"`, 1, true) ~= nil
++end
++
++test("a team change shows as lines: one or two bots as chips, more as the first and N more, and each new section", function()
++	local app = open()
++	local tree = app:tree()
++	expect(has(tree, "Created")).to_be(true)
++	expect(app:has('.team-line >> role:button "Lint"')).to_be(true)
++	expect(has(tree, "and 2 more")).to_be(true)
++	expect(app:has('.team-line >> role:button "Docs"')).to_be(false)
++	expect(app:has('.team-line >> role:button "Ada"')).to_be(true)
++	expect(app:has('.team-line >> role:button "Bo"')).to_be(true)
++	expect(has(tree, "Updated")).to_be(true)
++	expect(has(tree, "· Title, Section")).to_be(true)
++	expect(has(tree, "New section Code")).to_be(true)
++	expect(has(tree, "Deleted")).to_be(true)
++	expect(has(tree, "Old Helper")).to_be(true)
++	expect(app:has('.team-line >> role:button "Old Helper"')).to_be(false)
++end)
++
++test("clicking a bot's chip opens that bot", function()
++	local app = open()
++	app:click('.team-line >> role:button "Scout"')
++	app:frames(5)
++	expect(app:state("team_opened")).to_be("c-scout")
++	app:click('.team-line >> role:button "Bo"')
++	app:frames(5)
++	expect(app:state("team_opened")).to_be("c-bo")
++end)
++
++test("Undo takes back that line's part of the change and then says Undone", function()
++	local app = open()
++	app:click('.team-line >> role:button "Undo"[1]')
++	app:frames(20)
++	expect(app:state("cards_calls")).to_be("t1:undo:created")
++	expect(has(app:tree(), "Undone")).to_be(true)
++	app:click('.team-line >> role:button "Undo"[1]')
++	app:frames(20)
++	expect(app:state("cards_calls")).to_be("t1:undo:created,t1:undo:updated")
++end)
++
++test("a plan waiting for you lists each bot before and after, the new sections and that chats keep their models", function()
++	local app = open()
++	local tree = app:tree()
++	expect(has(tree, "Apply this team plan?")).to_be(true)
++	expect(has(tree, "Reviewer")).to_be(true)
++	expect(has(tree, "New")).to_be(true)
++	expect(has(tree, "Pull request review")).to_be(true)
++	expect(has(tree, "codex · gpt-5.5-codex · high")).to_be(true)
++	expect(has(tree, "Changes")).to_be(true)
++	expect(has(tree, "Research")).to_be(true)
++	expect(has(tree, "claude-code · claude-sonnet-5-5")).to_be(true)
++	expect(has(tree, "claude-code · claude-opus-5-5")).to_be(true)
++	expect(has(tree, "New sections: Review")).to_be(true)
++	expect(has(tree, "Existing chats keep their models.")).to_be(true)
++	expect(has(tree, "Always allow")).to_be(false)
++end)
++
++test("Apply on a plan applies the whole of it", function()
++	local app = open()
++	app:click('.bot-card >> role:button "Apply"')
++	app:frames(30)
++	expect(app:state("cards_calls")).to_be("t3:apply")
++	expect(has(app:tree(), "Apply this team plan?")).to_be(false)
++	expect(has(app:tree(), "Reviewer")).to_be(true)
++end)
++
++test("Cancel on a plan leaves a quiet cancelled line", function()
++	local app = open()
++	app:click('.bot-card >> role:button "Cancel"')
++	app:frames(30)
++	expect(app:state("cards_calls")).to_be("t3:cancel")
++	expect(has(app:tree(), "Team plan cancelled")).to_be(true)
++end)
+-- 
+2.50.1
+
