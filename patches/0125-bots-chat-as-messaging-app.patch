@@ -1,0 +1,1234 @@
+From a4682ada7f2ab3d07b86a04fd4e8d4bcfbcdd281 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Mon, 14 Dec 2026 16:23:46 +0000
+Subject: [PATCH] Bots: a bot chat looks and moves like a messaging app (0125)
+
+---
+ apps/zgx/src/bot_bubble_tests.rs              |  97 ++++
+ apps/zgx/ui/chat_fixture.luau                 |  90 ++++
+ apps/zgx/ui/ds/bot_chat.luau                  |  47 +-
+ apps/zgx/ui/ds/reply.luau                     |   2 +-
+ apps/zgx/ui/ds/tokens.luau                    |   1 +
+ apps/zgx/ui/ds/transcript.luau                | 494 ++++++++++++++----
+ apps/zgx/ui/ds/user_message.luau              |  39 +-
+ apps/zgx/ui/screens/bots/card.luau            |   6 +-
+ apps/zgx/ui/templates/zeron-v2/.base.json     |   2 +-
+ apps/zgx/ui/templates/zeron-v2/ds/tokens.luau |   1 +
+ apps/zgx/ui/tests/bot_chat.test.luau          | 104 +++-
+ 11 files changed, 757 insertions(+), 126 deletions(-)
+
+diff --git a/apps/zgx/src/bot_bubble_tests.rs b/apps/zgx/src/bot_bubble_tests.rs
+index 6fc0633e5a2d78809de04d6ce4d22379e114902a..c7f93d2fd296f37bccef3efa577d77a0d825b5fa 100644
+--- a/apps/zgx/src/bot_bubble_tests.rs
++++ b/apps/zgx/src/bot_bubble_tests.rs
+@@ -50,3 +50,100 @@ fn an_ordinary_chat_s_prompt_keeps_the_plain_bubble() {
+     open(&mut app, "Tidy the tests");
+     assert_eq!(bubble_fill(&mut app), token(&app, "zeron.prose.bubble.bg"));
+ }
++
++fn bot_chat(width: f32, commands: &[&str]) -> TestApp {
++    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui/chat_fixture.luau");
++    let app = TestApp::new(|runtime| ScriptHost::new(runtime, path));
++    app.ui.scene.borrow_mut().resize(width, 900.);
++    app.frames(30);
++    for command in commands {
++        assert!(app.host.run_command(command), "no command {command}");
++        app.frames(60);
++    }
++    assert_eq!(app.error(), None, "the fixture failed");
++    app
++}
++
++fn corners(app: &mut TestApp, target: &str) -> [f32; 4] {
++    let id = app.target(target).unwrap_or_else(|e| panic!("{e}"));
++    let scene = app.ui.scene.borrow();
++    let quad = match scene.kind(id) {
++        NodeKind::Panel { quad, .. } => quad.clone(),
++        other => panic!("{target} is a panel, not {other:?}"),
++    };
++    match quad.decoration.as_ref().and_then(|d| d.corners) {
++        Some(c) => [c.top_left, c.top_right, c.bottom_right, c.bottom_left],
++        None => [quad.radius; 4],
++    }
++}
++
++fn gap(app: &mut TestApp, above: &str, below: &str) -> f32 {
++    let (a, b) = (app.bounds(above), app.bounds(below));
++    b.y - (a.y + a.height)
++}
++
++const BOT: &str = "#transcript >> .bot-bubble";
++const OWNER: &str = "#transcript >> .user-bubble";
++
++#[test]
++fn a_bot_chat_s_bubbles_sit_close_in_a_group_and_apart_between_groups() {
++    let mut app = bot_chat(1200., &["bot_look"]);
++    let near = |app: &mut TestApp, a: String, b: String| gap(app, &a, &b);
++    assert_eq!(near(&mut app, format!("{BOT}[1]"), format!("{BOT}[2]")), 4., "the bot's first and second bubbles");
++    assert_eq!(near(&mut app, format!("{BOT}[2]"), format!("{BOT}[3]")), 4., "the bot's second and third bubbles");
++    assert_eq!(near(&mut app, format!("{BOT}[3]"), "#transcript >> .bot-file".into()), 16., "the file tile starts a group of its own");
++    assert_eq!(near(&mut app, "#transcript >> .bot-file".into(), format!("{BOT}[4]")), 16., "and the bubble after it another");
++    assert_eq!(near(&mut app, format!("{OWNER}[2]"), format!("{OWNER}[3]")), 4., "the owner's two prompts in a row");
++    assert_eq!(near(&mut app, format!("{BOT}[4]"), format!("{OWNER}[2]")), 16., "the bot's reply and the owner's prompt after it");
++}
++
++#[test]
++fn a_reply_being_written_keeps_its_bubbles_close() {
++    let mut app = bot_chat(1200., &["bot_narrates"]);
++    assert_eq!(gap(&mut app, &format!("{BOT}[1]"), &format!("{BOT}[2]")), 4., "its first two bubbles");
++    assert_eq!(gap(&mut app, &format!("{BOT}[2]"), &format!("{BOT}[3]")), 4., "its second and third");
++}
++
++#[test]
++fn only_the_last_bubble_of_a_group_has_a_tight_corner_on_its_sender_s_side() {
++    let mut app = bot_chat(1200., &["bot_look"]);
++    let round = [18.; 4];
++    let bot_tail = [18., 18., 18., 6.];
++    let owner_tail = [18., 18., 6., 18.];
++    for (n, want, what) in [
++        (1, round, "the bot's first bubble of three"),
++        (2, round, "the bot's middle bubble"),
++        (3, bot_tail, "the bot's last bubble before the file tile"),
++        (4, bot_tail, "the bot's bubble alone after the tile"),
++        (5, bot_tail, "the bot's single-bubble reply"),
++    ] {
++        assert_eq!(corners(&mut app, &format!("{BOT}[{n}]")), want, "{what}");
++    }
++    for (n, want, what) in [
++        (1, owner_tail, "the owner's prompt alone"),
++        (2, round, "the owner's first of two prompts in a row"),
++        (3, owner_tail, "the owner's second of two"),
++    ] {
++        assert_eq!(corners(&mut app, &format!("{OWNER}[{n}]")), want, "{what}");
++    }
++}
++
++#[test]
++fn a_bot_chat_s_bubble_is_no_wider_than_80_percent_of_its_column_or_the_column_less_80() {
++    for (width, most) in [(1200., 547.2), (400., 280.)] {
++        let mut app = bot_chat(width, &["bot_look"]);
++        let column = app.bounds("#transcript >> ~\"Mostly green.\"").width;
++        let bubble = app.bounds(&format!("{BOT}[5]")).width;
++        eprintln!("width {width}: column {column}, long bubble {bubble}");
++        assert!(bubble <= most + 0.5 && bubble > most - 40., "at {width}: the long reply's bubble is {bubble} wide in a column of {column}");
++    }
++}
++
++#[test]
++fn an_emoji_only_message_shows_large_with_no_bubble() {
++    let mut app = bot_chat(1200., &["bot_look"]);
++    assert!(app.find("#lk-q4 >> .user-bubble").is_none(), "the thumbs-up sits in no bubble:\n{}", app.tree());
++    let emoji = app.bounds("#lk-q4 >> \"👍\"").height;
++    let words = app.bounds("#lk-q2 >> \"Thanks!\"").height;
++    assert!(emoji >= 1.5 * words, "the thumbs-up's line is {emoji} tall, a line of words {words}");
++}
+diff --git a/apps/zgx/ui/chat_fixture.luau b/apps/zgx/ui/chat_fixture.luau
+index dca7edf19c1b4d1dc7b7a2d752b1fe9e257ead9a..545573e19fb9d0937da1a43435ab217bacf025b2 100644
+--- a/apps/zgx/ui/chat_fixture.luau
++++ b/apps/zgx/ui/chat_fixture.luau
+@@ -3025,6 +3025,17 @@ ui.command {
+ 		})
+ 	end,
+ }
++ui.command {
++	id = "bot_history",
++	title = "Atlas's chat has a long history above",
++	run = function()
++		local t = os.time() - 3 * 3600
++		for i = 20, 1, -1 do
++			store.messages:insert(1, { id = `hist-a{i}`, role = "assistant", model = "Opus", text = `Answer {i}, long enough to take a line of its own in the chat.`, started = t + i * 60 + 5 })
++			store.messages:insert(1, { id = `hist-q{i}`, role = "user", text = `Question {i}`, sent = t + i * 60 })
++		end
++	end,
++}
+ ui.command {
+ 	id = "bot_reply_words",
+ 	title = "Atlas's reply gets its first words",
+@@ -3141,6 +3152,85 @@ ui.command {
+ 		}
+ 	end,
+ }
++local LONG_ANSWER = "Both are rebased and the nightly is green again. 0056 needed its feed URL moved to the new settings key, "
++	.. "and 0061 only had a context line that drifted when upstream renamed the helper it sits next to. I ran the whole suite "
++	.. "on the warm box after each rebase, and nothing else moved: 48 of 48 pass, lint is clean, and the build is the same "
++	.. "size as last night's. I'll keep an eye on tonight's run in case upstream lands the follow-up they mentioned."
++ui.command {
++	id = "bot_look",
++	title = "Atlas's chat: a reply in three bubbles and a file, two prompts in a row, a later answer and a thumbs-up",
++	run = function()
++		local bots = require("@account/bots") :: any
++		bots.now:set({ { chatId = "s1", name = "Atlas", role = "", createdAt = 1, color = "violet" } })
++		local t = os.time() - 40 * 60
++		local later = t + 65 + 20 * 60
++		store.messages:set({
++			{ id = "lk-q1", role = "user", text = "Is the nightly green?", copy = "Is the nightly green?", sent = t },
++			{
++				id = "lk-a1",
++				role = "assistant",
++				model = "Opus",
++				text = "",
++				started = t + 5,
++				copy = "Mostly green.",
++				blocks = {
++					{ id = "lk-t1", kind = "text", text = "Mostly green." },
++					{ id = "lk-t2", kind = "text", text = "Two patches dropped overnight: 0056 and 0061." },
++					{ id = "lk-t3", kind = "text", text = "I'll rebase both now." },
++					{ id = "lk-f", kind = "bot_file", path = "out/nightly.log", name = "nightly.log", bytes = 188416 },
++					{ id = "lk-t4", kind = "text", text = "That's the full log." },
++				},
++			},
++			{ id = "lk-q2", role = "user", text = "Thanks!", copy = "Thanks!", sent = t + 60 },
++			{ id = "lk-q3", role = "user", text = "Ping me when they're in.", copy = "Ping me when they're in.", sent = t + 65 },
++			{
++				id = "lk-a2",
++				role = "assistant",
++				model = "Opus",
++				text = "",
++				started = later,
++				copy = LONG_ANSWER,
++				blocks = { { id = "lk-t5", kind = "text", text = LONG_ANSWER } },
++			},
++			{ id = "lk-q4", role = "user", text = "👍", copy = "👍", sent = later + 30 },
++		})
++	end,
++}
++ui.command {
++	id = "bot_reply_settles",
++	title = "Atlas's reply is written",
++	run = function()
++		store.messages:set_key({ store.messages:len(), "streaming" }, false)
++		publish("s1", { running = false })
++		publish_row("s1", nil, nil)
++	end,
++}
++ui.command {
++	id = "bot_narrates",
++	title = "Atlas says what it's doing, in three bubbles, as it works",
++	run = function()
++		local bots = require("@account/bots") :: any
++		bots.now:set({ { chatId = "s1", name = "Atlas", role = "", createdAt = 1, color = "violet" } })
++		publish("s1", { running = true })
++		publish_row("s1", "working", { tool = TEST_RUN, since = os.time() - 12 })
++		store.messages:set({
++			{ id = "nr-q", role = "user", text = "Login fails after the token refresh. Fix it and run the tests.", sent = os.time() - 60 },
++			{
++				id = "nr-a",
++				role = "assistant",
++				model = "Opus",
++				streaming = true,
++				started = os.time() - 50,
++				text = "",
++				blocks = {
++					{ id = "nr-1", kind = "text", text = "Looking at refresh.ts first." },
++					{ id = "nr-2", kind = "text", text = "Found it: the old token is read before the new one is saved." },
++					{ id = "nr-3", kind = "text", text = "Fixing the order, then running the tests." },
++				},
++			},
++		})
++	end,
++}
+ ui.command {
+ 	id = "bot_reply_answered",
+ 	title = "The owner replied to the bot's first message, and the bot answered",
+diff --git a/apps/zgx/ui/ds/bot_chat.luau b/apps/zgx/ui/ds/bot_chat.luau
+index b438ed5b8428b2f08f842f7f7a36c4216ab9100c..9873ea23ca29e627deaaa4763a46938ca3f79729 100644
+--- a/apps/zgx/ui/ds/bot_chat.luau
++++ b/apps/zgx/ui/ds/bot_chat.luau
+@@ -173,7 +173,52 @@ function M.day_line(at: number, now: number): string
+ 	return locale.s("ds.bot_chat.on_date", { date = locale.month_day(at), time = time })
+ end
+ 
+-M.DAY_GAP = 3600
++M.DAY_GAP = 15 * 60
++M.GAP = 4
++M.GROUP_GAP = 16
++M.TIMES_SLIDE = 82
++M.FOLD = 160
++
++function M.bubble_max_w(column: number): any
++	if column <= 0 then
++		return "80%"
++	end
++	return math.max(0, math.min(35 * 16, column * 0.8, column - 80))
++end
++
++local function pictograph(c: number): boolean
++	return (c >= 0x1F000 and c <= 0x1FAFF) or (c >= 0x2600 and c <= 0x27BF) or (c >= 0x2B00 and c <= 0x2BFF)
++end
++local function dresses_emoji(c: number): boolean
++	return c == 0xFE0F or c == 0xFE0E or (c >= 0x1F3FB and c <= 0x1F3FF) or (c >= 0xE0020 and c <= 0xE007F) or c == 0x20 or c == 0x0A
++end
++local function regional(c: number): boolean
++	return c >= 0x1F1E6 and c <= 0x1F1FF
++end
++
++function M.emoji_only(text: string): boolean
++	local n, joined, half_flag = 0, false, false
++	for _, c in utf8.codes(text) do
++		if c == 0x200D then
++			joined = true
++		elseif dresses_emoji(c) then
++			continue
++		elseif regional(c) then
++			if not half_flag then
++				n += 1
++			end
++			half_flag = not half_flag
++		elseif pictograph(c) then
++			if not joined then
++				n += 1
++			end
++			joined = false
++		else
++			return false
++		end
++	end
++	return n >= 1 and n <= 3
++end
+ M.FACE = FACE
+ 
+ export type Who = { name: string, look: Character.Look?, mark: Mark.Name?, id: string }
+diff --git a/apps/zgx/ui/ds/reply.luau b/apps/zgx/ui/ds/reply.luau
+index f9588b525522fe30ee1cd42b53c436780d568c88..2dc2c6d1e8180ae4ef1d530f570150d7328bbaef 100644
+--- a/apps/zgx/ui/ds/reply.luau
++++ b/apps/zgx/ui/ds/reply.luau
+@@ -84,7 +84,7 @@ function M.Actions(shown: () -> boolean, actions: { Action }): Node
+ 			return if shown() then "shown" else nil
+ 		end, function(): Node
+ 			return ui.row { class = "talk-actions", items = "center", table.unpack(buttons) }
+-		end, { enter = { opacity = { 0, 1 }, duration = 150 } }),
++		end, { enter = { opacity = { 0, 1 }, duration = 180, ease = "out(3)" } }),
+ 	}
+ end
+ 
+diff --git a/apps/zgx/ui/ds/tokens.luau b/apps/zgx/ui/ds/tokens.luau
+index 28db2fa74bdc5a7e0938a9270d20ecfb78519611..0a645f536c6f93e17b2b489c55e4e17d4c4c0e85 100644
+--- a/apps/zgx/ui/ds/tokens.luau
++++ b/apps/zgx/ui/ds/tokens.luau
+@@ -28,6 +28,7 @@ local function bot_face_tokens(): { [string]: any }
+ 		}
+ 	end
+ 	inks.bubble = bubble
++	inks.chat = { radius = 18, tail = 6, wash = "alpha({text.primary}, 0.06)", emoji = { size = 36, line = 44 } }
+ 	return inks
+ end
+ 
+diff --git a/apps/zgx/ui/ds/transcript.luau b/apps/zgx/ui/ds/transcript.luau
+index 2501a5576076495c7bfd79e1a60941a2a30c38f1..2c39da4c4029d45b83e71fc8fcd3a7e9e4c72614 100644
+--- a/apps/zgx/ui/ds/transcript.luau
++++ b/apps/zgx/ui/ds/transcript.luau
+@@ -408,6 +408,7 @@ local LANE = 32
+ local LANE_TOP = 8
+ 
+ local COPIED_JUST_NOW = ui.state("transcript_copied", {} :: { [string]: boolean })
++local SHOWN_BUBBLES: { [string]: boolean } = {}
+ 
+ local function copier(key: string, text: () -> string?): (() -> (), () -> boolean)
+ 	local function set_copied(on: boolean)
+@@ -783,28 +784,89 @@ local function said_only(blocks: { Block }): { Block }
+ 	return out
+ end
+ 
+-local function bubble(body: Node, beside: Node?, over: State<boolean>?): Node
+-	return ui.row {
+-		w_full = true,
+-		items = "center",
+-		gap = "$space.2",
+-		on_hover = if over
+-			then function(inside: boolean)
+-				over:set(inside)
+-			end
+-			else nil,
+-		ui.column {
+-			class = "bot-bubble",
+-			max_w = "85%",
+-			min_w = 0,
+-			px = "$space.4",
+-			py = "$space.3",
+-			rounded = "$radius.xl",
+-			bg = "$zeron.prose.bubble.bg",
+-			body,
+-		},
+-		beside,
+-	}
++local function says_in_bubble(b: Block?): boolean
++	return b ~= nil and b.kind == "text" and not BotChat.emoji_only(b.text or "")
++end
++
++local function placing_of(blocks: { Block }): Placing
++	local out: Placing = {}
++	for i, b in blocks do
++		local here, after = says_in_bubble(b), blocks[i + 1]
++		out[b.id] = {
++			gap = if i == 1 then 0 elseif here and says_in_bubble(blocks[i - 1]) then BotChat.GAP else BotChat.GROUP_GAP,
++			ends = not says_in_bubble(after),
++			last = after == nil,
++		}
++	end
++	return out
++end
++
++local ACTIONS_TOP_PAST = 120
++local ARRIVE = { opacity = { 0, 1 }, y = { 7, 0 }, duration = 180, ease = "out(3)" }
++local ARRIVE_STAGGER = 50
++local last_arrival, arrival_delay = -math.huge, 0
++local function arrival(): { [string]: any }?
++	local now = ui.now()
++	arrival_delay = if now - last_arrival < ARRIVE_STAGGER then arrival_delay + ARRIVE_STAGGER else 0
++	last_arrival = now
++	local spec = table.clone(ARRIVE)
++	spec.delay = arrival_delay
++	return motion.transition(spec)
++end
++
++local TIMES_IDLE = 90
++local TIMES_BACK = 435
++
++local function bubble(body: Node, beside: Node?, over: State<boolean>?, shape: Shape): Node
++	local round = ui.theme.get("zeron.bot.chat.radius") :: number
++	local tight = ui.theme.get("zeron.bot.chat.tail") :: number
++	local function rounded(): number
++		return round
++	end
++	local function said(): Node
++		local box = ui.ref()
++		return ui.row {
++			w_full = true,
++			items = function(): string
++				return if (box.height or 0) > ACTIONS_TOP_PAST then "start" else "center"
++			end,
++			gap = "$space.2",
++			on_hover = if over
++				then function(inside: boolean)
++					over:set(inside)
++				end
++				else nil,
++			ui.column {
++				ref = box,
++				class = if shape.bare then "bot-emoji" else "bot-bubble",
++				max_w = shape.max_w,
++				min_w = 0,
++				px = if shape.bare then 0 else "$space.4",
++				py = if shape.bare then 0 else "$space.3",
++				-- (zgx drops a node's fixed corners once one of them is a
++				-- function, so all four are.)
++				rounded_tl = rounded,
++				rounded_tr = rounded,
++				rounded_br = rounded,
++				rounded_bl = function(): number
++					return if shape.tail() then tight else round
++				end,
++				bg = if shape.bare then nil else "$zeron.bot.chat.wash",
++				body,
++			},
++			beside,
++		}
++	end
++	if not shape.arriving then
++		return said()
++	end
++	return ui.presence(function(): string
++		return "said"
++	end, said, { w_full = true, initial = true, enter = arrival() })
++end
++
++local function big_emoji(text: () -> string): Node
++	return ui.text { text, literal = true, text_size = "$zeron.bot.chat.emoji.size", line_height = "$zeron.bot.chat.emoji.line" }
+ end
+ 
+ local function bot_lines(lines: { BotLine }, chat_of: ChatOf, open: ((chat: string) -> ())?): Node
+@@ -1102,6 +1164,9 @@ local function track(id: string): (block: Ref) -> () -> ()
+ end
+ 
+ type Part = { key: string, text: () -> string, hovered: () -> boolean }
++type Bubbles = { max_w: () -> any, joins_next: () -> boolean, arriving: (key: string) -> boolean, last: () -> boolean }
++type Shape = { tail: () -> boolean, max_w: () -> any, arriving: boolean, bare: boolean? }
++type Placing = { [string]: { gap: number, ends: boolean, last: boolean } }
+ 
+ -- Where a reply's words are windowed: the transcript's list and its scroll
+ -- (Markdown's `window`), so a long reply builds only what's near the view.
+@@ -1166,6 +1231,7 @@ type View = {
+ 	find: ((key: string) -> any)?,
+ 	actions: ((part: Part?) -> Node)?,
+ 	answers: Reply.Reply?,
++	bubbles: Bubbles?,
+ }
+ 
+ -- A reply's thought being written, for its row (ds/activity's `thought`): the
+@@ -1299,7 +1365,7 @@ end
+ 
+ -- (`aside`: the reply's blocks are the host's, its runs said by its row.)
+ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, draft: State<Draft>?, view: View?, aside: boolean?): Node
+-	local function block(b: Block, brow: State<Block>): Node
++	local function block(b: Block, brow: State<Block>, placing: (() -> Placing)?): Node
+ 		if b.kind == "tools" or b.kind == "work" then
+ 			return Activity {
+ 				key = `{m.id}:{b.id}`,
+@@ -1521,48 +1587,84 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message,
+ 			return brow:get().text or ""
+ 		end
+ 		local streaming = now().streaming == true
+-		local said = Markdown {
+-			text = words,
+-			-- Parsed incrementally only while it can grow.
+-			key = if streaming then `reply:{m.id}:{b.id}` else nil,
+-			veil = streaming,
+-			veil_seed = ui.now() - opened_at < 300,
+-			track = track(m.id),
+-			window = if view
+-				then {
+-					key = `{m.id}:{b.id}`,
+-					view = view.view,
+-					offset = view.offset,
+-					live = function(): boolean
+-						return now().streaming == true
+-					end,
+-					at_end = view.at_end,
+-					row = view.row,
+-				}
+-				else nil,
+-			pictures = if view then view.pictures else nil,
+-			open = if view then view.open else nil,
+-			link_menu = if view then view.link_menu else nil,
+-			link_chip = if view then view.link_chip else nil,
+-			find = if view and view.find then view.find(`{m.id}:{b.id}`) else nil,
+-			group = `reply:{m.id}`,
+-		}
++		local function said(): Node
++			return Markdown {
++				text = words,
++				key = if streaming then `reply:{m.id}:{b.id}` else nil,
++				veil = streaming,
++				veil_seed = ui.now() - opened_at < 300,
++				track = track(m.id),
++				window = if view
++					then {
++						key = `{m.id}:{b.id}`,
++						view = view.view,
++						offset = view.offset,
++						live = function(): boolean
++							return now().streaming == true
++						end,
++						at_end = view.at_end,
++						row = view.row,
++					}
++					else nil,
++				pictures = if view then view.pictures else nil,
++				open = if view then view.open else nil,
++				link_menu = if view then view.link_menu else nil,
++				link_chip = if view then view.link_chip else nil,
++				find = if view and view.find then view.find(`{m.id}:{b.id}`) else nil,
++				group = `reply:{m.id}`,
++			}
++		end
+ 		if view and view.bot then
+-			if not view.actions then
+-				return bubble(said)
+-			end
+-			local over = ui.use_state(false)
+-			return bubble(said, view.actions({
+-				key = `{m.id}:{b.id}`,
+-				text = function(): string
+-					return brow:peek().text or ""
++			local bubbles = view.bubbles
++			local shape: Shape = {
++				tail = function(): boolean
++					local p = if placing then placing()[b.id] else nil
++					return p == nil or (p.ends and not (p.last and bubbles ~= nil and bubbles.joins_next()))
+ 				end,
+-				hovered = function(): boolean
+-					return over:get()
++				max_w = if bubbles then bubbles.max_w else function(): any
++					return "80%"
+ 				end,
+-			}), over)
++				arriving = bubbles ~= nil and bubbles.arriving(`{m.id}:{b.id}`),
++			}
++			local over = ui.use_state(false)
++			local actions = view.actions
++			return ui.presence(function(): string
++				return if BotChat.emoji_only(words()) then "emoji" else "words"
++			end, function(kind: string): Node
++				local beside = if actions
++					then actions({
++						key = `{m.id}:{b.id}`,
++						text = function(): string
++							return brow:peek().text or ""
++						end,
++						hovered = function(): boolean
++							return over:get()
++						end,
++					})
++					else nil
++				if kind == "emoji" then
++					local bare = table.clone(shape)
++					bare.bare = true
++					return bubble(big_emoji(words), beside, over, bare)
++				end
++				return bubble(said(), beside, over, shape)
++			end, { w_full = true, min_w = 0 })
+ 		end
+-		return said
++		return said()
++	end
++	local function placed(b: Block, brow: State<Block>, placing: () -> Placing): Node
++		if not (view and view.bot) then
++			return block(b, brow)
++		end
++		return ui.column {
++			w_full = true,
++			min_w = 0,
++			pt = function(): number
++				local p = placing()[b.id]
++				return ui.raw(if p then p.gap else 0, "a bot's bubbles: close within a group, apart between groups")
++			end,
++			block(b, brow, placing),
++		}
+ 	end
+ 	if view and view.bot then
+ 		local all = list
+@@ -1581,12 +1683,28 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message,
+ 			return aside_blocks(m.id)
+ 		end
+ 	end
++	local bot = view ~= nil and view.bot ~= nil
+ 	if not view or (not aside and #(m.blocks or {}) <= LONG_REPLY and not m.streaming) then
+-		return ui.each(ui.computed(list), function(b: Block, _i: number, brow: State<Block>): Node
+-			return block(b, brow)
++		local listed = ui.computed(list)
++		local placing = if bot
++			then ui.computed(function(): Placing
++				return placing_of(listed:get())
++			end)
++			else nil
++		local function placed_now(): Placing
++			return if placing then placing:get() else {}
++		end
++		local listing = ui.each(listed, function(b: Block, _i: number, brow: State<Block>): Node
++			return placed(b, brow, placed_now)
+ 		end, { key = key, w_full = true, gap = "$space.3" })
++		return if bot then ui.column { w_full = true, min_w = 0, gap = 0, listing } else listing
+ 	end
+ 	local w = view :: View
++	local flat = if bot and not aside
++		then ui.computed(function(): Placing
++			return placing_of(list())
++		end)
++		else nil
+ 	-- Its runs. Where one ends is said by its blocks' ids alone (a block
+ 	-- whose id falls on RUN starts a run; none runs past RUN_MOST), so blocks
+ 	-- coming before or after (the engine's opening tail, then the whole reply;
+@@ -1702,7 +1820,7 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message,
+ 			judge()
+ 		end
+ 	end)
+-	return ui.each(runs, function(run: Run, _i: number, row: State<any>): Node
++	local listing = ui.each(runs, function(run: Run, _i: number, row: State<any>): Node
+ 		local k = `{m.id}:{run.key}`
+ 		local was_near = RUN_NEAR.get(k)
+ 		-- Built if it was when last judged (a reply opened again where it was
+@@ -1752,12 +1870,22 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message,
+ 		-- (Its blocks, made only once it's near: a component's body runs as it
+ 		-- mounts, so a run held away from the view asks for none of them.)
+ 		local Blocks = ui.component(function(_: {}): Node
+-			return ui.each(ui.computed(function(): { Block }
++			local listed = ui.computed(function(): { Block }
+ 				local r = row:get()
+ 				return if aside then blocks_in(r) else r.blocks
+-			end), function(b: Block, _j: number, brow: State<Block>): Node
+-				return block(b, brow)
++			end)
++			local own = if bot and aside
++				then ui.computed(function(): Placing
++					return placing_of(listed:get())
++				end)
++				else nil
++			local function placing(): Placing
++				return if flat then flat:get() elseif own then own:get() else {}
++			end
++			local listing = ui.each(listed, function(b: Block, _j: number, brow: State<Block>): Node
++				return placed(b, brow, placing)
+ 			end, { key = key, w_full = true, gap = "$space.3" })
++			return if bot then ui.column { w_full = true, min_w = 0, gap = 0, listing } else listing
+ 		end)
+ 		judges[run.key] = judge
+ 		ui.on_cleanup(function()
+@@ -1824,6 +1952,15 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message,
+ 		w_full = true,
+ 		gap = "$space.3",
+ 	})
++	if not bot then
++		return listing
++	end
++	return ui.column {
++		w_full = true,
++		min_w = 0,
++		gap = if aside then ui.raw(BotChat.GROUP_GAP, "a bot's reply set aside: its runs apart as groups") else 0,
++		listing,
++	}
+ end
+ 
+ local function reply(
+@@ -1964,7 +2101,16 @@ local function reply(
+ 			elseif bot then ui.show(function(): boolean
+ 				return text() ~= ""
+ 			end, function(): Node
+-				return bubble(said(), if view and view.actions then view.actions() else nil)
++				local bubbles = view and view.bubbles
++				return bubble(said(), if view and view.actions then view.actions() else nil, nil, {
++					tail = function(): boolean
++						return not (bubbles and bubbles.joins_next())
++					end,
++					max_w = if bubbles then bubbles.max_w else function(): any
++						return "80%"
++					end,
++					arriving = bubbles ~= nil and bubbles.arriving(m.id),
++				})
+ 			end)
+ 			else said(),
+ 		if bot
+@@ -1978,9 +2124,12 @@ local function reply(
+ 					return ui.column { w_full = true, pt = "$space.3", BotChat.ChangesCard { changes = now().changes :: BotChat.Changes } }
+ 				end, { w_full = true }),
+ 				ui.presence(function(): string?
+-					return if now().streaming then "live" else nil
+-				end, function(): Node
+-					return lane(0)
++					if now().streaming then
++						return "live"
++					end
++					return if view and view.bubbles and view.bubbles.last() then "kept" else nil
++				end, function(kind: string): Node
++					return if kind == "kept" then ui.div { w_full = true, h = BotChat.FACE } else lane(0)
+ 				end, { w_full = true }),
+ 			}
+ 			else lane(-12),
+@@ -3217,19 +3366,103 @@ local function Transcript(props: Props): Node
+ 		return if prev and prev.role == "user" then prev.reply else nil
+ 	end
+ 	local function day_line(index: number, m: Message): string?
+-		if not m.sent or not bot_now() then
++		local at = m.sent or m.started
++		if not at or not bot_now() then
+ 			return nil
+ 		end
+-		local sent = m.sent :: number
+ 		for i = index - 1, 1, -1 do
+ 			local p = messages:at(i)
+-			local at = p and (p.sent or p.started)
+-			if at then
+-				local same_day = os.date("%Y-%m-%d", math.floor(at)) == os.date("%Y-%m-%d", math.floor(sent))
+-				return if same_day and sent - at < BotChat.DAY_GAP then nil else BotChat.day_line(sent, os.time())
++			local before = p and (p.sent or p.started)
++			if before then
++				local same_day = os.date("%Y-%m-%d", math.floor(before)) == os.date("%Y-%m-%d", math.floor(at))
++				return if same_day and at - before < BotChat.DAY_GAP then nil else BotChat.day_line(at, os.time())
++			end
++		end
++		return BotChat.day_line(at, os.time())
++	end
++	local function date_row(index: State<number>, state: State<Message>): Node
++		return ui.presence(function(): string?
++			return day_line(index:get(), state:get())
++		end, function(line: string): Node
++			return ui.row {
++				class = "bot-date",
++				w_full = true,
++				justify = "center",
++				pb = "$space.4",
++				ui.text { line, literal = true, text_size = "$font.size.sm", color = "$text.secondary" },
++			}
++		end, { w_full = true })
++	end
++	local function edge(m: Message, top: boolean): string?
++		if m.role == "user" then
++			local plain = not (m.sender or m.forward or m.bots or m.text == "" or BotChat.emoji_only(m.text)) and #(m.attachments or {}) == 0
++			return if plain and not (top and m.reply) then "owner" else nil
++		end
++		if m.role ~= "assistant" or (not top and (m.streaming or m.changes)) then
++			return nil
++		end
++		if m.blocks == nil then
++			return if m.runs == nil and m.text ~= "" then "bot" else nil
++		end
++		local said = said_only(m.blocks)
++		return if says_in_bubble(said[if top then 1 else #said]) then "bot" else nil
++	end
++	local function joins(index: number): boolean
++		local m, prev = messages:at(index), messages:at(index - 1)
++		if not m or not prev or not bot_now() or day_line(index, m) then
++			return false
++		end
++		local above = edge(prev, false)
++		return above ~= nil and above == edge(m, true)
++	end
++	local function top_gap(m: Message, index: number): number
++		if m.role == "wake" then
++			return 0
++		end
++		if joins(index) then
++			return BotChat.GAP
++		end
++		if m.role == "user" and index > 1 then
++			local prev = messages:at(index - 1)
++			if prev and prev.role == "switch" then
++				return SEAM_GAP
++			end
++			if m.sender and prev and prev.role == "assistant" and bot_now() then
++				return NOTE_GAP
+ 			end
+ 		end
+-		return BotChat.day_line(sent, os.time())
++		return TURN_GAP
++	end
++	local function time_of(m: Message): string?
++		local at = m.sent or m.started
++		return if at then locale.clock(at) else nil
++	end
++	local times = ui.state(`transcript_times{kept}`, 0)
++	local times_back: any = nil
++	local times_swipe = 0
++	local function swiped(e: { dx: number, dy: number }): boolean
++		if not bot_now() or math.abs(e.dx) <= math.abs(e.dy) then
++			return false
++		end
++		if times_back then
++			times_back:pause()
++			times_back = nil
++		end
++		times:set(math.clamp(times:peek() + e.dx, 0, BotChat.TIMES_SLIDE))
++		times_swipe += 1
++		local swipe = times_swipe
++		ui.after(TIMES_IDLE, function()
++			if swipe ~= times_swipe then
++				return
++			end
++			local reduced = motion.reduced_now()
++			times_back = anime.animate(times, {
++				value = { times:peek(), 0 },
++				duration = if reduced then motion.FADE else nil,
++				ease = if reduced then "outQuad" else anime.spring { bounce = 0, duration = TIMES_BACK },
++			})
++		end)
++		return true
+ 	end
+ 
+ 	local function row(m: Message, index: State<number>, state: State<Message>): Node
+@@ -3264,7 +3497,7 @@ local function Transcript(props: Props): Node
+ 				return 0
+ 			end
+ 			local sw_h = switch_height_above(i - 1)
+-			local prompt_pt = if switch_above_index(i - 1) then SEAM_GAP else TURN_GAP
++			local prompt_pt = top_gap(prompt, i - 1)
+ 			return math.max(0, (list.height or 0) - (p.h + prompt_pt) - sw_h)
+ 		end
+ 		local function last(): boolean
+@@ -3278,25 +3511,27 @@ local function Transcript(props: Props): Node
+ 		ui.on_cleanup(function()
+ 			rows[m.id] = nil
+ 		end)
+-		-- Zeron's gaps: a message opens 16 under the lane of the one before;
+-		-- a prompt sits 6 under the switch seam over it.
+ 		local function pt(): number
+-			-- (A wake takes no room of its own: the reply after it goes on
+-			-- from the one before.)
+-			if m.role == "wake" then
+-				return 0
+-			end
+-			if mine and index:get() > 1 then
+-				local prev = messages:at(index:get() - 1)
+-				if prev and prev.role == "switch" then
+-					return SEAM_GAP
+-				end
+-				if m.sender and prev and prev.role == "assistant" and bot_now() then
+-					return NOTE_GAP
+-				end
+-			end
+-			return TURN_GAP
++			return top_gap(m, index:get())
+ 		end
++		local bubbles: Bubbles = {
++			max_w = function(): any
++				return BotChat.bubble_max_w(inner.width or 0)
++			end,
++			joins_next = function(): boolean
++				return joins(index:get() + 1)
++			end,
++			last = function(): boolean
++				return index:get() == count:get()
++			end,
++			arriving = function(key: string): boolean
++				if SHOWN_BUBBLES[key] then
++					return false
++				end
++				SHOWN_BUBBLES[key] = true
++				return ui.now() - opened_at > 300 and (state:peek().streaming == true or index:peek() == count:peek())
++			end,
++		}
+ 		local function hovered(): boolean
+ 			return hover:get() == m.id
+ 		end
+@@ -3330,17 +3565,7 @@ local function Transcript(props: Props): Node
+ 					class = "message message-user",
+ 					provide = { message = m.id },
+ 					w_full = true,
+-					ui.presence(function(): string?
+-						return day_line(index:get(), state:get())
+-					end, function(line: string): Node
+-						return ui.row {
+-							class = "bot-date",
+-							w_full = true,
+-							justify = "center",
+-							pb = "$space.4",
+-							ui.text { line, literal = true, text_size = "$font.size.sm", color = "$text.secondary" },
+-						}
+-					end, { w_full = true }),
++					date_row(index, state),
+ 					if m.bots then bot_lines(m.bots, props.chat_of, props.open_bot_thread) else nil,
+ 					if m.sender then sender_line(m, props) else nil,
+ 					if talk and m.reply then Reply.QuoteLine(m.reply.text, true) else nil,
+@@ -3361,15 +3586,31 @@ local function Transcript(props: Props): Node
+ 							local b = bot_now()
+ 							return if b then Character.hue(b.look.color) else nil
+ 						end,
++						bubble = if talk
++							then {
++								tail = function(): boolean
++									return not joins(index:get() + 1)
++								end,
++								max_w = bubbles.max_w,
++								bare = BotChat.emoji_only(m.text),
++							}
++							else nil,
++						fold = if talk then BotChat.FOLD else nil,
+ 					},
+ 					if talk then nil else strip(m, state, hovered),
+ 					waiting_line(state, props.on_retry, props.on_discard, props.turn_state, bot_now, props.bot_step),
+ 				}
+ 			end, { w_full = true })
+ 		end
++		local side = if props.side then ui.raw(props.side, "a little wider than the composer") else "$space.5"
+ 		return ui.row {
+ 			ref = outer,
+-			on_wheel = wheeled,
++			on_wheel = function(e: { dx: number, dy: number }): boolean?
++				if swiped(e) then
++					return true
++				end
++				return wheeled()
++			end,
+ 			on_resize = function(size: { w: number, h: number })
+ 				if TRACING then
+ 					trace("row", m.id, size.h, need())
+@@ -3387,7 +3628,7 @@ local function Transcript(props: Props): Node
+ 			w_full = true,
+ 			justify = "center",
+ 			items = "start",
+-			px = if props.side then ui.raw(props.side, "a little wider than the composer") else "$space.5",
++			px = side,
+ 			pt = function(): number
+ 				return ui.raw(pt(), "Zeron's gaps over a message (transcript.rs top_gap_for)")
+ 			end,
+@@ -3414,6 +3655,9 @@ local function Transcript(props: Props): Node
+ 				w_full = true,
+ 				max_w = measure,
+ 				min_w = 0,
++				x = function(): number
++					return if motion.reduced() then 0 else -times:get()
++				end,
+ 				on_click = if props.on_pick and bot_now()
+ 					then function()
+ 						(props.on_pick :: (string) -> ())(m.id)
+@@ -3472,7 +3716,7 @@ local function Transcript(props: Props): Node
+ 					else ui.presence(function(): string
+ 						return if bot_now() then "bot" else "plain"
+ 					end, function(kind: string): Node
+-						return reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = props.open_link, link_menu = props.link_menu, link_chip = props.link_chip, open_subagent = props.on_open_subagent, chat_of = props.chat_of, open_chat = props.open_sender, open_bot_thread = props.open_bot_thread, scheduled_line = props.scheduled_line, edit_scheduled = props.edit_scheduled, routine = props.routine, workers = props.workers, open_worker = props.open_worker, open_page = props.open_page, speaker = props.speaker, bot = if kind == "bot" then bot_now else nil, bot_step = props.bot_step, bot_card = props.bot_card, device_name = props.device_name, find = find_for, actions = if kind == "bot"
++						local said = reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = props.open_link, link_menu = props.link_menu, link_chip = props.link_chip, open_subagent = props.on_open_subagent, chat_of = props.chat_of, open_chat = props.open_sender, open_bot_thread = props.open_bot_thread, scheduled_line = props.scheduled_line, edit_scheduled = props.edit_scheduled, routine = props.routine, workers = props.workers, open_worker = props.open_worker, open_page = props.open_page, speaker = props.speaker, bot = if kind == "bot" then bot_now else nil, bot_step = props.bot_step, bot_card = props.bot_card, device_name = props.device_name, find = find_for, actions = if kind == "bot"
+ 							then function(part: Part?): Node
+ 								return talk_actions(state, hovered, function(): (string, string)
+ 									local b = bot_now()
+@@ -3480,9 +3724,37 @@ local function Transcript(props: Props): Node
+ 									return name, name
+ 								end, part)
+ 							end
+-							else nil, answers = if kind == "bot" then answers(index:peek()) else nil })
++							else nil, answers = if kind == "bot" then answers(index:peek()) else nil, bubbles = if kind == "bot" then bubbles else nil })
++						return if kind == "bot" then ui.column { w_full = true, date_row(index, state), said } else said
+ 					end, { w_full = true }),
+ 			},
++			ui.show(function(): boolean
++				return times:get() > 0 and time_of(state:get()) ~= nil
++			end, function(): Node
++				return ui.row {
++					class = "bot-time",
++					absolute = true,
++					right = side,
++					top = function(): number
++						return ui.raw(pt(), "level with the row's message, under its top gap")
++					end,
++					h = function(): number
++						return inner.height or 0
++					end,
++					items = "center",
++					pointer_events = "none",
++					opacity = function(): number
++						return times:get() / BotChat.TIMES_SLIDE
++					end,
++					ui.text {
++						function(): string
++							return time_of(state:get()) or ""
++						end,
++						text_size = "$font.size.xs",
++						color = "$text.tertiary",
++					},
++				}
++			end),
+ 		}
+ 	end
+ 
+diff --git a/apps/zgx/ui/ds/user_message.luau b/apps/zgx/ui/ds/user_message.luau
+index d35d59de49e38b9aba48be57ed3f1730da4376e7..ac5725e065e1e616fe615bd25f9ea911f1693b43 100644
+--- a/apps/zgx/ui/ds/user_message.luau
++++ b/apps/zgx/ui/ds/user_message.luau
+@@ -56,6 +56,8 @@ export type Props = {
+ 	find: any?,
+ 	beside: Node?,
+ 	tint: (() -> string?)?,
++	bubble: { tail: () -> boolean, max_w: () -> any, bare: boolean }?,
++	fold: number?,
+ }
+ 
+ -- What a prompt carries, by the name its words give each (an `@`
+@@ -239,7 +241,7 @@ return ui.component(function(props: Props): Node
+ 	end
+ 	local body = ui.ref()
+ 	local line = ui.theme.get("zeron.prose.line") :: number
+-	local folded_h = LINES * line
++	local folded_h = props.fold or LINES * line
+ 	-- Folds when the whole text is taller than five lines (half a point
+ 	-- over for rounding); `long` once measured so.
+ 	local long = ui.computed(function(): boolean
+@@ -328,16 +330,35 @@ return ui.component(function(props: Props): Node
+ 	local function tint(): string?
+ 		return if props.tint then props.tint() else nil
+ 	end
++	local shape = props.bubble
++	local bare = shape ~= nil and shape.bare
++	local round = ui.theme.get("zeron.bot.chat.radius") :: number
++	local tight = ui.theme.get("zeron.bot.chat.tail") :: number
++	local rounded = if shape
++		then function(): number
++			return round
++		end
++		else nil
+ 	local words = if props.text == "" then nil else ui.column {
+-		class = "user-bubble",
++		class = if bare then "user-emoji" else "user-bubble",
+ 		min_w = 0,
+-		max_w = "80%",
+-		px = "$space.4",
+-		py = "$zeron.space.snug",
+-		rounded = "$zeron.prose.bubble.radius",
++		max_w = if shape then shape.max_w else "80%",
++		px = if bare then 0 else "$space.4",
++		py = if bare then 0 else "$zeron.space.snug",
++		rounded = if shape then nil else "$zeron.prose.bubble.radius",
++		-- (zgx drops a node's fixed corners once one of them is a function,
++		-- so all four are.)
++		rounded_tl = rounded,
++		rounded_tr = rounded,
++		rounded_bl = rounded,
++		rounded_br = if shape
++			then function(): number
++				return if shape.tail() then tight else round
++			end
++			else nil,
+ 		bg = function(): string
+ 			local hue = tint()
+-			return if hue then `$zeron.bot.bubble.{hue}.bg` else "$zeron.prose.bubble.bg"
++			return if bare then "#00000000" elseif hue then `$zeron.bot.bubble.{hue}.bg` else "$zeron.prose.bubble.bg"
+ 		end,
+ 		theme = function(): { [string]: string }?
+ 			local hue = tint()
+@@ -364,7 +385,9 @@ return ui.component(function(props: Props): Node
+ 				ref = body,
+ 				w_full = true,
+ 				shrink = 0,
+-				Markdown { text = props.text, breaks = true, open = props.open, link_menu = props.link_menu, find = props.find, attached = attached_by_name(props.attachments) },
++				if bare
++					then ui.text { props.text, literal = true, text_size = "$zeron.bot.chat.emoji.size", line_height = "$zeron.bot.chat.emoji.line" }
++					else Markdown { text = props.text, breaks = true, open = props.open, link_menu = props.link_menu, find = props.find, attached = attached_by_name(props.attachments) },
+ 			},
+ 		},
+ 		ui.show(
+diff --git a/apps/zgx/ui/screens/bots/card.luau b/apps/zgx/ui/screens/bots/card.luau
+index a7c3739896653cd3a8c659daaec45510d2527bd4..c5225d5473b6729c2ea8da9cfa340a00101b0e3f 100644
+--- a/apps/zgx/ui/screens/bots/card.luau
++++ b/apps/zgx/ui/screens/bots/card.luau
+@@ -459,8 +459,8 @@ M.Card = ui.component(function(props: { card: cards.Card }): Node
+ 		w_full = true,
+ 		gap = "$space.3",
+ 		p = "$space.4",
+-		rounded = "$radius.xl",
+-		bg = "$zeron.prose.bubble.bg",
++		rounded = "$zeron.bot.chat.radius",
++		bg = "$zeron.bot.chat.wash",
+ 		body(card),
+ 	}
+ end)
+@@ -474,7 +474,7 @@ function M.by_id(id: string): Node
+ 		if state == "gone" or not card then
+ 			return ui.div {}
+ 		end
+-		return ui.column { w_full = true, max_w = "85%", M.Card { card = card } }
++		return ui.column { w_full = true, max_w = "88%", M.Card { card = card } }
+ 	end, { w_full = true })
+ end
+ 
+diff --git a/apps/zgx/ui/templates/zeron-v2/.base.json b/apps/zgx/ui/templates/zeron-v2/.base.json
+index c2b51e1d13c49d63846ebcaaf33c0434f12d3f0e..cbe6c3834ab387ab97f55af35675f054e00fce8e 100644
+--- a/apps/zgx/ui/templates/zeron-v2/.base.json
++++ b/apps/zgx/ui/templates/zeron-v2/.base.json
+@@ -1,6 +1,6 @@
+ {
+   "ds/sidebar.luau": "1b46343d83e90a3f",
+-  "ds/tokens.luau": "21e0a072773ec5b7",
++  "ds/tokens.luau": "2621967d4b531f06",
+   "screens/chat/composer.luau": "e05da9cb067defa5",
+   "screens/chat/lane_tab.luau": "d742331bf6416672",
+   "screens/panel/init.luau": "3dd1c0b82cacd309",
+diff --git a/apps/zgx/ui/templates/zeron-v2/ds/tokens.luau b/apps/zgx/ui/templates/zeron-v2/ds/tokens.luau
+index 2707e83965b37297a9a22d1bc75a1f7b6068e577..d10f3dbb366b2280655cd998bca99045123ff5b4 100644
+--- a/apps/zgx/ui/templates/zeron-v2/ds/tokens.luau
++++ b/apps/zgx/ui/templates/zeron-v2/ds/tokens.luau
+@@ -28,6 +28,7 @@ local function bot_face_tokens(): { [string]: any }
+ 		}
+ 	end
+ 	inks.bubble = bubble
++	inks.chat = { radius = 18, tail = 6, wash = "alpha({text.primary}, 0.06)", emoji = { size = 36, line = 44 } }
+ 	return inks
+ end
+ 
+diff --git a/apps/zgx/ui/tests/bot_chat.test.luau b/apps/zgx/ui/tests/bot_chat.test.luau
+index 566af3fcc3517c6feef5a50285912ce30b5f4c15..223b54bb605ca7e87387919dc1fcc887658fec40 100644
+--- a/apps/zgx/ui/tests/bot_chat.test.luau
++++ b/apps/zgx/ui/tests/bot_chat.test.luau
+@@ -61,7 +61,7 @@ test("a bot chat's messages are grouped under a centred date line", function()
+ 	expect(app:count(".bot-date")).to_be(1)
+ end)
+ 
+-test("a date line says today, yesterday, the weekday within a week, else the date, and a message within the hour gets none", function()
++test("a date line says today, yesterday, the weekday within a week, else the date, and a message within 15 minutes gets none", function()
+ 	local app = chat("bot_days")
+ 	local d = os.date("*t") :: any
+ 	local three = os.time({ year = d.year, month = d.month, day = d.day - 3, hour = 11, min = 24 })
+@@ -126,3 +126,105 @@ test("a normal chat's turn keeps its steps and working line", function()
+ 	expect(app:tree("#transcript")).to_contain("Approved, one naming nit.")
+ 	expect(app:tree("#transcript")).to_contain("Messaged a chat")
+ end)
++
++type Box = { x: number, y: number, w: number, h: number }
++
++local function box(app: any, target: string): Box
++	local line = string.match(app:tree(target), "[^\n]+") :: string
++	local x, y, w, h = line:match(" (%-?[%d%.]+),(%-?[%d%.]+) ([%d%.]+)x([%d%.]+)")
++	return { x = tonumber(x) :: number, y = tonumber(y) :: number, w = tonumber(w) :: number, h = tonumber(h) :: number }
++end
++
++local function text_box(app: any, starts: string): Box
++	for line in app:tree("#transcript"):gmatch("[^\n]+") do
++		if line:find(`text "{starts}`, 1, true) then
++			local x, y, w, h = line:match(" (%-?[%d%.]+),(%-?[%d%.]+) ([%d%.]+)x([%d%.]+)")
++			return { x = tonumber(x) :: number, y = tonumber(y) :: number, w = tonumber(w) :: number, h = tonumber(h) :: number }
++		end
++	end
++	error(`no text starting {starts}`)
++end
++
++local function actions(app: any): Box
++	local x0, y0, x1, y1 = math.huge, math.huge, -math.huge, -math.huge
++	for line in app:tree(".talk-actions"):gmatch("[^\n]+") do
++		if line:find("button", 1, true) then
++			local x, y, w, h = line:match(" (%-?[%d%.]+),(%-?[%d%.]+) ([%d%.]+)x([%d%.]+)")
++			local bx, by = tonumber(x) :: number, tonumber(y) :: number
++			x0, y0 = math.min(x0, bx), math.min(y0, by)
++			x1, y1 = math.max(x1, bx + (tonumber(w) :: number)), math.max(y1, by + (tonumber(h) :: number))
++		end
++	end
++	return { x = x0, y = y0, w = x1 - x0, h = y1 - y0 }
++end
++
++test("a bot chat shows a time line at its start and after a gap of 15 minutes, none between messages minutes apart", function()
++	local app = chat("bot_look")
++	expect(app:count(".bot-date")).to_be(2)
++	local transcript = app:tree("#transcript")
++	local function at(text: string, from: number?): number
++		return (string.find(transcript, text, from or 1, true)) :: number
++	end
++	local first = at('text "Today ')
++	local second = at('text "Today ', first + 1)
++	expect(first < at('text "Is the nightly green?"')).to_be(true)
++	expect(second > at('text "Ping me when they\'re in."')).to_be(true)
++	expect(second < at('text "Both are rebased')).to_be(true)
++end)
++
++test("a bot bubble's actions sit on its inner side, at its top once it's tall, and hovering shows no time", function()
++	local app = chat("bot_look")
++	app:hover('"Mostly green."')
++	app:frames(20)
++	local short, beside = box(app, '"Mostly green."'), actions(app)
++	expect(beside.x >= short.x + short.w).to_be(true)
++	expect(math.abs((beside.y + beside.h / 2) - (short.y + short.h / 2)) < 3).to_be(true)
++	expect(app:has(".bot-time")).to_be(false)
++	app:hover('~"Both are rebased and the nightly is green again."')
++	app:frames(20)
++	local tall, top = text_box(app, "Both are rebased"), actions(app)
++	expect(top.x >= tall.x + tall.w).to_be(true)
++	expect(top.y <= tall.y).to_be(true)
++	expect(app:has(".bot-time")).to_be(false)
++	app:hover('"Thanks!"')
++	app:frames(20)
++	local mine, left = text_box(app, "Thanks!"), actions(app)
++	expect(left.x + left.w <= mine.x).to_be(true)
++	expect(app:has(".bot-time")).to_be(false)
++end)
++
++test("a sideways swipe in a bot chat slides its messages aside to show each one's time, and letting go puts them back", function()
++	local app = chat("bot_look")
++	local before = text_box(app, "Thanks!")
++	expect(app:has(".bot-time")).to_be(false)
++	app:wheel("#transcript", { dx = 40, dy = 0 })
++	app:frames(2)
++	expect(app:count(".bot-time")).to_be(6)
++	expect(string.find(app:tree(".bot-time[1]"), "%d+:%d%d") ~= nil).to_be(true)
++	expect(text_box(app, "Thanks!").x).to_be(before.x - 40)
++	app:wheel("#transcript", { dx = 400, dy = 0 })
++	app:frames(2)
++	expect(text_box(app, "Thanks!").x).to_be(before.x - 82)
++	expect(app:wait(".bot-time", { gone = true, timeout_ms = 2000 })).to_be(true)
++	expect(text_box(app, "Thanks!").x).to_be(before.x)
++end)
++
++test("a normal chat's messages don't slide on a sideways swipe", function()
++	local app = chat("bot_turn_not_a_bot")
++	app:wheel("#transcript", { dx = 40, dy = 0 })
++	app:frames(2)
++	expect(app:has(".bot-time")).to_be(false)
++end)
++
++test("in a chat resting at its end, a bot's finished reply takes its working face's place without moving", function()
++	local app = chat("bot_reply_starts")
++	app:command("bot_history")
++	app:frames(60)
++	app:command("bot_reply_words")
++	app:frames(30)
++	local prompt, words = box(app, '"Is logout broken too?"'), box(app, '"Checking logout now."')
++	app:command("bot_reply_settles")
++	app:frames(30)
++	expect(box(app, '"Checking logout now."').y).to_be(words.y)
++	expect(box(app, '"Is logout broken too?"').y).to_be(prompt.y)
++end)
+-- 
+2.50.1
+
