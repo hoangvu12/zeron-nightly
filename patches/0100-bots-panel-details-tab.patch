@@ -1,0 +1,1418 @@
+From f6bcad82db2e925a58701ed292e78adaea1cb38d Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Mon, 14 Dec 2026 06:35:01 +0000
+Subject: [PATCH] Bots: right panel header and Details tab
+
+---
+ apps/zgx/ui/bots_stub.luau                 |   9 +-
+ apps/zgx/ui/ds/composer.luau               |  57 +-
+ apps/zgx/ui/ds/locale_en.luau              |   1 +
+ apps/zgx/ui/ds/text_area.luau              |  11 +
+ apps/zgx/ui/locales/en.json                |  22 +-
+ apps/zgx/ui/locales/zh-Hans.json           |  22 +-
+ apps/zgx/ui/screens/bots/activity.luau     |   2 +-
+ apps/zgx/ui/screens/bots/panel.luau        | 592 ++++++++++++++++-----
+ apps/zgx/ui/screens/shell/sidebar.luau     |   1 +
+ apps/zgx/ui/shell_fixture.luau             |  34 ++
+ apps/zgx/ui/tests/bot_activity.test.luau   |   3 +
+ apps/zgx/ui/tests/bot_memory_tab.test.luau |   4 +-
+ apps/zgx/ui/tests/bots_panel.test.luau     | 186 ++++++-
+ crates/doc/src/registry.rs                 |  15 +
+ crates/engine/src/bots.rs                  |  25 +
+ crates/engine/src/workspace_host.rs        |   4 +
+ crates/engine/tests/bots.rs                |  31 +-
+ 17 files changed, 846 insertions(+), 173 deletions(-)
+
+diff --git a/apps/zgx/ui/bots_stub.luau b/apps/zgx/ui/bots_stub.luau
+index ad23f7db1395032031fd823fb2cec5b1b3ac18e0..bf0b04f24268450dad7efecad8d705012bf16377 100644
+--- a/apps/zgx/ui/bots_stub.luau
++++ b/apps/zgx/ui/bots_stub.luau
+@@ -108,9 +108,10 @@ end
+ 
+ bots.edit = function(chat_id: string, changes: { [string]: any }): any
+ 	local said_now: { string } = {}
+-	for _, field in { "name", "title", "role", "notifications", "deviceId" } do
+-		if changes[field] ~= nil then
+-			table.insert(said_now, `{field}={tostring(changes[field])}`)
++	for _, field in { "name", "title", "role", "notifications", "deviceId", "spaceId" } do
++		local value = changes[field]
++		if value ~= nil then
++			table.insert(said_now, `{field}={if value == ui.null then "-" else tostring(value)}`)
+ 		end
+ 	end
+ 	note(`edit:{chat_id}:{table.concat(said_now, ";")}`)
+@@ -119,7 +120,7 @@ bots.edit = function(chat_id: string, changes: { [string]: any }): any
+ 		if bot.chatId == chat_id then
+ 			local edited = table.clone(bot)
+ 			for field, value in changes do
+-				if field ~= "deviceId" then
++				if field ~= "deviceId" and field ~= "spaceId" then
+ 					edited[field] = value
+ 				end
+ 			end
+diff --git a/apps/zgx/ui/ds/composer.luau b/apps/zgx/ui/ds/composer.luau
+index 2787ce5f73f33b7cd77cc0758562d1328bdad370..1e9628e3568884bf5a7caca5daf40496cc79988d 100644
+--- a/apps/zgx/ui/ds/composer.luau
++++ b/apps/zgx/ui/ds/composer.luau
+@@ -706,11 +706,15 @@ local function work_in(
+ 	device: State<string?>?,
+ 	devices: ({ Device } | State<{ Device }> | () -> { Device })?,
+ 	reach: State<string?>?,
+-	reach_default: (() -> string?)?
++	reach_default: (() -> string?)?,
++	none: Node?
+ ): Node
+ 	local rows: { Node } = {
+ 		Menu.Heading { locale.t("ds.composer.work_in") },
+ 	}
++	if none then
++		table.insert(rows, none)
++	end
+ 	if device and devices then
+ 		-- Following the devices as they come and go; with none, no row.
+ 		local function choices(): { Choice }
+@@ -863,6 +867,49 @@ local function fixed_work_in(corridor: Menu.Corridor, fixed: () -> Fixed?, on_re
+ 	return ui.column { w_full = true, gap = "$zeron.list.gap", table.unpack(rows) }
+ end
+ 
++export type WorkInProps = {
++	device: State<string?>,
++	devices: { Device } | State<{ Device }> | () -> { Device },
++	project: State<string?>,
++	projects: { Project } | State<{ Project }> | () -> { Project },
++	on_new_project: (() -> ())?,
++	on_none: () -> (),
++	trigger: (menu: Dropdown.Menu) -> Node,
++	placement: { side: string?, align: string?, offset: number? }?,
++}
++
++local function WorkIn(props: WorkInProps): Node
++	local corridor = Menu.corridor()
++	local opened: Dropdown.Menu? = nil
++	local none = Menu.Row {
++		icon = "folder",
++		label = locale.t("ds.composer.project.scratch"),
++		on_click = function()
++			if opened then
++				opened.open:set(false)
++			end
++			props.on_none()
++		end,
++	}
++	return Dropdown {
++		value = ui.use_state(nil :: string?),
++		label = locale.t("ds.composer.work_in") :: any,
++		items = {},
++		search = false,
++		list_when = function(): boolean
++			return false
++		end,
++		width = 280,
++		corridor = corridor,
++		placement = props.placement,
++		head = work_in(corridor, props.project, props.projects, props.on_new_project, nil, props.device, props.devices, nil, nil, none),
++		trigger = function(menu: Dropdown.Menu): Node
++			opened = menu
++			return props.trigger(menu)
++		end,
++	}
++end
++
+ -- The ring, in a chip-high box of its own, washed under the pointer as the
+ -- chips beside it are. Given what the context holds, it opens the card
+ -- above (below, with the menus below) as the pointer rests on it or the
+@@ -1093,7 +1140,7 @@ fn fill(input: FillInput) -> vec4<f32> {
+ -- Composers' lightbox groups, each its own.
+ local lightboxes = 0
+ 
+-return ui.component(function(props: Props): Node
++local Composer = ui.component(function(props: Props): Node
+ 	-- On the tray, the step under the pill and above the tray's foot (one
+ 	-- token: the footer's margins and the tray's height both read it), and
+ 	-- how far the tray tucks up behind the pill, its top hidden there.
+@@ -2930,3 +2977,9 @@ return ui.component(function(props: Props): Node
+ 		if cargo_lightbox then Lightbox.Host() else nil,
+ 	}
+ end)
++
++return setmetatable({ WorkIn = WorkIn }, {
++	__call = function(_, props: Props): Node
++		return Composer(props)
++	end,
++})
+diff --git a/apps/zgx/ui/ds/locale_en.luau b/apps/zgx/ui/ds/locale_en.luau
+index c9df913869d6cb3f02cd24b50e50aab6430d6516..491696be8340b52c8e9e16986848634687457588 100644
+--- a/apps/zgx/ui/ds/locale_en.luau
++++ b/apps/zgx/ui/ds/locale_en.luau
+@@ -496,6 +496,7 @@ return {
+ 	["ds.composer.project.none_action"] = "Don't work in a project",
+ 	["ds.composer.project.new"] = "New project",
+ 	["ds.composer.project.none"] = "No project",
++	["ds.composer.project.scratch"] = "None (own scratch folder)",
+ 	["ds.composer.device.label"] = "Device",
+ 	["ds.composer.device.search"] = "Search devices…",
+ 	["ds.composer.device.you"] = "You",
+diff --git a/apps/zgx/ui/ds/text_area.luau b/apps/zgx/ui/ds/text_area.luau
+index cc2cc9e01bf744066934bf2b913e6b9d6c8b7470..2c4a2db93e06f538ee23fb7d442eef3b525651d4 100644
+--- a/apps/zgx/ui/ds/text_area.luau
++++ b/apps/zgx/ui/ds/text_area.luau
+@@ -33,6 +33,7 @@ export type Props = {
+ 	-- ⌘Enter (a form's submit from a multi-line field).
+ 	on_submit: ((text: string) -> ())?,
+ 	on_key: ((e: any) -> boolean?)?,
++	on_focus_change: ((focused: boolean) -> ())?,
+ 	-- Markdown as it is typed, or a code editor's: a textarea `highlight`.
+ 	highlight: any?,
+ 	mono: boolean?,
+@@ -53,6 +54,16 @@ return ui.component(function(props: Props): Node
+ 	local size: control.Size = props.size or "md"
+ 	local value = props.value
+ 	local focused = ui.use_state(false)
++	if props.on_focus_change then
++		local heard = focused:peek()
++		ui.effect(function()
++			local now = focused:get()
++			if now ~= heard then
++				heard = now
++				props.on_focus_change(now)
++			end
++		end)
++	end
+ 	local hovered = ui.use_state(false)
+ 	local measure = ui.ref()
+ 	local input_ref = ui.ref()
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index cd50b5430562b7689ffd23d42471efd121dcefe3..aff1988380fa9ee469db632da953cdc67533f853 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -629,7 +629,8 @@
+         "search": "Search projects…",
+         "none_action": "Don't work in a project",
+         "new": "New project",
+-        "none": "No project"
++        "none": "No project",
++        "scratch": "None (own scratch folder)"
+       },
+       "device": {
+         "label": "Device",
+@@ -4672,7 +4673,24 @@
+     "needs_you_all": "All",
+     "needs_you_questions": "Questions",
+     "needs_you_approvals": "Approvals",
+-    "needs_you_none": "Nothing waits for you."
++    "needs_you_none": "Nothing waits for you.",
++    "panel": {
++      "add_label": "Add a label",
++      "library": "Library",
++      "coding": "Coding",
++      "routines": "Routines",
++      "routines_empty": "Ask in chat to set a routine",
++      "new_routine": "New routine",
++      "about": "About",
++      "about_empty": "Add what {name} is for",
++      "settings": "Settings",
++      "folder": "Folder",
++      "delete": "Delete bot",
++      "worker_running": "Running",
++      "worker_done": "Done",
++      "worker_error": "Error",
++      "worker_stopped": "Stopped"
++    }
+   },
+   "groups": {
+     "new_title": "New group chat",
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index af57ea57a33fbf73f4238d910dee655a580da916..6ba49ca6e1051bdccdda7ff063804fef49ff6899 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -629,7 +629,8 @@
+         "search": "搜索项目…",
+         "none_action": "不在项目中工作",
+         "new": "新建项目",
+-        "none": "无项目"
++        "none": "无项目",
++        "scratch": "无（自己的临时文件夹）"
+       },
+       "device": {
+         "label": "设备",
+@@ -4672,7 +4673,24 @@
+     "needs_you_all": "全部",
+     "needs_you_questions": "问题",
+     "needs_you_approvals": "审批",
+-    "needs_you_none": "没有等你处理的事。"
++    "needs_you_none": "没有等你处理的事。",
++    "panel": {
++      "add_label": "添加标签",
++      "library": "资料库",
++      "coding": "编码",
++      "routines": "例行任务",
++      "routines_empty": "在聊天中让它设置例行任务",
++      "new_routine": "新建例行任务",
++      "about": "关于",
++      "about_empty": "添加 {name} 的用途",
++      "settings": "设置",
++      "folder": "文件夹",
++      "delete": "删除机器人",
++      "worker_running": "运行中",
++      "worker_done": "已完成",
++      "worker_error": "出错",
++      "worker_stopped": "已停止"
++    }
+   },
+   "groups": {
+     "new_title": "新建群聊",
+diff --git a/apps/zgx/ui/screens/bots/activity.luau b/apps/zgx/ui/screens/bots/activity.luau
+index 54b694a3d0d651c174ac7be5dc8e55dae52cc4b9..410c7ab18669f360270ea01f583682cdec4f4cb8 100644
+--- a/apps/zgx/ui/screens/bots/activity.luau
++++ b/apps/zgx/ui/screens/bots/activity.luau
+@@ -22,7 +22,7 @@ local bot_workers = require("@app/screens/bots/workers")
+ 
+ local M = {}
+ 
+-M.tab = ui.state("bot_panel_tab", "activity")
++M.tab = ui.state("bot_panel_tab", "details")
+ M.picked = ui.state("bot_activity_picked", nil :: { chat: string, id: string }?)
+ 
+ local SHOWN = 8
+diff --git a/apps/zgx/ui/screens/bots/panel.luau b/apps/zgx/ui/screens/bots/panel.luau
+index 7b9ec8333c6254c1fbfb7b52dc20c35fd3627427..b22e0351e6a2e752173953e15f5717b06e29b481 100644
+--- a/apps/zgx/ui/screens/bots/panel.luau
++++ b/apps/zgx/ui/screens/bots/panel.luau
+@@ -4,14 +4,22 @@
+ 
+ local ds = require("@ds")
+ local locale = require("@ds/locale")
++local Icon = require("@ds/icon")
++local status = require("@ds/status")
+ local bots = require("@account/bots")
+ local sessions = require("@account/sessions")
++local scheduled = require("@account/scheduled")
+ local store = require("@app/screens/chat/store")
+ local shared = require("@app/screens/chat/shared")
++local lanes = require("@app/screens/chat/lanes")
++local Where = require("@app/screens/chat/where")
+ local Character = require("@ds/character")
+ local CharacterView = require("@ds/character_view")
+ local Activity = require("@app/screens/bots/activity")
+ local Memory = require("@app/screens/bots/memory").Memory
++local workers = require("@app/screens/bots/workers")
++local strip = require("@app/screens/scheduled/strip")
++local actions = require("@app/screens/scheduled/actions")
+ 
+ local M = {}
+ 
+@@ -82,172 +90,481 @@ local function failed(err: any)
+ 	}
+ end
+ 
+-local function field(label_key: string, child: Node): Node
+-	return ui.column {
+-		w_full = true,
+-		gap = "$space.1",
+-		ui.text { ui.t(label_key), text_size = "$font.size.sm", weight = "$font.weight.medium", color = "$text.secondary" },
+-		child,
+-	}
++local function edit(chat_id: string, changes: { [string]: any }, undo: (() -> ())?)
++	bots.edit(chat_id, changes):after(function() end, function(err: any)
++		if undo then
++			undo()
++		end
++		failed(err)
++	end)
+ end
+ 
++type InPlaceProps = {
++	field: string,
++	value: () -> string,
++	empty: string,
++	save: (text: string) -> (),
++	text_size: string,
++	weight: string,
++	color: string,
++}
++
++local InPlace = ui.component(function(props: InPlaceProps): Node
++	local editing = ui.use_state(false)
++	local text = ui.use_state("")
++	local function commit()
++		if not editing:peek() then
++			return
++		end
++		editing:set(false)
++		local typed = string.match(text:peek(), "^%s*(.-)%s*$") or ""
++		if typed ~= props.value() then
++			props.save(typed)
++		end
++	end
++	return ui.presence(function(): boolean
++		return editing:get()
++	end, function(on: boolean): Node
++		if on then
++			return ds.TextField {
++				value = text,
++				name = locale.s(props.field),
++				size = "sm",
++				autofocus = true,
++				select_on_focus = true,
++				w = 220,
++				on_commit = commit,
++				on_key = function(e: any): boolean?
++					if e.key == "Escape" then
++						editing:set(false)
++						return true
++					end
++					return false
++				end,
++			}
++		end
++		return ui.button {
++			label = function(): string
++				local v = props.value()
++				return if v ~= "" then v else props.empty
++			end,
++			px = "$space.1",
++			rounded = "$radius.md",
++			cursor = "text",
++			hover = { bg = "$hover" },
++			on_click = function()
++				text:set(props.value())
++				editing:set(true)
++			end,
++			ui.text {
++				function(): string
++					local v = props.value()
++					return if v ~= "" then v else props.empty
++				end,
++				literal = true,
++				text_size = props.text_size,
++				weight = props.weight,
++				color = function(): string
++					return if props.value() ~= "" then props.color else "$text.tertiary"
++				end,
++			},
++		}
++	end, { h = if props.text_size == "$font.size.lg" then 32 else 26, items = "center", justify = "center" })
++end)
++
+ local function Header(chat_id: string): Node
++	local function bot_field(field: string): string
++		local bot = bot_of(chat_id) :: any
++		return if bot then bot[field] or "" else ""
++	end
+ 	return ui.column {
++		id = "bot-header",
+ 		w_full = true,
+ 		items = "center",
+ 		gap = "$space.1",
+ 		M.Face(chat_id, 56),
+-		ui.text {
+-			function(): string
+-				return M.title(chat_id)
++		InPlace {
++			field = "bots.name",
++			value = function(): string
++				return bot_field("name")
++			end,
++			empty = "",
++			save = function(name: string)
++				if name ~= "" then
++					edit(chat_id, { name = name })
++				end
+ 			end,
+ 			text_size = "$font.size.lg",
+ 			weight = "$font.weight.semibold",
++			color = "$text.primary",
++		},
++		InPlace {
++			field = "bots.title",
++			value = function(): string
++				return bot_field("title")
++			end,
++			empty = locale.s("bots.panel.add_label"),
++			save = function(title: string)
++				edit(chat_id, { title = title })
++			end,
++			text_size = "$font.size.sm",
++			weight = "$font.weight.normal",
++			color = "$text.secondary",
+ 		},
+-		ui.presence(function(): string
+-			local bot = bot_of(chat_id)
+-			return if bot then bot.title else ""
+-		end, function(title: string): Node
+-			if title == "" then
+-				return ui.div {}
+-			end
+-			return ds.Badge { title }
+-		end),
+ 	}
+ end
+ 
+-local Details = ui.component(function(props: { chat: string }): Node
+-	local chat_id = props.chat
+-	local saved = bot_of(chat_id)
+-	local name = ui.use_state(if saved then saved.name else "")
+-	local title = ui.use_state(if saved then saved.title else "")
+-	local role = ui.use_state(if saved then saved.role else "")
+-	local device = ui.use_state((chat_of(chat_id) or {}).device)
+-	local notifications = ui.use_state(if saved then saved.notifications ~= false else true)
+-	local saving = ui.use_state(false)
++local function heading(key: string): Node
++	return ui.text { ui.t(key), text_size = "$font.size.sm", weight = "$font.weight.medium", color = "$text.secondary", px = "$space.1" }
++end
+ 
+-	local function changed(): boolean
+-		local bot = bot_of(chat_id)
+-		return bot ~= nil and (name:get() ~= bot.name or title:get() ~= bot.title or role:get() ~= bot.role)
+-	end
++local function section(id: string, key: string, body: Node): Node
++	return ui.column { id = id, w_full = true, gap = "$space.2", heading(key), body }
++end
+ 
+-	local function save()
+-		saving:set(true)
+-		bots.edit(chat_id, { name = name:peek(), title = title:peek(), role = role:peek() }):after(function()
+-			saving:set(false)
+-		end, function(err: any)
+-			saving:set(false)
+-			failed(err)
+-		end)
+-	end
++local WORKER_LOOK: { [string]: { key: string, icon: string?, ink: string } } = {
++	running = { key = "bots.panel.worker_running", ink = "$info" },
++	done = { key = "bots.panel.worker_done", icon = "check-circle", ink = "$success" },
++	error = { key = "bots.panel.worker_error", icon = "close-circle", ink = "$danger" },
++	stopped = { key = "bots.panel.worker_stopped", icon = "close-circle", ink = "$text.tertiary" },
++}
+ 
+-	local function edit_now(changes: { [string]: any }, undo: () -> ())
+-		bots.edit(chat_id, changes):after(function() end, function(err: any)
+-			undo()
+-			failed(err)
+-		end)
++local function worker_rows(chat_id: string): { any }
++	local ids: { string } = {}
++	for _, c in sessions.children(chat_id) do
++		table.insert(ids, c.id)
+ 	end
++	return workers.rows(chat_id, ids) or {}
++end
+ 
+-	return ui.column {
+-		id = "bot-details",
++local function worker_line(w: any): string
++	local look = WORKER_LOOK[w.standing] or WORKER_LOOK.done
++	local word = locale.s(look.key)
++	return if w.standing == "running" and w.branch then `{word} · {w.branch}` else word
++end
++
++local function WorkerRow(chat_id: string, w: any): Node
++	local look = WORKER_LOOK[w.standing] or WORKER_LOOK.done
++	return ds.Settings.Row {
++		label = w.title,
++		description = worker_line(w),
++		lead = ui.row {
++			w = 20,
++			h = 20,
++			shrink = 0,
++			items = "center",
++			justify = "center",
++			color = look.ink,
++			if look.icon then Icon { name = look.icon :: any, size = 18 } else status.Spinner { size = 14, ink = look.ink },
++		},
++		truncate = true,
++		on_click = function()
++			lanes.open(chat_id, { kind = "side_chat", id = w.chat, title = w.title })
++		end,
++	}
++end
++
++local function Coding(chat_id: string): Node
++	local rows = ui.computed(function(): { any }
++		return worker_rows(chat_id)
++	end)
++	return ui.show(function(): boolean
++		return #rows:get() > 0
++	end, section("bot-coding", "bots.panel.coding", ui.column {
+ 		w_full = true,
+-		gap = "$space.4",
+-		ui.row {
+-			w_full = true,
+-			gap = "$space.3",
+-			ui.column {
+-				grow = 1,
+-				min_w = 0,
+-				field("bots.name", ds.TextField { value = name, name = locale.s("bots.name"), w_full = true }),
+-			},
++		gap = "$space.2",
++		ui.each(rows, function(w: any): Node
++			return ds.Settings.Group { WorkerRow(chat_id, w) }
++		end, {
++			key = function(w: any): string
++				return `{w.chat}:{w.standing}:{w.branch or ""}:{w.title}`
++			end,
++		}),
++	}))
++end
++
++local function RoutineRow(task: scheduled.Task): Node
++	local on = ui.use_state(task.enabled)
++	return ui.row {
++		class = "bot-routine",
++		w_full = true,
++		items = "center",
++		gap = "$space.3",
++		px = "$space.4",
++		py = "$space.3",
++		ui.button {
++			label = task.title,
++			grow = 1,
++			min_w = 0,
++			items = "start",
++			cursor = "pointer",
++			on_click = function()
++				actions.edit(task)
++			end,
+ 			ui.column {
+-				grow = 1,
+ 				min_w = 0,
+-				field("bots.title", ds.TextField { value = title, name = locale.s("bots.title"), w_full = true }),
++				gap = "$zeron.space.hair",
++				ds.FadeText { task.title, literal = true, min_w = 0, text_size = "$font.size.md", weight = "$font.weight.medium", color = "$text.primary" },
++				ds.FadeText { actions.schedule(task), literal = true, min_w = 0, text_size = "$font.size.sm", color = "$text.tertiary" },
+ 			},
+ 		},
+-		field(
+-			"bots.role",
+-			ds.TextArea {
++		ds.Switch {
++			value = on,
++			label = task.title,
++			on_change = function(enabled: boolean)
++				actions.set_enabled(task, enabled)
++			end,
++		},
++	}
++end
++
++local function Routines(chat_id: string): Node
++	local tasks = ui.computed(function(): { scheduled.Task }
++		return strip.live(chat_id)
++	end)
++	return section("bot-routines", "bots.panel.routines", ds.Settings.Group {
++		ui.show(function(): boolean
++			return #tasks:get() == 0
++		end, ui.text { ui.t("bots.panel.routines_empty"), px = "$space.4", py = "$space.3", text_size = "$font.size.md", color = "$text.tertiary" }),
++		ui.each(tasks, RoutineRow, {
++			key = function(t: scheduled.Task): string
++				return `{t.deviceId}:{t.id}:{t.revision}:{tostring(t.enabled)}`
++			end,
++		}),
++		ds.Settings.Row {
++			icon = "plus",
++			label = ui.t("bots.panel.new_routine"),
++			on_click = function()
++				require("@app/screens/scheduled/dialog").open { chat = chat_id }
++			end,
++		},
++	})
++end
++
++local About = ui.component(function(props: { chat: string }): Node
++	local chat_id = props.chat
++	local editing = ui.use_state(false)
++	local role = ui.use_state("")
++	local function saved(): string
++		local bot = bot_of(chat_id)
++		return if bot then bot.role else ""
++	end
++	local function commit()
++		if not editing:peek() then
++			return
++		end
++		editing:set(false)
++		local typed = string.match(role:peek(), "^%s*(.-)%s*$") or ""
++		if typed ~= saved() then
++			edit(chat_id, { role = typed })
++		end
++	end
++	return section("bot-about", "bots.panel.about", ui.presence(function(): boolean
++		return editing:get()
++	end, function(on: boolean): Node
++		if on then
++			return ds.TextArea {
+ 				value = role,
+ 				name = locale.s("bots.role"),
+ 				placeholder = locale.s("bots.role_placeholder"),
+-				rows = 4,
++				rows = 3,
+ 				max_rows = 12,
+ 				w_full = true,
+-				on_submit = function()
+-					if changed() then
+-						save()
++				autofocus = true,
++				on_submit = commit,
++				on_focus_change = function(focused: boolean)
++					if not focused then
++						commit()
+ 					end
+ 				end,
+ 			}
+-		),
+-		ui.presence(changed, function(show: boolean): Node
+-			if not show then
+-				return ui.div {}
+-			end
+-			return ui.row {
++		end
++		return ui.button {
++			label = locale.s("bots.role"),
++			w_full = true,
++			px = "$space.4",
++			py = "$space.3",
++			rounded = "$radius.xl",
++			bg = "$zeron.settings.card",
++			border = 1,
++			border_color = "$zeron.settings.edge",
++			cursor = "text",
++			on_click = function()
++				role:set(saved())
++				editing:set(true)
++			end,
++			ui.text {
++				function(): string
++					local text = saved()
++					return if text ~= "" then text else locale.s("bots.panel.about_empty", { name = M.title(chat_id) })
++				end,
++				literal = true,
++				wrap = true,
+ 				w_full = true,
+-				justify = "end",
+-				ds.Button {
+-					locale.s("bots.save"),
+-					tone = "primary",
+-					size = "sm",
+-					disabled = function(): boolean
+-						return saving:get() or string.match(name:get(), "%S") == nil
+-					end,
+-					on_click = save,
+-				},
+-			}
+-		end),
+-		ds.Settings.Group {
+-			ds.Settings.Row {
+-				icon = "laptop",
+-				label = ui.t("bots.home_device"),
+-				control = ds.Select {
+-					value = device,
+-					name = locale.s("bots.home_device"),
+-					size = "sm",
+-					options = function(): { any }
+-						local out = {}
+-						for _, d in sessions.computers(sessions.devices:get(), true) do
+-							table.insert(out, { value = d.id, label = d.name })
+-						end
+-						return out
+-					end,
+-					on_change = function(to: string)
+-						local from = (chat_of(chat_id) or {}).device
+-						edit_now({ deviceId = to }, function()
+-							device:set(from)
+-						end)
+-					end,
+-				},
++				text_size = "$font.size.md",
++				color = function(): string
++					return if saved() ~= "" then "$text.primary" else "$text.tertiary"
++				end,
+ 			},
+-			ds.Settings.Row {
+-				icon = "magic-stick",
+-				label = ui.t("bots.model"),
++		}
++	end, { w_full = true }))
++end)
++
++local function project_of(id: string?): sessions.Project?
++	for _, p in sessions.projects:get() do
++		if p.id == id then
++			return p
++		end
++	end
++	return nil
++end
++
++local function device_name(id: string?): string
++	for _, d in sessions.devices:get() or {} do
++		if d.id == id then
++			return d.name
++		end
++	end
++	return ""
++end
++
++local FolderRow = ui.component(function(props: { chat: string }): Node
++	local chat_id = props.chat
++	local start = chat_of(chat_id) or {}
++	local device = ui.use_state(start.device :: string?)
++	local project = ui.use_state((start.project or Where.NO_PROJECT) :: string?)
++	local branch = ui.use_state(nil :: string?)
++	local checkout = ui.use_state("local" :: string?)
++	local where = Where.bind {
++		device = device,
++		project = project,
++		checkout = checkout,
++		branch = branch,
++		active = function(): boolean
++			return false
++		end,
++		slot = `bot:{chat_id}`,
++		remember = false,
++	}
++	local placed = project:peek()
++	local function place(space: string?)
++		placed = space or Where.NO_PROJECT
++		local changes: { [string]: any } = { spaceId = if space then space else ui.null }
++		local here = (chat_of(chat_id) or {}).device
++		if not space and device:peek() ~= here then
++			changes.deviceId = device:peek()
++		end
++		edit(chat_id, changes)
++	end
++	ui.effect(function()
++		local picked = project:get()
++		if picked == nil or picked == placed then
++			return
++		end
++		place(if picked == Where.NO_PROJECT then nil else picked)
++	end)
++	return ds.Composer.WorkIn {
++		device = device,
++		devices = function(): { any }
++			local out = {}
++			for _, d in where.devices:get() do
++				if d.value ~= Where.CLOUD then
++					table.insert(out, d)
++				end
++			end
++			return out
++		end,
++		project = project,
++		projects = where.projects,
++		on_none = function()
++			place(nil)
++			project:set(Where.NO_PROJECT)
++		end,
++		placement = { side = "bottom", align = "end", offset = 6 },
++		trigger = function(menu: any): Node
++			return ds.Settings.Row {
++				icon = "folder",
++				label = ui.t("bots.panel.folder"),
+ 				value = function(): string
+-					local chat = chat_of(chat_id)
+-					return if chat then model_label(chat) else ""
++					local chat = chat_of(chat_id) or {}
++					local p = project_of(chat.project)
++					local where_ = if p then p.name else locale.s("ds.composer.project.scratch")
++					return `{device_name(chat.device)} › {where_}`
+ 				end,
+-				on_click = function()
+-					shared.open_model_picker()
++				on_click = menu.toggle,
++			}
++		end,
++	}
++end)
++
++local function Settings(chat_id: string): Node
++	local saved = bot_of(chat_id)
++	local notifications = ui.use_state(if saved then saved.notifications ~= false else true)
++	return section("bot-settings", "bots.panel.settings", ds.Settings.Group {
++		ds.Settings.Row {
++			icon = "magic-stick",
++			label = ui.t("bots.model"),
++			value = function(): string
++				local chat = chat_of(chat_id)
++				return if chat then model_label(chat) else ""
++			end,
++			on_click = function()
++				shared.open_model_picker()
++			end,
++		},
++		FolderRow { chat = chat_id },
++		ds.Settings.Row {
++			icon = "bell",
++			label = ui.t("bots.notifications"),
++			control = ds.Switch {
++				value = notifications,
++				label = locale.s("bots.notifications"),
++				on_change = function(on: boolean)
++					edit(chat_id, { notifications = on }, function()
++						notifications:set(not on)
++					end)
+ 				end,
+ 			},
+-			ds.Settings.Row {
+-				icon = "bell",
+-				label = ui.t("bots.notifications"),
+-				control = ds.Switch {
+-					value = notifications,
+-					label = locale.s("bots.notifications"),
+-					on_change = function(on: boolean)
+-						edit_now({ notifications = on }, function()
+-							notifications:set(not on)
+-						end)
+-					end,
+-				},
+-			},
+ 		},
++	})
++end
++
++local function DeleteBot(chat_id: string): Node
++	local function primary(): boolean
++		local bot = bot_of(chat_id)
++		return bot ~= nil and bot.primary == true
++	end
++	return ui.column {
++		w_full = true,
++		gap = "$space.1",
++		ds.Button {
++			locale.s("bots.panel.delete"),
++			tone = "danger",
++			w_full = true,
++			disabled = primary,
++			on_click = function()
++				local sidebar: any = require("@app/screens/shell/sidebar")
++				sidebar.ask_delete({ chat_id })
++			end,
++		},
++		ui.show(primary, ui.text { ui.t("bots.primary_cant_delete"), text_size = "$font.size.sm", color = "$text.tertiary", wrap = true, w_full = true, align = "center" }),
++	}
++end
++
++local Details = ui.component(function(props: { chat: string }): Node
++	local chat_id = props.chat
++	ui.effect(function()
++		workers.follow(chat_id)
++	end)
++	return ui.column {
++		id = "bot-details",
++		w_full = true,
++		gap = "$space.5",
++		Coding(chat_id),
++		Routines(chat_id),
++		About { chat = chat_id },
++		Settings(chat_id),
++		DeleteBot(chat_id),
+ 	}
+ end)
+ 
+@@ -259,17 +576,18 @@ function M.Tab(props: { chat: string }): Node
+ 			w_full = true,
+ 			p = "$space.4",
+ 			gap = "$space.4",
+-			ui.presence(function(): boolean
+-				return Activity.tab:get() == "details"
+-			end, function(details: boolean): Node
+-				return if details then Header(props.chat) else ui.div {}
+-			end),
+-			ds.Tabs {
+-				value = Activity.tab,
+-				options = {
+-					{ value = "activity", label = ui.t("bots.activity.tab") },
+-					{ value = "details", label = ui.t("bots.details") },
+-					{ value = "memory", label = ui.t("bots.memory.tab") },
++			Header(props.chat),
++			ui.row {
++				w_full = true,
++				justify = "center",
++				ds.Tabs {
++					value = Activity.tab,
++					look = "pill",
++					options = {
++						{ value = "details", label = ui.t("bots.details") },
++						{ value = "memory", label = ui.t("bots.panel.library") },
++						{ value = "activity", label = ui.t("bots.activity.tab") },
++					},
+ 				},
+ 			},
+ 			ui.presence(function(): string?
+diff --git a/apps/zgx/ui/screens/shell/sidebar.luau b/apps/zgx/ui/screens/shell/sidebar.luau
+index 53f3dd71c6ba932a607406e64022c993be5835fb..947fc3b2911025e5e56dba62fbb80a66384df9e2 100644
+--- a/apps/zgx/ui/screens/shell/sidebar.luau
++++ b/apps/zgx/ui/screens/shell/sidebar.luau
+@@ -1743,6 +1743,7 @@ end
+ -- The same menu, for a session shown elsewhere (the panel's side chat rows
+ -- and tabs): a side chat's without Pin and Move to.
+ M.session_menu = menu
++M.ask_delete = ask_delete
+ 
+ -- The rename dialog, one for the window.
+ -- A project edited (its name and its icon: screens/shell/project_editor),
+diff --git a/apps/zgx/ui/shell_fixture.luau b/apps/zgx/ui/shell_fixture.luau
+index d0d842dd8e4cfe96e9cf8ea590e1ede3e227e861..c68f429c0d21f010f3d1770672a4569729eabf6d 100644
+--- a/apps/zgx/ui/shell_fixture.luau
++++ b/apps/zgx/ui/shell_fixture.luau
+@@ -1812,6 +1812,40 @@ ui.command { id = "fixture.bot_activity_done", title = "Fixture: Scout is done",
+ 	bot_at_work(false)
+ end }
+ 
++ui.command { id = "fixture.bot_details", title = "Fixture: Scout's workers and routines", menu = "Fixture", run = function()
++	local now = os.time()
++	;(model :: any).children = { b2 = {
++		{ id = "w-fix", parent = "b2", title = "Fix token refresh order", device = "box", status = "working", branch = "scout/refresh-order", updated = now, created = now - 90, child_kind = "side", agent = "claude" },
++		{ id = "w-sync", parent = "b2", title = "Retry the nightly sync", device = "box", updated = now - 600, created = now - 900, child_kind = "subagent", agent = "claude" },
++		{ id = "w-sdk", parent = "b2", title = "Update the auth SDK", device = "box", status = "failed", updated = now - 300, created = now - 700, child_kind = "subagent", agent = "claude" },
++	} }
++	publish()
++	local offset = require("@app/screens/scheduled/when").local_offset_minutes()
++	local function routine(id: string, title: string, time: string, weekdays: { number }, enabled: boolean): any
++		return {
++			id = id,
++			title = title,
++			prompt = title,
++			schedule = { type = "daily", time = time, weekdays = weekdays },
++			target = { kind = "chat", chatId = "b2" },
++			deviceId = "box",
++			enabled = enabled,
++			revision = 1,
++			offset = offset,
++			nextRunAt = if enabled then (now + 3600) * 1000 else nil,
++			runs = {},
++		}
++	end
++	require("@account/scheduled").now:set_key({ "box" }, {
++		tasks = {
++			routine("morning", "Morning check-in", "09:00", { 1, 2, 3, 4, 5 }, true),
++			routine("sweep", "Nightly test sweep", "01:00", {}, false),
++		},
++		offset = offset,
++		read = now,
++	})
++end }
++
+ -- The theme, for captures (as ui/chat_fixture.luau's).
+ ui.command { id = "theme_light", title = "Light theme", run = function() ui.theme.follow_system(false); ui.theme.current:set("zeron-light") end }
+ ui.command { id = "theme_dark", title = "Dark theme", run = function() ui.theme.follow_system(false); ui.theme.current:set("zeron-dark") end }
+diff --git a/apps/zgx/ui/tests/bot_activity.test.luau b/apps/zgx/ui/tests/bot_activity.test.luau
+index e844b4cfaecd7cd60518aad8b75a2da789d4f8b2..b69b1278f58461c4d1bc7438acc9b61b916889fc 100644
+--- a/apps/zgx/ui/tests/bot_activity.test.luau
++++ b/apps/zgx/ui/tests/bot_activity.test.luau
+@@ -16,6 +16,9 @@ local function open_panel(app: any)
+ 	app:click('#shell-sidebar >> role:button "Scout"')
+ 	app:frames(20)
+ 	app:click('#titlebar >> role:button "Panel"')
++	expect(app:wait("#bot-details", { timeout_ms = 15000 })).to_be(true)
++	app:frames(30)
++	app:click('#shell-files >> role:tab "Activity"')
+ 	expect(app:wait(ACTIVITY, { timeout_ms = 15000 })).to_be(true)
+ 	app:frames(30)
+ end
+diff --git a/apps/zgx/ui/tests/bot_memory_tab.test.luau b/apps/zgx/ui/tests/bot_memory_tab.test.luau
+index 36857f6534287d23ecaeea8475146f9bd1d52f7b..72c8c552dac32f01a9b74772444dd5c5a3ff3eee 100644
+--- a/apps/zgx/ui/tests/bot_memory_tab.test.luau
++++ b/apps/zgx/ui/tests/bot_memory_tab.test.luau
+@@ -14,9 +14,9 @@ local function open_memory(set_up: boolean): any
+ 	app:click('#shell-sidebar >> role:button "Scout"')
+ 	app:frames(20)
+ 	app:click('#titlebar >> role:button "Panel"')
+-	expect(app:wait("#bot-activity", { timeout_ms = 15000 })).to_be(true)
++	expect(app:wait("#bot-details", { timeout_ms = 15000 })).to_be(true)
+ 	app:frames(30)
+-	app:click('#shell-files >> role:tab "Memory"')
++	app:click('#shell-files >> role:tab "Library"')
+ 	expect(app:wait(TAB, { timeout_ms = 5000 })).to_be(true)
+ 	app:frames(30)
+ 	return app
+diff --git a/apps/zgx/ui/tests/bots_panel.test.luau b/apps/zgx/ui/tests/bots_panel.test.luau
+index 0903d467600a1eee2155673a7e959dd4acf7b53d..fe38db7c4061f19090381f9f04d80c030f93b118 100644
+--- a/apps/zgx/ui/tests/bots_panel.test.luau
++++ b/apps/zgx/ui/tests/bots_panel.test.luau
+@@ -1,36 +1,47 @@
+ local PANEL = "#bot-details"
++local HEADER = "#bot-header"
+ 
+-local function open_scout(): any
++local function open_bot(name: string, fixture: string?): any
+ 	local app = mount("shell_fixture.luau")
+ 	app:resize(1400, 900)
+ 	app:frames(30)
+ 	app:command("fixture.bots")
++	if fixture then
++		app:command(fixture)
++	end
+ 	app:frames(20)
+ 	app:click('#sidebar-tabs >> role:radio "Bots"')
+ 	app:frames(30)
+-	app:click('#shell-sidebar >> role:button "Scout"')
++	app:click(`#shell-sidebar >> role:button "{name}"`)
+ 	app:frames(20)
+ 	app:click('#titlebar >> role:button "Panel"')
+-	expect(app:wait("#bot-activity", { timeout_ms = 15000 })).to_be(true)
+-	app:frames(30)
+-	app:click('role:tab "Details"')
+ 	expect(app:wait(PANEL, { timeout_ms = 15000 })).to_be(true)
+ 	app:frames(30)
+ 	return app
+ end
+ 
+-local function shows(app: any, text: string): boolean
+-	return string.find(app:tree(PANEL), text, 1, true) ~= nil
++local function open_scout(fixture: string?): any
++	return open_bot("Scout", fixture)
++end
++
++local function shows(app: any, where: string, text: string): boolean
++	return string.find(app:tree(where), text, 1, true) ~= nil
++end
++
++local function bots_calls(app: any): string
++	return app:state("bots_calls") or ""
+ end
+ 
+-test("bot panel: a bot chat's panel opens on Activity, and its Details tab shows its name, role, home device, model and notifications", function()
++test("bot panel: a bot chat's panel opens on Details under its face, name and an Add a label line, with About and its settings", function()
+ 	local app = open_scout()
+ 	expect(app:has('#shell-files >> role:tab "Scout"')).to_be(true)
+-	expect(shows(app, "Review pull requests.")).to_be(true)
+-	expect(app:tree(`{PANEL} >> role:button "Home device"`)).to_contain("devbox")
++	expect(app:has(`{HEADER} >> role:button "Scout"`)).to_be(true)
++	expect(app:has(`{HEADER} >> role:button "Add a label"`)).to_be(true)
++	expect(shows(app, "#bot-about", "Review pull requests.")).to_be(true)
+ 	expect(app:tree(`{PANEL} >> role:button "Model"`)).to_contain("Cursor")
++	expect(app:tree(`{PANEL} >> role:button "Folder"`)).to_contain("devbox › Borealis")
+ 	expect(app:tree(`{PANEL} >> role:switch "Notifications"`)).never.to_contain("unchecked")
+-	expect(app:has(`{PANEL} >> role:button "Save"`)).to_be(false)
++	expect(app:has(`{PANEL} >> role:button "Delete bot"`)).to_be(true)
+ 	expect(app:error()).to_be(nil)
+ end)
+ 
+@@ -47,30 +58,161 @@ test("bot panel: a normal chat's panel has no bot tab", function()
+ 	expect(app:has(PANEL)).to_be(false)
+ end)
+ 
+-test("bot panel: a changed name, title and role are saved together with Save", function()
++test("bot panel: the label is edited in place and saved with Enter", function()
++	local app = open_scout()
++	app:click(`{HEADER} >> role:button "Add a label"`)
++	app:frames(10)
++	app:fill(`{HEADER} >> role:textbox "Title"`, "Reviewer")
++	app:key("Enter")
++	app:frames(30)
++	expect(bots_calls(app)).to_be("edit:b2:title=Reviewer")
++	expect(app:has(`{HEADER} >> role:button "Reviewer"`)).to_be(true)
++end)
++
++test("bot panel: the name is edited in place and saved when the field is left", function()
++	local app = open_scout()
++	app:click(`{HEADER} >> role:button "Scout"`)
++	app:frames(10)
++	app:fill(`{HEADER} >> role:textbox "Name"`, "Scout Prime")
++	app:click(`{PANEL} >> "Settings"`)
++	app:frames(30)
++	expect(bots_calls(app)).to_be("edit:b2:name=Scout Prime")
++	expect(app:has(`{HEADER} >> role:button "Scout Prime"`)).to_be(true)
++end)
++
++test("bot panel: About edits the bot's role in place", function()
+ 	local app = open_scout()
+-	app:type(`{PANEL} >> role:textbox "Title"`, "Reviewer")
++	app:click('#bot-about >> role:button "Role"')
+ 	app:frames(10)
+-	app:click(`{PANEL} >> role:button "Save"`)
++	app:fill('#bot-about >> role:textbox "Role"', "Review every pull request.")
++	app:key("cmd+Enter")
+ 	app:frames(30)
+-	expect(app:state("bots_calls")).to_be("edit:b2:name=Scout;title=Reviewer;role=Review pull requests.")
+-	expect(app:has(`{PANEL} >> role:button "Save"`)).to_be(false)
+-	expect(shows(app, "Reviewer")).to_be(true)
++	expect(bots_calls(app)).to_be("edit:b2:role=Review every pull request.")
++	expect(shows(app, "#bot-about", "Review every pull request.")).to_be(true)
+ end)
+ 
+-test("bot panel: a bot is moved to another device as it's picked", function()
++test("bot panel: About saves the role when the field is left", function()
+ 	local app = open_scout()
+-	app:click(`{PANEL} >> role:button "Home device"`)
++	app:click('#bot-about >> role:button "Role"')
+ 	app:frames(10)
+-	app:click('role:menuitem "MacBook Pro"')
++	app:fill('#bot-about >> role:textbox "Role"', "Triage new issues.")
++	app:click(`{PANEL} >> "Settings"`)
++	app:frames(30)
++	expect(bots_calls(app)).to_be("edit:b2:role=Triage new issues.")
++end)
++
++test("bot panel: the Details, Library and Activity tabs switch what the panel shows", function()
++	local app = open_scout()
++	app:click('#shell-files >> role:tab "Activity"')
++	expect(app:wait("#bot-activity", { timeout_ms = 5000 })).to_be(true)
++	expect(app:has(PANEL)).to_be(false)
++	app:click('#shell-files >> role:tab "Library"')
++	app:frames(30)
++	expect(app:has("#bot-activity")).to_be(false)
++	expect(app:has("#bot-memory")).to_be(true)
++	app:click('#shell-files >> role:tab "Details"')
++	expect(app:wait(PANEL, { timeout_ms = 5000 })).to_be(true)
++	expect(app:has(HEADER)).to_be(true)
++end)
++
++test("bot panel: Coding lists the bot's workers with their state, and a row opens the worker", function()
++	local app = open_scout("fixture.bot_details")
++	expect(app:tree('#bot-coding >> role:button "Fix token refresh order"')).to_contain("Running · scout/refresh-order")
++	expect(app:tree('#bot-coding >> role:button "Retry the nightly sync"')).to_contain("Done")
++	expect(app:tree('#bot-coding >> role:button "Update the auth SDK"')).to_contain("Error")
++	app:click('#bot-coding >> role:button "Fix token refresh order"')
++	app:frames(30)
++	expect(app:has('#shell-files >> role:tab "Fix token refresh order"')).to_be(true)
++end)
++
++test("bot panel: a bot with no workers and no routines has no Coding, and Routines asks to set one in chat", function()
++	local app = open_scout()
++	expect(app:has("#bot-coding")).to_be(false)
++	expect(shows(app, "#bot-routines", "Ask in chat to set a routine")).to_be(true)
++	expect(app:has('#bot-routines >> role:button "New routine"')).to_be(true)
++end)
++
++test("bot panel: routines list with their schedule and a switch that turns them on and off", function()
++	local app = open_scout("fixture.bot_details")
++	expect(shows(app, "#bot-routines", "Ask in chat to set a routine")).to_be(false)
++	expect(app:tree('#bot-routines >> role:button "Morning check-in"')).to_contain("9:00")
++	expect(app:tree('#bot-routines >> role:switch "Morning check-in"')).never.to_contain("unchecked")
++	expect(app:tree('#bot-routines >> role:switch "Nightly test sweep"')).to_contain("unchecked")
++	app:click('#bot-routines >> role:switch "Morning check-in"')
++	app:frames(20)
++	expect(app:state("scheduled_calls")).to_be("save:morning::false")
++end)
++
++test("bot panel: the Model row opens the composer's own model picker, and a pick there is the composer's choice", function()
++	local app = open_scout()
++	app:click(`{PANEL} >> role:button "Model"`)
++	app:frames(30)
++	app:click(".folded")
++	app:frames(30)
++	app:click('role:option "Opus"')
++	app:frames(30)
++	expect(app:state("chat_model")).to_be("opus")
++end)
++
++test("bot panel: the Folder row opens the composer's Work in, whose None moves the bot back to its scratch folder", function()
++	local app = open_scout()
++	app:click(`{PANEL} >> role:button "Folder"`)
++	app:frames(30)
++	expect(app:has('"Work in"')).to_be(true)
++	expect(app:has('role:menuitem "Device"')).to_be(true)
++	expect(app:has('role:menuitem "Project"')).to_be(true)
++	app:click('"None (own scratch folder)"')
++	app:frames(30)
++	expect(bots_calls(app)).to_be("edit:b2:spaceId=-")
++end)
++
++test("bot panel: None after picking another device moves the bot to its scratch folder there", function()
++	local app = open_scout()
++	app:click(`{PANEL} >> role:button "Folder"`)
++	app:frames(30)
++	app:click('role:menuitem "Device"')
++	app:frames(20)
++	app:click('role:option "MacBook Pro You"')
++	app:frames(20)
++	app:click('"None (own scratch folder)"')
+ 	app:frames(30)
+-	expect(app:state("bots_calls")).to_be("edit:b2:deviceId=mac")
++	expect(bots_calls(app)).to_be("edit:b2:deviceId=mac;spaceId=-")
++end)
++
++test("bot panel: a project picked in Work in moves the bot into its folder", function()
++	local app = open_scout()
++	app:click(`{PANEL} >> role:button "Folder"`)
++	app:frames(30)
++	app:click('role:menuitem "Device"')
++	app:frames(20)
++	app:click('role:option "MacBook Pro You"')
++	app:frames(20)
++	app:click('role:menuitem "Project"')
++	app:frames(20)
++	app:click('role:option "A Atlas"')
++	app:frames(30)
++	expect(bots_calls(app)).to_be("edit:b2:spaceId=atlas")
+ end)
+ 
+ test("bot panel: the notifications switch saves at once", function()
+ 	local app = open_scout()
+ 	app:click(`{PANEL} >> role:switch "Notifications"`)
+ 	app:frames(20)
+-	expect(app:state("bots_calls")).to_be("edit:b2:notifications=false")
++	expect(bots_calls(app)).to_be("edit:b2:notifications=false")
+ 	expect(app:tree(`{PANEL} >> role:switch "Notifications"`)).to_contain("unchecked")
+ end)
++
++test("bot panel: Delete bot asks once more and deletes the bot's chat", function()
++	local app = open_scout()
++	app:click(`{PANEL} >> role:button "Delete bot"`)
++	app:frames(30)
++	app:click('role:dialog "Delete session?" >> role:button "Delete"')
++	app:frames(30)
++	expect(app:state("calls")).to_contain("delete:b2")
++end)
++
++test("bot panel: the primary bot's Delete bot is turned off, saying why", function()
++	local app = open_bot("Vega", "fixture.primary_bot")
++	expect(app:tree(`{PANEL} >> role:button "Delete bot"`)).to_contain("disabled")
++	expect(shows(app, PANEL, "Your primary bot can't be deleted")).to_be(true)
++end)
+diff --git a/crates/doc/src/registry.rs b/crates/doc/src/registry.rs
+index 6050bdec6b277e9b373f3e821409fe831513d016..47936aa0d1934d0bbe0faf08231ba994c64772e0 100644
+--- a/crates/doc/src/registry.rs
++++ b/crates/doc/src/registry.rs
+@@ -1917,6 +1917,21 @@ impl RegistryDoc {
+         Ok(true)
+     }
+ 
++    /// Move the chat into a project's folder, or (`None`) out of any project
++    /// into `cwd`, its own scratch folder.
++    pub fn set_chat_place(&mut self, chat_id: &str, space_id: Option<&str>, cwd: &str) -> Result<bool, DocError> {
++        if !self.row_exists(KIND_CHATS, chat_id) {
++            return Ok(false);
++        }
++        self.update_changed(
++            KIND_CHATS,
++            chat_id,
++            fields([("spaceId", opt_str(space_id)), ("cwd", json!(cwd))]),
++            same_value,
++        );
++        Ok(true)
++    }
++
+     pub fn set_chat_checkout(
+         &mut self,
+         chat_id: &str,
+diff --git a/crates/engine/src/bots.rs b/crates/engine/src/bots.rs
+index 6e238d1805db61b1f4c1e71f22f15c283beb4f3c..1a9a6976782a71b28ca343ef5cb5fb127d1a4412 100644
+--- a/crates/engine/src/bots.rs
++++ b/crates/engine/src/bots.rs
+@@ -52,6 +52,12 @@ struct Edit {
+     title: Option<String>,
+     notifications: Option<bool>,
+     device_id: Option<String>,
++    #[serde(default, deserialize_with = "present")]
++    space_id: Option<Option<String>>,
++}
++
++fn present<'de, D: serde::Deserializer<'de>>(given: D) -> Result<Option<Option<String>>, D::Error> {
++    Option::<String>::deserialize(given).map(Some)
+ }
+ 
+ #[derive(Deserialize)]
+@@ -202,6 +208,9 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+             if let Some(device) = &edit.device_id {
+                 move_to(workspace, &edit.chat_id, device)?;
+             }
++            if let Some(space) = &edit.space_id {
++                work_in(workspace, &edit.chat_id, space.as_deref())?;
++            }
+             workspace.edit_bot(&edit.chat_id, &changes)?;
+             if let Some(name) = name {
+                 workspace.rename_chat(&edit.chat_id, name).map_err(|e| e.to_string())?;
+@@ -237,6 +246,22 @@ fn move_to(workspace: &WorkspaceHost, chat_id: &str, device: &str) -> Result<(),
+     Ok(())
+ }
+ 
++fn work_in(workspace: &WorkspaceHost, chat_id: &str, space_id: Option<&str>) -> Result<(), String> {
++    let chat = workspace.chat(chat_id).map_err(|e| e.to_string())?.ok_or("No such bot")?;
++    let cwd = match space_id {
++        None => zeron_proto::projectless::scratch_cwd(chat_id, chat.created_at),
++        Some(id) => {
++            let space = workspace.space(id).map_err(|e| e.to_string())?.ok_or("No such project")?;
++            if space.device_id != chat.device_id {
++                workspace.set_chat_host(chat_id, &space.device_id).map_err(|e| e.to_string())?;
++            }
++            space.path
++        }
++    };
++    workspace.set_chat_place(chat_id, space_id, &cwd).map_err(|e| e.to_string())?;
++    Ok(())
++}
++
+ pub fn instructions(workspace: &WorkspaceHost, chat_id: &str) -> Option<String> {
+     if let Some((_, bot)) = seated(workspace, chat_id) {
+         return Some(format!("{}\n\n{}", of_bot(&bot), crate::groups::SEAT_NOTE));
+diff --git a/crates/engine/src/workspace_host.rs b/crates/engine/src/workspace_host.rs
+index ad16a4260f4e02cfb8962616710614754bf3d3ba..bfb547e5b6dbb200008c327067ac480c409a03dc 100644
+--- a/crates/engine/src/workspace_host.rs
++++ b/crates/engine/src/workspace_host.rs
+@@ -1749,6 +1749,10 @@ impl WorkspaceHost {
+         Ok(self.mutate(|doc| doc.set_chat_cwd(chat_id, cwd))?)
+     }
+ 
++    pub fn set_chat_place(&self, chat_id: &str, space_id: Option<&str>, cwd: &str) -> Result<bool, EngineError> {
++        Ok(self.mutate(|doc| doc.set_chat_place(chat_id, space_id, cwd))?)
++    }
++
+     /// Canonical checkout identity for the chat's cwd (diff grouping key).
+     pub fn set_chat_checkout(&self, chat_id: &str, checkout_id: &str) -> Result<bool, EngineError> {
+         Ok(self.mutate(|doc| doc.set_chat_checkout(chat_id, checkout_id))?)
+diff --git a/crates/engine/tests/bots.rs b/crates/engine/tests/bots.rs
+index c1c5fd740263e92f2fc4be3bcb4191874b909f62..559b0f2a2e8e06bee3fb1ba99240ec5b964ce2f0 100644
+--- a/crates/engine/tests/bots.rs
++++ b/crates/engine/tests/bots.rs
+@@ -23,6 +23,7 @@ struct Turn {
+     launched_with: Option<String>,
+     harness: HarnessId,
+     model: Option<String>,
++    cwd: String,
+ }
+ 
+ #[derive(Default)]
+@@ -76,7 +77,7 @@ impl Harness for SteeredProcess {
+         let ledger = self.0.clone();
+         ledger.spawns.fetch_add(1, Ordering::SeqCst);
+         let launched_with = request.system_instructions.clone();
+-        let (harness, model) = (self.1, request.model.clone());
++        let (harness, model, cwd) = (self.1, request.model.clone(), request.cwd.clone());
+         let (tx, rx) = mpsc::channel(64);
+         tokio::spawn(async move {
+             let turn = |prompt: &str| {
+@@ -85,6 +86,7 @@ impl Harness for SteeredProcess {
+                     launched_with: launched_with.clone(),
+                     harness,
+                     model: model.clone(),
++                    cwd: cwd.clone(),
+                 })
+             };
+             let _ = tx
+@@ -548,3 +550,30 @@ async fn a_changed_harness_or_model_is_what_the_bots_next_turn_runs_on() {
+     assert!(third.launched_with.is_some_and(|role| role.contains("Keep the release checklist.")));
+     rig.core.sessions.shutdown().await;
+ }
++
++#[tokio::test]
++async fn a_bots_folder_moves_into_a_project_and_back_to_its_own_scratch_folder() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let project = tempfile::tempdir().unwrap();
++    let project_path = project.path().display().to_string();
++    rig.rpc(
++        methods::MUTATE,
++        json!({ "op": "createSpace", "spaceId": "app", "deviceId": rig.core.device_id, "path": project_path }),
++    )
++    .await
++    .unwrap();
++    let atlas = rig.create_bot("Atlas", "Keep the release checklist.").await;
++    let scratch = rig.sent(&atlas, "where are you?").await.cwd;
++    assert!(scratch.contains("/scratch/") && scratch != project_path, "{scratch}");
++
++    rig.rpc(methods::EDIT_BOT, json!({ "chatId": atlas, "spaceId": "app" })).await.unwrap();
++    assert_eq!(rig.sent(&atlas, "and now?").await.cwd, project_path);
++
++    rig.rpc(methods::EDIT_BOT, json!({ "chatId": atlas, "spaceId": null })).await.unwrap();
++    assert_eq!(rig.sent(&atlas, "back home?").await.cwd, scratch);
++
++    let gone = rig.rpc(methods::EDIT_BOT, json!({ "chatId": atlas, "spaceId": "nowhere" })).await;
++    assert!(gone.is_err_and(|e| e.contains("No such project")));
++    rig.core.sessions.shutdown().await;
++}
+-- 
+2.50.1
+
