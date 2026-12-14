@@ -1,0 +1,999 @@
+From 0d70484c5461ee8e731accbad073dcf37ab373c1 Mon Sep 17 00:00:00 2001
+From: zeron-nightly <zeron-nightly@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 18:16:23 +0000
+Subject: [PATCH 2/3] Bots: reactions, reply targets and the read cursor in the
+ engine (0134)
+
+---
+ crates/doc/src/lib.rs                |   2 +
+ crates/doc/src/reactions.rs          | 118 ++++++++++
+ crates/engine/src/cards.rs           |  27 +++
+ crates/engine/src/lib.rs             |   1 +
+ crates/engine/src/reactions.rs       | 166 ++++++++++++++
+ crates/engine/src/rpc.rs             |  29 +++
+ crates/engine/src/sessions.rs        |   6 +
+ crates/engine/tests/bot_reactions.rs | 309 +++++++++++++++++++++++++++
+ crates/engine/tests/bots.rs          |   2 +-
+ crates/mcp/src/tools.rs              |   2 +
+ crates/mcp/src/tools/bots.rs         |  32 +++
+ crates/proto/src/reply.rs            |  37 +++-
+ crates/rpc/src/lib.rs                |  12 ++
+ crates/rpc/src/server.rs             |   3 +-
+ 14 files changed, 737 insertions(+), 9 deletions(-)
+ create mode 100644 crates/doc/src/reactions.rs
+ create mode 100644 crates/engine/src/reactions.rs
+ create mode 100644 crates/engine/tests/bot_reactions.rs
+
+diff --git a/crates/doc/src/lib.rs b/crates/doc/src/lib.rs
+index f03251e5a22cbb17ab55e7b04e1a2ba03b4822bc..b038041ce4c1ff00fd951ec1105e477ebab85c45 100644
+--- a/crates/doc/src/lib.rs
++++ b/crates/doc/src/lib.rs
+@@ -12,6 +12,7 @@ pub mod commands;
+ pub mod constants;
+ pub mod parts;
+ pub mod queue;
++pub mod reactions;
+ pub mod rebuild;
+ pub mod registry;
+ pub mod schema;
+@@ -23,6 +24,7 @@ pub use commands::*;
+ pub use constants::*;
+ pub use parts::*;
+ pub use queue::*;
++pub use reactions::*;
+ pub use rebuild::*;
+ pub use registry::*;
+ pub use schema::*;
+diff --git a/crates/doc/src/reactions.rs b/crates/doc/src/reactions.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..fa69c141aea9696729b83da8a6c83b27bf7f9891
+--- /dev/null
++++ b/crates/doc/src/reactions.rs
+@@ -0,0 +1,118 @@
++use std::collections::BTreeMap;
++
++use loro::LoroValue;
++use serde::{Deserialize, Serialize};
++
++use crate::{DocError, SessionDoc};
++
++const REACTIONS: &str = "reactions";
++pub const OWNER: &str = "you";
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct Reaction {
++    pub emoji: String,
++    pub by: String,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub name: Option<String>,
++    pub at: i64,
++    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
++    pub told: bool,
++}
++
++impl SessionDoc {
++    pub fn reactions(&self) -> BTreeMap<String, Vec<Reaction>> {
++        let map = self.doc().get_map(REACTIONS);
++        let mut all = BTreeMap::new();
++        for key in map.keys() {
++            if let Some(loro::ValueOrContainer::Value(LoroValue::String(json))) = map.get(&key)
++                && let Ok(list) = serde_json::from_str::<Vec<Reaction>>(&json)
++                && !list.is_empty()
++            {
++                all.insert(key.to_string(), list);
++            }
++        }
++        all
++    }
++
++    pub fn reactions_on(&self, message_id: &str) -> Vec<Reaction> {
++        self.reactions().remove(message_id).unwrap_or_default()
++    }
++
++    /// Adds `reaction` to `message_id`, or takes it away (`on` false): one of
++    /// each emoji per reactor. Whether anything changed.
++    pub fn set_reaction(&self, message_id: &str, reaction: Reaction, on: bool) -> Result<bool, DocError> {
++        let mut list = self.reactions_on(message_id);
++        let at = list.iter().position(|r| r.by == reaction.by && r.emoji == reaction.emoji);
++        match (at, on) {
++            (Some(_), true) | (None, false) => return Ok(false),
++            (None, true) => list.push(reaction),
++            (Some(i), false) => {
++                list.remove(i);
++            }
++        }
++        self.write_reactions(message_id, &list)?;
++        Ok(true)
++    }
++
++    /// The owner's reactions not yet told to the bot, marked told.
++    pub fn take_untold_reactions(&self) -> Result<Vec<(String, Reaction)>, DocError> {
++        let mut taken = Vec::new();
++        for (message_id, mut list) in self.reactions() {
++            let untold: Vec<Reaction> = list.iter().filter(|r| r.by == OWNER && !r.told).cloned().collect();
++            if untold.is_empty() {
++                continue;
++            }
++            list.iter_mut().filter(|r| r.by == OWNER).for_each(|r| r.told = true);
++            self.write_reactions(&message_id, &list)?;
++            taken.extend(untold.into_iter().map(|r| (message_id.clone(), r)));
++        }
++        taken.sort_by_key(|(_, r)| r.at);
++        Ok(taken)
++    }
++
++    pub fn set_reaction_told(&self, message_id: &str, emoji: &str, told: bool) -> Result<(), DocError> {
++        let mut list = self.reactions_on(message_id);
++        if let Some(r) = list.iter_mut().find(|r| r.by == OWNER && r.emoji == emoji && r.told != told) {
++            r.told = told;
++            self.write_reactions(message_id, &list)?;
++        }
++        Ok(())
++    }
++
++    fn write_reactions(&self, message_id: &str, list: &[Reaction]) -> Result<(), DocError> {
++        let map = self.doc().get_map(REACTIONS);
++        if list.is_empty() {
++            map.delete(message_id)?;
++        } else {
++            map.insert(message_id, serde_json::to_string(list)?.as_str())?;
++        }
++        self.commit();
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn reaction(emoji: &str, by: &str) -> Reaction {
++        Reaction { emoji: emoji.into(), by: by.into(), name: None, at: 1, told: false }
++    }
++
++    #[test]
++    fn a_reaction_made_on_the_host_reaches_another_devices_copy_and_so_do_its_removals() {
++        let host = SessionDoc::init("chat-1").unwrap();
++        let other = SessionDoc::from_doc(loro::LoroDoc::new());
++        host.set_reaction("m1", reaction("❤️", OWNER), true).unwrap();
++        host.set_reaction("m1", reaction("👍", "bot-chat"), true).unwrap();
++        other.import(&host.export_snapshot().unwrap()).unwrap();
++        let emoji: Vec<(String, String)> = other.reactions_on("m1").into_iter().map(|r| (r.emoji, r.by)).collect();
++        assert_eq!(emoji, [("❤️".to_owned(), OWNER.to_owned()), ("👍".to_owned(), "bot-chat".to_owned())]);
++
++        host.set_reaction("m1", reaction("❤️", OWNER), false).unwrap();
++        host.set_reaction("m1", reaction("👍", "bot-chat"), false).unwrap();
++        other.import(&host.export_snapshot().unwrap()).unwrap();
++        assert!(other.reactions().is_empty());
++    }
++}
+diff --git a/crates/engine/src/cards.rs b/crates/engine/src/cards.rs
+index 8db3e2cd27bb49504f3bf006d53d0b75df112a4a..1a3e9c4e2f4d059d117a21db7e7b8fa4f739e30e 100644
+--- a/crates/engine/src/cards.rs
++++ b/crates/engine/src/cards.rs
+@@ -483,6 +483,33 @@ impl Cards {
+         })
+     }
+ 
++    /// A 👍 (`yes`) or 👎 on an open question or approval answers it: allow
++    /// once or deny, or the question's yes or no option (plain Yes / No
++    /// without one). False when the card isn't open or isn't one of those.
++    pub fn answer_by_reaction(&self, card_id: &str, yes: bool) -> Result<bool, String> {
++        let (outcome, answer) = {
++            let saved = lock(&self.inner.saved);
++            let Some(card) = saved.cards.iter().find(|c| c.id == card_id && c.state == CardState::Open) else {
++                return Ok(false);
++            };
++            match &card.ask {
++                Ask::Approval { .. } => (if yes { Outcome::AllowOnce } else { Outcome::Deny }, None),
++                Ask::Question { options, .. } => {
++                    let words: &[&str] = if yes { &["yes", "y", "ok", "sure"] } else { &["no", "n", "nope"] };
++                    let picked = options.iter().find(|o| {
++                        let first = o.trim().split(|c: char| !c.is_alphanumeric()).next().unwrap_or_default();
++                        words.iter().any(|w| first.eq_ignore_ascii_case(w))
++                    });
++                    let answer = picked.cloned().unwrap_or_else(|| if yes { "Yes" } else { "No" }.to_owned());
++                    (Outcome::Answer, Some(answer))
++                }
++                _ => return Ok(false),
++            }
++        };
++        let resolve = Resolve { card_id: card_id.to_owned(), outcome, answer, value: None, title: None, body: None };
++        self.resolve(resolve).map(|_| true)
++    }
++
+     pub fn spawn(self) {
+         let host = self.inner.doc_host.clone();
+         host.spawn_worker(self.run());
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index b2e937e6e23d6e56b773343c738b00f07f318b56..504596f0d91afeb7942e894e8cf469044571a08a 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -47,6 +47,7 @@ mod bot_secrets;
+ mod bots;
+ mod memory_tidy;
+ pub mod cards;
++mod reactions;
+ pub mod change_requests;
+ pub mod chat_search;
+ mod chat2_checkpoint;
+diff --git a/crates/engine/src/reactions.rs b/crates/engine/src/reactions.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..19a03c670c6b7e54454ec96aac650d1ec0a60bcf
+--- /dev/null
++++ b/crates/engine/src/reactions.rs
+@@ -0,0 +1,166 @@
++use serde::Deserialize;
++use serde_json::{Value, json};
++use zeron_doc::{MessagePart, MessageRole, OWNER, Reaction, SessionMessageEntry};
++use zeron_rpc::methods;
++
++use crate::cards::Cards;
++use crate::doc_host::DocHost;
++use crate::workspace_host::WorkspaceHost;
++
++const EXCERPT: usize = 160;
++
++pub fn handles(method: &str) -> bool {
++    matches!(method, methods::REACT | methods::BOT_REACT)
++}
++
++#[derive(Deserialize)]
++#[serde(rename_all = "camelCase")]
++struct OwnerReact {
++    chat_id: String,
++    message_id: String,
++    emoji: String,
++    on: Option<bool>,
++    card_id: Option<String>,
++}
++
++#[derive(Deserialize)]
++#[serde(rename_all = "camelCase")]
++struct BotReact {
++    chat_id: String,
++    message_id: Option<String>,
++    emoji: String,
++}
++
++fn checked_emoji(emoji: &str) -> Result<&str, String> {
++    let emoji = emoji.trim();
++    if emoji.is_empty() || emoji.len() > 32 || emoji.chars().any(char::is_alphanumeric) {
++        return Err("A reaction is one emoji".into());
++    }
++    Ok(emoji)
++}
++
++fn verdict(emoji: &str) -> Option<bool> {
++    let bare: String = emoji.chars().filter(|c| !matches!(c, '\u{FE0F}' | '\u{1F3FB}'..='\u{1F3FF}')).collect();
++    match bare.as_str() {
++        "👍" => Some(true),
++        "👎" => Some(false),
++        _ => None,
++    }
++}
++
++fn said(entry: &SessionMessageEntry) -> String {
++    let text: Vec<&str> = entry
++        .parts
++        .iter()
++        .filter_map(|p| match p {
++            MessagePart::Text { text, .. } => Some(text.trim()),
++            _ => None,
++        })
++        .filter(|t| !t.is_empty())
++        .collect();
++    let text = text.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
++    if text.chars().count() <= EXCERPT {
++        return text;
++    }
++    format!("{}…", text.chars().take(EXCERPT).collect::<String>())
++}
++
++fn entries(doc_host: &DocHost, chat_id: &str) -> Result<Vec<SessionMessageEntry>, String> {
++    let handle = doc_host.open(chat_id).map_err(|e| e.to_string())?;
++    let entries = handle.doc().read_entries_shared().map_err(|e| e.to_string())?;
++    Ok(entries.iter().map(|e| (**e).clone()).collect())
++}
++
++pub async fn call(
++    doc_host: &DocHost,
++    workspace: &WorkspaceHost,
++    cards: Option<&Cards>,
++    method: &str,
++    params: Value,
++) -> Result<Value, String> {
++    if method == methods::BOT_REACT {
++        let react: BotReact = serde_json::from_value(params).map_err(|e| e.to_string())?;
++        return bot_react(doc_host, workspace, react);
++    }
++    let react: OwnerReact = serde_json::from_value(params).map_err(|e| e.to_string())?;
++    workspace.bot(&react.chat_id).ok_or("Only a bot's chat takes reactions")?;
++    let emoji = checked_emoji(&react.emoji)?.to_owned();
++    let entries = entries(doc_host, &react.chat_id)?;
++    let entry = entries.iter().find(|e| e.id == react.message_id).ok_or("That message is gone")?;
++    let handle = doc_host.open(&react.chat_id).map_err(|e| e.to_string())?;
++    let doc = handle.doc();
++    let present = doc.reactions_on(&entry.id).iter().any(|r| r.by == OWNER && r.emoji == emoji);
++    let on = react.on.unwrap_or(!present);
++    let from_bot = entry.role == MessageRole::Assistant;
++    let reaction = Reaction { emoji: emoji.clone(), by: OWNER.into(), name: None, at: crate::now_ms(), told: !from_bot };
++    if !doc.set_reaction(&entry.id, reaction, on).map_err(|e| e.to_string())? || !on || !from_bot {
++        return Ok(json!({ "outcome": "kept" }));
++    }
++    let Some(yes) = verdict(&emoji) else {
++        return Ok(json!({ "outcome": "noted" }));
++    };
++    let tell = |told: bool| doc.set_reaction_told(&entry.id, &emoji, told).map_err(|e| e.to_string());
++    if let (Some(cards), Some(card)) = (cards, react.card_id.as_deref())
++        && cards.answer_by_reaction(card, yes)?
++    {
++        tell(true)?;
++        return Ok(json!({ "outcome": "answered" }));
++    }
++    tell(true)?;
++    let text = format!(
++        "[Zeron reaction] The person reacted {emoji} to your message instead of typing, which means {}. If it asked \
++         something, that is their answer; if nothing more is needed, say nothing.\n\n> {}",
++        if yes { "yes" } else { "no" },
++        said(entry)
++    );
++    let wake_id = format!("{}-reaction-{}", entry.id, crate::now_ms());
++    let started = doc_host.deliver_wake(&react.chat_id, &wake_id, &text).await.map_err(|e| e.to_string())?;
++    if !started {
++        tell(false)?;
++    }
++    Ok(json!({ "outcome": if started { "started" } else { "noted" } }))
++}
++
++fn bot_react(doc_host: &DocHost, workspace: &WorkspaceHost, react: BotReact) -> Result<Value, String> {
++    let bot = workspace.bot(&react.chat_id).ok_or("Only a bot reacts")?;
++    let emoji = checked_emoji(&react.emoji)?.to_owned();
++    let entries = entries(doc_host, &react.chat_id)?;
++    let target = match react.message_id.as_deref() {
++        Some(id) => entries.iter().find(|e| e.id == id).ok_or("No message has that id in your chat")?,
++        None => entries.iter().rev().find(|e| e.role == MessageRole::User).ok_or("The person hasn't written yet")?,
++    };
++    if target.role != MessageRole::User {
++        return Err("You can only react to the person's messages".into());
++    }
++    let reaction = Reaction { emoji, by: bot.chat_id.clone(), name: Some(bot.name), at: crate::now_ms(), told: true };
++    let handle = doc_host.open(&react.chat_id).map_err(|e| e.to_string())?;
++    if !handle.doc().set_reaction(&target.id, reaction, true).map_err(|e| e.to_string())? {
++        return Ok(json!({ "messageId": target.id, "note": "You already reacted with that." }));
++    }
++    Ok(json!({
++        "messageId": target.id,
++        "note": "Reacted. Reply in words only if there's more to say.",
++    }))
++}
++
++pub fn untold_reactions_note(doc_host: &DocHost, chat_id: &str) -> Option<String> {
++    let handle = doc_host.open(chat_id).ok()?;
++    let taken = handle.doc().take_untold_reactions().ok()?;
++    if taken.is_empty() {
++        return None;
++    }
++    let entries = entries(doc_host, chat_id).ok()?;
++    let lines: Vec<String> = taken
++        .iter()
++        .map(|(id, r)| {
++            let meaning = match verdict(&r.emoji) {
++                Some(true) => " (yes)",
++                Some(false) => " (no)",
++                None => "",
++            };
++            let excerpt = entries.iter().find(|e| &e.id == id).map(said).unwrap_or_default();
++            format!("- {}{meaning} on your message \"{excerpt}\"", r.emoji)
++        })
++        .collect();
++    Some(format!("[Zeron reactions] Since your last turn the person reacted:\n{}", lines.join("\n")))
++}
+diff --git a/crates/engine/src/rpc.rs b/crates/engine/src/rpc.rs
+index aea9a0221cd3e9f596e4fa119163711ce04a2fad..521d6ffb281fc3df89224d12d72251a890cb8033 100644
+--- a/crates/engine/src/rpc.rs
++++ b/crates/engine/src/rpc.rs
+@@ -3007,6 +3007,7 @@ fn forwardable(method: &str) -> bool {
+     matches!(
+         method,
+         methods::FORK_SIDE_CHAT
++            | methods::REACT
+             | methods::LIST_HARNESSES
+             | methods::LIST_ACP_REGISTRY
+             | methods::ADD_ACP_AGENT
+@@ -4065,6 +4066,12 @@ impl RpcService for EngineRpc {
+             let cards = self.cards.as_ref().ok_or_else(|| RpcError::Failed("Bot cards aren't kept here".into()))?;
+             return cards.call(method, params).map(RpcReply::Value).map_err(RpcError::Failed);
+         }
++        if crate::reactions::handles(method) {
++            return crate::reactions::call(&self.doc_host, &self.workspace, self.cards.as_ref(), method, params)
++                .await
++                .map(RpcReply::Value)
++                .map_err(RpcError::Failed);
++        }
+         if crate::bot_messages::handles(method) {
+             let reply = crate::bot_messages::call(&self.workspace, method, params).map_err(RpcError::Failed)?;
+             return Ok(RpcReply::Value(reply));
+@@ -5039,6 +5046,28 @@ impl RpcService for EngineRpc {
+                     .map_err(|e| RpcError::Failed(e.to_string()))?;
+                 RpcReply::value(&serde_json::json!({ "removed": removed }))
+             }
++            methods::WATCH_REACTIONS => {
++                let p: ChatParams = parse_params(params)?;
++                let failed = |e: crate::EngineError| RpcError::Failed(e.to_string());
++                let (changes, _) = self.doc_host.watch_waiting_messages(&p.chat_id).map_err(failed)?;
++                let handle = self.doc_host.open(&p.chat_id).map_err(failed)?;
++                Ok(RpcReply::Stream(
++                    futures::stream::unfold((changes, handle, None), |(mut changes, handle, sent)| async move {
++                        loop {
++                            if sent.is_some() {
++                                changes.changed().await.ok()?;
++                            }
++                            changes.borrow_and_update();
++                            let now = handle.doc().reactions();
++                            if sent.as_ref() != Some(&now) {
++                                let value = serde_json::json!({ "reactions": now });
++                                return Some((value, (changes, handle, Some(now))));
++                            }
++                        }
++                    })
++                    .boxed(),
++                ))
++            }
+             methods::WATCH_WAITING_MESSAGES => {
+                 let p: ChatParams = parse_params(params)?;
+                 let (changes, held) = self
+diff --git a/crates/engine/src/sessions.rs b/crates/engine/src/sessions.rs
+index 87bd55ad7758f829d14c1d1e97d3e77657336312..ee1fb81409bdabc0da4d8eab2c9c19dbc7a70b63 100644
+--- a/crates/engine/src/sessions.rs
++++ b/crates/engine/src/sessions.rs
+@@ -1625,6 +1625,12 @@ impl SessionsEngine {
+         {
+             request.prompt = prompt;
+         }
++        if !quiet
++            && let Some(host) = self.inner.doc_host()
++            && let Some(told) = crate::reactions::untold_reactions_note(&host, chat_id)
++        {
++            request.prompt = format!("{told}\n\n{}", request.prompt);
++        }
+         if !quiet && !idle {
+             lock(&self.inner.idle_compactions).disarm(chat_id);
+         }
+diff --git a/crates/engine/tests/bot_reactions.rs b/crates/engine/tests/bot_reactions.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..756c390b6534b485375124514c2286d946775d6f
+--- /dev/null
++++ b/crates/engine/tests/bot_reactions.rs
+@@ -0,0 +1,309 @@
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use async_trait::async_trait;
++use futures::StreamExt;
++use futures::stream::BoxStream;
++use serde_json::{Value, json};
++use tokio::sync::mpsc;
++
++use zeron_doc::MessageRole;
++use zeron_engine::{EngineCore, HarnessRegistry};
++use zeron_harness::{Harness, HarnessError, RunControls};
++use zeron_mcp::{Origin, Tools, Zeron};
++use zeron_proto::{AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SessionStatus, SteeringMode};
++use zeron_rpc::methods;
++
++#[derive(Default)]
++struct Script {
++    prompts: Mutex<Vec<String>>,
++    says: Mutex<String>,
++}
++
++struct Speaker(Arc<Script>);
++
++#[async_trait]
++impl Harness for Speaker {
++    fn id(&self) -> HarnessId {
++        HarnessId::Mock
++    }
++    fn display_name(&self) -> &str {
++        "Speaker"
++    }
++    fn supports_steering(&self) -> bool {
++        false
++    }
++    fn steering_mode(&self) -> SteeringMode {
++        SteeringMode::TurnBoundary
++    }
++    fn reasoning_levels(&self) -> &[ReasoningLevel] {
++        &[]
++    }
++    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
++        Ok(vec![])
++    }
++    async fn run(
++        &self,
++        request: RunRequest,
++        _controls: RunControls,
++    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
++        self.0.prompts.lock().unwrap().push(request.prompt.clone());
++        let says = self.0.says.lock().unwrap().clone();
++        let (tx, rx) = mpsc::channel(8);
++        tokio::spawn(async move {
++            let _ = tx
++                .send(Ok(AgentEvent::SessionStarted {
++                    harness: HarnessId::Mock,
++                    model: "speaker".into(),
++                    tools: vec![],
++                    cwd: request.cwd.clone(),
++                    session_id: "provider-session".into(),
++                    assistant_message_id: "a0".into(),
++                }))
++                .await;
++            let _ = tx.send(Ok(AgentEvent::TextDelta { text: says })).await;
++            let done = AgentEvent::Done { status: DoneStatus::Completed, result: None, error: None, session_id: None };
++            let _ = tx.send(Ok(done)).await;
++        });
++        Ok(futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|e| (e, rx)) }).boxed())
++    }
++}
++
++struct Rig {
++    core: EngineCore,
++    script: Arc<Script>,
++}
++
++impl Rig {
++    fn new(dir: &std::path::Path) -> Self {
++        let script = Arc::new(Script::default());
++        let registry = HarnessRegistry::new();
++        registry.register(Arc::new(Speaker(script.clone())));
++        let core = EngineCore::assemble(dir, Arc::new(registry), HarnessId::Mock, None).unwrap();
++        core.sessions.set_no_ipc_port();
++        Self { core, script }
++    }
++
++    async fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
++        zeron_rpc::memory_client(self.core.rpc_service()).call(method, params).await.map_err(|e| e.to_string())
++    }
++
++    async fn create_bot(&self, name: &str) -> String {
++        let reply = self.rpc(methods::CREATE_BOT, json!({ "name": name, "role": "" })).await.unwrap();
++        let chat = reply["bot"]["chatId"].as_str().unwrap().to_owned();
++        self.core.workspace.set_chat_cwd(&chat, &std::env::temp_dir().display().to_string()).unwrap();
++        chat
++    }
++
++    fn tools(&self, chat: &str) -> Tools {
++        let service = zeron_rpc::agent_service(self.core.rpc_service(), chat.to_owned());
++        let origin = Origin { chat_id: Some(chat.to_owned()), ..Default::default() };
++        Tools::new(Arc::new(Zeron::with_client(zeron_rpc::memory_client(service), origin)))
++    }
++
++    fn prompts(&self) -> Vec<String> {
++        self.script.prompts.lock().unwrap().clone()
++    }
++
++    async fn idle(&self, chat: &str, turns: usize) {
++        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
++        loop {
++            let idle = self.core.sessions.session_status(chat).is_some_and(|s| s.status == SessionStatus::Idle);
++            if idle && self.prompts().len() >= turns {
++                return;
++            }
++            assert!(tokio::time::Instant::now() < deadline, "no turn {turns}: {:?}", self.prompts());
++            tokio::time::sleep(Duration::from_millis(20)).await;
++        }
++    }
++
++    async fn exchange(&self, chat: &str, words: &str, says: &str) -> String {
++        *self.script.says.lock().unwrap() = says.to_owned();
++        let turns = self.prompts().len() + 1;
++        self.core.doc_host.queue_message(chat, words, Vec::new()).unwrap();
++        self.idle(chat, turns).await;
++        self.latest(chat, MessageRole::Assistant)
++    }
++
++    fn latest(&self, chat: &str, role: MessageRole) -> String {
++        let entries = self.core.doc_host.open(chat).unwrap().doc().read_entries().unwrap();
++        entries.into_iter().rev().find(|e| e.role == role).expect("a message").id
++    }
++
++    async fn react(&self, chat: &str, message: &str, emoji: &str) -> Value {
++        self.rpc(methods::REACT, json!({ "chatId": chat, "messageId": message, "emoji": emoji })).await.unwrap()
++    }
++
++    async fn reactions(&self, chat: &str) -> Value {
++        let client = zeron_rpc::memory_client(self.core.rpc_service());
++        let mut watch = client.subscribe_scoped(methods::WATCH_REACTIONS, json!({ "chatId": chat })).await.unwrap();
++        watch.recv().await.unwrap()["reactions"].clone()
++    }
++}
++
++fn emoji_on(reactions: &Value, message: &str) -> Vec<(String, String)> {
++    reactions[message]
++        .as_array()
++        .into_iter()
++        .flatten()
++        .map(|r| (r["emoji"].as_str().unwrap().to_owned(), r["by"].as_str().unwrap().to_owned()))
++        .collect()
++}
++
++fn you(emoji: &str) -> (String, String) {
++    (emoji.to_owned(), "you".to_owned())
++}
++
++#[tokio::test]
++async fn the_owners_reactions_toggle_one_of_each_emoji_and_are_kept_in_the_chat_across_a_restart() {
++    let dir = tempfile::tempdir().unwrap();
++    let (atlas, answer) = {
++        let rig = Rig::new(dir.path());
++        let atlas = rig.create_bot("Atlas").await;
++        let answer = rig.exchange(&atlas, "is the build green?", "Green on all three.").await;
++
++        rig.react(&atlas, &answer, "❤️").await;
++        rig.react(&atlas, &answer, "🎉").await;
++        rig.react(&atlas, &answer, "😂").await;
++        assert_eq!(emoji_on(&rig.reactions(&atlas).await, &answer), [you("❤️"), you("🎉"), you("😂")]);
++
++        rig.react(&atlas, &answer, "😂").await;
++        assert_eq!(emoji_on(&rig.reactions(&atlas).await, &answer), [you("❤️"), you("🎉")], "a second tap takes it away");
++
++        rig.core
++            .workspace
++            .create_chat("plain", None, Some(&rig.core.device_id), None, Some(std::env::temp_dir().display().to_string()))
++            .unwrap();
++        let refused = rig.rpc(methods::REACT, json!({ "chatId": "plain", "messageId": answer, "emoji": "👍" })).await;
++        assert!(refused.is_err_and(|e| e.contains("Only a bot's chat")));
++        rig.core.shutdown().await;
++        (atlas, answer)
++    };
++    let rig = Rig::new(dir.path());
++    assert_eq!(emoji_on(&rig.reactions(&atlas).await, &answer), [you("❤️"), you("🎉")]);
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn a_heart_is_told_once_at_the_start_of_the_bots_next_turn_and_one_taken_back_never() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.create_bot("Atlas").await;
++    let answer = rig.exchange(&atlas, "what broke?", "The arm64 runner ran out of disk.").await;
++
++    assert_eq!(rig.react(&atlas, &answer, "❤️").await["outcome"], "noted");
++    rig.react(&atlas, &answer, "😮").await;
++    rig.react(&atlas, &answer, "😮").await;
++    assert_eq!(rig.prompts().len(), 1, "a heart wakes nobody");
++
++    rig.exchange(&atlas, "can you clean it up?", "Done.").await;
++    let told = rig.prompts()[1].clone();
++    assert!(told.starts_with("[Zeron reactions]"), "{told}");
++    assert!(told.contains("❤️ on your message \"The arm64 runner ran out of disk.\""), "{told}");
++    assert!(!told.contains("😮"), "{told}");
++    assert!(told.ends_with("can you clean it up?"), "{told}");
++
++    rig.exchange(&atlas, "thanks", "Any time.").await;
++    assert!(!rig.prompts()[2].contains("Zeron reactions"), "told once: {}", rig.prompts()[2]);
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn a_thumbs_down_on_a_bots_message_wakes_it_with_a_no_and_the_message_it_answers() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.create_bot("Atlas").await;
++    let asked = rig.exchange(&atlas, "the release", "Shall I tag v0.4.2 now?").await;
++
++    assert_eq!(rig.react(&atlas, &asked, "👎🏽").await["outcome"], "started");
++    rig.idle(&atlas, 2).await;
++    let woke = rig.prompts()[1].clone();
++    assert!(woke.contains("reacted 👎🏽") && woke.contains("which means no"), "{woke}");
++    assert!(woke.contains("> Shall I tag v0.4.2 now?"), "{woke}");
++
++    rig.exchange(&atlas, "ok", "Ok.").await;
++    assert!(!rig.prompts()[2].contains("Zeron reaction"), "not told again: {}", rig.prompts()[2]);
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn thumbs_on_an_open_approval_or_question_card_answer_it() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.create_bot("Atlas").await;
++    let message = rig.exchange(&atlas, "ship it", "I need two answers first.").await;
++    let tools = rig.tools(&atlas);
++    let approval = tools.call("request_approval", json!({ "action": "git push origin main" })).await.unwrap();
++    let approval = approval["card_id"].as_str().unwrap().to_owned();
++    let question = tools
++        .call("ask_question", json!({ "question": "Tag it too?", "options": ["Yes, tag it", "No, not yet"] }))
++        .await
++        .unwrap();
++    let question = question["card_id"].as_str().unwrap().to_owned();
++
++    let on_card = |card: &str, emoji: &str| json!({ "chatId": atlas, "messageId": message, "emoji": emoji, "cardId": card });
++    assert_eq!(rig.rpc(methods::REACT, on_card(&approval, "👍")).await.unwrap()["outcome"], "answered");
++    assert_eq!(rig.rpc(methods::REACT, on_card(&question, "👎")).await.unwrap()["outcome"], "answered");
++
++    let cards = rig.rpc(methods::LIST_CARDS, json!({ "chatId": atlas })).await.unwrap();
++    let card = |id: &str| cards["cards"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone();
++    assert_eq!((card(&approval)["state"].clone(), card(&approval)["always"].clone()), (json!("allowed"), json!(false)));
++    assert_eq!((card(&question)["state"].clone(), card(&question)["answer"].clone()), (json!("answered"), json!("No, not yet")));
++
++    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
++    while !rig.prompts().iter().any(|p| p.contains("The person allowed this once: git push origin main")) {
++        assert!(tokio::time::Instant::now() < deadline, "the bot wasn't told: {:?}", rig.prompts());
++        tokio::time::sleep(Duration::from_millis(20)).await;
++    }
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn a_reply_names_the_message_it_answers_and_the_bot_reacts_to_the_persons_message() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.create_bot("Atlas").await;
++    let answer = rig.exchange(&atlas, "status?", "The refresh token is read first.").await;
++    let first = rig.latest(&atlas, MessageRole::User);
++
++    let reply = zeron_proto::reply::with_reply("Atlas", Some(&answer), "The refresh token is read first.", "Same for logout?");
++    rig.exchange(&atlas, &reply, "Yes, the same bug.").await;
++    let sent = rig.prompts()[1].clone();
++    assert!(sent.starts_with(&format!("Replying to Atlas (message {answer}):\n> The refresh token is read first.")), "{sent}");
++    assert!(sent.ends_with("Same for logout?"), "{sent}");
++    let replied = rig.latest(&atlas, MessageRole::User);
++
++    let tools = rig.tools(&atlas);
++    let done = tools.call("react", json!({ "emoji": "👍" })).await.unwrap();
++    assert_eq!(done["messageId"], replied.as_str(), "on their latest message");
++    tools.call("react", json!({ "emoji": "👀", "message_id": first })).await.unwrap();
++    let own = tools.call("react", json!({ "emoji": "🎉", "message_id": answer })).await;
++    assert!(own.is_err_and(|e| e.contains("only react to the person's")));
++
++    let reactions = rig.reactions(&atlas).await;
++    assert_eq!(emoji_on(&reactions, &replied), [("👍".to_owned(), atlas.clone())]);
++    assert_eq!(emoji_on(&reactions, &first), [("👀".to_owned(), atlas.clone())]);
++    assert_eq!(reactions[&replied][0]["name"], "Atlas");
++    assert_eq!(rig.prompts().len(), 2, "a bot's reaction starts no turn");
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn the_read_cursor_only_moves_forward_and_marking_a_bot_unread_leaves_it() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.create_bot("Atlas").await;
++    let seen = |at: i64| json!({ "op": "markChatSeen", "chatId": atlas, "at": at });
++    let cursor = || rig.core.workspace.chat(&atlas).unwrap().unwrap().last_seen_at.map(|at| at.timestamp_millis());
++
++    rig.rpc(methods::MUTATE, seen(1_800_000_002_000)).await.unwrap();
++    assert_eq!(cursor(), Some(1_800_000_002_000));
++    rig.rpc(methods::MUTATE, seen(1_800_000_001_000)).await.unwrap();
++    assert_eq!(cursor(), Some(1_800_000_002_000), "never back");
++
++    rig.rpc(methods::EDIT_BOT, json!({ "chatId": atlas, "unread": true })).await.unwrap();
++    assert_eq!(cursor(), Some(1_800_000_002_000));
++    let listed = rig.rpc(methods::LIST_BOTS, json!({})).await.unwrap();
++    assert!(listed["bots"].as_array().unwrap().iter().any(|b| b["chatId"] == atlas.as_str() && b["unread"] == true));
++    rig.core.sessions.shutdown().await;
++}
+diff --git a/crates/engine/tests/bots.rs b/crates/engine/tests/bots.rs
+index b8733bfa39c2caf6c9a24913b017aefcf291b14a..1c5a956041c9afc9552dc46144969a68b9b29aeb 100644
+--- a/crates/engine/tests/bots.rs
++++ b/crates/engine/tests/bots.rs
+@@ -417,7 +417,7 @@ fn owner_said(core: &EngineCore, chat: &str) -> Vec<String> {
+ #[tokio::test]
+ async fn a_reply_reaches_the_bot_with_the_quoted_message_and_survives_a_restart() {
+     let dir = tempfile::tempdir().unwrap();
+-    let reply = zeron_proto::reply::with_reply("Atlas", "The refresh token is read before the new one is saved.", "Does logout have the same bug?");
++    let reply = zeron_proto::reply::with_reply("Atlas", None, "The refresh token is read before the new one is saved.", "Does logout have the same bug?");
+     let atlas = {
+         let rig = Rig::new(dir.path());
+         let atlas = rig.create_bot("Atlas", "").await;
+diff --git a/crates/mcp/src/tools.rs b/crates/mcp/src/tools.rs
+index 7ea2d6d4e0328aaa101988befb188546d2cb391a..7c4e2abec4bd3cc15ca2058a39eea092d10feaca 100644
+--- a/crates/mcp/src/tools.rs
++++ b/crates/mcp/src/tools.rs
+@@ -352,6 +352,7 @@ fn catalog() -> Vec<ToolDef> {
+     tools.extend(cards::catalog());
+     tools.extend(handover::catalog());
+     tools.push(bots::catalog());
++    tools.push(bots::react_catalog());
+     tools.push(search::catalog());
+     tools.extend(themes::catalog());
+     tools.extend(commands::catalog());
+@@ -1026,6 +1027,7 @@ impl Tools {
+             }
+             search::SEARCH_CHATS => return self.search_chats(args).await,
+             bots::MESSAGE_BOT => return self.message_bot(args).await,
++            bots::REACT => return self.react(args).await,
+             tool if scheduled::NAMES.contains(&tool) => {
+                 return self.scheduled(tool, args).await;
+             }
+diff --git a/crates/mcp/src/tools/bots.rs b/crates/mcp/src/tools/bots.rs
+index 38c1aefc284adbbd7b359e9bcae8053970df3e52..8f313dd75841c77e6176d0342fc0074cfb9e45a2 100644
+--- a/crates/mcp/src/tools/bots.rs
++++ b/crates/mcp/src/tools/bots.rs
+@@ -7,6 +7,13 @@ use super::{ToolDef, Tools};
+ use crate::zeron::session_for;
+ 
+ pub(super) const MESSAGE_BOT: &str = "message_bot";
++pub(super) const REACT: &str = "react";
++
++const REACT_DESCRIPTION: &str = "\
++Only in a bot's chat. React to the person's message with one emoji, shown on their bubble, as a quick \
++acknowledgement where words would be noise (seen, done, thanks). Without message_id it goes on their latest \
++message; with one (the id a 'Replying to … (message <id>)' line names) on that message. Use it sparingly, \
++and never in place of an answer they need. It starts no turn.";
+ 
+ const DESCRIPTION: &str = "\
+ Message another bot (target: its name or chat id). wake=true wakes it now: a bot at rest starts a turn \
+@@ -14,6 +21,21 @@ with your message, a working one reads it at its next step. wake=false leaves it
+ an FYI that wakes no one. Messages are attributed to you and kept in a thread between the two of you. \
+ A bot's reply comes back the same way, as a message to you.";
+ 
++pub(super) fn react_catalog() -> ToolDef {
++    ToolDef {
++        name: REACT,
++        description: REACT_DESCRIPTION,
++        input_schema: json!({
++            "type": "object",
++            "properties": {
++                "emoji": { "type": "string", "description": "One emoji, like 👍 or 🎉." },
++                "message_id": { "type": "string", "description": "The person's message to react to; their latest by default." }
++            },
++            "required": ["emoji"]
++        }),
++    }
++}
++
+ pub(super) fn catalog() -> ToolDef {
+     ToolDef {
+         name: MESSAGE_BOT,
+@@ -55,6 +77,16 @@ impl Tools {
+         Ok(json!({ "to": sent["to"], "woken": args.wake }))
+     }
+ 
++    pub(super) async fn react(&self, args: Value) -> Result<Value, String> {
++        let chat = self.zeron.origin().chat_id.clone().ok_or("react only works from a chat")?;
++        let emoji = args.get("emoji").and_then(Value::as_str).ok_or("Say which emoji")?;
++        let message = args.get("message_id").and_then(Value::as_str);
++        self.zeron
++            .call(methods::BOT_REACT, json!({ "chatId": chat, "messageId": message, "emoji": emoji }))
++            .await
++            .map_err(|e| format!("{e:#}"))
++    }
++
+     async fn wake_bot(&self, sent: &Value) -> anyhow::Result<()> {
+         let field = |path: &str| {
+             sent.pointer(path).and_then(Value::as_str).ok_or_else(|| anyhow::anyhow!("MessageBot reply has no {path}"))
+diff --git a/crates/proto/src/reply.rs b/crates/proto/src/reply.rs
+index e31a74248cc94e596e2e8280ad872b807e84b7c1..2a5b6454e9739c65422c81602db151cef1df9853 100644
+--- a/crates/proto/src/reply.rs
++++ b/crates/proto/src/reply.rs
+@@ -1,18 +1,32 @@
+ const REPLY: &str = "Replying to ";
+ const FORWARD: &str = "Forwarded from ";
++const TARGET: &str = " (message ";
+ 
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub struct Quoted<'a> {
+     pub who: &'a str,
++    pub id: Option<&'a str>,
+     pub text: String,
+ }
+ 
+-pub fn with_reply(who: &str, quote: &str, words: &str) -> String {
+-    with_quote(REPLY, who, quote, words)
++pub fn with_reply(who: &str, id: Option<&str>, quote: &str, words: &str) -> String {
++    let who = match id {
++        Some(id) => format!("{who}{TARGET}{id})"),
++        None => who.to_owned(),
++    };
++    with_quote(REPLY, &who, quote, words)
+ }
+ 
+ pub fn split_reply(text: &str) -> Option<(Quoted<'_>, &str)> {
+-    split_quote(REPLY, text)
++    let (mut quoted, words) = split_quote(REPLY, text)?;
++    if let Some((who, id)) = quoted.who.strip_suffix(')').and_then(|w| w.rsplit_once(TARGET))
++        && !who.is_empty()
++        && !id.is_empty()
++    {
++        quoted.who = who;
++        quoted.id = Some(id);
++    }
++    Some((quoted, words))
+ }
+ 
+ pub fn with_forward(who: &str, forwarded: &str, note: &str) -> String {
+@@ -39,7 +53,7 @@ fn split_quote<'a>(lead: &str, text: &'a str) -> Option<(Quoted<'a>, &'a str)> {
+     for line in block.lines() {
+         lines.push(line.strip_prefix("> ").or_else(|| (line == ">").then_some(""))?);
+     }
+-    Some((Quoted { who, text: lines.join("\n") }, words))
++    Some((Quoted { who, id: None, text: lines.join("\n") }, words))
+ }
+ 
+ #[cfg(test)]
+@@ -48,13 +62,22 @@ mod tests {
+ 
+     #[test]
+     fn a_reply_reads_back_as_its_quote_and_its_words() {
+-        let sent = with_reply("Atlas", "The refresh token is read first.\n\nThen saved.", "Does logout have the same bug?");
++        let sent = with_reply("Atlas", None, "The refresh token is read first.\n\nThen saved.", "Does logout have the same bug?");
+         assert_eq!(sent, "Replying to Atlas:\n> The refresh token is read first.\n>\n> Then saved.\n\nDoes logout have the same bug?");
+         let (quote, words) = split_reply(&sent).unwrap();
+-        assert_eq!(quote, Quoted { who: "Atlas", text: "The refresh token is read first.\n\nThen saved.".into() });
++        assert_eq!(quote, Quoted { who: "Atlas", id: None, text: "The refresh token is read first.\n\nThen saved.".into() });
+         assert_eq!(words, "Does logout have the same bug?");
+     }
+ 
++    #[test]
++    fn a_reply_names_the_message_it_answers() {
++        let sent = with_reply("Atlas (beta)", Some("m-41"), "Then saved.", "Same bug?");
++        assert_eq!(sent, "Replying to Atlas (beta) (message m-41):\n> Then saved.\n\nSame bug?");
++        let (quote, words) = split_reply(&sent).unwrap();
++        assert_eq!(quote, Quoted { who: "Atlas (beta)", id: Some("m-41"), text: "Then saved.".into() });
++        assert_eq!(words, "Same bug?");
++    }
++
+     #[test]
+     fn words_that_only_start_alike_are_not_a_reply() {
+         for typed in ["Replying to Atlas: thanks", "Replying to Atlas:\nno quote marks\n\nhi", "hello"] {
+@@ -67,7 +90,7 @@ mod tests {
+         let sent = with_forward("Scout", "v0.4.2 renamed feed_url\n\nto update_url.", "update our patches for this");
+         assert_eq!(sent, "Forwarded from Scout:\n> v0.4.2 renamed feed_url\n>\n> to update_url.\n\nupdate our patches for this");
+         let (forwarded, note) = split_forward(&sent).unwrap();
+-        assert_eq!(forwarded, Quoted { who: "Scout", text: "v0.4.2 renamed feed_url\n\nto update_url.".into() });
++        assert_eq!(forwarded, Quoted { who: "Scout", id: None, text: "v0.4.2 renamed feed_url\n\nto update_url.".into() });
+         assert_eq!(note, "update our patches for this");
+         assert_eq!(split_reply(&sent), None, "a forward is not a reply");
+         let bare = with_forward("Scout", "v0.4.2 renamed feed_url", "");
+diff --git a/crates/rpc/src/lib.rs b/crates/rpc/src/lib.rs
+index 1f35b89b78981419e26d52b33def68e06445a08d..fe865bbeeda46f9b4b1204b019b14c5cc429de43 100644
+--- a/crates/rpc/src/lib.rs
++++ b/crates/rpc/src/lib.rs
+@@ -356,6 +356,17 @@ pub mod methods {
+     pub const LIST_APPROVAL_RULES: &str = "ListApprovalRules";
+     pub const REMOVE_APPROVAL_RULE: &str = "RemoveApprovalRule";
+     pub const MESSAGE_BOT: &str = "MessageBot";
++    /// The owner's reaction on a bot chat's message: `{chatId, messageId,
++    /// emoji, on?, cardId?}` → `{outcome}`, "started" (a 👍 / 👎 woke the
++    /// bot), "answered" (it answered card `cardId`), "noted" (for its next
++    /// turn) or "kept" (taken away, or on the owner's own message).
++    pub const REACT: &str = "React";
++    /// A bot's reaction on the person's message: `{chatId, messageId?, emoji}`,
++    /// their latest message without an id.
++    pub const BOT_REACT: &str = "BotReact";
++    /// A chat's reactions, `{chatId}` → `{reactions: {messageId: [{emoji,
++    /// by, name?, at}]}}`: now, then on every change. IPC-only.
++    pub const WATCH_REACTIONS: &str = "WatchReactions";
+     pub const BOT_THREAD: &str = "BotThread";
+     pub const LIST_SCHEDULED_TASKS: &str = "ListScheduledTasks";
+     pub const UPSERT_SCHEDULED_TASK: &str = "UpsertScheduledTask";
+@@ -1074,6 +1085,7 @@ pub fn agent_allowed(method: &str) -> bool {
+             | methods::GET_MCP_REQUEST
+             | methods::LIST_SCHEDULED_TASKS
+             | methods::MESSAGE_BOT
++            | methods::BOT_REACT
+             | methods::UPSERT_SCHEDULED_TASK
+             | methods::DELETE_SCHEDULED_TASK
+             | methods::RUN_SCHEDULED_TASK
+diff --git a/crates/rpc/src/server.rs b/crates/rpc/src/server.rs
+index e183e96426501b3a67d6db7fdda24a60a2c5f989..1c1ea67d99982a72681584464eff39e74b8129db 100644
+--- a/crates/rpc/src/server.rs
++++ b/crates/rpc/src/server.rs
+@@ -303,8 +303,9 @@ pub(crate) struct AgentGuard {
+ 
+ /// Methods that act on the calling chat, named by `chatId`: for a pinned
+ /// agent ([`agent_service`]), only its own.
+-const CALLING_CHAT_METHODS: [&str; 10] = [
++const CALLING_CHAT_METHODS: [&str; 11] = [
+     crate::methods::MESSAGE_BOT,
++    crate::methods::BOT_REACT,
+     crate::methods::PUBLISH_VISUAL,
+     crate::methods::PUBLISH_IMAGE,
+     crate::methods::AWAIT_BACKGROUND,
+-- 
+2.50.1
+

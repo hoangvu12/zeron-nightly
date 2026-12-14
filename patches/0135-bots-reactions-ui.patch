@@ -1,0 +1,1972 @@
+From 482f354dbabfaa2a939dd44016d8e21d232e56ac Mon Sep 17 00:00:00 2001
+From: zeron-nightly <zeron-nightly@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 18:16:23 +0000
+Subject: [PATCH 3/3] Bots: reactions, reply pills and the unread line in a
+ bot's chat (0135)
+
+---
+ apps/zgx/src/bot_bubble_tests.rs           |   4 +-
+ apps/zgx/src/bots.rs                       |   3 +
+ apps/zgx/src/chat.rs                       |  38 +-
+ apps/zgx/ui/account/bots.luau              |   7 +
+ apps/zgx/ui/chat_fixture.luau              | 114 +++++-
+ apps/zgx/ui/ds/bot_chat.luau               |   4 +-
+ apps/zgx/ui/ds/composer_cargo.luau         |  10 +-
+ apps/zgx/ui/ds/locale_en.luau              | 112 +++---
+ apps/zgx/ui/ds/reactions.luau              | 240 +++++++++++++
+ apps/zgx/ui/ds/reply.luau                  | 156 +++++++--
+ apps/zgx/ui/ds/transcript.luau             | 390 ++++++++++++++++++++-
+ apps/zgx/ui/locales/en.json                |  21 +-
+ apps/zgx/ui/locales/zh-Hans.json           |  19 +-
+ apps/zgx/ui/screens/bots/reactions.luau    |  41 +++
+ apps/zgx/ui/screens/chat/carried.luau      |   2 +-
+ apps/zgx/ui/screens/chat/session.luau      |  27 ++
+ apps/zgx/ui/screens/chat/shared.luau       |   4 +-
+ apps/zgx/ui/tests/bot_reactions.test.luau  |  93 +++++
+ apps/zgx/ui/tests/bot_reply_jump.test.luau |  52 +++
+ apps/zgx/ui/tests/bot_unread.test.luau     |  72 ++++
+ apps/zgx/ui/tests/talk.test.luau           |  12 +-
+ 21 files changed, 1312 insertions(+), 109 deletions(-)
+ create mode 100644 apps/zgx/ui/ds/reactions.luau
+ create mode 100644 apps/zgx/ui/screens/bots/reactions.luau
+ create mode 100644 apps/zgx/ui/tests/bot_reactions.test.luau
+ create mode 100644 apps/zgx/ui/tests/bot_reply_jump.test.luau
+ create mode 100644 apps/zgx/ui/tests/bot_unread.test.luau
+
+diff --git a/apps/zgx/src/bot_bubble_tests.rs b/apps/zgx/src/bot_bubble_tests.rs
+index 9f263efb096bdcc8e88c02a34d380cbd5ea8ab82..8f1cb3267cee9fd3c3d27baf1f36080ae7283aa3 100644
+--- a/apps/zgx/src/bot_bubble_tests.rs
++++ b/apps/zgx/src/bot_bubble_tests.rs
+@@ -139,8 +139,8 @@ fn only_the_last_bubble_of_a_group_has_a_tight_corner_on_its_sender_s_side() {
+ }
+ 
+ #[test]
+-fn a_bot_chat_s_bubble_is_no_wider_than_80_percent_of_its_column_or_the_column_less_80() {
+-    for (width, most) in [(1200., 547.2), (400., 280.)] {
++fn a_bot_chat_s_bubble_is_no_wider_than_80_percent_of_its_column_or_the_column_less_its_four_hover_actions() {
++    for (width, most) in [(1200., 547.2), (400., 240.)] {
+         let mut app = bot_chat(width, &["bot_look"]);
+         let column = app.bounds("#transcript >> ~\"Mostly green.\"").width;
+         let bubble = app.bounds(&format!("{BOT}[5]")).width;
+diff --git a/apps/zgx/src/bots.rs b/apps/zgx/src/bots.rs
+index 95ccb1a61fbe3027479ffbebfbbef9c639b53583..ae68f7a275b7b075c9dbb5e351feffa65a20fcf9 100644
+--- a/apps/zgx/src/bots.rs
++++ b/apps/zgx/src/bots.rs
+@@ -37,6 +37,8 @@
+ //!                                           without asking, `{ chatId, key }` each
+ //!   cards.remove_rule { chatId, key }       the bot asks for that sort again
+ //!   bots.thread { chatId, with }            `{ messages }` between two bots, in order
++//!   bots.react { chatId, messageId, emoji, cardId?, targetDeviceId? }
++//!                                           `{ outcome }`: your reaction toggled on its host
+ 
+ use serde_json::{Value as Json, json};
+ use zgx_script::{ScriptHost, Value};
+@@ -115,6 +117,7 @@ pub fn install(host: &ScriptHost) {
+     host.async_action("bots.check_pr", |arg| on("CheckPullRequest", arg));
+     change(host, "bots.duplicate", "DuplicateBot", || refuse("bots.duplicate"));
+     change(host, "bots.delete", "DeleteBot", || refuse("bots.delete"));
++    change(host, "bots.react", "React", || refuse("bots.react"));
+     host.async_action("bots.memory", |arg| on("BotMemory", arg));
+     host.async_action("bots.memory_file", |arg| on("ReadBotMemoryFile", arg));
+     host.async_action("bots.library", |arg| on("BotLibrary", arg));
+diff --git a/apps/zgx/src/chat.rs b/apps/zgx/src/chat.rs
+index c7a622189b7563a7827e388b0dde203c8dad9bb6..45fa9b5d6c3f65a076116c20a4ce24f668b3a9dd 100644
+--- a/apps/zgx/src/chat.rs
++++ b/apps/zgx/src/chat.rs
+@@ -1220,6 +1220,7 @@ struct Open {
+     /// Its messages on their way and not yet taken by its agent, as the engine's
+     /// `WatchWaitingMessages` lists them (none from an engine without it).
+     waiting: Vec<Json>,
++    reactions_by_message: Json,
+     /// The session as last published, to republish the transcript when its
+     /// turn starts or ends (the prompt's working line follows it).
+     session_seen: Json,
+@@ -2808,8 +2809,19 @@ impl View {
+                 view.publish_session();
+             }
+         });
++        let weak = Rc::downgrade(self);
++        let reactions = rpc.watch("WatchReactions", json!({ "chatId": id }), move |item| {
++            if let Some(view) = weak.upgrade()
++                && view.generation.get() == generation
++            {
++                if let Some(open) = view.open.borrow_mut().as_mut() {
++                    open.reactions_by_message = item["reactions"].clone();
++                }
++                view.publish_session();
++            }
++        });
+         if let Some(open) = self.open.borrow_mut().as_mut() {
+-            open.watches = vec![transcript, queue, waiting];
++            open.watches = vec![transcript, queue, waiting, reactions];
+         }
+     }
+ 
+@@ -6095,7 +6107,10 @@ impl Quoting<'_> {
+     }
+ 
+     fn value(quote: &Option<zeron_proto::reply::Quoted<'_>>) -> Value {
+-        quote.as_ref().map_or(Value::Nil, |q| Value::record([("who", Value::from(q.who)), ("text", Value::from(q.text.as_str()))]))
++        quote.as_ref().map_or(Value::Nil, |q| {
++            let id = q.id.map_or(Value::Nil, Value::from);
++            Value::record([("who", Value::from(q.who)), ("text", Value::from(q.text.as_str())), ("id", id)])
++        })
+     }
+ 
+     fn copy(&self, words: &str) -> Value {
+@@ -7414,6 +7429,15 @@ fn settled_turn(chats: &Chats, chat: &Json, session: &Json, open: &Open, sending
+     settled.then(|| turn.to_owned())
+ }
+ 
++fn last_seen_unix_secs(chat: &Json) -> Option<f64> {
++    let ms = match &chat["lastSeenAt"] {
++        Json::String(s) => chrono::DateTime::parse_from_rfc3339(s).ok()?.timestamp_millis(),
++        Json::Number(n) => n.as_i64()?,
++        _ => return None,
++    };
++    Some(ms as f64 / 1000.0)
++}
++
+ fn session_value(chats: &Chats, open: &Open, offline: bool, sending: bool) -> Value {
+     let chat = chats.chat(&open.id);
+     // Ready once its transcript has come (this device's copy, read first,
+@@ -7528,6 +7552,8 @@ fn session_value(chats: &Chats, open: &Open, offline: bool, sending: bool) -> Va
+         ("ask", ask),
+         ("queue", Value::List(queue.into())),
+         ("waiting", waiting_value(&open.waiting)),
++        ("reactions", json_value(open.reactions_by_message.clone())),
++        ("read_at", last_seen_unix_secs(&chat).map_or(Value::Nil, Value::Num)),
+         // A new chat on Cloud before its machine is known (`chat.creating`).
+         ("cloud", Value::Bool(chat["cloud"].as_bool() == Some(true))),
+         ("todos", todos(open)),
+@@ -8065,6 +8091,14 @@ mod tests {
+         assert!(would(&ms, &none, now));
+     }
+ 
++    #[test]
++    fn a_chat_s_read_mark_reads_as_seconds_from_either_stamp_the_doc_keeps() {
++        let read_at = |seen: Json| super::last_seen_unix_secs(&json!({ "lastSeenAt": seen }));
++        assert_eq!(read_at(json!("2026-11-07T04:30:00.250Z")), Some(1_794_025_800.25));
++        assert_eq!(read_at(json!(1_794_025_800_250_i64)), Some(1_794_025_800.25));
++        assert_eq!(read_at(Json::Null), None);
++    }
++
+     /// A queued message's files come back to an edit as chips named as they
+     /// were attached, already on the host, a picture shown where it can be.
+     #[test]
+diff --git a/apps/zgx/ui/account/bots.luau b/apps/zgx/ui/account/bots.luau
+index d75a3dbf33792e85604b53b31a324402e8106807..1365b3f3278bfd0e703ff05b8bd4d84305733afc 100644
+--- a/apps/zgx/ui/account/bots.luau
++++ b/apps/zgx/ui/account/bots.luau
+@@ -21,6 +21,9 @@
+ --                                      host; look: color, targetDeviceId
+ --   bots.delete(chatId)                a promise: its chats, routines and memory
+ --                                      folder erased, its workers kept
++--   bots.react(chatId, device, messageId, emoji, cardId?)
++--                                      a promise of { outcome }: your reaction
++--                                      toggled; a 👍 / 👎 answers card cardId
+ --   bots.hidden()                      { Bot } hidden from the sidebar
+ --   bots.file(chatId, sectionId?)      into a section, or (nil) Unassigned
+ --   bots.create_section(name)          a promise of { section }
+@@ -216,6 +219,10 @@ function M.set_defaults(defaults: Defaults): any
+ 	return refreshed(ui.call("bots.set_defaults", defaults))
+ end
+ 
++function M.react(chat: string, device: string?, message: string, emoji: string, card: string?): any
++	return ui.call("bots.react", { chatId = chat, targetDeviceId = device, messageId = message, emoji = emoji, cardId = card })
++end
++
+ function M.thread(chat: string, with: string): any
+ 	return ui.call("bots.thread", { chatId = chat, with = with })
+ end
+diff --git a/apps/zgx/ui/chat_fixture.luau b/apps/zgx/ui/chat_fixture.luau
+index d49565b3195a80b5f262cc7bd71ba43412be2d10..8cee184dc5e8d07cec22d1a19b7646bb78ff09db 100644
+--- a/apps/zgx/ui/chat_fixture.luau
++++ b/apps/zgx/ui/chat_fixture.luau
+@@ -3342,6 +3342,118 @@ ui.command {
+ }
+ ui.command { id = "bot_works_between_words", title = "Atlas writes, works, writes, works and writes, then asks", run = function() works_between_words(true) end }
+ ui.command { id = "chat_works_between_words", title = "A normal chat writes, works, writes, works and writes", run = function() works_between_words(false) end }
++do
++	local stub_sessions = sessions :: any
++	stub_sessions.seen = function(id: string)
++		note(`seen:{id}`)
++	end
++	local bots = require("@account/bots") :: any
++	bots.react = function(chat: string, device: string?, message: string, emoji: string, card: string?): any
++		note(`react:{chat}:{message}:{emoji}:{card or "-"}`)
++		local s = store.session:peek()
++		local all = table.clone(if s and s.reactions then s.reactions else {})
++		local list = table.clone(all[message] or {})
++		local at = nil
++		for i, r in list do
++			if r.by == "you" and r.emoji == emoji then
++				at = i
++			end
++		end
++		if at then
++			table.remove(list, at)
++		else
++			table.insert(list, { emoji = emoji, by = "you" })
++		end
++		all[message] = list
++		publish(chat, { reactions = all })
++		return { after = function(_: any, done: (any) -> ()) done({}) end }
++	end
++end
++ui.command {
++	id = "bot_reactions",
++	title = "Atlas's answer has four sorts of reaction, the owner's prompt one of Atlas's",
++	run = function()
++		publish("s1", {
++			reactions = {
++				["bc-b"] = {
++					{ emoji = "👍", by = "you" },
++					{ emoji = "👍", by = "lint1", name = "Lint" },
++					{ emoji = "❤️", by = "you" },
++					{ emoji = "🎉", by = "lint1", name = "Lint" },
++					{ emoji = "😂", by = "you" },
++				},
++				["bc-q"] = { { emoji = "👀", by = "s1", name = "Atlas" } },
++			},
++		})
++	end,
++}
++ui.command {
++	id = "bot_card_in_answer",
++	title = "Atlas's answer asks for an approval in a card",
++	run = function()
++		local cards = require("@account/cards") :: any
++		cards.now:set({ { id = "card-1", chatId = "s1", kind = "approval", action = "git push origin main", state = "open", createdAt = 1 } })
++		local n = store.messages:len()
++		local blocks = table.clone(store.messages:peek()[n].blocks)
++		table.insert(blocks, { id = "bk-card", kind = "bot_card", card = "card-1" })
++		store.messages:set_key({ n, "blocks" }, blocks)
++	end,
++}
++ui.command {
++	id = "bot_reply_deleted",
++	title = "A reply whose message was deleted",
++	run = function()
++		store.messages:push {
++			id = "bc-r9",
++			role = "user",
++			text = "And the old one?",
++			copy = "And the old one?",
++			reply = { who = "Atlas", text = "Something said and since deleted.", id = "gone-1" },
++			sent = os.time(),
++		}
++	end,
++}
++local function bot_unread(read_after: number)
++	local bots = require("@account/bots") :: any
++	bots.now:set({ { chatId = "s1", name = "Atlas", role = "", createdAt = 1, color = "violet" } })
++	local t = os.time() - 3 * 3600
++	local list = {}
++	for i = 1, 20 do
++		table.insert(list, { id = `ur-q{i}`, role = "user", text = `Question {i}`, copy = `Question {i}`, sent = t + i * 60 })
++		table.insert(list, { id = `ur-a{i}`, role = "assistant", model = "Opus", text = "", copy = `Answer {i}`, started = t + i * 60 + 5, blocks = { { id = `ur-t{i}`, kind = "text", text = `Answer {i}, long enough to take a line of its own in the chat.` } } })
++	end
++	table.insert(list, { id = "ur-a21", role = "assistant", model = "Opus", text = "", copy = "Answer 21", started = t + 21 * 60 + 5, blocks = { { id = "ur-t21", kind = "text", text = "And one more thing I found." } } })
++	publish("s1", { read_at = t + read_after * 60 + 30 })
++	store.messages:set(list)
++end
++ui.command {
++	id = "bot_unread",
++	title = "Atlas's chat, read up to its 18th answer; three answers came after",
++	run = function()
++		bot_unread(18)
++	end,
++}
++ui.command {
++	id = "bot_unread_far",
++	title = "Atlas's chat, read up to its 5th answer; sixteen answers came after",
++	run = function()
++		bot_unread(5)
++	end,
++}
++ui.command {
++	id = "bot_reply_far",
++	title = "The owner replies to Atlas's fifth answer, far up the chat",
++	run = function()
++		store.messages:push {
++			id = "ur-q22",
++			role = "user",
++			text = "Back to this one",
++			copy = "Back to this one",
++			reply = { who = "Atlas", text = "Answer 5, long enough to take a line of its own in the chat.", id = "ur-a5" },
++			sent = os.time(),
++		}
++	end,
++}
+ ui.command {
+ 	id = "bot_reply_answered",
+ 	title = "The owner replied to the bot's first message, and the bot answered",
+@@ -3351,7 +3463,7 @@ ui.command {
+ 			role = "user",
+ 			text = "Does logout have the same bug?",
+ 			copy = "Does logout have the same bug?",
+-			reply = { who = "Atlas", text = "The refresh token is read before the new one is saved. I'll fix the order and run the tests." },
++			reply = { who = "Atlas", text = "The refresh token is read before the new one is saved. I'll fix the order and run the tests.", id = "bc-a" },
+ 			sent = os.time(),
+ 		}
+ 		store.messages:push {
+diff --git a/apps/zgx/ui/ds/bot_chat.luau b/apps/zgx/ui/ds/bot_chat.luau
+index 9873ea23ca29e627deaaa4763a46938ca3f79729..107b34539a852df90d935d2c6164c8d39d032934 100644
+--- a/apps/zgx/ui/ds/bot_chat.luau
++++ b/apps/zgx/ui/ds/bot_chat.luau
+@@ -179,11 +179,13 @@ M.GROUP_GAP = 16
+ M.TIMES_SLIDE = 82
+ M.FOLD = 160
+ 
++local HOVER_ACTIONS_ROOM = 4 * 28 + 8
++
+ function M.bubble_max_w(column: number): any
+ 	if column <= 0 then
+ 		return "80%"
+ 	end
+-	return math.max(0, math.min(35 * 16, column * 0.8, column - 80))
++	return math.max(0, math.min(35 * 16, column * 0.8, column - HOVER_ACTIONS_ROOM))
+ end
+ 
+ local function pictograph(c: number): boolean
+diff --git a/apps/zgx/ui/ds/composer_cargo.luau b/apps/zgx/ui/ds/composer_cargo.luau
+index bd59d3272a08e2aba7ed7da5b66baf501c16013e..2b82ad8949e803c52438fddcef805ceb959e3027 100644
+--- a/apps/zgx/ui/ds/composer_cargo.luau
++++ b/apps/zgx/ui/ds/composer_cargo.luau
+@@ -62,6 +62,9 @@ export type Item = {
+ 	-- A quoted passage, whole: its card shows it.
+ 	quote: string?,
+ 	who: string?,
++	target: string?,
++	file: string?,
++	image: string?,
+ 	-- An Appshot (screens/chat/appshots): its picture is `src`, its app's
+ 	-- icon `icon`; what the host writes of it rides in `appshot`.
+ 	icon: string?,
+@@ -846,10 +849,15 @@ M.Strip = ui.component(function(props: Props): Node
+ 		end, function(): Node
+ 			local r = replying:peek() :: Item
+ 			local on_remove = props.on_remove
+-			return Reply.Strip({ name = r.name, quote = r.quote or "" }, if on_remove
++			local target = r.target
++			return Reply.Strip({ name = r.name, who = r.who or r.name, text = r.quote or "", id = target, file = r.file, image = r.image }, if on_remove
+ 				then function()
+ 					on_remove(r.id)
+ 				end
++				else nil, if target
++				then function()
++					Reply.show(target)
++				end
+ 				else nil)
+ 		end, { w_full = true }),
+ 		ui.show(function(): boolean
+diff --git a/apps/zgx/ui/ds/locale_en.luau b/apps/zgx/ui/ds/locale_en.luau
+index b9d4bebb733c34538377487909110fde0e6b277f..edf6abde24295709b2aed62e69df3e0af25ebba8 100644
+--- a/apps/zgx/ui/ds/locale_en.luau
++++ b/apps/zgx/ui/ds/locale_en.luau
+@@ -605,60 +605,9 @@ return {
+ 	["ds.transcript.not_delivered"] = "Not delivered — send again",
+ 	["ds.transcript.too_large"] = "A file is over 24 MB",
+ 	["ds.transcript.discard"] = "Discard",
+-	["ds.transcript.send.sending"] = "Sending",
+-	["ds.transcript.send.queued"] = "Queued",
+-	["ds.transcript.send.sent_offline"] = "Sent while offline",
+-	["ds.transcript.send.not_sent"] = "Not sent",
+-	["ds.transcript.send.resend"] = "Resend",
+-	["ds.transcript.send.delete"] = "Delete",
+ 	["ds.transcript.reply"] = "Reply",
+ 	["ds.transcript.you"] = "You",
+ 	["ds.transcript.agent"] = "Agent",
+-	["ds.bot_chat.working_face"] = "{bot} is working",
+-	["ds.bot_chat.today"] = "Today {time}",
+-	["ds.bot_chat.yesterday"] = "Yesterday {time}",
+-	["ds.bot_chat.on_weekday"] = "{day} {time}",
+-	["ds.bot_chat.on_date"] = "{date}, {time}",
+-	["ds.bot_chat.working"] = "Working",
+-	["ds.bot_chat.thinking"] = "Thinking",
+-	["ds.bot_chat.running_tests"] = "Running the tests",
+-	["ds.bot_chat.running"] = "Running {target}",
+-	["ds.bot_chat.reading"] = "Reading {target}",
+-	["ds.bot_chat.editing"] = "Editing {target}",
+-	["ds.bot_chat.writing"] = "Writing {target}",
+-	["ds.bot_chat.searching"] = "Searching for {target}",
+-	["ds.bot_chat.listing"] = "Listing {target}",
+-	["ds.bot_chat.fetching"] = "Fetching {target}",
+-	["ds.bot_chat.searching_web"] = "Searching the web",
+-	["ds.bot_chat.planning"] = "Updating the plan",
+-	["ds.bot_chat.subagent"] = "Running a subagent",
+-	["ds.bot_chat.using"] = "Using {target}",
+-	["ds.bot_chat.messaged"] = "Messaged",
+-	["ds.bot_chat.changes"] = "What changed",
+-	["ds.bot_chat.tests_passed"] = "Tests passed",
+-	["ds.bot_chat.tests_failed"] = "Tests failed",
+-	["ds.bot_chat.tests_of"] = "{passed} of {total}",
+-	["ds.bot_chat.tests_failed_of"] = "{failed} of {total} failed",
+-	["ds.bot_chat.more_files"] = "{n} more files",
+-	["ds.handover.open_file"] = "Open {name}",
+-	["ds.handover.page"] = "Page: {title}",
+-	["ds.handover.bytes"] = "{n} B",
+-	["ds.handover.on_device"] = "on {device}",
+-	["ds.handover.page_foot"] = "Page · {name}",
+-	["ds.reply.reply"] = "Reply",
+-	["ds.reply.replying_to"] = "Replying to",
+-	["ds.reply.cancel"] = "Don't reply",
+-	["ds.reply.you"] = "You",
+-	["ds.forward.forward"] = "Forward",
+-	["ds.forward.from"] = "Forwarded from",
+-	["ds.forward.title"] = "Forward to",
+-	["ds.forward.search"] = "Search bots",
+-	["ds.forward.bots_section"] = "Bots",
+-	["ds.forward.note"] = "Note (optional)",
+-	["ds.forward.cancel"] = "Cancel",
+-	["ds.forward.send"] = "Send",
+-	["ds.forward.send_to"] = "Send to {name}",
+-	["ds.forward.none"] = "No bots match",
+ 	["ds.transcript.several_messages"] = "Several messages",
+ 	["ds.transcript.two_names"] = "{first} and {final}",
+ 	["ds.transcript.n_messages"] = "{n} messages",
+@@ -708,6 +657,58 @@ return {
+ 	["ds.transcript.worker.open"] = "Open",
+ 	["ds.transcript.worker.stop"] = "Stop",
+ 	["ds.transcript.worker.stopping"] = "Stopping…",
++	["ds.transcript.send.sending"] = "Sending",
++	["ds.transcript.send.queued"] = "Queued",
++	["ds.transcript.send.sent_offline"] = "Sent while offline",
++	["ds.transcript.send.not_sent"] = "Not sent",
++	["ds.transcript.send.resend"] = "Resend",
++	["ds.transcript.send.delete"] = "Delete",
++	["ds.transcript.new"] = "New",
++	["ds.transcript.new_messages"] = "{n, plural, one {# new message} other {# new messages}}",
++	["ds.transcript.dismiss_new"] = "Dismiss",
++	["ds.bot_chat.working_face"] = "{bot} is working",
++	["ds.bot_chat.today"] = "Today {time}",
++	["ds.bot_chat.yesterday"] = "Yesterday {time}",
++	["ds.bot_chat.on_weekday"] = "{day} {time}",
++	["ds.bot_chat.on_date"] = "{date}, {time}",
++	["ds.bot_chat.working"] = "Working",
++	["ds.bot_chat.thinking"] = "Thinking",
++	["ds.bot_chat.running_tests"] = "Running the tests",
++	["ds.bot_chat.running"] = "Running {target}",
++	["ds.bot_chat.reading"] = "Reading {target}",
++	["ds.bot_chat.editing"] = "Editing {target}",
++	["ds.bot_chat.writing"] = "Writing {target}",
++	["ds.bot_chat.searching"] = "Searching for {target}",
++	["ds.bot_chat.listing"] = "Listing {target}",
++	["ds.bot_chat.fetching"] = "Fetching {target}",
++	["ds.bot_chat.searching_web"] = "Searching the web",
++	["ds.bot_chat.planning"] = "Updating the plan",
++	["ds.bot_chat.subagent"] = "Running a subagent",
++	["ds.bot_chat.using"] = "Using {target}",
++	["ds.bot_chat.messaged"] = "Messaged",
++	["ds.bot_chat.changes"] = "What changed",
++	["ds.bot_chat.tests_passed"] = "Tests passed",
++	["ds.bot_chat.tests_failed"] = "Tests failed",
++	["ds.bot_chat.tests_of"] = "{passed} of {total}",
++	["ds.bot_chat.tests_failed_of"] = "{failed} of {total} failed",
++	["ds.bot_chat.more_files"] = "{n} more files",
++	["ds.reply.reply"] = "Reply",
++	["ds.reply.replying_to"] = "Replying to",
++	["ds.reply.cancel"] = "Cancel reply",
++	["ds.reply.you"] = "You",
++	["ds.reply.deleted"] = "(deleted)",
++	["ds.reply.unavailable"] = "(unavailable)",
++	["ds.reply.jump"] = "Go to {who}'s message: {text}",
++	["ds.forward.forward"] = "Forward",
++	["ds.forward.from"] = "Forwarded from",
++	["ds.forward.title"] = "Forward to",
++	["ds.forward.search"] = "Search bots",
++	["ds.forward.bots_section"] = "Bots",
++	["ds.forward.note"] = "Note (optional)",
++	["ds.forward.cancel"] = "Cancel",
++	["ds.forward.send"] = "Send",
++	["ds.forward.send_to"] = "Send to {name}",
++	["ds.forward.none"] = "No bots match",
+ 	["ds.user_message.open_named"] = "Open {name}",
+ 	["ds.user_message.appshot_label"] = "{app} Appshot: {title}",
+ 	["ds.user_message.appshot"] = "{app} · Appshot",
+@@ -1025,6 +1026,15 @@ return {
+ 	["ds.mention_launcher.none.chats"] = "No chats match “{q}”",
+ 	["ds.mention_launcher.none.attachments"] = "No attachments match “{q}”",
+ 	["ds.mention_launcher.placeholder"] = "Search files, chats, attachments",
++	["ds.handover.open_file"] = "Open {name}",
++	["ds.handover.page"] = "Page: {title}",
++	["ds.handover.bytes"] = "{n} B",
++	["ds.handover.on_device"] = "on {device}",
++	["ds.handover.page_foot"] = "Page · {name}",
++	["ds.reactions.who"] = "{who} reacted with {emoji}",
++	["ds.reactions.react_with"] = "React with {emoji}",
++	["ds.reactions.more"] = "More emoji",
++	["ds.reactions.add"] = "React",
+ 	["common.loading"] = "Loading…",
+ 	["common.something_went_wrong"] = "Something went wrong.",
+ 	["common.open"] = "Open",
+diff --git a/apps/zgx/ui/ds/reactions.luau b/apps/zgx/ui/ds/reactions.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..6f883d544c384502f7385faea0e9b3f572e29f0f
+--- /dev/null
++++ b/apps/zgx/ui/ds/reactions.luau
+@@ -0,0 +1,240 @@
++local EmojiPicker = require("@self/emoji_picker")
++local Icon = require("@self/icon")
++local Menu = require("@self/menu")
++local control = require("@self/control")
++local locale = require("@self/locale")
++local motion = require("@self/motion")
++
++local M = {}
++
++export type Reaction = { emoji: string, by: string, name: string?, at: number? }
++export type Group = { emoji: string, count: number, mine: boolean, who: { string } }
++
++M.OWNER = "you"
++M.PINNED = { "👍", "👎", "❤️", "😂", "🎉", "👀" }
++local QUICK_RECENTS = 3
++M.SHOWN = 3
++local OVERLAP = 9
++local CHIP_H = 24
++
++local recents = ui.persist("emoji_recents", {} :: { string })
++
++function M.groups(list: { Reaction }?): { Group }
++	local out: { Group } = {}
++	local at: { [string]: Group } = {}
++	for _, r in list or {} do
++		local g = at[r.emoji]
++		if not g then
++			g = { emoji = r.emoji, count = 0, mine = false, who = {} }
++			at[r.emoji] = g
++			table.insert(out, g)
++		end
++		g.count += 1
++		if r.by == M.OWNER then
++			g.mine = true
++			table.insert(g.who, 1, locale.s("ds.reply.you"))
++		else
++			table.insert(g.who, r.name or r.by)
++		end
++	end
++	return out
++end
++
++function M.who_text(g: Group): string
++	return locale.s("ds.reactions.who", { who = table.concat(g.who, ", "), emoji = g.emoji })
++end
++
++function M.quick(): { string }
++	local out = table.clone(M.PINNED)
++	local added = 0
++	for _, e in recents:get() do
++		if added >= QUICK_RECENTS then
++			break
++		end
++		if not table.find(out, e) then
++			table.insert(out, e)
++			added += 1
++		end
++	end
++	return out
++end
++
++local function picked(e: string)
++	local list = { e }
++	for _, r in recents:peek() do
++		if r ~= e and #list < 22 then
++			table.insert(list, r)
++		end
++	end
++	recents:set(list)
++end
++
++local function emoji_button(e: string, on_pick: (string) -> ()): Node
++	return ui.button {
++		label = locale.s("ds.reactions.react_with", { emoji = e }),
++		w = 32,
++		h = 32,
++		p = 0,
++		items = "center",
++		justify = "center",
++		rounded = "$radius.full",
++		bg = "#00000000",
++		cursor = "pointer",
++		hover = { bg = "$hover", scale = 1.15 },
++		active = { bg = "$pressed", scale = 0.95 },
++		focus = control.ring,
++		on_click = function()
++			on_pick(e)
++		end,
++		ui.text { e, literal = true, text_size = 20 },
++	}
++end
++
++export type PickerProps = { open: State<boolean>, anchor: Node, on_pick: (emoji: string) -> () }
++
++function M.Picker(props: PickerProps): Node
++	local function pick(e: string)
++		props.open:set(false)
++		picked(e)
++		props.on_pick(e)
++	end
++	return ui.popover(Menu.panel {
++		class = "reaction-picker",
++		open = props.open,
++		anchor = props.anchor,
++		placement = { side = "top", align = "center", offset = 6 },
++		build = function()
++			local more = ui.use_state(false)
++			return ui.presence(function(): string
++				return if more:get() then "more" else "quick"
++			end, function(kind: string): Node
++				if kind == "more" then
++					return ui.column {
++						p = "$space.2",
++						EmojiPicker { on_pick = pick, recents = recents, autofocus = true, columns = 8, height = 260 },
++					}
++				end
++				local buttons: { Node } = {}
++				for _, e in M.quick() do
++					table.insert(buttons, emoji_button(e, pick))
++				end
++				table.insert(
++					buttons,
++					ui.button {
++						label = locale.s("ds.reactions.more"),
++						tooltip = locale.s("ds.reactions.more"),
++						w = 32,
++						h = 32,
++						p = 0,
++						items = "center",
++						justify = "center",
++						rounded = "$radius.full",
++						bg = "#00000000",
++						color = "$text.secondary",
++						cursor = "pointer",
++						hover = { bg = "$hover", color = "$text.primary" },
++						focus = control.ring,
++						on_click = function()
++							more:set(true)
++						end,
++						Icon { name = "plus", size = 16 },
++					}
++				)
++				return ui.row { class = "reaction-quick", p = "$space.1", gap = 2, items = "center", table.unpack(buttons) }
++			end)
++		end,
++	})
++end
++
++local POP = { opacity = { 0, 1 }, scale = { 0.6, 1 }, duration = 260, ease = "outBack" }
++local GONE = { opacity = 0, scale = 0.6, duration = 140, ease = "outCubic" }
++local BUMP = { scale = { 1.35, 1 }, duration = 220, ease = "outBack" }
++
++local function chip(g: Group, now: () -> Group, on_toggle: (string) -> ()): Node
++	return ui.button {
++		class = "reaction-chip",
++		label = function(): string
++			return M.who_text(now())
++		end,
++		tooltip = ui.text(function(): string
++			return M.who_text(now())
++		end),
++		pressed = function(): boolean
++			return now().mine
++		end,
++		h = CHIP_H,
++		px = "$space.2",
++		gap = 4,
++		items = "center",
++		rounded = "$radius.full",
++		border = 1,
++		border_color = function(): string
++			return if now().mine then "$zeron.primary.bg" else "$border.subtle"
++		end,
++		bg = function(): string
++			return if now().mine then "$zeron.secondary.bg" else "$surface.raised"
++		end,
++		shadow = "$shadow.sm",
++		cursor = "pointer",
++		hover = { bg = "$zeron.secondary.hover" },
++		focus = control.ring,
++		on_click = function()
++			on_toggle(g.emoji)
++		end,
++		ui.text { g.emoji, literal = true, text_size = 14 },
++		ui.presence(function(): string
++			return tostring(now().count)
++		end, function(n: string): Node
++			return ui.text { n, class = "reaction-count", literal = true, tabular = true, text_size = "$font.size.xs", weight = "$font.weight.medium", color = "$text.secondary" }
++		end, { enter = motion.transition(BUMP) }),
++	}
++end
++
++export type ChipsProps = { list: () -> { Reaction }?, on_toggle: (emoji: string) -> (), side: "start" | "end" }
++
++function M.Chips(props: ChipsProps): Node
++	local groups = ui.computed(function(): { Group }
++		local all = M.groups(props.list())
++		local shown: { Group } = {}
++		for i = 1, math.min(#all, M.SHOWN) do
++			table.insert(shown, all[i])
++		end
++		return shown
++	end)
++	return ui.show(function(): boolean
++		return #groups:get() > 0
++	end, function(): Node
++		return ui.row {
++			class = "bot-reactions",
++			w_full = true,
++			justify = props.side,
++			px = "$space.3",
++			mt = ui.raw(-OVERLAP, "the chips overlap their bubble's bottom corner"),
++			ui.each(groups, function(g: Group): Node
++				local now = ui.computed(function(): Group
++					for _, it in groups:get() do
++						if it.emoji == g.emoji then
++							return it
++						end
++					end
++					return g
++				end)
++				return chip(g, function(): Group
++					return now:get()
++				end, props.on_toggle)
++			end, {
++				key = function(g: Group): string
++					return g.emoji
++				end,
++				direction = "row",
++				gap = 4,
++				items = "center",
++				animate = motion.layout({ duration = 200, ease = "outCubic" }),
++				enter = motion.transition(POP),
++				exit = motion.transition(GONE),
++			}),
++		}
++	end)
++end
++
++return M
+diff --git a/apps/zgx/ui/ds/reply.luau b/apps/zgx/ui/ds/reply.luau
+index 2dc2c6d1e8180ae4ef1d530f570150d7328bbaef..e7936de257c328dea36411ecf827ffd5f648e533 100644
+--- a/apps/zgx/ui/ds/reply.luau
++++ b/apps/zgx/ui/ds/reply.luau
+@@ -5,22 +5,42 @@ local locale = require("@self/locale")
+ 
+ local M = {}
+ 
+-export type Reply = { who: string, text: string }
++M.wanted = ui.state("reply_wanted", nil :: { id: string, n: number }?)
++function M.show(id: string)
++	local was = M.wanted:peek()
++	M.wanted:set({ id = id, n = if was then was.n + 1 else 1 })
++end
++
++export type Reply = { who: string, text: string, id: string?, file: string?, image: string? }
+ export type Action = { label: string, icon: () -> Icon.Name, on_click: () -> (), around: ((button: Node) -> Node)? }
+ 
+ local EXCERPT = 34
++local GIST = 20
+ local BUTTON = 28
+ 
+ function M.excerpt(text: string): string
+ 	return Quote.excerpt(text, EXCERPT)
+ end
+ 
++function M.gist(r: Reply): string
++	local text = string.match(r.text, "^%s*(.-)%s*$") or ""
++	if text == "" then
++		return r.file or ""
++	end
++	local link = string.match(text, "^https?://(%S+)$")
++	if link then
++		return Quote.excerpt((string.gsub(link, "/$", "")), GIST + 10)
++	end
++	return Quote.excerpt(text, GIST)
++end
++
+ local function with_quote(lead: string, words: string, r: Reply): string
+ 	local lines: { string } = {}
+ 	for line in string.gmatch(string.gsub(r.text, "%s+$", "") .. "\n", "(.-)\r?\n") do
+ 		table.insert(lines, if line == "" then ">" else `> {line}`)
+ 	end
+-	return `{lead} {r.who}:\n{table.concat(lines, "\n")}\n\n{words}`
++	local who = if r.id then `{r.who} (message {r.id})` else r.who
++	return `{lead} {who}:\n{table.concat(lines, "\n")}\n\n{words}`
+ end
+ 
+ function M.with_reply(words: string, r: Reply?): string
+@@ -28,9 +48,11 @@ function M.with_reply(words: string, r: Reply?): string
+ end
+ 
+ function M.with_forward(note: string, forwarded: Reply): string
+-	return with_quote("Forwarded from", note, forwarded)
++	return with_quote("Forwarded from", note, { who = forwarded.who, text = forwarded.text })
+ end
+ 
++export type Original = "here" | "deleted" | "unavailable" | "unknown"
++
+ function M.QuoteLine(text: string, mine: boolean): Node
+ 	return ui.row {
+ 		class = "reply-quote",
+@@ -52,6 +74,56 @@ function M.QuoteLine(text: string, mine: boolean): Node
+ 	}
+ end
+ 
++function M.Pill(r: Reply, mine: boolean, original: () -> Original, on_jump: () -> ()): Node
++	local function said(): string
++		local o = original()
++		if o == "deleted" then
++			return locale.s("ds.reply.deleted")
++		elseif o == "unavailable" then
++			return locale.s("ds.reply.unavailable")
++		end
++		return M.excerpt(r.text)
++	end
++	return ui.row {
++		class = "reply-pill-row",
++		w_full = true,
++		justify = if mine then "end" else "start",
++		pb = "$space.1",
++		ui.button {
++			class = "reply-pill",
++			label = function(): string
++				return locale.s("ds.reply.jump", { who = r.who, text = said() })
++			end,
++			disabled = function(): boolean
++				return original() ~= "here"
++			end,
++			h = 24,
++			px = "$space.3",
++			gap = "$space.1",
++			items = "center",
++			min_w = 0,
++			max_w = "80%",
++			rounded = "$radius.full",
++			bg = "$zeron.secondary.bg",
++			text_size = "$font.size.xs",
++			color = "$text.secondary",
++			cursor = function(): string
++				return if original() == "here" then "pointer" else "default"
++			end,
++			hover = { bg = "$zeron.secondary.hover" },
++			focus = control.ring,
++			selectable = false,
++			on_click = function()
++				if original() == "here" then
++					on_jump()
++				end
++			end,
++			ui.text { r.who, literal = true, shrink = 0, color = "$text.primary", weight = "$font.weight.medium" },
++			ui.text { said, literal = true, truncate = true, min_w = 0 },
++		},
++	}
++end
++
+ function M.Actions(shown: () -> boolean, actions: { Action }): Node
+ 	local buttons: { Node } = {}
+ 	for _, a in actions do
+@@ -88,41 +160,67 @@ function M.Actions(shown: () -> boolean, actions: { Action }): Node
+ 	}
+ end
+ 
+-function M.Strip(r: { name: string, quote: string }, on_close: (() -> ())?): Node
++function M.Strip(r: Reply & { name: string }, on_close: (() -> ())?, on_jump: (() -> ())?): Node
+ 	return ui.row {
+ 		class = "reply-strip",
+ 		w_full = true,
+-		items = "center",
+-		gap = "$space.2",
+ 		px = "$zeron.composer.chip.inset",
+ 		pt = "$zeron.composer.chip.top",
+-		text_size = "$font.size.sm",
+-		color = "$text.secondary",
+-		selectable = false,
+-		ui.div { aria_hidden = true, Icon { name = "reply", size = 14 } },
+-		ui.text { locale.t("ds.reply.replying_to"), shrink = 0 },
+-		ui.text { r.name, literal = true, shrink = 0, color = "$text.primary", weight = "$font.weight.medium" },
+-		ui.text { `· {M.excerpt(r.quote)}`, literal = true, truncate = true, min_w = 0, grow = 1 },
+-		if on_close
+-			then ui.button {
+-				label = locale.t("ds.reply.cancel"),
+-				tooltip = locale.s("ds.reply.cancel"),
+-				w = 24,
++		ui.row {
++			class = "reply-chip",
++			h = 28,
++			pl = "$space.1",
++			pr = 2,
++			gap = "$space.2",
++			items = "center",
++			min_w = 0,
++			max_w = "100%",
++			rounded = "$radius.full",
++			bg = "$zeron.secondary.bg",
++			text_size = "$font.size.sm",
++			color = "$text.secondary",
++			selectable = false,
++			ui.button {
++				label = locale.s("ds.reply.jump", { who = r.name, text = M.gist(r) }),
+ 				h = 24,
+-				p = 0,
+-				shrink = 0,
++				pl = "$space.1",
++				pr = 0,
++				gap = "$space.2",
+ 				items = "center",
+-				justify = "center",
+-				rounded = "$radius.md",
++				min_w = 0,
++				rounded = "$radius.full",
+ 				bg = "#00000000",
+-				color = "$text.secondary",
+-				hover = { bg = "$hover", color = "$text.primary" },
++				cursor = if on_jump then "pointer" else "default",
++				hover = { color = "$text.primary" },
+ 				focus = control.ring,
+-				cursor = "pointer",
+-				on_click = on_close,
+-				Icon { name = "close", size = 12 },
+-			}
+-			else nil,
++				on_click = on_jump,
++				if r.image
++					then ui.image { src = r.image, w = 20, h = 20, rounded = "$radius.sm", fit = "cover", aria_hidden = true }
++					else ui.div { aria_hidden = true, Icon { name = if r.file and r.text == "" then "document" else "reply", size = 14 } },
++				ui.text { r.name, literal = true, shrink = 0, color = "$text.primary", weight = "$font.weight.medium" },
++				ui.text { M.gist(r), class = "reply-gist", literal = true, truncate = true, min_w = 0 },
++			},
++			if on_close
++				then ui.button {
++					label = locale.t("ds.reply.cancel"),
++					tooltip = locale.s("ds.reply.cancel"),
++					w = 24,
++					h = 24,
++					p = 0,
++					shrink = 0,
++					items = "center",
++					justify = "center",
++					rounded = "$radius.full",
++					bg = "#00000000",
++					color = "$text.secondary",
++					hover = { bg = "$hover", color = "$text.primary" },
++					focus = control.ring,
++					cursor = "pointer",
++					on_click = on_close,
++					Icon { name = "close", size = 12 },
++				}
++				else nil,
++		},
+ 	}
+ end
+ 
+diff --git a/apps/zgx/ui/ds/transcript.luau b/apps/zgx/ui/ds/transcript.luau
+index a1f9f9f807c55b7c3f3666deccab9e593d4b62ad..6e1382ee1c2a491dcb97c1f1229aa286ee271fb5 100644
+--- a/apps/zgx/ui/ds/transcript.luau
++++ b/apps/zgx/ui/ds/transcript.luau
+@@ -62,6 +62,7 @@ local glass = require("@self/glass")
+ local control = require("@self/control")
+ local Quote = require("@self/quote")
+ local Reply = require("@self/reply")
++local Reactions = require("@self/reactions")
+ local Forward = require("@self/forward")
+ local SelectionMenu = require("@self/selection_menu")
+ local Rail = require("@self/rail")
+@@ -267,6 +268,18 @@ export type Props = {
+ 	talk: (() -> boolean)?,
+ 	on_reply: ((r: Reply.Reply, label: string) -> ())?,
+ 	forward: Forwarding?,
++	-- Each message's reactions, by its id; a tap on one toggles yours.
++	reactions: (() -> { [string]: { Reactions.Reaction } })?,
++	on_react: ((message: string, emoji: string) -> ())?,
++	-- Asked to show a message (a reply's chip): it glides to it and rings it.
++	focus: State<{ id: string, n: number }?>?,
++	-- Whether the whole transcript is here: a reply's original missing then
++	-- was deleted, else it may still come.
++	whole: (() -> boolean)?,
++	-- When you last read the chat (Unix seconds; read without tracking), and
++	-- the call that says you've read it up to now.
++	read_since: (() -> number?)?,
++	on_read: (() -> ())?,
+ 	-- A bot's question or approval (a `bot_card` block), by its card's id.
+ 	bot_card: ((card: string) -> Node)?,
+ 	-- The name of the device the chat runs on: where a handed-over file is.
+@@ -1340,6 +1353,7 @@ type View = {
+ 	actions: ((part: Part?) -> Node)?,
+ 	answers: Reply.Reply?,
+ 	bubbles: Bubbles?,
++	chips: (() -> Node)?,
+ }
+ 
+ -- A reply's thought being written, for its row (ds/activity's `thought`): the
+@@ -2241,6 +2255,7 @@ local function reply(
+ 			then ui.column {
+ 				w_full = true,
+ 				mt = ui.raw(-12, "a bot's foot adds nothing under its words once settled"),
++				if view and view.chips then view.chips() else nil,
+ 				ui.presence(function(): string?
+ 					local n = now()
+ 					return if n.changes and not n.streaming then "changes" else nil
+@@ -2272,6 +2287,12 @@ local GLIDE_CLEAR = 1
+ -- How long a steer's glide waits for the host's copy of its prompt.
+ local LANDING_MS = 2000
+ local JUMP_GLIDE_MS = 250
++local FOCUS_GLIDE_MS = 320
++local FOCUS_TRIES = 30
++local FOCUS_RETRY_MS = 100
++local RING_MS = 2000
++local DIVIDER_LINGER_MS = 1200
++local DIVIDER_FADE_MS = 480
+ local function to_end(list: Ref, offset: State<number>, rows: number)
+ 	local el = list:peek()
+ 	if el and rows > 0 then
+@@ -2509,6 +2530,225 @@ local function Transcript(props: Props): Node
+ 			end,
+ 		})
+ 	end
++	local ringed = ui.state(`transcript_ringed{kept}`, "")
++	local function glide_to_row(id: string): boolean
++		local index = messages:index_of("id", id)
++		local el = list:peek()
++		if not index or not el then
++			return false
++		end
++		local mounted = rows[id]
++		local row_el = if mounted then mounted.outer:peek() else nil
++		waiting = nil
++		if jump_glide then
++			jump_glide:pause()
++			jump_glide = nil
++		end
++		if not row_el or not row_el.y or not el.y or not el.height then
++			el:scroll_to_row(index, { align = "center" })
++			return false
++		end
++		local from = offset:peek()
++		local lead = ((el.height :: number) - (row_el.height or 0)) / 2
++		local target = math.max(0, from + (row_el.y :: number) - (el.y :: number) - lead)
++		if motion.reduced_now() then
++			offset:set(target)
++			return true
++		end
++		jump_glide = anime.animate(offset, {
++			value = { from, target },
++			duration = FOCUS_GLIDE_MS,
++			ease = "outQuad",
++			onComplete = function()
++				jump_glide = nil
++			end,
++		})
++		return true
++	end
++	local function ring(id: string)
++		ringed:set(id)
++		ui.after(RING_MS, function()
++			if ringed:peek() == id then
++				ringed:set("")
++			end
++		end)
++	end
++	local function jump_to(id: string, ringing: boolean)
++		local tries = 0
++		local function try()
++			if glide_to_row(id) then
++				if ringing then
++					ring(id)
++				end
++			elseif tries < FOCUS_TRIES then
++				tries += 1
++				ui.after(FOCUS_RETRY_MS, try)
++			end
++		end
++		try()
++	end
++	local divider = ui.state(`transcript_divider{kept}`, nil :: string?)
++	local unread = ui.state(`transcript_unread{kept}`, 0)
++	local unread_pill = ui.state(`transcript_unread_pill{kept}`, false)
++	local divider_seen = ui.state(`transcript_divider_seen{kept}`, nil :: string?)
++	local function in_view(id: string): boolean
++		local mounted = rows[id]
++		local row_el, list_el = if mounted then mounted.outer:peek() else nil, list:peek()
++		if not row_el or not list_el or not row_el.y or not list_el.y or not list_el.height then
++			return false
++		end
++		local top = row_el.y :: number
++		return top >= (list_el.y :: number) and top + (row_el.height or 0) <= (list_el.y :: number) + (list_el.height :: number)
++	end
++	local function window_active(): boolean
++		return ui.window.active:get() ~= false
++	end
++	local function said_at(m: Message?): number?
++		return if m and m.role == "assistant" then m.started else nil
++	end
++	local function place_divider(): boolean
++		local since = if props.read_since then props.read_since() else nil
++		if not since then
++			return false
++		end
++		local first: string? = nil
++		local n = 0
++		for i = 1, count:peek() do
++			local m = messages:at(i)
++			local at = said_at(m)
++			if m and at and at > since then
++				first = first or m.id
++				n += 1
++			end
++		end
++		divider:set(first)
++		unread:set(n)
++		unread_pill:set(n > 0)
++		return true
++	end
++	if props.read_since then
++		local placed_for: string? = nil
++		local was_active = true
++		ui.effect(function()
++			local shown = if props.session then props.session:get() else ""
++			local active = window_active()
++			local n = count:get()
++			local back = active and not was_active
++			was_active = active
++			if shown ~= placed_for then
++				placed_for = nil
++				divider:set(nil)
++				unread_pill:set(false)
++			end
++			if n > 0 and (placed_for == nil or (back and divider:peek() == nil)) and place_divider() then
++				placed_for = shown
++			end
++		end)
++		ui.effect(function()
++			local id = divider:get()
++			offset:get()
++			sized:get()
++			if id and divider_seen:peek() ~= id and window_active() and in_view(id) then
++				divider_seen:set(id)
++			end
++		end)
++		ui.effect(function()
++			local id = divider:get()
++			if not id or divider_seen:get() ~= id or not window_active() then
++				return
++			end
++			ui.after(DIVIDER_LINGER_MS, function()
++				if divider:peek() == id then
++					unread_pill:set(false)
++					divider:set(nil)
++				end
++			end)
++		end)
++	end
++	if props.on_read then
++		local on_read = props.on_read
++		local told = -math.huge
++		ui.effect(function()
++			local n = count:get()
++			if n == 0 or not at_end:get() or not window_active() then
++				return
++			end
++			local newest = said_at(messages:at(n)) or 0
++			local since = if props.read_since then props.read_since() or 0 else 0
++			if newest > since and newest > told then
++				told = newest
++				on_read()
++			end
++		end)
++	end
++	local function new_messages_pill(): Node
++		local pill = glass.style({
++			h = 30,
++			px = "$space.3",
++			gap = "$space.2",
++			items = "center",
++			rounded = "$radius.full",
++			color = "$text.primary",
++			text_size = "$font.size.sm",
++			weight = "$font.weight.medium",
++		}, "menu")
++		pill.class = "new-messages-pill"
++		pill.shadow = "$shadow.md"
++		pill[1] = ui.button {
++			label = function(): string
++				return locale.s("ds.transcript.new_messages", { n = unread:get() })
++			end,
++			h = 26,
++			pl = "$space.1",
++			gap = "$space.2",
++			items = "center",
++			bg = "#00000000",
++			cursor = "pointer",
++			focus = control.ring,
++			on_click = function()
++				unread_pill:set(false)
++				local id = divider:peek()
++				if id then
++					jump_to(id, false)
++				end
++			end,
++			Icon { name = "arrow-up", size = 14 },
++			ui.text(function(): string
++				return locale.s("ds.transcript.new_messages", { n = unread:get() })
++			end),
++		}
++		pill[2] = ui.button {
++			label = locale.s("ds.transcript.dismiss_new"),
++			tooltip = locale.s("ds.transcript.dismiss_new"),
++			w = 22,
++			h = 22,
++			p = 0,
++			items = "center",
++			justify = "center",
++			rounded = "$radius.full",
++			bg = "#00000000",
++			color = "$text.secondary",
++			cursor = "pointer",
++			hover = { bg = "$hover", color = "$text.primary" },
++			focus = control.ring,
++			on_click = function()
++				unread_pill:set(false)
++			end,
++			Icon { name = "close", size = 12 },
++		}
++		return ui.row(pill)
++	end
++	if props.focus then
++		local asked = props.focus
++		ui.effect(function()
++			local f = asked:get()
++			if f then
++				ui.after(0, function()
++					jump_to(f.id, true)
++				end)
++			end
++		end)
++	end
+ 	if props.name then
+ 		named_shown[props.name] = show_end
+ 	else
+@@ -3502,6 +3742,28 @@ local function Transcript(props: Props): Node
+ 		end)
+ 		local shown_on = if part then part.hovered else hovered
+ 		local actions: { Reply.Action } = {}
++		local reacting = ui.use_state(false)
++		if props.on_react then
++			local on_react = props.on_react :: (string, string) -> ()
++			table.insert(actions, {
++				label = locale.s("ds.reactions.add"),
++				icon = function(): Icon.Name
++					return "emoji-funny-circle"
++				end,
++				on_click = function()
++					reacting:set(not reacting:peek())
++				end,
++				around = function(button: Node): Node
++					return Reactions.Picker {
++						open = reacting,
++						anchor = button,
++						on_pick = function(e: string)
++							on_react(state:peek().id, e)
++						end,
++					}
++				end,
++			})
++		end
+ 		if props.on_reply then
+ 			local on_reply = props.on_reply :: (r: Reply.Reply, label: string) -> ()
+ 			table.insert(actions, {
+@@ -3511,7 +3773,15 @@ local function Transcript(props: Props): Node
+ 				end,
+ 				on_click = function()
+ 					local w, label = who()
+-					on_reply({ who = w, text = words() :: string }, label)
++					local n = state:peek()
++					local first = if n.attachments then n.attachments[1] else nil
++					on_reply({
++						who = w,
++						text = words() :: string,
++						id = n.id,
++						file = if first then first.name else nil,
++						image = if first and first.kind == "image" and first.src ~= "" then first.src else nil,
++					}, label)
+ 				end,
+ 			})
+ 		end
+@@ -3547,7 +3817,7 @@ local function Transcript(props: Props): Node
+ 		end
+ 		return Reply.Actions(function(): boolean
+ 			local n = state:get()
+-			return forwarding:get() or (shown_on() and n.copy ~= nil and not n.streaming)
++			return forwarding:get() or reacting:get() or (shown_on() and n.copy ~= nil and not n.streaming)
+ 		end, actions)
+ 	end
+ 	local function forwarded_card(m: Message, beside: Node?): Node
+@@ -3613,7 +3883,7 @@ local function Transcript(props: Props): Node
+ 	end
+ 	local function joins(index: number): boolean
+ 		local m, prev = messages:at(index), messages:at(index - 1)
+-		if not m or not prev or not bot_now() or day_line(index, m) then
++		if not m or not prev or not bot_now() or day_line(index, m) or divider:get() == m.id then
+ 			return false
+ 		end
+ 		local above = edge(prev, false)
+@@ -3669,6 +3939,92 @@ local function Transcript(props: Props): Node
+ 		return true
+ 	end
+ 
++	local function chips(id: string, side: "start" | "end"): Node?
++		if not props.reactions or not props.on_react then
++			return nil
++		end
++		local all, react = props.reactions, props.on_react :: (string, string) -> ()
++		return Reactions.Chips {
++			list = function(): { Reactions.Reaction }?
++				return all()[id]
++			end,
++			on_toggle = function(e: string)
++				react(id, e)
++			end,
++			side = side,
++		}
++	end
++	local function original_of(r: Reply.Reply): Reply.Original
++		if not r.id then
++			return "unknown"
++		end
++		count:get()
++		if messages:index_of("id", r.id) then
++			return "here"
++		end
++		return if props.whole and not props.whole() then "unavailable" else "deleted"
++	end
++	local function quoted(r: Reply.Reply): Node
++		return Reply.Pill(r, true, function(): Reply.Original
++			return original_of(r)
++		end, function()
++			jump_to(r.id :: string, true)
++		end)
++	end
++	local function unread_row(id: string, hue: () -> string?): Node
++		return ui.presence(function(): string?
++			return if divider:get() == id then "new" else nil
++		end, function(): Node
++			local function line(): Node
++				return ui.div { grow = 1, h = 1, bg = "$border.subtle" }
++			end
++			return ui.row {
++				class = "unread-divider",
++				w_full = true,
++				items = "center",
++				gap = "$space.3",
++				pb = "$space.4",
++				line(),
++				ui.text {
++					locale.t("ds.transcript.new"),
++					text_size = "$font.size.xs",
++					weight = "$font.weight.medium",
++					color = function(): string
++						return hue() or "$text.secondary"
++					end,
++				},
++				line(),
++			}
++		end, { w_full = true, exit = if motion.reduced_now() then nil else { opacity = 0, duration = DIVIDER_FADE_MS, ease = "outQuad" } })
++	end
++	local function ring_of(id: string): Node
++		return ui.presence(function(): string?
++			return if ringed:get() == id then "ring" else nil
++		end, function(): Node
++			return ui.div {
++				class = "message-ring",
++				absolute = true,
++				left = -6,
++				right = -6,
++				top = -4,
++				bottom = -4,
++				rounded = "$zeron.bot.chat.radius",
++				border = 2,
++				border_color = "$zeron.primary.bg",
++				pointer_events = "none",
++			}
++		end, {
++			absolute = true,
++			left = 0,
++			right = 0,
++			top = 0,
++			bottom = 0,
++			pointer_events = "none",
++			enter = motion.transition({ opacity = { 0, 1 }, duration = 160, ease = "outQuad" }),
++			exit = motion.transition({ opacity = 0, duration = 400, ease = "outQuad" }),
++		})
++	end
++
+ 	local function row(m: Message, index: State<number>, state: State<Message>): Node
+ 		local mine = m.role == "user"
+ 		-- The runway: the room under the newest prompt (and any provider-switch
+@@ -3772,7 +4128,7 @@ local function Transcript(props: Props): Node
+ 					date_row(index, state),
+ 					if m.bots then bot_lines(m.bots, props.chat_of, props.open_bot_thread) else nil,
+ 					if m.sender then sender_line(m, props) else nil,
+-					if talk and m.reply then Reply.QuoteLine(m.reply.text, true) else nil,
++					if talk and m.reply then quoted(m.reply) else nil,
+ 					if m.forward then forwarded_card(m, if note_beside then nil else actions) else nil,
+ 					UserMessage {
+ 						id = m.id,
+@@ -3801,6 +4157,7 @@ local function Transcript(props: Props): Node
+ 							else nil,
+ 						fold = if talk then BotChat.FOLD else nil,
+ 					},
++					if talk then chips(m.id, "end") else nil,
+ 					if talk then nil else strip(m, state, hovered),
+ 					waiting_line(state, props.on_retry, props.on_discard, props.turn_state, bot_now, props.bot_step, props.send_state),
+ 				}
+@@ -3845,6 +4202,7 @@ local function Transcript(props: Props): Node
+ 			min_h = need,
+ 			ui.column {
+ 				ref = inner,
++				relative = true,
+ 				-- A prompt's own inner height (its words and strip, excluding
+ 				-- its top gap and any runway): `need()` adds the live top gap
+ 				-- (SEAM_GAP or TURN_GAP) so a switch seam arriving above never
+@@ -3928,9 +4286,15 @@ local function Transcript(props: Props): Node
+ 									return name, name
+ 								end, part)
+ 							end
+-							else nil, answers = if kind == "bot" then answers(index:peek()) else nil, bubbles = if kind == "bot" then bubbles else nil })
+-						return if kind == "bot" then ui.column { w_full = true, date_row(index, state), said } else said
++							else nil, answers = if kind == "bot" then answers(index:peek()) else nil, bubbles = if kind == "bot" then bubbles else nil, chips = if kind == "bot" then function(): Node
++								return chips(m.id, "start") :: Node
++							end else nil })
++						return if kind == "bot" then ui.column { w_full = true, date_row(index, state), unread_row(m.id, function(): string?
++							local b = bot_now()
++							return if b then Character.hue(b.look.color) else nil
++						end), said } else said
+ 					end, { w_full = true }),
++				ring_of(m.id),
+ 			},
+ 			ui.show(function(): boolean
+ 				return times:get() > 0 and time_of(state:get()) ~= nil
+@@ -4228,6 +4592,20 @@ local function Transcript(props: Props): Node
+ 			enter = { opacity = { 0, 1 }, y = { 4, 0 }, duration = 140, ease = "outQuad" },
+ 			exit = { opacity = 0, duration = 90 },
+ 		}),
++		ui.row {
++			absolute = true,
++			left = 0,
++			right = 0,
++			top = ui.raw(8, "the new-messages pill floats just under the view's top"),
++			justify = "center",
++			pointer_events = "none",
++			ui.presence(function()
++				return if unread_pill:get() and divider:get() ~= nil then "new" else nil
++			end, new_messages_pill, {
++				enter = motion.transition({ opacity = { 0, 1 }, y = { -8, 0 }, duration = 180, ease = "outQuad" }),
++				exit = motion.transition({ opacity = 0, y = -8, duration = 120 }),
++			}),
++		},
+ 		-- Away from the end: the way back, over the list's foot.
+ 		ui.row {
+ 			absolute = true,
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 4bce02bb516019acd9f3d3d099ac8b4a71315b1a..d0d13b724ce03f0ba7db2ebb2ea558ab9c153611 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -831,7 +831,10 @@
+         "not_sent": "Not sent",
+         "resend": "Resend",
+         "delete": "Delete"
+-      }
++      },
++      "new": "New",
++      "new_messages": "{n, plural, one {# new message} other {# new messages}}",
++      "dismiss_new": "Dismiss"
+     },
+     "bot_chat": {
+       "working_face": "{bot} is working",
+@@ -864,8 +867,11 @@
+     "reply": {
+       "reply": "Reply",
+       "replying_to": "Replying to",
+-      "cancel": "Don't reply",
+-      "you": "You"
++      "cancel": "Cancel reply",
++      "you": "You",
++      "deleted": "(deleted)",
++      "unavailable": "(unavailable)",
++      "jump": "Go to {who}'s message: {text}"
+     },
+     "forward": {
+       "forward": "Forward",
+@@ -1260,6 +1266,12 @@
+       "bytes": "{n} B",
+       "on_device": "on {device}",
+       "page_foot": "Page · {name}"
++    },
++    "reactions": {
++      "who": "{who} reacted with {emoji}",
++      "react_with": "React with {emoji}",
++      "more": "More emoji",
++      "add": "React"
+     }
+   },
+   "settings": {
+@@ -4807,6 +4819,7 @@
+       "delete_keeps": "It keeps the worker chats {name} started and the files in its folder.",
+       "couldnt_delete": "Couldn't delete {name}",
+       "unhide_named": "Unhide {name}"
+-    }
++    },
++    "reaction_failed": "Couldn't react"
+   }
+ }
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index bb2e7566e4ddad22c9982c20407dde07ceeed7e5..145d214adebe64237b93c8d7049574a70958e3be 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -831,7 +831,10 @@
+         "not_sent": "Not sent",
+         "resend": "Resend",
+         "delete": "Delete"
+-      }
++      },
++      "new": "新",
++      "new_messages": "{n, plural, other {# 条新消息}}",
++      "dismiss_new": "关闭"
+     },
+     "bot_chat": {
+       "working_face": "{bot} 正在工作",
+@@ -865,7 +868,10 @@
+       "reply": "回复",
+       "replying_to": "回复",
+       "cancel": "取消回复",
+-      "you": "你"
++      "you": "你",
++      "deleted": "（已删除）",
++      "unavailable": "（不可用）",
++      "jump": "跳到 {who} 的消息：{text}"
+     },
+     "forward": {
+       "forward": "转发",
+@@ -1260,6 +1266,12 @@
+       "bytes": "{n} B",
+       "on_device": "在 {device}",
+       "page_foot": "页面 · {name}"
++    },
++    "reactions": {
++      "who": "{who} 回应了 {emoji}",
++      "react_with": "用 {emoji} 回应",
++      "more": "更多表情",
++      "add": "回应"
+     }
+   },
+   "settings": {
+@@ -4807,6 +4819,7 @@
+       "delete_keeps": "保留 {name} 启动的工作聊天，以及其文件夹中的文件。",
+       "couldnt_delete": "无法删除 {name}",
+       "unhide_named": "取消隐藏 {name}"
+-    }
++    },
++    "reaction_failed": "无法回应"
+   }
+ }
+diff --git a/apps/zgx/ui/screens/bots/reactions.luau b/apps/zgx/ui/screens/bots/reactions.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..b3416550a2657bd79a4f995af25268c579c7f6a3
+--- /dev/null
++++ b/apps/zgx/ui/screens/bots/reactions.luau
+@@ -0,0 +1,41 @@
++-- Your reaction on a message in a bot's chat, sent to the chat's host. A 👍
++-- or 👎 on a message that holds an open card answers that card.
++--
++--   react(session, messageId, emoji, messages)
++
++local ds = require("@ds")
++local locale = require("@ds/locale")
++local bots = require("@account/bots")
++local cards = require("@account/cards")
++
++local M = {}
++
++local function open_card_in(message: string, messages: { any }): string?
++	for _, m in messages do
++		if m.id == message then
++			for _, b in m.blocks or {} do
++				if b.kind == "bot_card" then
++					for _, c in cards.now:peek() do
++						if c.id == b.card and c.state == "open" then
++							return c.id
++						end
++					end
++				end
++			end
++		end
++	end
++	return nil
++end
++
++function M.react(session: any, message: string, emoji: string, messages: { any })
++	local device = if session.device and session.device ~= "" then session.device else nil
++	bots.react(session.id, device, message, emoji, open_card_in(message, messages)):after(function() end, function(err: any)
++		ds.toast.show {
++			title = locale.s("bots.reaction_failed"),
++			body = if type(err) == "table" then err.message else tostring(err),
++			tone = "danger",
++		}
++	end)
++end
++
++return M
+diff --git a/apps/zgx/ui/screens/chat/carried.luau b/apps/zgx/ui/screens/chat/carried.luau
+index bebe1a9992d91fac1683d13108d6c4049b209c3a..13ad0b7f7e8c508e5a18f64e6dd374744e4f39b7 100644
+--- a/apps/zgx/ui/screens/chat/carried.luau
++++ b/apps/zgx/ui/screens/chat/carried.luau
+@@ -89,7 +89,7 @@ function M.pack(chips: { any }, typed: string, text: string): Pack
+ 		if item.kind == "comment" then
+ 			table.insert(p.comments, { file = item.file, line = item.line, body = item.body, to = item.to, side = item.side, snippet = item.snippet })
+ 		elseif item.kind == "reply" then
+-			p.reply = { who = item.who, text = item.quote }
++			p.reply = { who = item.who, text = item.quote, id = item.target }
+ 		elseif item.path then
+ 			-- (A project's file: on the session's computer already.)
+ 			-- (An Appshot goes as its picture; what it shows of the app, below.)
+diff --git a/apps/zgx/ui/screens/chat/session.luau b/apps/zgx/ui/screens/chat/session.luau
+index 37e2bf6503a0ea330adc3552afc34941e9efbc88..940f2d5f171014cab4af9719c8410bf54c70fa49 100644
+--- a/apps/zgx/ui/screens/chat/session.luau
++++ b/apps/zgx/ui/screens/chat/session.luau
+@@ -17,6 +17,8 @@ local bot_library = require("@app/screens/bots/library")
+ local bot_sends = require("@app/screens/bots/sends")
+ local forwarding = require("@app/screens/chat/forward")
+ local BotCard = require("@app/screens/bots/card")
++local bot_reactions = require("@app/screens/bots/reactions")
++local Reply = require("@ds/reply")
+ local BotSetup = require("@app/screens/bots/setup")
+ local T = require("@ds/transcript")
+ local store = require("@app/screens/chat/store")
+@@ -367,6 +369,31 @@ local function Session(id: Id?): Node
+ 							return s ~= nil and bot_speaker.of(s) ~= nil
+ 						end,
+ 						on_reply = shared.reply_to,
++						reactions = function(): any
++							local s = store.session:get()
++							return if s and s.reactions then s.reactions else {}
++						end,
++						on_react = function(message: string, emoji: string)
++							local s = store.session:peek()
++							if s and s.id then
++								bot_reactions.react(s, message, emoji, store.messages:peek())
++							end
++						end,
++						focus = Reply.wanted,
++						whole = function(): boolean
++							local s = store.session:get()
++							return s ~= nil and s.state == "ready"
++						end,
++						read_since = function(): number?
++							local s = store.session:get()
++							return if s and bot_speaker.of(s.id) then s.read_at else nil
++						end,
++						on_read = function()
++							local s = which()
++							if s and bot_speaker.of(s) then
++								sessions.seen(s)
++							end
++						end,
+ 						forward = {
+ 							targets = function(): { any }
+ 								return forwarding.targets(which())
+diff --git a/apps/zgx/ui/screens/chat/shared.luau b/apps/zgx/ui/screens/chat/shared.luau
+index 535094cc128dd19e165d5d3ca3b8caaca1594184..db7fe5bbb15a5fdb251481fed60e3ef7a0cb48b0 100644
+--- a/apps/zgx/ui/screens/chat/shared.luau
++++ b/apps/zgx/ui/screens/chat/shared.luau
+@@ -404,8 +404,8 @@ function M.mention(q: Quote.Quote)
+ 	M.focus:add(1)
+ end
+ 
+-function M.reply_to(r: { who: string, text: string }, label: string)
+-	local list: { any } = { { id = chip_id("reply"), kind = "reply", name = label, who = r.who, quote = r.text } }
++function M.reply_to(r: { who: string, text: string, id: string?, file: string?, image: string? }, label: string)
++	local list: { any } = { { id = chip_id("reply"), kind = "reply", name = label, who = r.who, quote = r.text, target = r.id, file = r.file, image = r.image } }
+ 	for _, item in M.cargo:peek() do
+ 		if item.kind ~= "reply" then
+ 			table.insert(list, item)
+diff --git a/apps/zgx/ui/tests/bot_reactions.test.luau b/apps/zgx/ui/tests/bot_reactions.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..1bf2f8797eaebcf0d798cdbbc9ffc088ae91849e
+--- /dev/null
++++ b/apps/zgx/ui/tests/bot_reactions.test.luau
+@@ -0,0 +1,93 @@
++local function chat(...: string): any
++	local app = mount("chat_fixture.luau")
++	app:resize(1200, 900)
++	app:frames(30)
++	for _, command in { ... } do
++		app:command(command)
++		app:frames(60)
++	end
++	return app
++end
++
++local ANSWER = "Fixed: refresh.ts now saves first, then reads. All 48 tests pass, and Lint approved the change."
++
++type Box = { x: number, y: number, w: number, h: number }
++
++local function box(app: any, at: string, find: string): Box
++	for line in app:tree(at):gmatch("[^\n]+") do
++		if line:find(find, 1, true) then
++			local x, y, w, h = line:match(" (%-?[%d%.]+),(%-?[%d%.]+) ([%d%.]+)x([%d%.]+)")
++			return { x = tonumber(x) :: number, y = tonumber(y) :: number, w = tonumber(w) :: number, h = tonumber(h) :: number }
++		end
++	end
++	error(`{find} not in {at}`)
++end
++
++local function open_picker(app: any)
++	app:hover(`"{ANSWER}"`)
++	app:frames(20)
++	app:click('role:button "React"')
++	app:frames(30)
++end
++
++test("React offers the pinned emoji and More emoji, and an emoji picked there toggles the owner's reaction", function()
++	local app = chat("bot_turn", "bot_turn_done")
++	open_picker(app)
++	for _, e in { "👍", "👎", "❤️", "😂", "🎉", "👀" } do
++		expect(app:has(`.reaction-quick >> role:button "React with {e}"`)).to_be(true)
++	end
++	expect(app:has('role:button "More emoji"')).to_be(true)
++	app:click('role:button "React with ❤️"')
++	app:frames(40)
++	expect(app:state("calls")).to_contain("react:s1:bc-b:❤️:-")
++	expect(app:has(".reaction-picker")).to_be(false)
++	expect(app:has('role:button "You reacted with ❤️"')).to_be(true)
++	app:click('role:button "You reacted with ❤️"')
++	app:frames(40)
++	expect(app:has(".reaction-chip")).to_be(false)
++end)
++
++test("More emoji opens the searchable picker, and an emoji found there reacts", function()
++	local app = chat("bot_turn", "bot_turn_done")
++	open_picker(app)
++	app:click('role:button "More emoji"')
++	app:frames(30)
++	app:fill('.reaction-picker >> role:textbox', "rocket")
++	app:frames(20)
++	app:click('.reaction-picker >> role:button "Rocket"')
++	app:frames(40)
++	expect(app:state("calls")).to_contain("react:s1:bc-b:🚀:-")
++	expect(app:has('role:button "You reacted with 🚀"')).to_be(true)
++end)
++
++test("a message shows its first three sorts of reaction as chips with counts, each saying who reacted", function()
++	local app = chat("bot_turn", "bot_turn_done", "bot_reactions")
++	expect(app:count(".bot-reactions")).to_be(2)
++	expect(app:has('role:button "You, Lint reacted with 👍"')).to_be(true)
++	expect(app:text('role:button "You, Lint reacted with 👍" >> .reaction-count')).to_be("2")
++	expect(app:has('role:button "You reacted with ❤️"')).to_be(true)
++	expect(app:has('role:button "Lint reacted with 🎉"')).to_be(true)
++	expect(app:has('role:button "You reacted with 😂"')).to_be(false)
++	expect(app:has('role:button "Atlas reacted with 👀"')).to_be(true)
++	app:click('role:button "You, Lint reacted with 👍"')
++	app:frames(40)
++	expect(app:state("calls")).to_contain("react:s1:bc-b:👍:-")
++	expect(app:text('role:button "Lint reacted with 👍" >> .reaction-count')).to_be("1")
++	expect(app:has('role:button "You reacted with 😂"')).to_be(false)
++end)
++
++test("the chips overlap the bottom edge of the bubble they belong to", function()
++	local app = chat("bot_turn", "bot_turn_done", "bot_reactions")
++	local chip = box(app, "#transcript", '"You, Lint reacted with 👍"')
++	local words = box(app, "#transcript", `text "Fixed: refresh.ts now saves first`)
++	expect(chip.y > words.y + words.h).to_be(true)
++	expect(chip.y - (words.y + words.h) < 8).to_be(true)
++end)
++
++test("a thumbs up on the answer that holds an open approval card is sent with the card", function()
++	local app = chat("bot_turn", "bot_turn_done", "bot_card_in_answer")
++	open_picker(app)
++	app:click('role:button "React with 👍"')
++	app:frames(40)
++	expect(app:state("calls")).to_contain("react:s1:bc-b:👍:card-1")
++end)
+diff --git a/apps/zgx/ui/tests/bot_reply_jump.test.luau b/apps/zgx/ui/tests/bot_reply_jump.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..fd11b6a23e5aa865cbe14b7b35884c52af720b10
+--- /dev/null
++++ b/apps/zgx/ui/tests/bot_reply_jump.test.luau
+@@ -0,0 +1,52 @@
++local function chat(...: string): any
++	local app = mount("chat_fixture.luau")
++	app:resize(1200, 900)
++	app:frames(30)
++	for _, command in { ... } do
++		app:command(command)
++		app:frames(60)
++	end
++	return app
++end
++
++local function y_of(app: any, find: string): number?
++	for line in app:tree("#transcript"):gmatch("[^\n]+") do
++		if line:find(find, 1, true) then
++			return tonumber(line:match(" %-?[%d%.]+,(%-?[%d%.]+) "))
++		end
++	end
++	return nil
++end
++
++test("the reply chip over the composer goes to the message it quotes and rings it for a moment", function()
++	local app = chat("bot_turn", "bot_turn_done")
++	app:hover('~"The refresh token is read before"')
++	app:frames(20)
++	app:click('role:button "Reply"')
++	app:frames(30)
++	app:click('.reply-chip >> role:button "Go to Atlas\'s message: The refresh token…"')
++	app:frames(30)
++	expect(app:count(".message-ring")).to_be(1)
++	app:frames(180)
++	expect(app:has(".message-ring")).to_be(false)
++	expect(app:has(".reply-strip")).to_be(true)
++end)
++
++test("the pill over a sent reply takes the chat to the quoted message far up, centres it and rings it", function()
++	local app = chat("bot_unread", "bot_reply_far")
++	local FAR = 'text "Answer 5, long enough to take a line'
++	expect(y_of(app, FAR)).to_be(nil)
++	app:click(".reply-pill")
++	app:frames(90)
++	local y = y_of(app, FAR)
++	expect(y ~= nil and math.abs((y :: number) + 24 - (38 + 822 / 2)) < 60).to_be(true)
++	expect(app:count(".message-ring")).to_be(1)
++end)
++
++test("a reply whose message was deleted says so and goes nowhere", function()
++	local app = chat("bot_turn", "bot_turn_done", "bot_reply_deleted")
++	expect(app:tree(".reply-pill")).to_contain("(deleted)")
++	app:click(".reply-pill")
++	app:frames(30)
++	expect(app:has(".message-ring")).to_be(false)
++end)
+diff --git a/apps/zgx/ui/tests/bot_unread.test.luau b/apps/zgx/ui/tests/bot_unread.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a48803518107844ae047b81a867c0f9ffdd0867
+--- /dev/null
++++ b/apps/zgx/ui/tests/bot_unread.test.luau
+@@ -0,0 +1,72 @@
++local function chat(...: string): any
++	local app = mount("chat_fixture.luau")
++	app:resize(1200, 900)
++	app:frames(30)
++	for _, command in { ... } do
++		app:command(command)
++		app:frames(20)
++	end
++	return app
++end
++
++local function top(app: any, at: string): number?
++	if not app:has(at) then
++		return nil
++	end
++	local first = app:tree(at):match("[^\n]+")
++	return if first then tonumber(first:match(" %-?[%d%.]+,(%-?[%d%.]+) ")) else nil
++end
++
++test("the New line sits over the first answer after the last read, and a pill counts what came after", function()
++	local app = chat("bot_unread")
++	expect(app:count(".unread-divider")).to_be(1)
++	expect(app:tree(".unread-divider")).to_contain('"New"')
++	local line, before, after = top(app, ".unread-divider"), top(app, '"Answer 18, long enough to take a line of its own in the chat."'), top(app, '"Answer 19, long enough to take a line of its own in the chat."')
++	expect(line ~= nil and before ~= nil and after ~= nil).to_be(true)
++	expect((before :: number) < (line :: number) and (line :: number) < (after :: number)).to_be(true)
++	expect(app:tree(".new-messages-pill")).to_contain("3 new messages")
++end)
++
++test("seen at the end of the chat, the chat is marked read and the New line fades away, at once with motion reduced", function()
++	local function at_the_pill_going(reduced: boolean): any
++		local app = mount("chat_fixture.luau")
++		app:resize(1200, 900)
++		app:set_state("motion_reduce", reduced)
++		app:frames(30)
++		app:command("bot_unread")
++		for _ = 1, 300 do
++			if not app:has(".new-messages-pill") then
++				break
++			end
++			app:frames(1)
++		end
++		app:frames(3)
++		return app
++	end
++	local moving = at_the_pill_going(false)
++	expect(moving:state("calls")).to_contain("seen:s1")
++	expect(moving:has(".unread-divider")).to_be(true)
++	moving:frames(120)
++	expect(moving:has(".unread-divider")).to_be(false)
++	expect(at_the_pill_going(true):has(".unread-divider")).to_be(false)
++end)
++
++test("with the New line out of view the new-messages pill stays; it takes the chat up to the line, and its × only puts the pill away", function()
++	local app = chat("bot_unread_far")
++	expect(top(app, ".unread-divider") == nil or (top(app, ".unread-divider") :: number) < 38).to_be(true)
++	app:click('.new-messages-pill >> role:button "16 new messages"')
++	app:frames(30)
++	expect(app:has(".new-messages-pill")).to_be(false)
++	local line = top(app, ".unread-divider")
++	expect(line ~= nil and (line :: number) > 200 and (line :: number) < 500).to_be(true)
++
++	local again = chat("bot_unread_far")
++	again:frames(120)
++	expect(again:has(".new-messages-pill")).to_be(true)
++	again:click('.new-messages-pill >> role:button "Dismiss"')
++	again:frames(20)
++	expect(again:has(".new-messages-pill")).to_be(false)
++	again:scroll("#transcript", -2200)
++	again:frames(20)
++	expect(again:has(".unread-divider")).to_be(true)
++end)
+diff --git a/apps/zgx/ui/tests/talk.test.luau b/apps/zgx/ui/tests/talk.test.luau
+index 340cfec3878346c5097e5165700862567aa51a6c..6e96c19d62e0917d73c02ba7921abdd5032bf71c 100644
+--- a/apps/zgx/ui/tests/talk.test.luau
++++ b/apps/zgx/ui/tests/talk.test.luau
+@@ -87,14 +87,13 @@ test("Reply quotes the message over the composer and the bot gets the quote ahea
+ 	app:click('role:button "Reply"')
+ 	app:frames(30)
+ 	local strip = app:tree(".reply-strip")
+-	expect(strip).to_contain("Replying to")
+ 	expect(strip).to_contain("Atlas")
+-	expect(strip).to_contain("The refresh token is read before…")
++	expect(app:text(".reply-gist")).to_be("The refresh token…")
+ 	app:type("role:textbox", "Does logout have the same bug?")
+ 	app:key("Enter")
+ 	app:frames(30)
+ 	expect(app:state("calls")).to_contain(
+-		"send:s1:Replying to Atlas:\n> The refresh token is read before the new one is saved. I'll fix the order and run the tests.\n\nDoes logout have the same bug?"
++		"send:s1:Replying to Atlas (message bc-a):\n> The refresh token is read before the new one is saved. I'll fix the order and run the tests.\n\nDoes logout have the same bug?"
+ 	)
+ 	expect(app:has(".reply-strip")).to_be(false)
+ end)
+@@ -105,7 +104,7 @@ test("× takes the reply back and the message goes as written", function()
+ 	app:frames(20)
+ 	app:click('role:button "Reply"')
+ 	app:frames(30)
+-	app:click('role:button "Don\'t reply"')
++	app:click('role:button "Cancel reply"')
+ 	app:frames(30)
+ 	expect(app:has(".reply-strip")).to_be(false)
+ 	app:type("role:textbox", "Never mind")
+@@ -115,9 +114,10 @@ test("× takes the reply back and the message goes as written", function()
+ 	expect(app:state("calls")).never.to_contain("Replying to")
+ end)
+ 
+-test("a sent reply and the bot's answer to it each carry the quote line over their bubble", function()
++test("a sent reply carries a pill naming the quoted message and the bot's answer a quote line, each over its bubble", function()
+ 	local app = chat("bot_turn", "bot_turn_done", "bot_reply_answered")
+-	expect(app:count(".reply-quote")).to_be(2)
++	expect(app:count(".reply-pill")).to_be(1)
++	expect(app:count(".reply-quote")).to_be(1)
+ 	local tree = app:tree("#transcript")
+ 	local asked, answered = y_in(tree, '"Does logout have the same bug?'), y_in(tree, '"No. Logout clears both tokens')
+ 	local quotes: { number } = {}
+-- 
+2.50.1
+
