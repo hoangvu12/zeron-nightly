@@ -1,0 +1,591 @@
+From 38b094f026624bc53fcdf21a0ecc84dd10aa40a6 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Mon, 14 Dec 2026 20:25:04 +0000
+Subject: [PATCH] Bots: the hover tray keeps to the part of a bubble in view,
+ the pinned row shows only its tiles, and the main tag is gone
+
+---
+ apps/zgx/src/bot_bubble_tests.rs              | 48 +++++++++++++-
+ apps/zgx/src/bot_tiles_tests.rs               | 65 +++++++++++++++++++
+ apps/zgx/src/main.rs                          |  2 +
+ apps/zgx/ui/chat_fixture.luau                 | 22 +++++++
+ apps/zgx/ui/ds/locale_en.luau                 |  1 -
+ apps/zgx/ui/ds/reply.luau                     | 28 ++++++--
+ apps/zgx/ui/ds/sidebar.luau                   | 47 ++++----------
+ apps/zgx/ui/ds/transcript.luau                |  9 +--
+ apps/zgx/ui/locales/en.json                   |  1 -
+ apps/zgx/ui/locales/zh-Hans.json              |  1 -
+ apps/zgx/ui/templates/zeron-v2/.base.json     |  2 +-
+ .../zgx/ui/templates/zeron-v2/ds/sidebar.luau | 47 ++++----------
+ apps/zgx/ui/tests/bot_chat.test.luau          | 14 ++--
+ apps/zgx/ui/tests/bot_tiles.test.luau         | 28 +++++---
+ 14 files changed, 218 insertions(+), 97 deletions(-)
+ create mode 100644 apps/zgx/src/bot_tiles_tests.rs
+
+diff --git a/apps/zgx/src/bot_bubble_tests.rs b/apps/zgx/src/bot_bubble_tests.rs
+index 8f1cb3267cee9fd3c3d27baf1f36080ae7283aa3..393f952b1f6b864361ccf841cee9c7e909d720f7 100644
+--- a/apps/zgx/src/bot_bubble_tests.rs
++++ b/apps/zgx/src/bot_bubble_tests.rs
+@@ -1,4 +1,5 @@
+-use zgx::scene::{Color, NodeKind};
++use zgx::input::InputEvent;
++use zgx::scene::{Color, NodeKind, Rect};
+ use zgx_script::{ScriptHost, testing::TestApp};
+ 
+ fn shell(commands: &[&str]) -> TestApp {
+@@ -157,3 +158,48 @@ fn an_emoji_only_message_shows_large_with_no_bubble() {
+     let words = app.bounds("#lk-q2 >> \"Thanks!\"").height;
+     assert!(emoji >= 1.5 * words, "the thumbs-up's line is {emoji} tall, a line of words {words}");
+ }
++
++const TRAY: &str = "#transcript >> .talk-actions";
++
++fn bottom(r: Rect) -> f32 {
++    r.y + r.height
++}
++
++#[test]
++fn on_a_bubble_taller_than_the_view_its_actions_keep_to_the_middle_of_the_part_in_view_never_past_8_inside_its_ends() {
++    let mut app = bot_chat(1200., &["bot_long_reply"]);
++    let view = app.bounds("#transcript");
++    let x = view.x + view.width / 2.;
++    let point = |app: &mut TestApp, y: f32| {
++        app.ui.dispatch(InputEvent::PointerMove { x, y });
++        app.frames(20);
++    };
++    let scroll = |app: &mut TestApp, dy: f32| {
++        app.ui.dispatch(InputEvent::Scroll { x, y: view.y + view.height / 2., delta_x: 0., delta_y: dy });
++        app.frame();
++    };
++    scroll(&mut app, -100000.);
++    point(&mut app, view.y + view.height / 2.);
++    let (top_in, near_top) = (app.bounds(BOT), app.bounds(TRAY));
++    assert!(top_in.y > view.y && bottom(top_in) > bottom(view), "at the start the bubble's top is in view, its foot below it: {top_in:?}");
++    assert!(near_top.y >= top_in.y + 8. - 0.5, "the tray {near_top:?} below its top {top_in:?}");
++    scroll(&mut app, 100.);
++    let (up, half) = (app.bounds(BOT), app.bounds(TRAY));
++    assert!((top_in.y - up.y - 100.).abs() < 1., "the bubble went up 100: {top_in:?} then {up:?}");
++    assert!((near_top.y - half.y - 50.).abs() < 1., "the middle of its part in view, and the tray, went up 50 in the same frame: {near_top:?} then {half:?}");
++
++    scroll(&mut app, view.height);
++    let (across, held) = (app.bounds(BOT), app.bounds(TRAY));
++    assert!(across.y < view.y && bottom(across) > bottom(view), "the bubble {across:?} spans the view {view:?}");
++    scroll(&mut app, 150.);
++    let (moved, still) = (app.bounds(BOT), app.bounds(TRAY));
++    assert!((across.y - moved.y - 150.).abs() < 1., "the bubble moved 150: {across:?} then {moved:?}");
++    assert!((still.y - held.y).abs() < 1., "in the frame of the scroll the tray holds its place in the view: {held:?} then {still:?}");
++    assert!(still.y > view.y && bottom(still) < bottom(view), "and stays in view: {still:?}");
++
++    scroll(&mut app, bottom(moved) - (view.y + 30.));
++    point(&mut app, view.y + 15.);
++    let (sliver, clamped) = (app.bounds(BOT), app.bounds(TRAY));
++    assert!((bottom(sliver) - (view.y + 30.)).abs() < 1., "30 of the bubble left in view: {sliver:?}");
++    assert!((bottom(clamped) - (bottom(sliver) - 8.)).abs() < 1., "the tray {clamped:?} stops 8 inside the bubble's foot {sliver:?}");
++}
+diff --git a/apps/zgx/src/bot_tiles_tests.rs b/apps/zgx/src/bot_tiles_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1c8f959ee1c5d99285ebafd8aafa779deb2e5f7c
+--- /dev/null
++++ b/apps/zgx/src/bot_tiles_tests.rs
+@@ -0,0 +1,65 @@
++use zgx::input::{InputEvent, Modifiers, PointerButton};
++use zgx_script::{ScriptHost, testing::TestApp};
++
++const DROP_TARGET: &str = "#bot-tiles >> \"Drag here to pin\"";
++
++fn bots_with_only_the_primary_pinned() -> TestApp {
++    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui/shell_fixture.luau");
++    let mut app = TestApp::new(|runtime| ScriptHost::new(runtime, path));
++    app.ui.scene.borrow_mut().resize(1200., 900.);
++    app.frames(30);
++    for command in ["fixture.bot_sidebar", "fixture.bot_sidebar_unpinned"] {
++        assert!(app.host.run_command(command), "no command {command}");
++    }
++    app.frames(30);
++    app.click("#sidebar-tabs >> role:radio \"Bots\"");
++    app.frames(30);
++    assert_eq!(app.error(), None, "the fixture failed");
++    app
++}
++
++fn grab(app: &mut TestApp, row: &str) -> (f32, f32) {
++    let id = app.target(&format!("#sidebar >> role:button \"{row}\"")).unwrap_or_else(|e| panic!("{e}"));
++    let b = app.ui.scene.borrow().hit_bounds(id);
++    let (x, y) = (b.x + 40., b.y + b.height / 2.);
++    let m = Modifiers::default();
++    app.ui.dispatch_with_modifiers(InputEvent::PointerMove { x, y }, m);
++    app.ui.dispatch_with_modifiers(InputEvent::PointerDown { x, y, button: PointerButton::Primary }, m);
++    for step in 1..=3 {
++        app.ui.dispatch_with_modifiers(InputEvent::PointerMove { x: x + 4. * step as f32, y: y + 4. * step as f32 }, m);
++        app.frames(2);
++    }
++    let_the_sidebar_take_up_the_drag(app);
++    (x + 12., y + 12.)
++}
++
++fn let_the_sidebar_take_up_the_drag(app: &mut TestApp) {
++    std::thread::sleep(std::time::Duration::from_millis(30));
++    app.frames(20);
++}
++
++fn release(app: &mut TestApp, (x, y): (f32, f32)) {
++    app.ui.dispatch_with_modifiers(InputEvent::PointerUp { x, y, button: PointerButton::Primary }, Modifiers::default());
++    app.ui.input.forget_clicks();
++    app.settle();
++    app.frames(60);
++}
++
++#[test]
++fn the_tile_row_offers_a_drop_target_only_while_a_bot_is_dragged() {
++    let mut app = bots_with_only_the_primary_pinned();
++    let rest = app.bounds("#bot-tiles").height;
++    assert!(app.find(DROP_TARGET).is_none(), "no drop target at rest:\n{}", app.tree());
++
++    let at = grab(&mut app, "Docs");
++    assert!(app.find(DROP_TARGET).is_some(), "a drop target while Docs is dragged:\n{}", app.tree());
++    assert_eq!(app.bounds("#bot-tiles").height, rest, "the row's height while dragging");
++    release(&mut app, at);
++    assert!(app.find(DROP_TARGET).is_none(), "the drop target goes once the drag ends elsewhere");
++
++    grab(&mut app, "Docs");
++    let target = app.bounds(DROP_TARGET);
++    release(&mut app, (target.x + target.width / 2., target.y + target.height / 2.));
++    assert!(app.find("#bot-tiles >> role:button \"Docs\"").is_some(), "Docs dropped on the target is pinned:\n{}", app.tree());
++    assert!(app.find(DROP_TARGET).is_none(), "and the drop target is gone");
++}
+diff --git a/apps/zgx/src/main.rs b/apps/zgx/src/main.rs
+index 7be0a8a1a1dd04de9d9b43241c7a8b5bc6cf0a61..0ca0bbb0257a9abb012fcb938d55a8a6b32450ab 100644
+--- a/apps/zgx/src/main.rs
++++ b/apps/zgx/src/main.rs
+@@ -125,6 +125,8 @@ mod chip_copy_tests;
+ #[cfg(test)]
+ mod bot_bubble_tests;
+ #[cfg(test)]
++mod bot_tiles_tests;
++#[cfg(test)]
+ mod composer_atoms_tests;
+ #[cfg(test)]
+ mod drop_tests;
+diff --git a/apps/zgx/ui/chat_fixture.luau b/apps/zgx/ui/chat_fixture.luau
+index 8cee184dc5e8d07cec22d1a19b7646bb78ff09db..4cafb36b0665a6eaad7e0df8974195531c4a6372 100644
+--- a/apps/zgx/ui/chat_fixture.luau
++++ b/apps/zgx/ui/chat_fixture.luau
+@@ -3257,6 +3257,28 @@ ui.command {
+ 		})
+ 	end,
+ }
++local LONG_REPLY_PARAGRAPHS: { string } = {}
++for n = 1, 30 do
++	table.insert(LONG_REPLY_PARAGRAPHS, `Night {n}: the patches applied in order, the build took its usual half hour, every test passed on the warm box, and nothing upstream moved under the patches that would need a rebase tomorrow.`)
++end
++table.insert(LONG_REPLY_PARAGRAPHS, "That's the month.")
++local LONG_REPLY = table.concat(LONG_REPLY_PARAGRAPHS, "\n\n")
++ui.command {
++	id = "bot_long_reply",
++	title = "Atlas answers with one bubble far taller than the view, and the owner notes each night after it",
++	run = function()
++		local bots = require("@account/bots") :: any
++		bots.now:set({ { chatId = "s1", name = "Atlas", role = "", createdAt = 1, color = "violet" } })
++		local said = {
++			{ id = "lr-q", role = "user", text = "How did the month go?", copy = "How did the month go?", sent = os.time() - 60 },
++			{ id = "lr-a", role = "assistant", model = "Opus", text = "", started = os.time() - 55, copy = LONG_REPLY, blocks = { { id = "lr-t", kind = "text", text = LONG_REPLY } } },
++		}
++		for n = 1, 20 do
++			table.insert(said, { id = `lr-n{n}`, role = "user", text = `Noted, night {n}.`, copy = `Noted, night {n}.`, sent = os.time() - 50 + n })
++		end
++		store.messages:set(said)
++	end,
++}
+ ui.command {
+ 	id = "bot_reply_settles",
+ 	title = "Atlas's reply is written",
+diff --git a/apps/zgx/ui/ds/locale_en.luau b/apps/zgx/ui/ds/locale_en.luau
+index 8537d0f4d34a6dec377cfbeaba51a1c24a1d4504..ec2634da81ff3306cc71122c87ec458cc9fc5a29 100644
+--- a/apps/zgx/ui/ds/locale_en.luau
++++ b/apps/zgx/ui/ds/locale_en.luau
+@@ -347,7 +347,6 @@ return {
+ 	["ds.sidebar.pinned"] = "Pinned",
+ 	["ds.sidebar.drop_to_pin"] = "Drop here to pin",
+ 	["ds.sidebar.drag_to_pin"] = "Drag here to pin",
+-	["ds.sidebar.main"] = "main",
+ 	["ds.sidebar.drop_sessions"] = "Drop sessions here",
+ 	["ds.sidebar.archived"] = "Archived",
+ 	["ds.sidebar.section_options"] = "Section options",
+diff --git a/apps/zgx/ui/ds/reply.luau b/apps/zgx/ui/ds/reply.luau
+index e7936de257c328dea36411ecf827ffd5f648e533..a1c48411bb8b62edf04c510a00d4ebdd5ad84d52 100644
+--- a/apps/zgx/ui/ds/reply.luau
++++ b/apps/zgx/ui/ds/reply.luau
+@@ -13,10 +13,12 @@ end
+ 
+ export type Reply = { who: string, text: string, id: string?, file: string?, image: string? }
+ export type Action = { label: string, icon: () -> Icon.Name, on_click: () -> (), around: ((button: Node) -> Node)? }
++export type Viewport = { list: Ref, offset: State<number>, foot: () -> number }
+ 
+ local EXCERPT = 34
+ local GIST = 20
+ local BUTTON = 28
++local EDGE_INSET = 8
+ 
+ function M.excerpt(text: string): string
+ 	return Quote.excerpt(text, EXCERPT)
+@@ -124,7 +126,7 @@ function M.Pill(r: Reply, mine: boolean, original: () -> Original, on_jump: () -
+ 	}
+ end
+ 
+-function M.Actions(shown: () -> boolean, actions: { Action }): Node
++function M.Actions(shown: () -> boolean, actions: { Action }, viewport: Viewport): Node
+ 	local buttons: { Node } = {}
+ 	for _, a in actions do
+ 		local button = ui.button {
+@@ -147,15 +149,33 @@ function M.Actions(shown: () -> boolean, actions: { Action }): Node
+ 		}
+ 		table.insert(buttons, if a.around then a.around(button) else button)
+ 	end
+-	return ui.row {
++	local slot = ui.ref()
++	local function top(): any
++		viewport.offset:get()
++		local h = slot.height or BUTTON
++		local view_h = viewport.list.height
++		local el, view = slot:peek(), viewport.list:peek()
++		local seen_from, seen_to = 0, h
++		if el and view and view_h then
++			local from = view.y - el.y
++			seen_from = math.max(0, from)
++			seen_to = math.min(h, from + view_h - viewport.foot())
++		end
++		local centred = (h - BUTTON) / 2
++		local lowest, highest = math.min(EDGE_INSET, centred), math.max(h - BUTTON - EDGE_INSET, centred)
++		return ui.raw(math.clamp((seen_from + seen_to - BUTTON) / 2, lowest, highest), "follows the bubble's part in view as it scrolls")
++	end
++	return ui.column {
++		ref = slot,
++		self = "stretch",
+ 		w = BUTTON * #actions,
+-		h = BUTTON,
++		min_h = BUTTON,
+ 		shrink = 0,
+ 		selectable = false,
+ 		ui.presence(function(): string?
+ 			return if shown() then "shown" else nil
+ 		end, function(): Node
+-			return ui.row { class = "talk-actions", items = "center", table.unpack(buttons) }
++			return ui.row { class = "talk-actions", mt = top, items = "center", table.unpack(buttons) }
+ 		end, { enter = { opacity = { 0, 1 }, duration = 180, ease = "out(3)" } }),
+ 	}
+ end
+diff --git a/apps/zgx/ui/ds/sidebar.luau b/apps/zgx/ui/ds/sidebar.luau
+index 88f77ba15b9db340a6446189a8132289a3511be2..50be00887ad23100c89e001dadf86ed9c352c125 100644
+--- a/apps/zgx/ui/ds/sidebar.luau
++++ b/apps/zgx/ui/ds/sidebar.luau
+@@ -4854,25 +4854,28 @@ fn layer(input:LayerInput)->vec4<f32> {
+ 			return follow(props.tiles, {} :: { Session })
+ 		end)
+ 		local HINT = "\0drag-to-pin"
++		local function cols(): number
++			return math.max(1, math.floor((room() - PAD * 2 + TILE_GAP) / (TILE_MIN + TILE_GAP)))
++		end
++		local function tile_w(): number
++			local n = cols()
++			return math.floor((room() - PAD * 2 - TILE_GAP * (n - 1)) / n)
++		end
+ 		local keys = ui.computed(function(): { string }
+ 			local out: { string } = {}
+-			local pinned = 0
++			local d = drag:get()
++			local dragging_a_row = d ~= nil
+ 			for _, s in tiles:get() do
+ 				table.insert(out, s.id)
+-				if not s.star then
+-					pinned += 1
++				if d and s.id == d.id then
++					dragging_a_row = false
+ 				end
+ 			end
+-			if pinned == 0 then
++			if dragging_a_row and #out % cols() ~= 0 then
+ 				table.insert(out, HINT)
+ 			end
+ 			return out
+ 		end)
+-		local function tile_w(): number
+-			local inner = room() - PAD * 2
+-			local cols = math.max(1, math.floor((inner + TILE_GAP) / (TILE_MIN + TILE_GAP)))
+-			return math.floor((inner - TILE_GAP * (cols - 1)) / cols)
+-		end
+ 		type Mark = { id: string, after: boolean }
+ 		local mark = ui.use_state(nil :: Mark?)
+ 		local lifted = ui.use_state(nil :: string?)
+@@ -4984,31 +4987,7 @@ fn layer(input:LayerInput)->vec4<f32> {
+ 					gap = "$space.1",
+ 					items = "center",
+ 					justify = "center",
+-					ui.div {
+-						relative = true,
+-						SessionRow.face(cur, TILE_FACE),
+-						ui.show(function(): boolean
+-							return cur().star ~= nil
+-						end, ui.div {
+-							class = "primary-badge",
+-							absolute = true,
+-							top = -4,
+-							right = -14,
+-							h = 16,
+-							px = "$space.1",
+-							items = "center",
+-							rounded = "$radius.full",
+-							bg = "$text.primary",
+-							border = 1,
+-							border_color = "$zeron.window",
+-							ui.text {
+-								locale.t("ds.sidebar.main"),
+-								text_size = "$font.size.xs",
+-								weight = "$font.weight.medium",
+-								color = "$zeron.window",
+-							},
+-						}),
+-					},
++					SessionRow.face(cur, TILE_FACE),
+ 					FadeText {
+ 						function(): string
+ 							return cur().title
+diff --git a/apps/zgx/ui/ds/transcript.luau b/apps/zgx/ui/ds/transcript.luau
+index 6e1382ee1c2a491dcb97c1f1229aa286ee271fb5..1438e3ea4a3bef372b71f2593514e22ee55f8a30 100644
+--- a/apps/zgx/ui/ds/transcript.luau
++++ b/apps/zgx/ui/ds/transcript.luau
+@@ -863,7 +863,6 @@ local function placing_of(blocks: { Block }): Placing
+ 	return out
+ end
+ 
+-local ACTIONS_TOP_PAST = 120
+ local ARRIVE = { opacity = { 0, 1 }, y = { 7, 0 }, duration = 180, ease = "out(3)" }
+ local ARRIVE_STAGGER = 50
+ local last_arrival, arrival_delay = -math.huge, 0
+@@ -886,12 +885,9 @@ local function bubble(body: Node, beside: Node?, over: State<boolean>?, shape: S
+ 		return round
+ 	end
+ 	local function said(): Node
+-		local box = ui.ref()
+ 		return ui.row {
+ 			w_full = true,
+-			items = function(): string
+-				return if (box.height or 0) > ACTIONS_TOP_PAST then "start" else "center"
+-			end,
++			items = "center",
+ 			gap = "$space.2",
+ 			on_hover = if over
+ 				then function(inside: boolean)
+@@ -899,7 +895,6 @@ local function bubble(body: Node, beside: Node?, over: State<boolean>?, shape: S
+ 				end
+ 				else nil,
+ 			ui.column {
+-				ref = box,
+ 				class = if shape.bare then "bot-emoji" else "bot-bubble",
+ 				max_w = shape.max_w,
+ 				min_w = 0,
+@@ -3818,7 +3813,7 @@ local function Transcript(props: Props): Node
+ 		return Reply.Actions(function(): boolean
+ 			local n = state:get()
+ 			return forwarding:get() or reacting:get() or (shown_on() and n.copy ~= nil and not n.streaming)
+-		end, actions)
++		end, actions, { list = list, offset = offset, foot = foot })
+ 	end
+ 	local function forwarded_card(m: Message, beside: Node?): Node
+ 		local f = m.forward :: Reply.Reply
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 528c2b4d19b4cff2c8607d0f66b52ded34647298..9be2eaf61a577e7b4b942b23f64b456d5894e6a6 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -460,7 +460,6 @@
+       "pinned": "Pinned",
+       "drop_to_pin": "Drop here to pin",
+       "drag_to_pin": "Drag here to pin",
+-      "main": "main",
+       "drop_sessions": "Drop sessions here",
+       "archived": "Archived",
+       "section_options": "Section options",
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index 54ba6c1809053b39a34a0e55baec13afca27630b..fa68ab14a0f13d5b1e84b20f42b22489a3fcc931 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -460,7 +460,6 @@
+       "pinned": "已置顶",
+       "drop_to_pin": "拖到此处以置顶",
+       "drag_to_pin": "拖到这里置顶",
+-      "main": "主",
+       "drop_sessions": "将会话拖到此处",
+       "archived": "已归档",
+       "section_options": "分区选项",
+diff --git a/apps/zgx/ui/templates/zeron-v2/.base.json b/apps/zgx/ui/templates/zeron-v2/.base.json
+index d03384d7c8673d2737604dc15820ca7099579ea0..ca24af87ddb455fa667a4d57d071b0f30db542cf 100644
+--- a/apps/zgx/ui/templates/zeron-v2/.base.json
++++ b/apps/zgx/ui/templates/zeron-v2/.base.json
+@@ -1,5 +1,5 @@
+ {
+-  "ds/sidebar.luau": "4250220f3afaa63a",
++  "ds/sidebar.luau": "0f543b0a74429e3a",
+   "ds/tokens.luau": "2621967d4b531f06",
+   "screens/chat/composer.luau": "79e81f523cabc1a6",
+   "screens/chat/lane_tab.luau": "d742331bf6416672",
+diff --git a/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau b/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau
+index a36c6d18be38561130f44570e8e9c16617a7971a..edb4715fc29b9cb4fea8c1700baaf8d519aa5c61 100644
+--- a/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau
++++ b/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau
+@@ -4805,25 +4805,28 @@ fn layer(input:LayerInput)->vec4<f32> {
+ 			return follow(props.tiles, {} :: { Session })
+ 		end)
+ 		local HINT = "\0drag-to-pin"
++		local function cols(): number
++			return math.max(1, math.floor((room() - PAD * 2 + TILE_GAP) / (TILE_MIN + TILE_GAP)))
++		end
++		local function tile_w(): number
++			local n = cols()
++			return math.floor((room() - PAD * 2 - TILE_GAP * (n - 1)) / n)
++		end
+ 		local keys = ui.computed(function(): { string }
+ 			local out: { string } = {}
+-			local pinned = 0
++			local d = drag:get()
++			local dragging_a_row = d ~= nil
+ 			for _, s in tiles:get() do
+ 				table.insert(out, s.id)
+-				if not s.star then
+-					pinned += 1
++				if d and s.id == d.id then
++					dragging_a_row = false
+ 				end
+ 			end
+-			if pinned == 0 then
++			if dragging_a_row and #out % cols() ~= 0 then
+ 				table.insert(out, HINT)
+ 			end
+ 			return out
+ 		end)
+-		local function tile_w(): number
+-			local inner = room() - PAD * 2
+-			local cols = math.max(1, math.floor((inner + TILE_GAP) / (TILE_MIN + TILE_GAP)))
+-			return math.floor((inner - TILE_GAP * (cols - 1)) / cols)
+-		end
+ 		type Mark = { id: string, after: boolean }
+ 		local mark = ui.use_state(nil :: Mark?)
+ 		local lifted = ui.use_state(nil :: string?)
+@@ -4935,31 +4938,7 @@ fn layer(input:LayerInput)->vec4<f32> {
+ 					gap = "$space.1",
+ 					items = "center",
+ 					justify = "center",
+-					ui.div {
+-						relative = true,
+-						SessionRow.face(cur, TILE_FACE),
+-						ui.show(function(): boolean
+-							return cur().star ~= nil
+-						end, ui.div {
+-							class = "primary-badge",
+-							absolute = true,
+-							top = -4,
+-							right = -14,
+-							h = 16,
+-							px = "$space.1",
+-							items = "center",
+-							rounded = "$radius.full",
+-							bg = "$text.primary",
+-							border = 1,
+-							border_color = "$zeron.window",
+-							ui.text {
+-								locale.t("ds.sidebar.main"),
+-								text_size = "$font.size.xs",
+-								weight = "$font.weight.medium",
+-								color = "$zeron.window",
+-							},
+-						}),
+-					},
++					SessionRow.face(cur, TILE_FACE),
+ 					FadeText {
+ 						function(): string
+ 							return cur().title
+diff --git a/apps/zgx/ui/tests/bot_chat.test.luau b/apps/zgx/ui/tests/bot_chat.test.luau
+index 47a760bdbea6cadcc83ff512bd8cf6027459d124..c0d22e4ec8146caf07c0c4f5f7db162c4875f11e 100644
+--- a/apps/zgx/ui/tests/bot_chat.test.luau
++++ b/apps/zgx/ui/tests/bot_chat.test.luau
+@@ -169,19 +169,23 @@ test("a bot chat shows a time line at its start and after a gap of 15 minutes, n
+ 	expect(second < at('text "Both are rebased')).to_be(true)
+ end)
+ 
+-test("a bot bubble's actions sit on its inner side, at its top once it's tall, and hovering shows no time", function()
++local function middle(b: Box): number
++	return b.y + b.h / 2
++end
++
++test("a bot bubble's actions sit on its inner side, centred on it while it's all in view, and hovering shows no time", function()
+ 	local app = chat("bot_look")
+ 	app:hover('"Mostly green."')
+ 	app:frames(20)
+ 	local short, beside = box(app, '"Mostly green."'), actions(app)
+ 	expect(beside.x >= short.x + short.w).to_be(true)
+-	expect(math.abs((beside.y + beside.h / 2) - (short.y + short.h / 2)) < 3).to_be(true)
++	expect(math.abs(middle(beside) - middle(short)) < 3).to_be(true)
+ 	expect(app:has(".bot-time")).to_be(false)
+ 	app:hover('~"Both are rebased and the nightly is green again."')
+ 	app:frames(20)
+-	local tall, top = text_box(app, "Both are rebased"), actions(app)
+-	expect(top.x >= tall.x + tall.w).to_be(true)
+-	expect(top.y <= tall.y).to_be(true)
++	local tall, centred = text_box(app, "Both are rebased"), actions(app)
++	expect(centred.x >= tall.x + tall.w).to_be(true)
++	expect(math.abs(middle(centred) - middle(tall)) < 3).to_be(true)
+ 	expect(app:has(".bot-time")).to_be(false)
+ 	app:hover('"Thanks!"')
+ 	app:frames(20)
+diff --git a/apps/zgx/ui/tests/bot_tiles.test.luau b/apps/zgx/ui/tests/bot_tiles.test.luau
+index 1ca04edce1e1db59df314e03538c7e46fd602d4e..ef2becd674bafa9d577fb482b3300d442f960930 100644
+--- a/apps/zgx/ui/tests/bot_tiles.test.luau
++++ b/apps/zgx/ui/tests/bot_tiles.test.luau
+@@ -68,12 +68,10 @@ local function pick(app: any, at: string, entry: string)
+ 	app:frames(60)
+ end
+ 
+-test("the primary comes first with the main badge, and only it has one", function()
++test("the primary comes first, with no text tag on its tile", function()
+ 	local app = open("fixture.bot_sidebar_pinned")
+ 	expect(table.concat(tiles(app), ",")).to_be("Atlas,Scout,Lint,Patchy,Ame")
+-	expect(app:has(`{tile("Atlas")} >> .primary-badge`)).to_be(true)
+-	expect(app:tree(`{tile("Atlas")} >> .primary-badge`)).to_contain('"main"')
+-	expect(app:count(`{TILES} >> .primary-badge`)).to_be(1)
++	expect(app:tree(tile("Atlas"))).never.to_contain('"main"')
+ end)
+ 
+ test("tiles wrap onto a second row, each at least 76 wide, none spilling into the list", function()
+@@ -150,13 +148,27 @@ test("an unpinned primary shows only in the row, never in the list", function()
+ 	expect(listed(app, "Scout")).to_be(true)
+ end)
+ 
+-test("with nothing pinned the row says Drag here to pin, and a row dropped there is pinned", function()
++test("with only the primary, the row holds exactly its one tile, no placeholder, at the row's usual height", function()
+ 	local app = open("fixture.bot_sidebar_unpinned")
+-	expect(app:has(`{TILES} >> "Drag here to pin"`)).to_be(true)
+-	app:drag(row("Docs"), `{TILES} >> "Drag here to pin"`)
++	expect(table.concat(tiles(app), ",")).to_be("Atlas")
++	expect(app:has(`{TILES} >> "Drag here to pin"`)).to_be(false)
++	local x, _, w, h = rect(app, TILES)
++	local tx, _, tw, th = rect(app, tile("Atlas"))
++	expect(tx < x + 16).to_be(true)
++	local full = open()
++	local _, _, fw, fh = rect(full, TILES)
++	local _, _, ftw, fth = rect(full, tile("Atlas"))
++	expect(h).to_be(fh)
++	expect(w).to_be(fw)
++	expect(tw).to_be(ftw)
++	expect(th).to_be(fth)
++end)
++
++test("a row dropped on the tile row with only the primary is pinned after it", function()
++	local app = open("fixture.bot_sidebar_unpinned")
++	app:drag(row("Docs"), TILES)
+ 	app:frames(60)
+ 	expect(table.concat(tiles(app), ",")).to_be("Atlas,Docs")
+ 	expect(app:has(`{TILES} >> "Drag here to pin"`)).to_be(false)
+ 	expect(sent(app)).to_be("place:c7")
+ end)
+-
+-- 
+2.50.1
+
