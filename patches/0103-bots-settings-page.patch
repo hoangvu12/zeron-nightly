@@ -1,4 +1,4 @@
-From 22113291cfb545de178700b13e98f25571e2866a Mon Sep 17 00:00:00 2001
+From e0bf5594e69804b637a0f6ba6f39f0015fa295f2 Mon Sep 17 00:00:00 2001
 From: hoangvu12 <hggaming91@gmail.com>
 Date: Mon, 14 Dec 2026 06:22:50 +0000
 Subject: [PATCH] Bots: Settings > Bots page
@@ -7,123 +7,125 @@ Subject: [PATCH] Bots: Settings > Bots page
  apps/zgx/src/bots.rs                      |   5 +-
  apps/zgx/src/plugins/preview.rs           |   1 +
  apps/zgx/ui/account/bots.luau             |  23 +-
- apps/zgx/ui/bots_stub.luau                |  67 +++
+ apps/zgx/ui/bots_stub.luau                |  36 +-
  apps/zgx/ui/ds/composer.luau              | 447 +------------------
  apps/zgx/ui/ds/locale_en.luau             |   1 +
  apps/zgx/ui/ds/model_picker.luau          |   3 +
  apps/zgx/ui/ds/work_in.luau               | 496 +++++++++++++++++++++
- apps/zgx/ui/locales/en.json               |  47 +-
- apps/zgx/ui/locales/zh-Hans.json          |  47 +-
+ apps/zgx/ui/locales/en.json               |  46 +-
+ apps/zgx/ui/locales/zh-Hans.json          |  46 +-
  apps/zgx/ui/screens/settings/bots.luau    | 514 +++++++++++++++++++---
  apps/zgx/ui/screens/settings/init.luau    |   8 +-
  apps/zgx/ui/screens/shell/settings.luau   |   1 +
  apps/zgx/ui/tests/bot_memory.test.luau    |  41 --
- apps/zgx/ui/tests/settings_bots.test.luau | 202 +++++++++
+ apps/zgx/ui/tests/settings_bots.test.luau | 203 +++++++++
  crates/doc/src/registry.rs                |   2 +-
  crates/doc/src/registry/bots.rs           |  38 ++
- crates/engine/src/bot_memory.rs           | 116 ++++-
+ crates/engine/src/bot_memory.rs           |  88 +++-
  crates/engine/src/bot_memory_tab.rs       |   3 +
  crates/engine/src/bots.rs                 |  32 +-
  crates/engine/src/lib.rs                  |   3 +
  crates/engine/src/rpc.rs                  |  14 +-
- crates/engine/src/source_control.rs       |  22 +-
  crates/engine/src/workspace_host.rs       |   8 +
- crates/engine/tests/bot_settings.rs       | 274 ++++++++++++
+ crates/engine/tests/bot_settings.rs       | 277 ++++++++++++
  crates/rpc/src/lib.rs                     |   1 +
- 26 files changed, 1843 insertions(+), 573 deletions(-)
+ 25 files changed, 1763 insertions(+), 574 deletions(-)
  create mode 100644 apps/zgx/ui/ds/work_in.luau
  delete mode 100644 apps/zgx/ui/tests/bot_memory.test.luau
  create mode 100644 apps/zgx/ui/tests/settings_bots.test.luau
  create mode 100644 crates/engine/tests/bot_settings.rs
 
 diff --git a/apps/zgx/src/bots.rs b/apps/zgx/src/bots.rs
-index 5cf52cd88119fecb01441fefa0e364435610ef54..cdc016403dde61b0979a274994a4186a322a5dd1 100644
+index 76338ec5b9e99ef3364770ce7880fec6e2d04ed5..66b9c67e3252d97f94e6fb5e967c5bb333d0ec25 100644
 --- a/apps/zgx/src/bots.rs
 +++ b/apps/zgx/src/bots.rs
 @@ -2,7 +2,7 @@
  //! and sections live in the workspace registry, which every device of the
  //! account shares.
  //!
--//!   bots.list                               `{ bots, sections }`
-+//!   bots.list                               `{ bots, sections, memory, memoryStatus, defaults }`
- //!   bots.create { name, title, role, shape, color, primary } `{ bot }`, its chat made on this device
- //!   bots.file { chatId, sectionId? }        `{ bot }`, no section: Unassigned
- //!   bots.create_section { name }            `{ section }`
-@@ -20,6 +20,8 @@
- //!                                           committed and pushed; `bots.memory`'s reply
- //!   bots.set_up_memory { remote? }          `{ memory }`, the owner's approval of the
- //!                                           memory repo (no remote: create it on GitHub)
+-//!   bots.list                               `{ bots, sections, memory, memoryDeclined }`
++//!   bots.list                               `{ bots, sections, memory, memoryStatus, memoryDeclined, defaults }`
+ //!   bots.create { name, title, role, description, shape, color, primary } `{ bot }`, its chat made
+ //!                                           on this device, asking its setup question
+ //!   bots.answer_setup { chatId, answer }    `{ bot }`: the answer becomes its description
+@@ -24,6 +24,8 @@
+ //!                                           memory repo (no remote: create it on GitHub);
+ //!                                           `{ problem: { reason, hint? } }` when it failed;
+ //!                                           notNow: memory stays off and isn't asked again
 +//!   bots.set_defaults { harness?, model?, reasoning?, deviceId?, spaceId? }
 +//!                                           where and on what new bots start
  //!   cards.list                              `{ cards }`: what bots asked of you here
  //!   cards.resolve { cardId, outcome, answer? }  `{ card }`
  
-@@ -94,6 +96,7 @@ pub fn install(host: &ScriptHost) {
-     change(host, "bots.delete_section", "DeleteBotSection", || refuse("bots.delete_section"));
+@@ -99,6 +101,7 @@ pub fn install(host: &ScriptHost) {
      change(host, "bots.set_primary", "SetPrimaryBot", || refuse("bots.set_primary"));
      change(host, "bots.edit", "EditBot", || refuse("bots.edit"));
+     change(host, "bots.answer_setup", "AnswerBotSetup", || refuse("bots.answer_setup"));
 +    change(host, "bots.set_defaults", "SetBotDefaults", || refuse("bots.set_defaults"));
      host.async_action("bots.memory", |arg| on("BotMemory", arg));
      host.async_action("bots.memory_file", |arg| on("ReadBotMemoryFile", arg));
      change(host, "bots.edit_memory", "EditBotMemoryFile", || refuse("bots.edit_memory"));
 diff --git a/apps/zgx/src/plugins/preview.rs b/apps/zgx/src/plugins/preview.rs
-index 3e0e03b73bd3f3761202ad70667101e2b4faf8de..c1f2d6b125747888e092c1a59222835b53579179 100644
+index 89ed2f7c6f0e2e9c6427b11f0258d222b70ace59..2305d2eb5d2983939f3bc9b34251bec6005421a4 100644
 --- a/apps/zgx/src/plugins/preview.rs
 +++ b/apps/zgx/src/plugins/preview.rs
-@@ -110,6 +110,7 @@ pub const BLOCKED: &[&str] = &[
-     "groups.create",
+@@ -111,6 +111,7 @@ pub const BLOCKED: &[&str] = &[
      "bots.edit",
      "bots.set_up_memory",
+     "bots.answer_setup",
 +    "bots.set_defaults",
      "cards.resolve",
      "github.disconnect",
      "github.forget",
 diff --git a/apps/zgx/ui/account/bots.luau b/apps/zgx/ui/account/bots.luau
-index f38ebd41b2a74b4cb625bfc8d01ff67fcbc53c59..4e4cb1b74e2d7d3a735596a74340f3d22c4b6992 100644
+index ffb1b53d5bc493935bc1ac667743355e303c3ba4..c94b88516afa4d2d0b403790b95a16656b36a8bd 100644
 --- a/apps/zgx/ui/account/bots.luau
 +++ b/apps/zgx/ui/account/bots.luau
-@@ -27,8 +27,13 @@
- --   bots.edit_memory(chat, device, path, content)  committed and pushed: a
+@@ -30,10 +30,15 @@
  --                                      promise of the memory as read_memory's
  --   bots.memory:get()                  the memory repo's URL, nil until the owner sets it up
+ --   bots.memory_declined:get()         the owner said Not now to memory
 +--   bots.memory_status:get()           { state = "off" | "creating" | "problem" | "connected",
 +--                                      reason?, hint? }: how setting it up goes
- --   bots.set_up_memory(remote)         the owner's approval: a promise; "" creates
+ --   bots.set_up_memory(remote)         the owner's approval: a promise of { memory }
+ --                                      or { problem = { reason, hint? } }; "" creates
 ---                                      the private zeron-bot-memory on GitHub
 +--                                      the private zeron-bot-memory on GitHub; a
 +--                                      remote once it's set up changes it
+ --   bots.decline_memory()              Not now: memory stays off, never asked again
 +--   bots.defaults:get()                Defaults: what new bots start with
 +--   bots.set_defaults(defaults)        a promise
  
  local M = {}
  
-@@ -36,12 +41,16 @@ export type Bot = { chatId: string, name: string, title: string?, role: string,
+@@ -42,6 +47,8 @@ export type Bot = { chatId: string, name: string, title: string?, role: string,
  export type Section = { id: string, name: string }
  export type TaskStatus = "queued" | "running" | "awaitingInput" | "completed" | "failed" | "cancelled"
  export type Worker = { chat: string, title: string, status: TaskStatus, step: string?, result: string?, started: number, settled: number? }
 +export type MemoryStatus = { state: "off" | "creating" | "problem" | "connected", reason: string?, hint: string? }
 +export type Defaults = { harness: string?, model: string?, reasoning: string?, deviceId: string?, spaceId: string? }
- export type Profile = { name: string, title: string, role: string, shape: string, color: string, primary: boolean? }
+ export type Profile = { name: string, title: string, role: string, description: string, shape: string, color: string, primary: boolean? }
  
  M.now = ui.state("bots", {} :: { Bot })
- M.sections = ui.state("bots_sections", {} :: { Section })
- M.workers = ui.state("bot_workers", {} :: { [string]: Worker })
+@@ -50,6 +57,8 @@ M.workers = ui.state("bot_workers", {} :: { [string]: Worker })
  M.memory = ui.state("bots_memory", nil :: string?)
+ M.memory_declined = ui.state("bots_memory_declined", false)
+ M.listed = ui.state("bots_listed", false)
 +M.memory_status = ui.state("bots_memory_status", { state = "off" } :: MemoryStatus)
 +M.defaults = ui.state("bots_defaults", {} :: Defaults)
  
  function M.refresh()
  	ui.call("bots.list", {}):after(function(listing: any)
-@@ -49,6 +58,8 @@ function M.refresh()
- 			M.now:set(listing.bots or {})
- 			M.sections:set(listing.sections or {})
+@@ -59,6 +68,8 @@ function M.refresh()
  			M.memory:set(listing.memory)
+ 			M.memory_declined:set(listing.memoryDeclined == true)
+ 			M.listed:set(true)
 +			M.memory_status:set(listing.memoryStatus)
 +			M.defaults:set(listing.defaults)
  		end
  	end, function() end)
  end
-@@ -143,7 +154,15 @@ function M.edit(chat_id: string, changes: { [string]: any }): any
+@@ -157,7 +168,15 @@ function M.answer_setup(chat_id: string, answer: string): any
  end
  
  function M.set_up_memory(remote: string): any
@@ -139,43 +141,31 @@ index f38ebd41b2a74b4cb625bfc8d01ff67fcbc53c59..4e4cb1b74e2d7d3a735596a74340f3d2
 +	return refreshed(ui.call("bots.set_defaults", defaults))
  end
  
- return M
+ function M.decline_memory(): any
 diff --git a/apps/zgx/ui/bots_stub.luau b/apps/zgx/ui/bots_stub.luau
-index ad23f7db1395032031fd823fb2cec5b1b3ac18e0..47b5726fc85f1b3654bec46e132f81fbd3191281 100644
+index c56bca6e763024325f9990ae16be2a05f0b9237f..b739f0ff2b2c6b5ba7696dd6246341444f907213 100644
 --- a/apps/zgx/ui/bots_stub.luau
 +++ b/apps/zgx/ui/bots_stub.luau
-@@ -130,13 +130,80 @@ bots.edit = function(chat_id: string, changes: { [string]: any }): any
- 	return answered({})
- end
+@@ -167,12 +167,16 @@ end
  
-+local memory_next = "ok"
-+local function failed(): any
-+	return {
-+		after = function(_, _ok: (any) -> (), fail: ((any) -> ())?)
-+			ui.after(0, function()
-+				if fail then
-+					fail("problem")
-+				end
-+			end)
-+		end,
-+	}
-+end
-+local pending: any = { after = function() end }
-+
  bots.set_up_memory = function(remote: string): any
  	note(`memory:{remote}`)
 +	bots.memory_status:set({ state = "creating" })
-+	if memory_next == "hold" then
-+		return pending
-+	elseif memory_next == "signed_out" then
-+		memory_next = "ok"
-+		bots.memory_status:set({ state = "problem", reason = "GitHub CLI isn't signed in on MacBook Pro", hint = "gh auth login" })
-+		return failed()
-+	end
- 	local made = if remote ~= "" then remote else "https://github.com/ada/zeron-bot-memory"
- 	bots.memory:set(made)
-+	bots.memory_status:set({ state = "connected" })
- 	return answered({ memory = made })
+ 	local function settle(): any
+ 		if remote == "" and signed_out then
+-			return { problem = { reason = "The GitHub CLI isn't signed in on this device", hint = "Run: gh auth login" } }
++			local problem = { reason = "The GitHub CLI isn't signed in on this device", hint = "Run: gh auth login" }
++			bots.memory_status:set({ state = "problem", reason = problem.reason, hint = problem.hint })
++			return { problem = problem }
+ 		end
+ 		local made = if remote ~= "" then remote else "https://github.com/ada/zeron-bot-memory"
+ 		bots.memory:set(made)
++		bots.memory_status:set({ state = "connected" })
+ 		return { memory = made }
+ 	end
+ 	if holding then
+@@ -187,6 +191,12 @@ bots.decline_memory = function(): any
+ 	return answered({})
  end
  
 +bots.set_defaults = function(d: any): any
@@ -184,20 +174,13 @@ index ad23f7db1395032031fd823fb2cec5b1b3ac18e0..47b5726fc85f1b3654bec46e132f81fb
 +	return answered({ defaults = d })
 +end
 +
-+ui.command {
-+	id = "fixture.memory_signed_out",
-+	run = function()
-+		memory_next = "signed_out"
-+	end,
-+}
-+
-+ui.command {
-+	id = "fixture.memory_slow",
-+	run = function()
-+		memory_next = "hold"
-+	end,
-+}
-+
+ ui.command {
+ 	id = "fixture.signed_in_as_vu",
+ 	run = function()
+@@ -227,6 +237,30 @@ ui.command {
+ 	end,
+ }
+ 
 +ui.command {
 +	id = "fixture.memory_tidy",
 +	run = function()
@@ -1268,7 +1251,7 @@ index 0000000000000000000000000000000000000000..5d205bb4dc3c1898bba5205f1d1c0340
 +
 +return M
 diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
-index a075ec274a25ec7bd629e2bfe9caa39f325b8ede..cf91df70faa80a26b6dae3e7c4875d058648393c 100644
+index 56e096fa65dd1fc5e40c8984ec87bde3e73b6196..05a1b886ee2eb3a5140b79d0eb4aa7a048d41d86 100644
 --- a/apps/zgx/ui/locales/en.json
 +++ b/apps/zgx/ui/locales/en.json
 @@ -617,6 +617,7 @@
@@ -1279,7 +1262,7 @@ index a075ec274a25ec7bd629e2bfe9caa39f325b8ede..cf91df70faa80a26b6dae3e7c4875d05
        "reach": {
          "label": "Reaches",
          "devices": "All devices",
-@@ -2733,18 +2734,48 @@
+@@ -2733,18 +2734,47 @@
      },
      "bots": {
        "title": "Bots",
@@ -1305,7 +1288,6 @@ index a075ec274a25ec7bd629e2bfe9caa39f325b8ede..cf91df70faa80a26b6dae3e7c4875d05
 +        "try_again": "Try again",
 +        "connected": "Connected",
 +        "change": "Change",
-+        "run": "Run",
 +        "existing": "Repo URL",
 +        "existing_description": "A git repo your bots can push to, on GitHub or anywhere this device's git reaches.",
 +        "connect": "Connect",
@@ -1337,7 +1319,7 @@ index a075ec274a25ec7bd629e2bfe9caa39f325b8ede..cf91df70faa80a26b6dae3e7c4875d05
      }
    },
 diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
-index 05e64384c9104e8f21d1cb9d320084dcc7eeb655..26bc88955a5375fd3de63baf47161aa9f2242921 100644
+index b1c1a508d31e11865d0337946fb6f11391e66089..0a62a08cf7f0d7daecbe1ba2a0e340c9873e07a7 100644
 --- a/apps/zgx/ui/locales/zh-Hans.json
 +++ b/apps/zgx/ui/locales/zh-Hans.json
 @@ -617,6 +617,7 @@
@@ -1348,7 +1330,7 @@ index 05e64384c9104e8f21d1cb9d320084dcc7eeb655..26bc88955a5375fd3de63baf47161aa9
        "reach": {
          "label": "访问范围",
          "devices": "所有设备",
-@@ -2733,18 +2734,48 @@
+@@ -2733,18 +2734,47 @@
      },
      "bots": {
        "title": "机器人",
@@ -1374,7 +1356,6 @@ index 05e64384c9104e8f21d1cb9d320084dcc7eeb655..26bc88955a5375fd3de63baf47161aa9
 +        "try_again": "重试",
 +        "connected": "已连接",
 +        "change": "更改",
-+        "run": "运行",
 +        "existing": "仓库 URL",
 +        "existing_description": "机器人可以推送到的 git 仓库，可以在 GitHub 上，也可以在此设备的 git 能访问的任何地方。",
 +        "connect": "连接",
@@ -1406,10 +1387,10 @@ index 05e64384c9104e8f21d1cb9d320084dcc7eeb655..26bc88955a5375fd3de63baf47161aa9
      }
    },
 diff --git a/apps/zgx/ui/screens/settings/bots.luau b/apps/zgx/ui/screens/settings/bots.luau
-index 20fda7ff01ff1f94e3f9104b488b9b4e69a6c53b..83f55396a9fc0e831fb29fe22a163b9b70f04af0 100644
+index a51e978a266490064ccf02ce0d92bcb751217410..598a3d66eb9e9ddcf5da1066c02124a891b44edb 100644
 --- a/apps/zgx/ui/screens/settings/bots.luau
 +++ b/apps/zgx/ui/screens/settings/bots.luau
-@@ -1,90 +1,502 @@
+@@ -1,93 +1,503 @@
  local ds = require("@ds")
  local locale = require("@ds/locale")
 +local Icon = require("@ds/icon")
@@ -1443,19 +1424,6 @@ index 20fda7ff01ff1f94e3f9104b488b9b4e69a6c53b..83f55396a9fc0e831fb29fe22a163b9b
  
 -local existing = ui.state("settings_bots_existing_repo", "")
 -local busy = ui.state("settings_bots_busy", false)
--
--local function set_up()
--	busy:set(true)
--	bots.set_up_memory(string.match(existing:get(), "^%s*(.-)%s*$") or ""):after(function()
--		busy:set(false)
--	end, function(err: any)
--		busy:set(false)
--		ds.toast.show {
--			title = locale.s("settings.bots.memory.couldnt"),
--			body = if type(err) == "table" then err.message else tostring(err),
--			tone = "danger",
--		}
--	end)
 +local typing = ui.state("settings_bots_typing", false)
 +local typed = ui.state("settings_bots_typed", "")
 +local last_try = ui.state("settings_bots_last_try", "")
@@ -1465,7 +1433,12 @@ index 20fda7ff01ff1f94e3f9104b488b9b4e69a6c53b..83f55396a9fc0e831fb29fe22a163b9b
 +	typing:set(false)
 +	bots.set_up_memory(remote):after(function() end, function() end)
 +end
-+
+ 
+-local function set_up()
+-	busy:set(true)
+-	local function failed(body: string)
+-		busy:set(false)
+-		ds.toast.show { title = locale.s("settings.bots.memory.couldnt"), body = body, tone = "danger" }
 +local function status(): bots.MemoryStatus
 +	return bots.memory_status:get()
 +end
@@ -1473,9 +1446,19 @@ index 20fda7ff01ff1f94e3f9104b488b9b4e69a6c53b..83f55396a9fc0e831fb29fe22a163b9b
 +local function state_is(state: string): () -> boolean
 +	return function(): boolean
 +		return status().state == state
-+	end
-+end
-+
+ 	end
+-	bots.set_up_memory(string.match(existing:get(), "^%s*(.-)%s*$") or ""):after(function(reply: any)
+-		if type(reply) == "table" and reply.problem then
+-			failed(if reply.problem.hint then `{reply.problem.reason}\n{reply.problem.hint}` else reply.problem.reason)
+-		else
+-			busy:set(false)
+-		end
+-	end, function(err: any)
+-		failed(if type(err) == "table" then err.message else tostring(err))
+-	end)
+ end
+ 
+-local function approval(): Node
 +local function repo_name(remote: string): string
 +	return string.match(remote, "github%.com[:/](.-)%.git$") or string.match(remote, "github%.com[:/](.-)/?$") or remote
 +end
@@ -1539,7 +1522,8 @@ index 20fda7ff01ff1f94e3f9104b488b9b4e69a6c53b..83f55396a9fc0e831fb29fe22a163b9b
 +		Icon { name = "info-circle", size = 14 },
 +		ui.text {
 +			function(): string
-+				return `{status().reason or ""} · {locale.s("settings.bots.memory.run")}`
++				local s = status()
++				return if s.hint then `{s.reason or ""} ·` else s.reason or ""
 +			end,
 +			text_size = "$font.size.sm",
 +			color = "$danger",
@@ -1584,9 +1568,8 @@ index 20fda7ff01ff1f94e3f9104b488b9b4e69a6c53b..83f55396a9fc0e831fb29fe22a163b9b
 +			end },
 +		},
 +	}
- end
- 
--local function approval(): Node
++end
++
 +local function memory_row(): Node
  	return ui.column {
  		w_full = true,
@@ -1721,16 +1704,16 @@ index 20fda7ff01ff1f94e3f9104b488b9b4e69a6c53b..83f55396a9fc0e831fb29fe22a163b9b
 +						table.insert(out, { value = bot.chatId, label = bot.name, hue = bot.color })
 +					end
 +					return out
-+				end,
+ 				end,
+-				size = "sm",
+-				busy = function(): boolean
+-					return busy:get()
 +				on_choose = function(id: string)
 +					local p = bots.primary()
 +					if p == nil or p.chatId ~= id then
 +						bots.set_primary(id)
 +					end
- 				end,
--				size = "sm",
--				busy = function(): boolean
--					return busy:get()
++				end,
 +				placement = { side = "bottom", align = "end", offset = 6 },
 +				trigger = function(menu: Dropdown.Menu): Node
 +					return trail(ui.t("settings.bots.primary.label"), face(bots.primary), function(): string
@@ -2050,10 +2033,10 @@ index dd932f254084ec3eb995d766406f6f81cf1759e3..00000000000000000000000000000000
 -end)
 diff --git a/apps/zgx/ui/tests/settings_bots.test.luau b/apps/zgx/ui/tests/settings_bots.test.luau
 new file mode 100644
-index 0000000000000000000000000000000000000000..daf9016d3bf2a107b9fdb447992223ed2e78430c
+index 0000000000000000000000000000000000000000..8fbac3d0371388bb87fb16e99ea959112412fdf1
 --- /dev/null
 +++ b/apps/zgx/ui/tests/settings_bots.test.luau
-@@ -0,0 +1,202 @@
+@@ -0,0 +1,203 @@
 +local PAGE = "#settings-page"
 +local NAV = "#settings-nav"
 +
@@ -2115,7 +2098,7 @@ index 0000000000000000000000000000000000000000..daf9016d3bf2a107b9fdb447992223ed
 +end)
 +
 +test("the memory repo is not set up until Create private repo is clicked, then creating", function()
-+	local app = bots_settings({ "fixture.primary_bot", "fixture.memory_tidy", "fixture.memory_slow" })
++	local app = bots_settings({ "fixture.primary_bot", "fixture.memory_tidy", "fixture.memory_holds" })
 +	expect(shows(app, "Not set up")).to_be(true)
 +	expect(shows(app, "Needs a memory repo")).to_be(true)
 +	expect(app:tree(`{PAGE} >> role:switch "Nightly memory tidy"`)).to_contain("unchecked")
@@ -2131,19 +2114,20 @@ index 0000000000000000000000000000000000000000..daf9016d3bf2a107b9fdb447992223ed
 +end)
 +
 +test("a problem says why and how to fix it, and Try again connects", function()
-+	local app = bots_settings({ "fixture.memory_signed_out" })
++	local app = bots_settings({ "fixture.gh_signed_out" })
 +	app:click(`{PAGE} >> role:button "Create private repo"`)
 +	app:frames(30)
-+	expect(shows(app, "GitHub CLI isn't signed in on MacBook Pro")).to_be(true)
-+	expect(shows(app, "gh auth login")).to_be(true)
++	expect(shows(app, "The GitHub CLI isn't signed in on this device")).to_be(true)
++	expect(shows(app, "Run: gh auth login")).to_be(true)
 +	expect(shows(app, "Needs a memory repo")).to_be(true)
 +
++	app:command("fixture.gh_signed_in")
 +	app:click(`{PAGE} >> role:button "Try again"`)
 +	app:frames(30)
 +	expect(app:state("bots_calls")).to_be("memory:,memory:")
 +	expect(shows(app, "ada/zeron-bot-memory")).to_be(true)
 +	expect(shows(app, "Connected")).to_be(true)
-+	expect(shows(app, "gh auth login")).to_be(false)
++	expect(shows(app, "Run: gh auth login")).to_be(false)
 +end)
 +
 +test("connected memory shows its repo, the tidy switch works, and Change points it at another repo", function()
@@ -2257,33 +2241,33 @@ index 0000000000000000000000000000000000000000..daf9016d3bf2a107b9fdb447992223ed
 +	expect(composer:has('.work-in-head >> role:menuitem "None (own scratch folder)"')).to_be(false)
 +end)
 diff --git a/crates/doc/src/registry.rs b/crates/doc/src/registry.rs
-index 6050bdec6b277e9b373f3e821409fe831513d016..0ee3a28d5b026fbaa7b7bcc76a9f66f1ce4f360c 100644
+index 74c8ff92e37b7e21ae2267aacfaaf99b81f52e58..45088bb0307549182d7e5c6863b524139f0521f6 100644
 --- a/crates/doc/src/registry.rs
 +++ b/crates/doc/src/registry.rs
 @@ -46,7 +46,7 @@ pub const KIND_SIDEBAR_PINS: &str = "sidebarPins";
  /// A repository's name and icon, shared by its copies; see `repository_looks`.
  pub const KIND_REPOSITORY_LOOKS: &str = "repositoryLooks";
  mod bots;
--pub use bots::{Bot, BotEdit, BotSection, KIND_BOTS};
-+pub use bots::{Bot, BotDefaults, BotEdit, BotSection, KIND_BOTS};
+-pub use bots::{Bot, BotEdit, BotSection, BotSetup, KIND_BOTS};
++pub use bots::{Bot, BotDefaults, BotEdit, BotSection, BotSetup, KIND_BOTS};
  mod groups;
  pub use groups::{Group, KIND_GROUPS};
  mod cloud_agents;
 diff --git a/crates/doc/src/registry/bots.rs b/crates/doc/src/registry/bots.rs
-index 5cf38a2c953d3e8f9bf3b676cc627e702aa77ba7..e36e988486829507961319cb5c898755941874ff 100644
+index 7b92a232ee5fc7c9bb14a25a4f16321f497c4cba..40827cde811e21a23ff6ff12e051f9139af74a24 100644
 --- a/crates/doc/src/registry/bots.rs
 +++ b/crates/doc/src/registry/bots.rs
-@@ -19,6 +19,8 @@ const ORDER: &str = "order";
- const PRIMARY_BOT: &str = "primaryBot";
- const CHAT_ID: &str = "chatId";
- const MEMORY_FOLDER: &str = "memoryFolder";
+@@ -31,6 +31,8 @@ pub enum BotSetup {
+     Ask,
+     Done,
+ }
 +const NEW_BOTS: &str = "newBots";
 +const DEFAULT_FIELDS: [&str; 5] = ["harness", "model", "reasoning", "deviceId", "spaceId"];
  
  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
  #[serde(rename_all = "camelCase")]
-@@ -39,6 +41,16 @@ pub struct Bot {
-     pub primary: bool,
+@@ -55,6 +57,16 @@ pub struct Bot {
+     pub memory_ask: bool,
  }
  
 +#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2299,7 +2283,7 @@ index 5cf38a2c953d3e8f9bf3b676cc627e702aa77ba7..e36e988486829507961319cb5c898755
  #[derive(Debug, Default)]
  pub struct BotEdit<'a> {
      pub name: Option<&'a str>,
-@@ -111,6 +123,32 @@ impl RegistryDoc {
+@@ -131,6 +143,32 @@ impl RegistryDoc {
          self.enqueue_ops(vec![op]);
      }
  
@@ -2333,36 +2317,31 @@ index 5cf38a2c953d3e8f9bf3b676cc627e702aa77ba7..e36e988486829507961319cb5c898755
          let mut set = fields([
              (NAME, json!(bot.name)),
 diff --git a/crates/engine/src/bot_memory.rs b/crates/engine/src/bot_memory.rs
-index b95a70404f3aacf7238edb77a20f2c63a4e0e34b..0ab13890a60b707c4199b67f16eb6ad112b03bb5 100644
+index bedeab67fe22b9297176a27086e03d28d7bbb8b7..2f21aee19b879f47ed36b356bf0e63efbda08737 100644
 --- a/crates/engine/src/bot_memory.rs
 +++ b/crates/engine/src/bot_memory.rs
-@@ -1,11 +1,12 @@
+@@ -1,4 +1,5 @@
  use std::path::Path;
 +use std::sync::{Arc, Mutex};
  use std::time::Duration;
  
- use serde::Deserialize;
- use serde_json::{Value, json};
- use zeron_doc::Bot;
+ use serde::{Deserialize, Serialize};
+@@ -25,7 +26,7 @@ struct SetUp {
+     not_now: bool,
+ }
  
--use crate::source_control::GitHubCli;
-+use crate::source_control::{CreateRepoError, GitHubCli};
- use crate::workspace_host::WorkspaceHost;
- 
- pub const REPO_NAME: &str = "zeron-bot-memory";
-@@ -22,18 +23,105 @@ struct SetUp {
-     remote: Option<String>,
+-#[derive(Serialize)]
++#[derive(Clone, Serialize)]
+ struct Problem {
+     reason: String,
+     hint: Option<&'static str>,
+@@ -51,27 +52,76 @@ impl Problem {
+     }
  }
  
 -pub async fn set_up(workspace: &WorkspaceHost, github: &GitHubCli, scratch: &Path, params: Value) -> Result<Value, String> {
 -    if let Some(remote) = workspace.bot_memory_remote() {
 -        return Err(format!("Bot memory is already set up at {remote}"));
-+#[derive(Clone, Debug, PartialEq)]
-+pub(crate) struct Problem {
-+    pub reason: String,
-+    pub hint: String,
-+}
-+
 +#[derive(Clone, Default)]
 +enum Phase {
 +    #[default]
@@ -2393,12 +2372,6 @@ index b95a70404f3aacf7238edb77a20f2c63a4e0e34b..0ab13890a60b707c4199b67f16eb6ad1
 +    }
 +}
 +
-+fn device_name(workspace: &WorkspaceHost) -> String {
-+    let here = workspace.device_id();
-+    let devices = workspace.read_devices().unwrap_or_default();
-+    devices.into_iter().find(|d| d.id == here).map_or_else(|| "this device".to_owned(), |d| d.name)
-+}
-+
 +pub async fn set_up(
 +    workspace: &WorkspaceHost,
 +    github: &GitHubCli,
@@ -2407,27 +2380,33 @@ index b95a70404f3aacf7238edb77a20f2c63a4e0e34b..0ab13890a60b707c4199b67f16eb6ad1
 +    params: Value,
 +) -> Result<Value, String> {
      let set_up: SetUp = serde_json::from_value(params).map_err(|e| e.to_string())?;
--    let remote = match set_up.remote.map(|r| r.trim().to_owned()).filter(|r| !r.is_empty()) {
--        Some(remote) => remote,
--        None => github.create_private_repo(REPO_NAME).await?,
 +    let given = set_up.remote.map(|r| r.trim().to_owned()).filter(|r| !r.is_empty());
 +    if let (None, Some(remote)) = (&given, workspace.bot_memory_remote()) {
 +        return Err(format!("Bot memory is already set up at {remote}"));
 +    }
+     if set_up.not_now {
+         workspace.decline_bot_memory();
+         return Ok(json!({ "memory": null, "declined": true }));
+     }
+-    let remote = match set_up.remote.map(|r| r.trim().to_owned()).filter(|r| !r.is_empty()) {
+-        Some(remote) => remote,
+-        None => match github.create_private_repo(REPO_NAME).await {
+-            Ok(remote) => remote,
+-            Err(err) => return Ok(json!({ "memory": null, "problem": Problem::of_create(err) })),
+-        },
+-    };
+-    if let Err(err) = seed(&remote, scratch).await {
+-        return Ok(json!({ "memory": null, "problem": Problem::of_remote(&remote, err) }));
 +    if matches!(status.phase(), Phase::Creating) {
 +        return Err("Bot memory is being set up already".into());
 +    }
 +    status.set(Phase::Creating);
-+    let device = device_name(workspace);
 +    let made = async {
 +        let remote = match given {
 +            Some(remote) => remote,
-+            None => github.create_private_repo(REPO_NAME).await.map_err(|err| repo_problem(err, &device))?,
++            None => github.create_private_repo(REPO_NAME).await.map_err(Problem::of_create)?,
 +        };
-+        seed(&remote, scratch).await.map_err(|err| Problem {
-+            reason: format!("Couldn't reach {remote}: {err}"),
-+            hint: format!("Check the URL, and that git on {device} can clone it"),
-+        })?;
++        seed(&remote, scratch).await.map_err(|err| Problem::of_remote(&remote, err))?;
 +        Ok::<_, Problem>(remote)
 +    }
 +    .await;
@@ -2438,34 +2417,16 @@ index b95a70404f3aacf7238edb77a20f2c63a4e0e34b..0ab13890a60b707c4199b67f16eb6ad1
 +            Ok(json!({ "memory": remote }))
 +        }
 +        Err(problem) => {
-+            let said = format!("{} · {}", problem.reason, problem.hint);
-+            status.set(Phase::Failed(problem));
-+            Err(said)
++            status.set(Phase::Failed(problem.clone()));
++            Ok(json!({ "memory": null, "problem": problem }))
 +        }
-+    }
-+}
-+
-+fn repo_problem(err: CreateRepoError, device: &str) -> Problem {
-+    let (reason, hint) = match err {
-+        CreateRepoError::NotInstalled => {
-+            (format!("GitHub CLI isn't installed on {device}"), "Install gh from cli.github.com".to_owned())
-+        }
-+        CreateRepoError::SignedOut => (format!("GitHub CLI isn't signed in on {device}"), "gh auth login".to_owned()),
-+        CreateRepoError::Exists => {
-+            (format!("{REPO_NAME} already exists on your GitHub"), "Use existing, with its URL".to_owned())
-+        }
-+        CreateRepoError::Failed(said) => {
-+            (format!("Couldn't create {REPO_NAME} on GitHub: {said}"), "Try again, or use an existing repo".to_owned())
-+        }
-     };
--    seed(&remote, scratch).await?;
+     }
 -    workspace.set_bot_memory_remote(&remote);
 -    Ok(json!({ "memory": remote }))
-+    Problem { reason, hint }
  }
  
  async fn seed(remote: &str, scratch: &Path) -> Result<(), String> {
-@@ -104,6 +192,10 @@ pub async fn instructions(workspace: &WorkspaceHost, chat_id: &str, root: &Path,
+@@ -142,6 +192,10 @@ pub async fn instructions(workspace: &WorkspaceHost, chat_id: &str, root: &Path,
      if let Some(remote) = remote {
          let checkout = root.join(chat_id);
          let synced = match (checkout.join(".git").exists(), turn_running) {
@@ -2476,7 +2437,7 @@ index b95a70404f3aacf7238edb77a20f2c63a4e0e34b..0ab13890a60b707c4199b67f16eb6ad1
              (false, _) => clone_checkout(&remote, &checkout, &bot).await,
              (true, false) => fast_forward_unless_diverged(&checkout).await,
              (true, true) => Ok(()),
-@@ -176,6 +268,10 @@ async fn fast_forward_unless_diverged(checkout: &Path) -> Result<(), String> {
+@@ -214,6 +268,10 @@ async fn fast_forward_unless_diverged(checkout: &Path) -> Result<(), String> {
      Ok(())
  }
  
@@ -2502,27 +2463,27 @@ index 4cccdb2f18caef56081a89ead8da0add23ea38cd..3de62d0765efd87efac14d212bc3a5ab
          let parent = checkout.parent().unwrap_or(checkout);
          std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
 diff --git a/crates/engine/src/bots.rs b/crates/engine/src/bots.rs
-index 6e238d1805db61b1f4c1e71f22f15c283beb4f3c..be50ad1594688091d24ac44b475580dd7c75ffaf 100644
+index dbcc5b28ecdbf7bf2852258f2bc53a2b63f88c4c..79abf261b61dbe940f2ef90bfff8f07c226e0cd6 100644
 --- a/crates/engine/src/bots.rs
 +++ b/crates/engine/src/bots.rs
 @@ -1,6 +1,7 @@
  use serde::Deserialize;
  use serde_json::{Value, json};
--use zeron_doc::{Bot, BotEdit};
-+use zeron_doc::{Bot, BotDefaults, BotEdit};
+-use zeron_doc::{Bot, BotEdit, BotSetup};
++use zeron_doc::{Bot, BotDefaults, BotEdit, BotSetup};
 +use zeron_proto::{AccessMode, ChatConfig, SandboxLevel};
  use zeron_proto::scheduled::NOTHING_TO_REPORT;
  use zeron_rpc::methods;
  
-@@ -20,6 +21,7 @@ pub fn handles(method: &str) -> bool {
-             | methods::RENAME_BOT_SECTION
+@@ -21,6 +22,7 @@ pub fn handles(method: &str) -> bool {
              | methods::DELETE_BOT_SECTION
              | methods::SET_PRIMARY_BOT
+             | methods::ANSWER_BOT_SETUP
 +            | methods::SET_BOT_DEFAULTS
      )
  }
  
-@@ -111,6 +113,19 @@ fn look(choice: Option<String>) -> Option<String> {
+@@ -121,6 +123,19 @@ fn look(choice: Option<String>) -> Option<String> {
      choice.map(|value| value.trim().to_owned()).filter(|value| !value.is_empty())
  }
  
@@ -2542,17 +2503,17 @@ index 6e238d1805db61b1f4c1e71f22f15c283beb4f3c..be50ad1594688091d24ac44b475580dd
  fn parsed<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, String> {
      serde_json::from_value(params).map_err(|e| e.to_string())
  }
-@@ -121,6 +136,7 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
-             "bots": workspace.bots(),
+@@ -132,6 +147,7 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
              "sections": workspace.bot_sections(),
              "memory": workspace.bot_memory_remote(),
+             "memoryDeclined": workspace.bot_memory_declined(),
 +            "defaults": workspace.bot_defaults(),
          })),
          methods::CREATE_BOT => {
              let create: Create = parsed(params)?;
-@@ -139,10 +155,14 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
-                 primary: false,
-                 memory_folder: crate::bot_memory::folder_for(name, &taken),
+@@ -154,10 +170,14 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+                 setup_answer: String::new(),
+                 memory_ask: false,
              };
 +            let defaults = workspace.bot_defaults();
 +            let config = default_config(&defaults)?;
@@ -2567,7 +2528,7 @@ index 6e238d1805db61b1f4c1e71f22f15c283beb4f3c..be50ad1594688091d24ac44b475580dd
                  .map_err(|e| e.to_string())?;
              workspace.rename_chat(&bot.chat_id, &bot.name).map_err(|e| e.to_string())?;
              if create.primary || primary(workspace).is_none() {
-@@ -150,6 +170,12 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+@@ -165,6 +185,12 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
              }
              Ok(json!({ "bot": workspace.bot(&bot.chat_id) }))
          }
@@ -2661,59 +2622,8 @@ index 8923a3a262254cd85807019b63e5599b82de5664..82deb4718e2a14adf623ee5c5032b1f1
              return Ok(RpcReply::Value(reply));
          }
          if matches!(
-diff --git a/crates/engine/src/source_control.rs b/crates/engine/src/source_control.rs
-index ac309b2e71ef87f8e97651c4ff9d5b29a3b478df..b21986f625206326f2fbf1e1a783a55df983b346 100644
---- a/crates/engine/src/source_control.rs
-+++ b/crates/engine/src/source_control.rs
-@@ -347,6 +347,14 @@ impl CheckoutChangeRequestLookup for ChangeRequestResolver {
-     }
- }
- 
-+#[derive(Debug)]
-+pub(crate) enum CreateRepoError {
-+    NotInstalled,
-+    SignedOut,
-+    Exists,
-+    Failed(String),
-+}
-+
- /// GitHub provider backed by the host's existing `gh` installation and auth.
- #[derive(Clone)]
- pub struct GitHubCli {
-@@ -360,7 +368,7 @@ pub struct GitHubCli {
- }
- 
- impl GitHubCli {
--    pub(crate) async fn create_private_repo(&self, name: &str) -> Result<String, String> {
-+    pub(crate) async fn create_private_repo(&self, name: &str) -> Result<String, CreateRepoError> {
-         let request = ProcessRequest {
-             program: "gh".into(),
-             args: vec!["repo".into(), "create".into(), name.into(), "--private".into()],
-@@ -371,15 +379,17 @@ impl GitHubCli {
-             output_limit: GITHUB_OUTPUT_LIMIT,
-         };
-         let output = self.runner.run(request).await.map_err(|err| match err {
--            ProcessRunError::Spawn(io::ErrorKind::NotFound) => {
--                "The GitHub CLI (gh) isn't installed on this device".to_owned()
--            }
--            _ => "The GitHub CLI couldn't be run".to_owned(),
-+            ProcessRunError::Spawn(io::ErrorKind::NotFound) => CreateRepoError::NotInstalled,
-+            ProcessRunError::Timeout => CreateRepoError::Failed("gh timed out".into()),
-+            _ => CreateRepoError::Failed("gh couldn't be run".into()),
-         })?;
-         let printed = String::from_utf8_lossy(&output.stdout);
-+        let said = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-         match printed.lines().map(str::trim).rfind(|line| !line.is_empty()) {
-             Some(url) if output.success => Ok(url.to_owned()),
--            _ => Err(format!("Couldn't create {name} on GitHub: {}", String::from_utf8_lossy(&output.stderr).trim())),
-+            _ if said.contains("gh auth login") || said.contains("not logged in") => Err(CreateRepoError::SignedOut),
-+            _ if said.contains("already exists") => Err(CreateRepoError::Exists),
-+            _ => Err(CreateRepoError::Failed(said)),
-         }
-     }
- 
 diff --git a/crates/engine/src/workspace_host.rs b/crates/engine/src/workspace_host.rs
-index ad16a4260f4e02cfb8962616710614754bf3d3ba..c991a2776cb5623ba2a79c477d49373a4a695207 100644
+index 61df06b75d7936a2470dd9af641bf4eccfc73e3f..bf2d83d30dd7acbc4c26ae5dc489fc111a60d44c 100644
 --- a/crates/engine/src/workspace_host.rs
 +++ b/crates/engine/src/workspace_host.rs
 @@ -938,6 +938,14 @@ impl WorkspaceHost {
@@ -2733,10 +2643,10 @@ index ad16a4260f4e02cfb8962616710614754bf3d3ba..c991a2776cb5623ba2a79c477d49373a
      }
 diff --git a/crates/engine/tests/bot_settings.rs b/crates/engine/tests/bot_settings.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..937a9e93ac67050df4e5b87922c7aec09a560a7a
+index 0000000000000000000000000000000000000000..d585853f98392a0cf50d59bd77fa938761ea7ceb
 --- /dev/null
 +++ b/crates/engine/tests/bot_settings.rs
-@@ -0,0 +1,274 @@
+@@ -0,0 +1,277 @@
 +use std::path::{Path, PathBuf};
 +use std::process::Command;
 +use std::sync::{Arc, Mutex, Once};
@@ -2940,11 +2850,13 @@ index 0000000000000000000000000000000000000000..937a9e93ac67050df4e5b87922c7aec0
 +        tokio::time::sleep(Duration::from_millis(20)).await;
 +    }
 +    std::fs::remove_file(root.join("hold")).unwrap();
-+    assert!(first.await.unwrap().is_err());
++    let refused = first.await.unwrap().unwrap();
++    assert_eq!(refused["memory"], Value::Null);
++    assert_eq!(refused["problem"]["hint"], "Run: gh auth login", "{refused}");
 +    let problem = rig.memory_status().await;
 +    assert_eq!(problem["state"], "problem", "{problem}");
-+    assert!(problem["reason"].as_str().unwrap().contains("GitHub CLI isn't signed in"), "{problem}");
-+    assert_eq!(problem["hint"], "gh auth login", "{problem}");
++    assert_eq!(problem["reason"], "The GitHub CLI isn't signed in on this device", "{problem}");
++    assert_eq!(problem["hint"], "Run: gh auth login", "{problem}");
 +
 +    std::fs::remove_file(root.join("signed-out")).unwrap();
 +    let made = rig.rpc(methods::SET_UP_BOT_MEMORY, json!({})).await.unwrap();
@@ -2959,7 +2871,8 @@ index 0000000000000000000000000000000000000000..937a9e93ac67050df4e5b87922c7aec0
 +    assert_eq!(git_out(&checkout, &["remote", "get-url", "origin"]), created);
 +
 +    let unreachable = dir.path().join("missing.git").display().to_string();
-+    assert!(rig.rpc(methods::SET_UP_BOT_MEMORY, json!({ "remote": unreachable })).await.is_err());
++    let refused = rig.rpc(methods::SET_UP_BOT_MEMORY, json!({ "remote": unreachable })).await.unwrap();
++    assert_eq!(refused["memory"], Value::Null);
 +    let bad = rig.memory_status().await;
 +    assert_eq!(bad["state"], "problem", "{bad}");
 +    assert!(bad["reason"].as_str().unwrap().contains("missing.git"), "{bad}");
@@ -3012,13 +2925,13 @@ index 0000000000000000000000000000000000000000..937a9e93ac67050df4e5b87922c7aec0
 +    assert_ne!(chat.config.and_then(|c| c.model).as_deref(), Some("opus"));
 +}
 diff --git a/crates/rpc/src/lib.rs b/crates/rpc/src/lib.rs
-index cd67eabb5a5e6e9faed22172cfcaf1b9df6c231f..d30a1f15ad03d1e752c03a82f8feceaa27a1a6a7 100644
+index 5fa4c134c55f50c901e5b5dbdd9288632f689c33..bce4a3c9d9c677c589e9e1d32e391c679f4876c2 100644
 --- a/crates/rpc/src/lib.rs
 +++ b/crates/rpc/src/lib.rs
-@@ -340,6 +340,7 @@ pub mod methods {
-     pub const RENAME_BOT_SECTION: &str = "RenameBotSection";
+@@ -341,6 +341,7 @@ pub mod methods {
      pub const DELETE_BOT_SECTION: &str = "DeleteBotSection";
      pub const SET_PRIMARY_BOT: &str = "SetPrimaryBot";
+     pub const ANSWER_BOT_SETUP: &str = "AnswerBotSetup";
 +    pub const SET_BOT_DEFAULTS: &str = "SetBotDefaults";
      pub const CREATE_GROUP: &str = "CreateGroup";
      pub const LIST_GROUPS: &str = "ListGroups";
