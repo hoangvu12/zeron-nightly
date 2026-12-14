@@ -1,0 +1,345 @@
+From 9b3c0e77f8250faaf6435b27c178e44846a1e824 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Mon, 14 Dec 2026 15:21:33 +0000
+Subject: [PATCH] Bots: a one-line bot row centres its name, and each reply
+ bubble has its own actions
+
+---
+ apps/zgx/ui/chat_fixture.luau                 | 17 +++++
+ apps/zgx/ui/ds/sidebar.luau                   |  6 +-
+ apps/zgx/ui/ds/transcript.luau                | 76 ++++++++++++-------
+ apps/zgx/ui/shell_fixture.luau                |  6 ++
+ apps/zgx/ui/templates/zeron-v2/.base.json     |  2 +-
+ .../zgx/ui/templates/zeron-v2/ds/sidebar.luau |  6 +-
+ apps/zgx/ui/tests/bots_sidebar.test.luau      | 13 ++++
+ apps/zgx/ui/tests/talk.test.luau              | 18 +++++
+ 8 files changed, 111 insertions(+), 33 deletions(-)
+
+diff --git a/apps/zgx/ui/chat_fixture.luau b/apps/zgx/ui/chat_fixture.luau
+index c306c2e0cf03006eab4f20fb587db22d881c3b88..dca7edf19c1b4d1dc7b7a2d752b1fe9e257ead9a 100644
+--- a/apps/zgx/ui/chat_fixture.luau
++++ b/apps/zgx/ui/chat_fixture.luau
+@@ -3124,6 +3124,23 @@ ui.command {
+ 		}
+ 	end,
+ }
++ui.command {
++	id = "bot_two_bubbles",
++	title = "The bot answers in two bubbles",
++	run = function()
++		store.messages:push {
++			id = "bc-two",
++			role = "assistant",
++			model = "Opus",
++			text = "",
++			copy = "First: refresh.ts saves before it reads.\n\nSecond: all 48 tests pass.",
++			blocks = {
++				{ id = "bt-1", kind = "text", text = "First: refresh.ts saves before it reads." },
++				{ id = "bt-2", kind = "text", text = "Second: all 48 tests pass." },
++			},
++		}
++	end,
++}
+ ui.command {
+ 	id = "bot_reply_answered",
+ 	title = "The owner replied to the bot's first message, and the bot answered",
+diff --git a/apps/zgx/ui/ds/sidebar.luau b/apps/zgx/ui/ds/sidebar.luau
+index 10c7d54e409cb1fcc51d4bc863707295cd90bc53..9de37c79b903c8e27d8f286c81588593c7b1b178 100644
+--- a/apps/zgx/ui/ds/sidebar.luau
++++ b/apps/zgx/ui/ds/sidebar.luau
+@@ -440,7 +440,9 @@ local function bot_words(cur: () -> Session, title: Node): Node
+ 				return SessionRow.when(cur())
+ 			end),
+ 		},
+-		ui.row {
++		ui.show(function(): boolean
++			return says() ~= "" or SessionRow.news(cur()) ~= ""
++		end, ui.row {
+ 			w_full = true,
+ 			items = "center",
+ 			gap = "$space.1",
+@@ -459,7 +461,7 @@ local function bot_words(cur: () -> Session, title: Node): Node
+ 			end, function(kind: string): Node
+ 				return SessionRow.news_dot(kind :: SessionRow.News)
+ 			end),
+-		},
++		}),
+ 	}
+ end
+ 
+diff --git a/apps/zgx/ui/ds/transcript.luau b/apps/zgx/ui/ds/transcript.luau
+index 369c630dacd451cd59cc948a6a2cd53cc8b73643..2501a5576076495c7bfd79e1a60941a2a30c38f1 100644
+--- a/apps/zgx/ui/ds/transcript.luau
++++ b/apps/zgx/ui/ds/transcript.luau
+@@ -407,22 +407,20 @@ end
+ local LANE = 32
+ local LANE_TOP = 8
+ 
+--- The messages copied a moment ago (each for 1.2 s, then gone): one map,
+--- holding only those, not a state per message.
+-local COPIED = ui.state("transcript_copied", {} :: { [string]: boolean })
++local COPIED_JUST_NOW = ui.state("transcript_copied", {} :: { [string]: boolean })
+ 
+-local function copier(m: Message, row: State<Message>): (() -> (), () -> boolean)
++local function copier(key: string, text: () -> string?): (() -> (), () -> boolean)
+ 	local function set_copied(on: boolean)
+-		local all = table.clone(COPIED:peek())
+-		all[m.id] = if on then true else nil
+-		COPIED:set(all)
++		local all = table.clone(COPIED_JUST_NOW:peek())
++		all[key] = if on then true else nil
++		COPIED_JUST_NOW:set(all)
+ 	end
+ 	local function is_copied(): boolean
+-		return COPIED:get()[m.id] == true
++		return COPIED_JUST_NOW:get()[key] == true
+ 	end
+ 	local stop: (() -> ())? = nil
+ 	local function copy()
+-		local words = row:peek().copy
++		local words = text()
+ 		if not words then
+ 			return
+ 		end
+@@ -442,7 +440,9 @@ end
+ 
+ local function strip(m: Message, row: State<Message>, hovered: () -> boolean): Node
+ 	local mine = m.role == "user"
+-	local copy, is_copied = copier(m, row)
++	local copy, is_copied = copier(m.id, function(): string?
++		return row:peek().copy
++	end)
+ 	return ui.row {
+ 		w_full = true,
+ 		h = LANE,
+@@ -783,11 +783,16 @@ local function said_only(blocks: { Block }): { Block }
+ 	return out
+ end
+ 
+-local function bubble(body: Node, beside: Node?): Node
++local function bubble(body: Node, beside: Node?, over: State<boolean>?): Node
+ 	return ui.row {
+ 		w_full = true,
+ 		items = "center",
+ 		gap = "$space.2",
++		on_hover = if over
++			then function(inside: boolean)
++				over:set(inside)
++			end
++			else nil,
+ 		ui.column {
+ 			class = "bot-bubble",
+ 			max_w = "85%",
+@@ -1096,6 +1101,8 @@ local function track(id: string): (block: Ref) -> () -> ()
+ 	end
+ end
+ 
++type Part = { key: string, text: () -> string, hovered: () -> boolean }
++
+ -- Where a reply's words are windowed: the transcript's list and its scroll
+ -- (Markdown's `window`), so a long reply builds only what's near the view.
+ -- (And the pictures its replies show: Props' `pictures`.)
+@@ -1157,7 +1164,7 @@ type View = {
+ 	device_name: (() -> string?)?,
+ 	-- A message text's find (its key: `<id>:u`, `<id>:<block>`, `<id>:r`).
+ 	find: ((key: string) -> any)?,
+-	actions: (() -> Node)?,
++	actions: ((part: Part?) -> Node)?,
+ 	answers: Reply.Reply?,
+ }
+ 
+@@ -1541,14 +1548,19 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message,
+ 			group = `reply:{m.id}`,
+ 		}
+ 		if view and view.bot then
+-			local first = nil
+-			for _, other in now().blocks or {} do
+-				if other.kind == "text" then
+-					first = other.id
+-					break
+-				end
++			if not view.actions then
++				return bubble(said)
+ 			end
+-			return bubble(said, if view.actions and b.id == first then view.actions() else nil)
++			local over = ui.use_state(false)
++			return bubble(said, view.actions({
++				key = `{m.id}:{b.id}`,
++				text = function(): string
++					return brow:peek().text or ""
++				end,
++				hovered = function(): boolean
++					return over:get()
++				end,
++			}), over)
+ 		end
+ 		return said
+ 	end
+@@ -3124,8 +3136,18 @@ local function Transcript(props: Props): Node
+ 	local function talking(): boolean
+ 		return props.talk ~= nil and props.talk()
+ 	end
+-	local function talk_actions(state: State<Message>, hovered: () -> boolean, who: () -> (string, string)): Node
+-		local copy, is_copied = copier(state:peek(), state)
++	local function talk_actions(state: State<Message>, hovered: () -> boolean, who: () -> (string, string), part: Part?): Node
++		local function words(): string?
++			if part then
++				return part.text()
++			end
++			local n = state:peek()
++			return n.copy or n.text
++		end
++		local copy, is_copied = copier(if part then part.key else state:peek().id, if part then part.text else function(): string?
++			return state:peek().copy
++		end)
++		local shown_on = if part then part.hovered else hovered
+ 		local actions: { Reply.Action } = {}
+ 		if props.on_reply then
+ 			local on_reply = props.on_reply :: (r: Reply.Reply, label: string) -> ()
+@@ -3135,9 +3157,8 @@ local function Transcript(props: Props): Node
+ 					return "reply"
+ 				end,
+ 				on_click = function()
+-					local n = state:peek()
+ 					local w, label = who()
+-					on_reply({ who = w, text = n.copy or n.text }, label)
++					on_reply({ who = w, text = words() :: string }, label)
+ 				end,
+ 			})
+ 		end
+@@ -3165,8 +3186,7 @@ local function Transcript(props: Props): Node
+ 						anchor = button,
+ 						targets = forward.targets,
+ 						on_send = function(t: Forward.Target, note: string)
+-							local n = state:peek()
+-							forward.send(t, { who = (who()), text = n.copy or n.text }, note)
++							forward.send(t, { who = (who()), text = words() :: string }, note)
+ 						end,
+ 					}
+ 				end,
+@@ -3174,7 +3194,7 @@ local function Transcript(props: Props): Node
+ 		end
+ 		return Reply.Actions(function(): boolean
+ 			local n = state:get()
+-			return forwarding:get() or (hovered() and n.copy ~= nil and not n.streaming)
++			return forwarding:get() or (shown_on() and n.copy ~= nil and not n.streaming)
+ 		end, actions)
+ 	end
+ 	local function forwarded_card(m: Message, beside: Node?): Node
+@@ -3453,12 +3473,12 @@ local function Transcript(props: Props): Node
+ 						return if bot_now() then "bot" else "plain"
+ 					end, function(kind: string): Node
+ 						return reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = props.open_link, link_menu = props.link_menu, link_chip = props.link_chip, open_subagent = props.on_open_subagent, chat_of = props.chat_of, open_chat = props.open_sender, open_bot_thread = props.open_bot_thread, scheduled_line = props.scheduled_line, edit_scheduled = props.edit_scheduled, routine = props.routine, workers = props.workers, open_worker = props.open_worker, open_page = props.open_page, speaker = props.speaker, bot = if kind == "bot" then bot_now else nil, bot_step = props.bot_step, bot_card = props.bot_card, device_name = props.device_name, find = find_for, actions = if kind == "bot"
+-							then function(): Node
++							then function(part: Part?): Node
+ 								return talk_actions(state, hovered, function(): (string, string)
+ 									local b = bot_now()
+ 									local name = if b then b.name else locale.s("ds.transcript.agent")
+ 									return name, name
+-								end)
++								end, part)
+ 							end
+ 							else nil, answers = if kind == "bot" then answers(index:peek()) else nil })
+ 					end, { w_full = true }),
+diff --git a/apps/zgx/ui/shell_fixture.luau b/apps/zgx/ui/shell_fixture.luau
+index 2c08499697c6e1871742d9cbf3ce3361b578e52b..3c3ff71b6925fe3a29677d0cc6516f2e7a8a0a02 100644
+--- a/apps/zgx/ui/shell_fixture.luau
++++ b/apps/zgx/ui/shell_fixture.luau
+@@ -1934,6 +1934,12 @@ ui.command { id = "fixture.bot_sidebar", title = "Fixture: the Bots side, tiles
+ 	})
+ 	publish()
+ end }
++ui.command { id = "fixture.bot_quiet", title = "Fixture: a bot named test with no title and nothing said", menu = "Fixture", run = function()
++	local bots = require("@account/bots") :: any
++	bots.now:push({ chatId = "c8", name = "test", title = "", role = "", createdAt = 8, color = "violet", notifications = true, memoryFolder = "test" })
++	table.insert(model.chats, { id = "c8", title = "test", updated = os.time() - 120, device = "box", created = os.time() - DAY, agent = "claude" })
++	publish()
++end }
+ ui.command { id = "fixture.bot_sidebar_answered", title = "Fixture: Patchy's approval answered", menu = "Fixture", run = function()
+ 	local cards = require("@account/cards") :: any
+ 	cards.now:set({
+diff --git a/apps/zgx/ui/templates/zeron-v2/.base.json b/apps/zgx/ui/templates/zeron-v2/.base.json
+index 9b472efa9b3ec606308f6a3da9a3782d7183ae43..c2b51e1d13c49d63846ebcaaf33c0434f12d3f0e 100644
+--- a/apps/zgx/ui/templates/zeron-v2/.base.json
++++ b/apps/zgx/ui/templates/zeron-v2/.base.json
+@@ -1,5 +1,5 @@
+ {
+-  "ds/sidebar.luau": "552d02964f60ead1",
++  "ds/sidebar.luau": "1b46343d83e90a3f",
+   "ds/tokens.luau": "21e0a072773ec5b7",
+   "screens/chat/composer.luau": "e05da9cb067defa5",
+   "screens/chat/lane_tab.luau": "d742331bf6416672",
+diff --git a/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau b/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau
+index 0560e28ef4968972fd850c36f50a9831321da5b3..018e6d853a7cca377b6cd285fc73ff99c6615e2e 100644
+--- a/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau
++++ b/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau
+@@ -414,7 +414,9 @@ local function bot_words(cur: () -> Session, title: Node): Node
+ 				return SessionRow.when(cur())
+ 			end),
+ 		},
+-		ui.row {
++		ui.show(function(): boolean
++			return says() ~= "" or SessionRow.news(cur()) ~= ""
++		end, ui.row {
+ 			w_full = true,
+ 			items = "center",
+ 			gap = "$space.1",
+@@ -433,7 +435,7 @@ local function bot_words(cur: () -> Session, title: Node): Node
+ 			end, function(kind: string): Node
+ 				return SessionRow.news_dot(kind :: SessionRow.News)
+ 			end),
+-		},
++		}),
+ 	}
+ end
+ 
+diff --git a/apps/zgx/ui/tests/bots_sidebar.test.luau b/apps/zgx/ui/tests/bots_sidebar.test.luau
+index b88e16b68e563268f70c1172a6c3abc5ad009139..20303ebbec30e3b9f352e1c46f5e71f72a9ba050 100644
+--- a/apps/zgx/ui/tests/bots_sidebar.test.luau
++++ b/apps/zgx/ui/tests/bots_sidebar.test.luau
+@@ -202,3 +202,16 @@ test("the account row opens every plugin page, then Settings", function()
+ 	app:frames(30)
+ 	expect(app:has("#settings-nav")).to_be(true)
+ end)
++
++test("a bot row with only its name centres the name on the row, where its face is centred", function()
++	local app = open()
++	app:command("fixture.bot_quiet")
++	app:frames(30)
++	side(app, "Bots")
++	local function centre(target: string): number
++		local y, h = app:tree(target):match("^%s*@%d+[^\n]- [%-%d.]+,([%-%d.]+) [%d.]+x([%d.]+)")
++		return (tonumber(y) :: number) + (tonumber(h) :: number) / 2
++	end
++	local row = `{SIDE} >> role:button "test"`
++	expect(math.abs(centre(`{row} >> .session-title`) - centre(row)) <= 1).to_be(true)
++end)
+diff --git a/apps/zgx/ui/tests/talk.test.luau b/apps/zgx/ui/tests/talk.test.luau
+index 3fa0442025401b94a0067368bc6ab23ff183557d..340cfec3878346c5097e5165700862567aa51a6c 100644
+--- a/apps/zgx/ui/tests/talk.test.luau
++++ b/apps/zgx/ui/tests/talk.test.luau
+@@ -138,3 +138,21 @@ test("the Message from line sits close under the Messaged line", function()
+ 	expect(messaged ~= nil and from ~= nil).to_be(true)
+ 	expect((from :: number) - (messaged :: number) <= 30).to_be(true)
+ end)
++
++test("in a bot's reply of two bubbles, the second has its own actions beside it, and they act on its words", function()
++	local app = chat("bot_turn", "bot_turn_done", "bot_two_bubbles")
++	local SECOND = "Second: all 48 tests pass."
++	app:hover(`"{SECOND}"`)
++	app:frames(20)
++	expect(app:count('role:button "Copy message"')).to_be(1)
++	beside(app, SECOND, "right")
++	app:click('role:button "Copy message"')
++	app:frames(5)
++	expect(app:clipboard()).to_be(SECOND)
++	app:hover(`"{SECOND}"`)
++	app:frames(20)
++	app:click('role:button "Reply"')
++	app:frames(20)
++	expect(app:tree(".reply-strip")).to_contain("Second: all 48")
++	expect(app:tree(".reply-strip")).never.to_contain("First")
++end)
+-- 
+2.50.1
+
