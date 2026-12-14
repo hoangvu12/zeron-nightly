@@ -1,0 +1,130 @@
+From fe81c67ec687bf6044afc8619d748803115c2456 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Mon, 14 Dec 2026 17:09:14 +0000
+Subject: [PATCH] Bots: a bot with an open team plan or delete card waits for
+ you in the sidebar
+
+---
+ apps/zgx/ui/screens/shell/sidebar.luau     |  2 +-
+ apps/zgx/ui/shell_fixture.luau             | 26 ++++++++++
+ apps/zgx/ui/tests/bot_team_waits.test.luau | 58 ++++++++++++++++++++++
+ 3 files changed, 85 insertions(+), 1 deletion(-)
+ create mode 100644 apps/zgx/ui/tests/bot_team_waits.test.luau
+
+diff --git a/apps/zgx/ui/screens/shell/sidebar.luau b/apps/zgx/ui/screens/shell/sidebar.luau
+index d6090af2ac8ceefb6757037f742afe6952056720..a591845c121f7101a1d1589228b2c982927f5e51 100644
+--- a/apps/zgx/ui/screens/shell/sidebar.luau
++++ b/apps/zgx/ui/screens/shell/sidebar.luau
+@@ -310,7 +310,7 @@ local NO_PROJECT = "none"
+ -- says which of "input" a session waiting on you is, an approval or a
+ -- question.
+ local asks = ui.shared("chat.asks", {} :: { [string]: string })
+-local ASKED: { [string]: string } = { approval = "approval", question = "input", actionNeeded = "input" }
++local ASKED: { [string]: string } = { approval = "approval", question = "input", actionNeeded = "input", team = "approval", deleteBot = "approval" }
+ local function persons_own(c: any): boolean
+ 	return c.child_kind == nil
+ end
+diff --git a/apps/zgx/ui/shell_fixture.luau b/apps/zgx/ui/shell_fixture.luau
+index 93b64e24dd753720bd957cef6cce8641d3d39bbb..a29132bc0ca632698759f95667fb80cebd2529ed 100644
+--- a/apps/zgx/ui/shell_fixture.luau
++++ b/apps/zgx/ui/shell_fixture.luau
+@@ -1924,6 +1924,32 @@ ui.command { id = "fixture.bot_sidebar_answered", title = "Fixture: Patchy's app
+ 		{ id = "k9", chatId = "c4", createdAt = 1, kind = "approval", action = "Approve the release", state = "allowed" },
+ 	})
+ end }
++local TEAM_ASKS: { [string]: any } = {
++	team = {
++		steps = { {
++			after = { name = "Reviewer", title = "Pull request review", instructions = "Review each pull request.", color = "rose", shape = "flower", pinned = false, model = { harness = "claude-code", model = "claude-sonnet-5-5" }, primary = false },
++			device = "box",
++		} },
++		sections = {},
++	},
++	deleteBot = { bot = { chatId = "c9", name = "Old Helper", color = "blue", shape = "ball" } },
++}
++for kind, ask in TEAM_ASKS do
++	ui.command { id = `fixture.bot_waits_on_{kind}`, title = `Fixture: Docs, Patchy and Scout wait on a {kind} card`, menu = "Fixture", run = function()
++		local cards = require("@account/cards") :: any
++		local open = {}
++		for i, chat in { "c7", "c4", "c2" } do
++			local card = table.clone(ask)
++			card.id, card.chatId, card.createdAt, card.kind, card.state = `w{i}`, chat, i, kind, "open"
++			table.insert(open, card)
++		end
++		cards.now:set(open)
++		fixture_chats:set_key("c7", {
++			session = { id = "c7", state = "ready" },
++			messages = { { id = "r1", role = "assistant", text = "", blocks = { { id = "bc", kind = "bot_card", card = "w1" } } } },
++		})
++	end }
++end
+ ui.command { id = "fixture.bot_untitled", title = "Fixture: Scout without a title", menu = "Fixture", run = function()
+ 	local bots = require("@account/bots") :: any
+ 	local all = table.clone(bots.now:peek())
+diff --git a/apps/zgx/ui/tests/bot_team_waits.test.luau b/apps/zgx/ui/tests/bot_team_waits.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..1433c3bc40657c3528324db050a62e6cf4903dbf
+--- /dev/null
++++ b/apps/zgx/ui/tests/bot_team_waits.test.luau
+@@ -0,0 +1,58 @@
++local SIDE = "#sidebar"
++local WAITS = 'role:img "Waiting for you"'
++
++local function open(kind: string): any
++	local app = mount("shell_fixture.luau")
++	app:resize(1200, 900)
++	app:frames(30)
++	app:command("fixture.bot_sidebar")
++	app:frames(30)
++	app:command(`fixture.bot_waits_on_{kind}`)
++	app:frames(30)
++	app:click('#sidebar-tabs >> role:radio "Bots"')
++	app:frames(30)
++	return app
++end
++
++local function row(name: string): string
++	return `{SIDE} >> role:button "{name}"`
++end
++
++local function decide(app: any, button: string)
++	app:click(row("Docs"))
++	app:frames(30)
++	app:click(`.bot-card >> role:button "{button}"`)
++	app:frames(30)
++end
++
++for kind, apply in { team = "Apply", deleteBot = "Delete" } do
++	test(`a bot with an open {kind} card waits for you on its row`, function()
++		local app = open(kind)
++		expect(app:has(`{row("Docs")} >> {WAITS}`)).to_be(true)
++		expect(app:has(`{row("Relay")} >> {WAITS}`)).to_be(false)
++	end)
++
++	test(`a bot with an open {kind} card waits for you on the rail`, function()
++		local app = open(kind)
++		app:command("shell.toggle_sidebar")
++		app:frames(60)
++		expect(app:has(`#bot-rail >> role:button "Docs" >> {WAITS}`)).to_be(true)
++		expect(app:has(`#bot-rail >> role:button "Relay" >> {WAITS}`)).to_be(false)
++	end)
++
++	test(`{apply} on a {kind} card stops its bot waiting`, function()
++		local app = open(kind)
++		decide(app, apply)
++		expect(app:state("cards_calls")).to_be("w1:apply")
++		expect(app:has(`{row("Docs")} >> {WAITS}`)).to_be(false)
++		expect(app:has(`{row("Patchy")} >> {WAITS}`)).to_be(true)
++	end)
++
++	test(`Cancel on a {kind} card stops its bot waiting`, function()
++		local app = open(kind)
++		decide(app, "Cancel")
++		expect(app:state("cards_calls")).to_be("w1:cancel")
++		expect(app:has(`{row("Docs")} >> {WAITS}`)).to_be(false)
++		expect(app:has(`{row("Patchy")} >> {WAITS}`)).to_be(true)
++	end)
++end
+-- 
+2.50.1
+
