@@ -1,0 +1,944 @@
+From 11a9d4a0d63f98d0eb164b36f40b291eef19bf9a Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Mon, 14 Dec 2026 03:59:08 +0000
+Subject: [PATCH] Bots: draft and action-needed cards
+
+Two more cards on the question and approval cards' path. offer_draft
+hands the person something the bot wrote for them to send (a pull
+request, a reply) as an editable draft: Send passes on the title and
+text as the person left them, Discard drops it. hand_over_step hands
+them a step only a human can do (sign in, a captcha) with Take over,
+I'm done and Skip; a step taken over can still be marked done or
+skipped. Each choice wakes the bot with what was chosen, and a sent
+draft's wake carries the edited text, which is what the bot sends.
+
+A step waits in Needs you, counts on the Bots tab's badge, turns its
+bot's sidebar line orange and posts the notification, as questions and
+approvals do; a draft only waits in its chat.
+---
+ apps/zgx/src/chat.rs                       |  20 ++-
+ apps/zgx/ui/account/cards.luau             |  38 ++++--
+ apps/zgx/ui/bot_card_fixture.luau          |  15 +++
+ apps/zgx/ui/cards_stub.luau                |  32 ++++-
+ apps/zgx/ui/locales/en.json                |  18 ++-
+ apps/zgx/ui/locales/zh-Hans.json           |  18 ++-
+ apps/zgx/ui/screens/bots/card.luau         | 134 ++++++++++++++++++---
+ apps/zgx/ui/screens/bots/needs_you.luau    |  15 ++-
+ apps/zgx/ui/screens/shell/sidebar.luau     |   4 +-
+ apps/zgx/ui/tests/bot_work_cards.test.luau |  81 +++++++++++++
+ crates/engine/src/cards.rs                 |  67 ++++++++++-
+ crates/engine/tests/bot_cards.rs           |  77 ++++++++++++
+ crates/mcp/src/tools/cards.rs              |  52 +++++++-
+ 13 files changed, 527 insertions(+), 44 deletions(-)
+ create mode 100644 apps/zgx/ui/bot_card_fixture.luau
+ create mode 100644 apps/zgx/ui/tests/bot_work_cards.test.luau
+
+diff --git a/apps/zgx/src/chat.rs b/apps/zgx/src/chat.rs
+index 54f307b0de677d078afa3a89fc630b354dfa43e5..000e2ab4c36354c821a8f9acea5430e83bed2721 100644
+--- a/apps/zgx/src/chat.rs
++++ b/apps/zgx/src/chat.rs
+@@ -6480,7 +6480,10 @@ fn own_card(part: &Json) -> Option<Value> {
+     if matches!(name, "share_file" | "share_page") {
+         return handed_over(part, name);
+     }
+-    if !matches!(name, "schedule_task" | "ask_question" | "request_approval" | "request_secret") {
++    if !matches!(
++        name,
++        "schedule_task" | "ask_question" | "request_approval" | "request_secret" | "offer_draft" | "hand_over_step"
++    ) {
+         return None;
+     }
+     let output = &part["output"];
+@@ -10047,7 +10050,7 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn a_bots_question_approval_or_secret_is_its_card_in_place() {
++    fn a_bots_ask_is_its_card_in_place() {
+         let call = |id: &str, tool: &str, output: Json| {
+             json!({ "kind": "tool", "id": id, "resolved": true, "isError": false, "output": output.to_string(),
+                     "call": { "kind": "mcp", "server": "zeron", "tool": tool, "input": {} } })
+@@ -10059,13 +10062,18 @@ mod tests {
+             call("q1", "mcp__zeron__ask_question", json!({ "card_id": "k1", "state": "open" })),
+             call("p1", "request_approval", json!({ "card_id": "k2", "state": "open" })),
+             call("s1", "request_secret", json!({ "card_id": "k3", "state": "open" })),
++            call("d1", "offer_draft", json!({ "card_id": "k4", "state": "open" })),
++            call("h1", "mcp__zeron__hand_over_step", json!({ "card_id": "k5", "state": "open" })),
+         ] });
+         let shown = blocks(&reply);
+         let kinds: Vec<String> = shown.list().iter().map(|b| crate::auth::text(b.field("kind").unwrap())).collect();
+-        assert_eq!(kinds, ["tools", "bot_card", "bot_card", "bot_card"], "an always-allowed request raised no card: a tool row");
+-        assert_eq!(shown.list()[1].field("card"), Some(&Value::from("k1")));
+-        assert_eq!(shown.list()[2].field("card"), Some(&Value::from("k2")));
+-        assert_eq!(shown.list()[3].field("card"), Some(&Value::from("k3")));
++        assert_eq!(
++            kinds,
++            ["tools", "bot_card", "bot_card", "bot_card", "bot_card", "bot_card"],
++            "an always-allowed request raised no card: a tool row"
++        );
++        let cards: Vec<_> = shown.list()[1..].iter().map(|b| b.field("card").cloned()).collect();
++        assert_eq!(cards, ["k1", "k2", "k3", "k4", "k5"].map(|k| Some(Value::from(k))));
+     }
+ 
+     #[test]
+diff --git a/apps/zgx/ui/account/cards.luau b/apps/zgx/ui/account/cards.luau
+index c260e481450e59f52c683458da9735076df03b91..a16abf6582c7d8b791e9fb34601719237a53432d 100644
+--- a/apps/zgx/ui/account/cards.luau
++++ b/apps/zgx/ui/account/cards.luau
+@@ -1,15 +1,19 @@
+ -- What bots ask of you, from this device's engine (src/bots.rs; crates/engine
+--- cards.rs): questions, approvals and secrets, open until you answer them.
++-- cards.rs): questions, approvals, secrets, drafts and steps, open until you
++-- answer them.
+ --
+ --   cards.now:get()                  { Card }, newest first
+---   cards.open()                     the open ones waiting in Needs you (not
+---                                    secrets), newest first
++--   cards.open()                     the open ones that wait on you (Needs
++--                                    you: not secrets or drafts), newest first
+ --   cards.of(id)                     one card, by its id
+ --   cards.refresh()                  read them again
+ --   cards.watch()                    keep reading them while the app runs
+---   cards.resolve(id, outcome, answer?, value?)  a promise; outcome is
+---                                    "answer", "dismiss", "deny", "allowOnce",
+---                                    "alwaysAllow" or "save" (a secret's value)
++--   cards.resolve(id, outcome, answer?, value?, draft?)  a promise; outcome
++--                                    is "answer", "dismiss", "deny",
++--                                    "allowOnce", "alwaysAllow", "save" (a
++--                                    secret's value), "send" (with the draft
++--                                    as edited), "discard", "takeOver", "done"
++--                                    or "skip"
+ 
+ local M = {}
+ 
+@@ -25,11 +29,20 @@ export type Card = {
+ 	alwaysKey: string?,
+ 	name: string?,
+ 	usedBy: string?,
++	sort: string?,
++	to: string?,
++	title: string?,
++	body: string?,
++	step: string?,
+ 	state: string,
+ 	answer: string?,
+ 	always: boolean?,
+ }
+ 
++export type Draft = { title: string?, body: string }
++
++local NEEDS_YOU: { [string]: boolean } = { question = true, approval = true, actionNeeded = true }
++
+ M.now = ui.state("bot_cards", {} :: { Card })
+ 
+ function M.refresh()
+@@ -53,7 +66,7 @@ end
+ function M.open(): { Card }
+ 	local out = {}
+ 	for _, card in M.now:get() do
+-		if card.state == "open" and card.kind ~= "secret" then
++		if card.state == "open" and NEEDS_YOU[card.kind] then
+ 			table.insert(out, card)
+ 		end
+ 	end
+@@ -69,8 +82,15 @@ function M.of(id: string): Card?
+ 	return nil
+ end
+ 
+-function M.resolve(id: string, outcome: string, answer: string?, value: string?): any
+-	local call = ui.call("cards.resolve", { cardId = id, outcome = outcome, answer = answer, value = value })
++function M.resolve(id: string, outcome: string, answer: string?, value: string?, draft: Draft?): any
++	local call = ui.call("cards.resolve", {
++		cardId = id,
++		outcome = outcome,
++		answer = answer,
++		value = value,
++		title = draft and draft.title,
++		body = draft and draft.body,
++	})
+ 	call:after(M.refresh, function() end)
+ 	return call
+ end
+diff --git a/apps/zgx/ui/bot_card_fixture.luau b/apps/zgx/ui/bot_card_fixture.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..c581efcfaa180fb55f8ba15f0683c373eaa872ba
+--- /dev/null
++++ b/apps/zgx/ui/bot_card_fixture.luau
+@@ -0,0 +1,15 @@
++ui.theme.strict("warn")
++local ds = require("@ds")
++ds.setup()
++require("./cards_stub")
++local Card = require("@app/screens/bots/card")
++
++return ui.column {
++	id = "chat-cards",
++	w_full = true,
++	h_full = true,
++	p = "$space.4",
++	gap = "$space.3",
++	Card.by_id("d1"),
++	Card.by_id("s1"),
++}
+diff --git a/apps/zgx/ui/cards_stub.luau b/apps/zgx/ui/cards_stub.luau
+index 736998b394d680a6f1e67ba98df65f614d1f1059..803f06e4ad03f57ca6645c69de4ed5c9788417e9 100644
+--- a/apps/zgx/ui/cards_stub.luau
++++ b/apps/zgx/ui/cards_stub.luau
+@@ -16,14 +16,29 @@ end
+ 
+ cards.refresh = function() end
+ cards.watch = function() end
+-cards.resolve = function(id: string, outcome: string, answer: string?, value: string?): any
+-	table.insert(said, `{id}:{outcome}` .. (if answer then `:{answer}` else "") .. (if value then `:{value}` else ""))
++local STATES: { [string]: string } = {
++	answer = "answered",
++	dismiss = "dismissed",
++	deny = "denied",
++	allowOnce = "allowed",
++	alwaysAllow = "allowed",
++	save = "saved",
++	send = "sent",
++	discard = "discarded",
++	takeOver = "takenOver",
++	done = "done",
++	skip = "skipped",
++}
++
++cards.resolve = function(id: string, outcome: string, answer: string?, value: string?, draft: cards.Draft?): any
++	local words = if answer then `:{answer}` elseif value then `:{value}` elseif draft then `:{draft.title or ""}|{draft.body}` else ""
++	table.insert(said, `{id}:{outcome}{words}`)
+ 	calls:set(table.concat(said, ","))
+ 	local all = table.clone(cards.now:peek())
+ 	for i, card in all do
+ 		if card.id == id then
+ 			local next = table.clone(card)
+-			next.state = if outcome == "answer" then "answered" elseif outcome == "dismiss" then "dismissed" elseif outcome == "deny" then "denied" elseif outcome == "save" then "saved" else "allowed"
++			next.state = STATES[outcome]
+ 			next.answer = answer
+ 			all[i] = next
+ 		end
+@@ -44,3 +59,14 @@ ui.command {
+ 		})
+ 	end,
+ }
++
++ui.command {
++	id = "fixture.bot_work_cards",
++	run = function()
++		bots.now:set({ { chatId = "b2", name = "Scout", role = "", createdAt = 1 } })
++		cards.now:set({
++			{ id = "d1", chatId = "b2", createdAt = 3, kind = "draft", sort = "pull request", to = "zeron-nightly · main", title = "nightly: rebase 0056", body = "Upstream renamed releases_url.", state = "open" },
++			{ id = "s1", chatId = "b2", createdAt = 2, kind = "actionNeeded", title = "Computer · PC", step = "Sign in to the GitHub CLI", detail = "PS> gh auth login", state = "open" },
++		})
++	end,
++}
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index cd50b5430562b7689ffd23d42471efd121dcefe3..a075ec274a25ec7bd629e2bfe9caa39f325b8ede 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -4659,6 +4659,7 @@
+     "card_failed": "Couldn't answer the card",
+     "card_kind_question": "Question",
+     "card_kind_approval": "Approval",
++    "card_kind_action": "Action",
+     "card_open_chat": "Open chat",
+     "card_secret_add": "Add {name}",
+     "card_secret_kept": "Kept in Zeron's secret store on {device}. Never in chat or memory.",
+@@ -4672,7 +4673,22 @@
+     "needs_you_all": "All",
+     "needs_you_questions": "Questions",
+     "needs_you_approvals": "Approvals",
+-    "needs_you_none": "Nothing waits for you."
++    "needs_you_none": "Nothing waits for you.",
++    "card_draft": "Draft · {sort}",
++    "card_draft_title": "Title",
++    "card_draft_body": "Draft",
++    "card_send": "Send",
++    "card_discard": "Discard",
++    "card_sent": "Sent",
++    "card_discarded": "Discarded",
++    "card_action_needed": "Action needed",
++    "card_take_over": "Take over",
++    "card_im_done": "I'm done",
++    "card_skip": "Skip",
++    "card_taken_over": "You took over",
++    "card_done": "Done",
++    "card_skipped": "Skipped",
++    "needs_you_steps": "Actions"
+   },
+   "groups": {
+     "new_title": "New group chat",
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index af57ea57a33fbf73f4238d910dee655a580da916..05e64384c9104e8f21d1cb9d320084dcc7eeb655 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -4659,6 +4659,7 @@
+     "card_failed": "无法回答这张卡片",
+     "card_kind_question": "问题",
+     "card_kind_approval": "审批",
++    "card_kind_action": "操作",
+     "card_open_chat": "打开对话",
+     "card_secret_add": "添加 {name}",
+     "card_secret_kept": "保存在 {device} 上的 Zeron 密钥库中，绝不出现在对话或记忆里。",
+@@ -4672,7 +4673,22 @@
+     "needs_you_all": "全部",
+     "needs_you_questions": "问题",
+     "needs_you_approvals": "审批",
+-    "needs_you_none": "没有等你处理的事。"
++    "needs_you_none": "没有等你处理的事。",
++    "card_draft": "草稿 · {sort}",
++    "card_draft_title": "标题",
++    "card_draft_body": "草稿",
++    "card_send": "发送",
++    "card_discard": "丢弃",
++    "card_sent": "已发送",
++    "card_discarded": "已丢弃",
++    "card_action_needed": "需要你操作",
++    "card_take_over": "接手",
++    "card_im_done": "我已完成",
++    "card_skip": "跳过",
++    "card_taken_over": "你已接手",
++    "card_done": "已完成",
++    "card_skipped": "已跳过",
++    "needs_you_steps": "操作"
+   },
+   "groups": {
+     "new_title": "新建群聊",
+diff --git a/apps/zgx/ui/screens/bots/card.luau b/apps/zgx/ui/screens/bots/card.luau
+index 7a9e9aeb1385ccd09b300f5999ef48f11cd95071..7bf5b767b4f804dd2104c826d2cbfa0545afee4a 100644
+--- a/apps/zgx/ui/screens/bots/card.luau
++++ b/apps/zgx/ui/screens/bots/card.luau
+@@ -1,5 +1,6 @@
+--- A bot's card: a question, an approval or a secret it asked of you, open
+--- until you answer it, then folded to what you said. The same card shows in
++-- A bot's card: a question, an approval or a secret it asked of you, or a
++-- draft or a step it handed you, open until you answer it, then folded to
++-- what you said. The same card shows in
+ -- its chat and in Needs you; either answers it.
+ --
+ --   Card { card = card, head = node? }   head: a line above it (Needs you's
+@@ -16,8 +17,8 @@ local M = {}
+ 
+ local LETTERS = { "A", "B", "C", "D", "E", "F", "G", "H", "I" }
+ 
+-local function resolve(card: cards.Card, outcome: string, answer: string?, value: string?)
+-	cards.resolve(card.id, outcome, answer, value):after(function() end, function(err: any)
++local function resolve(card: cards.Card, outcome: string, answer: string?, value: string?, draft: cards.Draft?)
++	cards.resolve(card.id, outcome, answer, value, draft):after(function() end, function(err: any)
+ 		ds.toast.show {
+ 			title = locale.s("bots.card_failed"),
+ 			body = if type(err) == "table" then err.message else tostring(err),
+@@ -136,15 +137,19 @@ local function question(card: cards.Card): Node
+ 	return OpenQuestion { card = card }
+ end
+ 
+-local function approval(card: cards.Card): Node
+-	local action = ui.column {
++local function code(text: string): Node
++	return ui.column {
+ 		w_full = true,
+ 		px = "$space.3",
+ 		py = "$space.2",
+ 		rounded = "$radius.md",
+ 		bg = "$zeron.code.wash",
+-		ui.text { card.action or "", literal = true, wrap = true, font = "$font.mono", text_size = "$font.size.sm", color = "$text.primary" },
++		ui.text { text, literal = true, wrap = true, font = "$font.mono", text_size = "$font.size.sm", color = "$text.primary" },
+ 	}
++end
++
++local function approval(card: cards.Card): Node
++	local action = code(card.action or "")
+ 	if card.state ~= "open" then
+ 		local said = if card.state == "denied"
+ 			then "bots.card_denied"
+@@ -251,15 +256,116 @@ local function secret(card: cards.Card): Node
+ 	}
+ end
+ 
+-local function body(card: cards.Card): Node
+-	if card.kind == "approval" then
+-		return approval(card)
+-	elseif card.kind == "secret" then
+-		return secret(card)
++local function headed(title: string, under: string?, badge: Node?): Node
++	return ui.row {
++		w_full = true,
++		gap = "$space.2",
++		items = "start",
++		ui.column {
++			grow = 1,
++			min_w = 0,
++			gap = "$space.1",
++			words(title, { weight = "$font.weight.medium" }),
++			if under then quiet(under) else nil,
++		},
++		badge,
++	}
++end
++
++local OpenDraft = ui.component(function(props: { card: cards.Card }): Node
++	local card = props.card
++	local title = ui.use_state(card.title or "")
++	local body = ui.use_state(card.body or "")
++	return ui.column {
++		w_full = true,
++		gap = "$space.3",
++		headed(locale.s("bots.card_draft", { sort = card.sort or "" }), card.to),
++		if card.title
++			then ds.TextField { value = title, name = locale.s("bots.card_draft_title"), label = locale.s("bots.card_draft_title"), w_full = true }
++			else nil,
++		ds.TextArea { value = body, name = locale.s("bots.card_draft_body"), rows = 4, max_rows = 16, w_full = true },
++		ui.row {
++			w_full = true,
++			gap = "$space.2",
++			items = "center",
++			ui.div { grow = 1 },
++			button("ghost", locale.s("bots.card_discard"), function()
++				resolve(card, "discard")
++			end),
++			button("primary", locale.s("bots.card_send"), function()
++				resolve(card, "send", nil, nil, { title = if card.title then title:peek() else nil, body = body:peek() })
++			end),
++		},
++	}
++end)
++
++local function draft(card: cards.Card): Node
++	if card.state == "open" then
++		return OpenDraft { card = card }
+ 	end
+-	return question(card)
++	local sent = card.state == "sent"
++	return ui.column {
++		w_full = true,
++		gap = "$space.2",
++		headed(
++			locale.s("bots.card_draft", { sort = card.sort or "" }),
++			card.to,
++			ds.Badge { locale.s(if sent then "bots.card_sent" else "bots.card_discarded"), tone = if sent then "success" else "neutral" }
++		),
++		if sent and card.title then words(card.title, { weight = "$font.weight.medium" }) else nil,
++		if sent then quiet(card.body or "") else nil,
++	}
++end
++
++local STEP_BADGE: { [string]: { word: string, tone: string } } = {
++	open = { word = "bots.card_action_needed", tone = "warning" },
++	takenOver = { word = "bots.card_taken_over", tone = "info" },
++	done = { word = "bots.card_done", tone = "success" },
++	skipped = { word = "bots.card_skipped", tone = "neutral" },
++}
++
++local function action_needed(card: cards.Card): Node
++	local badge = STEP_BADGE[card.state] or STEP_BADGE.open
++	local waiting = card.state == "open" or card.state == "takenOver"
++	return ui.column {
++		w_full = true,
++		gap = "$space.3",
++		headed(
++			card.title or locale.s("bots.card_action_needed"),
++			card.step,
++			ds.Badge { locale.s(badge.word), tone = badge.tone :: any, dot = card.state == "done" }
++		),
++		if waiting and card.detail then code(card.detail) else nil,
++		if waiting
++			then ui.row {
++				w_full = true,
++				gap = "$space.2",
++				items = "center",
++				if card.state == "open"
++					then button("primary", locale.s("bots.card_take_over"), function()
++						resolve(card, "takeOver")
++					end)
++					else nil,
++				button(if card.state == "open" then "secondary" else "primary", locale.s("bots.card_im_done"), function()
++					resolve(card, "done")
++				end),
++				ui.div { grow = 1 },
++				button("ghost", locale.s("bots.card_skip"), function()
++					resolve(card, "skip")
++				end),
++			}
++			else nil,
++	}
+ end
+ 
++local BODIES: { [string]: (cards.Card) -> Node } = {
++	question = question,
++	approval = approval,
++	secret = secret,
++	draft = draft,
++	actionNeeded = action_needed,
++}
++
+ M.Card = ui.component(function(props: { card: cards.Card, head: Node? }): Node
+ 	local card = props.card
+ 	return ui.column {
+@@ -270,7 +376,7 @@ M.Card = ui.component(function(props: { card: cards.Card, head: Node? }): Node
+ 		rounded = "$radius.xl",
+ 		bg = "$zeron.secondary.bg",
+ 		props.head,
+-		body(card),
++		(BODIES[card.kind] or question)(card),
+ 	}
+ end)
+ 
+diff --git a/apps/zgx/ui/screens/bots/needs_you.luau b/apps/zgx/ui/screens/bots/needs_you.luau
+index 1694a08d7a4b45e9ccb216d0e78181dbb8f607f1..15ffc2feb0ee35bd71d4abb5b656c9efa6a60c79 100644
+--- a/apps/zgx/ui/screens/bots/needs_you.luau
++++ b/apps/zgx/ui/screens/bots/needs_you.luau
+@@ -1,4 +1,4 @@
+--- Needs you: every bot's open questions and approvals, newest first, each
++-- Needs you: every bot's open questions, approvals and steps, newest first, each
+ -- answered in place.
+ --
+ --   open()   show it
+@@ -35,17 +35,23 @@ local function bot_name(chat: string): string
+ 	return ""
+ end
+ 
++local KINDS: { [string]: { word: string, ink: string } } = {
++	question = { word = "bots.card_kind_question", ink = "$zeron.status.input" },
++	approval = { word = "bots.card_kind_approval", ink = "$zeron.status.approval" },
++	actionNeeded = { word = "bots.card_kind_action", ink = "$warning" },
++}
++
+ local function head(card: cards.Card): Node
+-	local approval = card.kind == "approval"
++	local kind = KINDS[card.kind] or KINDS.question
+ 	return ui.row {
+ 		w_full = true,
+ 		gap = "$space.2",
+ 		items = "center",
+ 		ui.text { bot_name(card.chatId), literal = true, weight = "$font.weight.medium" },
+ 		ui.text {
+-			locale.s(if approval then "bots.card_kind_approval" else "bots.card_kind_question"),
++			locale.s(kind.word),
+ 			text_size = "$font.size.sm",
+-			color = if approval then "$zeron.status.approval" else "$zeron.status.input",
++			color = kind.ink,
+ 		},
+ 		ui.div { grow = 1 },
+ 		ui.text { locale.ago_short(os.time() - card.createdAt // 1000), text_size = "$font.size.xs", color = "$text.tertiary", tabular = true },
+@@ -125,6 +131,7 @@ function M.view(): Node
+ 					chip("all", "bots.needs_you_all", of_kind("all")),
+ 					chip("question", "bots.needs_you_questions", of_kind("question")),
+ 					chip("approval", "bots.needs_you_approvals", of_kind("approval")),
++					chip("actionNeeded", "bots.needs_you_steps", of_kind("actionNeeded")),
+ 				},
+ 				ui.show(function(): boolean
+ 					return #listed:get() == 0
+diff --git a/apps/zgx/ui/screens/shell/sidebar.luau b/apps/zgx/ui/screens/shell/sidebar.luau
+index 53f3dd71c6ba932a607406e64022c993be5835fb..0d3bd08ba1dc3ddf2d13164acf01be34af787418 100644
+--- a/apps/zgx/ui/screens/shell/sidebar.luau
++++ b/apps/zgx/ui/screens/shell/sidebar.luau
+@@ -311,7 +311,7 @@ local NO_PROJECT = "none"
+ -- says which of "input" a session waiting on you is, an approval or a
+ -- question.
+ local asks = ui.shared("chat.asks", {} :: { [string]: string })
+-local ASKED: { [string]: string } = { approval = "approval", question = "input" }
++local ASKED: { [string]: string } = { approval = "approval", question = "input", actionNeeded = "input" }
+ local function persons_own(c: any): boolean
+ 	return c.child_kind == nil
+ end
+@@ -605,7 +605,7 @@ local bot_groups = ui.computed(function(): { ds.SidebarBotGroup }
+ 	local open = cards.open()
+ 	for i = #open, 1, -1 do
+ 		local card = open[i]
+-		waiting[card.chatId] = card.question or card.action
++		waiting[card.chatId] = card.question or card.action or card.step
+ 	end
+ 	local names = devices()
+ 	local out: { ds.SidebarBotGroup } = {}
+diff --git a/apps/zgx/ui/tests/bot_work_cards.test.luau b/apps/zgx/ui/tests/bot_work_cards.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..c922365ffb44a2dcd51eabc1ad39d48a6467a72b
+--- /dev/null
++++ b/apps/zgx/ui/tests/bot_work_cards.test.luau
+@@ -0,0 +1,81 @@
++local SIDE = "#sidebar"
++local ACTIONS = "#sidebar-actions"
++local NEEDS = 'role:dialog "Needs you"'
++local CHAT = "#chat-cards"
++
++local function shell(): any
++	local app = mount("shell_fixture.luau")
++	app:resize(1200, 900)
++	app:frames(30)
++	app:command("fixture.bot_work_cards")
++	app:frames(30)
++	app:click('#sidebar-tabs >> role:radio "Bots"')
++	app:frames(30)
++	return app
++end
++
++local function chat(): any
++	local app = mount("bot_card_fixture.luau")
++	app:resize(800, 900)
++	app:frames(10)
++	app:command("fixture.bot_work_cards")
++	app:frames(30)
++	return app
++end
++
++local function at(tree: string, text: string): number?
++	return string.find(tree, `"{text}"`, 1, true)
++end
++
++test("an action-needed card waits for you in the sidebar, on the Bots tab's badge and in Needs you; a draft doesn't", function()
++	local app = shell()
++	expect(at(app:tree(SIDE), "Waiting for you: Sign in to the GitHub CLI") ~= nil).to_be(true)
++	local tab = app:tree('#sidebar-tabs >> role:radio "Bots"')
++	expect(string.match(tab, '"Bots".-"(%d+)"')).to_be("1")
++	local actions = app:tree(ACTIONS)
++	expect(string.find(actions, '"1"', at(actions, "Needs you"), true) ~= nil).to_be(true)
++	app:click(`{ACTIONS} >> role:button "Needs you"`)
++	app:frames(30)
++	local list = app:tree(NEEDS)
++	expect(at(list, "Sign in to the GitHub CLI") ~= nil).to_be(true)
++	expect(at(list, "Upstream renamed releases_url.")).to_be_nil()
++	app:click(`{NEEDS} >> role:button "Take over"`)
++	app:frames(30)
++	expect(app:state("cards_calls")).to_be("s1:takeOver")
++	expect(at(app:tree(NEEDS), "Sign in to the GitHub CLI")).to_be_nil()
++	expect(at(app:tree(SIDE), "Waiting for you: Sign in to the GitHub CLI")).to_be_nil()
++end)
++
++test("a step taken over still offers I'm done and Skip, and either resolves it", function()
++	local app = chat()
++	app:click(`{CHAT} >> role:button "Take over"`)
++	app:frames(30)
++	expect(app:has(`{CHAT} >> role:button "Take over"`)).to_be(false)
++	app:click(`{CHAT} >> role:button "I'm done"`)
++	app:frames(30)
++	expect(app:state("cards_calls")).to_be("s1:takeOver,s1:done")
++	expect(at(app:tree(CHAT), "Done") ~= nil).to_be(true)
++	expect(app:has(`{CHAT} >> role:button "Skip"`)).to_be(false)
++end)
++
++test("the draft as you edited it is what Send sends", function()
++	local app = chat()
++	app:fill(`{CHAT} >> role:textbox "Title"`, "nightly: rebase 0056 onto feed_url")
++	app:fill(`{CHAT} >> role:textbox "Draft"`, "Upstream renamed releases_url to feed_url.")
++	app:frames(10)
++	app:click(`{CHAT} >> role:button "Send"`)
++	app:frames(30)
++	expect(app:state("cards_calls")).to_be("d1:send:nightly: rebase 0056 onto feed_url|Upstream renamed releases_url to feed_url.")
++	expect(at(app:tree(CHAT), "Sent") ~= nil).to_be(true)
++end)
++
++test("Discard and Skip resolve their cards", function()
++	local app = chat()
++	app:click(`{CHAT} >> role:button "Discard"`)
++	app:frames(30)
++	app:click(`{CHAT} >> role:button "Skip"`)
++	app:frames(30)
++	expect(app:state("cards_calls")).to_be("d1:discard,s1:skip")
++	expect(at(app:tree(CHAT), "Discarded") ~= nil).to_be(true)
++	expect(at(app:tree(CHAT), "Skipped") ~= nil).to_be(true)
++end)
+diff --git a/crates/engine/src/cards.rs b/crates/engine/src/cards.rs
+index 8225eb643aed71e83010410bb8d42a690cfe9a4b..e66e5fe4c2d638c9b3f024efee3e793c70a39f6d 100644
+--- a/crates/engine/src/cards.rs
++++ b/crates/engine/src/cards.rs
+@@ -37,6 +37,21 @@ pub enum Ask {
+         #[serde(default, skip_serializing_if = "Option::is_none")]
+         used_by: Option<String>,
+     },
++    Draft {
++        sort: String,
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        to: Option<String>,
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        title: Option<String>,
++        body: String,
++    },
++    ActionNeeded {
++        step: String,
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        title: Option<String>,
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        detail: Option<String>,
++    },
+ }
+ 
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+@@ -48,6 +63,11 @@ pub enum CardState {
+     Allowed { always: bool },
+     Denied,
+     Saved,
++    Sent,
++    Discarded,
++    TakenOver,
++    Done,
++    Skipped,
+ }
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+@@ -68,6 +88,7 @@ impl Card {
+     fn wake_id(&self) -> String {
+         let state = match self.state {
+             CardState::Dismissed => "dismissed",
++            CardState::TakenOver => "takenOver",
+             _ => "resolved",
+         };
+         format!("{}-{state}", self.id)
+@@ -95,6 +116,22 @@ impl Card {
+                  \"$(cat \"$ZERON_BOT_SECRETS/{name}\")\" (PowerShell: (Get-Content \"$env:ZERON_BOT_SECRETS\\{name}\")). \
+                  Never print it, and never put it in a reply, a file or memory."
+             ),
++            (Ask::Draft { sort, to, title, body }, CardState::Sent) => {
++                let to = to.as_deref().map(|to| format!(" ({to})")).unwrap_or_default();
++                let title = title.as_deref().map(|title| format!("Title: {title}\n\n")).unwrap_or_default();
++                format!(
++                    "The person approved your draft {sort}{to}. Send it now, exactly as they left it:\n\n{title}{body}"
++                )
++            }
++            (Ask::Draft { sort, .. }, _) => format!("The person discarded your draft {sort}. Don't send it."),
++            (Ask::ActionNeeded { step, .. }, CardState::TakenOver) => format!(
++                "The person took over this step: {step}. Leave it to them and don't touch it; they'll say when \
++                 they're done."
++            ),
++            (Ask::ActionNeeded { step, .. }, CardState::Skipped) => {
++                format!("The person skipped this step: {step}. Carry on without it.")
++            }
++            (Ask::ActionNeeded { step, .. }, _) => format!("The person did this step: {step}. Carry on."),
+         };
+         format!("[Zeron card {}] {said}", self.id)
+     }
+@@ -160,6 +197,11 @@ enum Outcome {
+     AllowOnce,
+     AlwaysAllow,
+     Save,
++    Send,
++    Discard,
++    TakeOver,
++    Done,
++    Skip,
+ }
+ 
+ #[derive(Deserialize)]
+@@ -169,6 +211,8 @@ struct Resolve {
+     outcome: Outcome,
+     answer: Option<String>,
+     value: Option<String>,
++    title: Option<String>,
++    body: Option<String>,
+ }
+ 
+ pub fn handles(method: &str) -> bool {
+@@ -273,7 +317,8 @@ impl Cards {
+         let asked = match &card.ask {
+             Ask::Question { question, .. } => Some(question),
+             Ask::Approval { action, .. } => Some(action),
+-            Ask::Secret { .. } => None,
++            Ask::ActionNeeded { step, .. } => Some(step),
++            Ask::Secret { .. } | Ask::Draft { .. } => None,
+         };
+         if let (true, Some(asked)) = (bot.notifications, asked) {
+             (lock(&self.inner.poster))(&bot.name, &format!("Waiting for you: {asked}"), Some(&card.chat_id));
+@@ -291,7 +336,7 @@ impl Cards {
+     fn resolve(&self, resolve: Resolve) -> Result<Value, String> {
+         self.change(|saved| {
+             let card = saved.cards.iter_mut().find(|c| c.id == resolve.card_id).ok_or("No such card")?;
+-            let state = match (&card.ask, &card.state, resolve.outcome) {
++            let state = match (&mut card.ask, &card.state, resolve.outcome) {
+                 (Ask::Question { .. }, CardState::Open | CardState::Dismissed, Outcome::Answer) => {
+                     let answer = resolve.answer.as_deref().map(str::trim).unwrap_or_default();
+                     if answer.is_empty() {
+@@ -311,6 +356,24 @@ impl Cards {
+                         .map_err(|error| format!("The secret couldn't be saved: {error}"))?;
+                     CardState::Saved
+                 }
++                (Ask::Draft { title, body, .. }, CardState::Open, Outcome::Send) => {
++                    if let Some(sent) = resolve.body.as_deref().map(str::trim) {
++                        if sent.is_empty() {
++                            return Err("A draft needs words to send".to_owned());
++                        }
++                        *body = sent.to_owned();
++                    }
++                    if let Some(sent) = resolve.title.as_deref().map(str::trim) {
++                        *title = Some(sent.to_owned()).filter(|t| !t.is_empty());
++                    }
++                    CardState::Sent
++                }
++                (Ask::Draft { .. }, CardState::Open, Outcome::Discard) => CardState::Discarded,
++                (Ask::ActionNeeded { .. }, CardState::Open, Outcome::TakeOver) => CardState::TakenOver,
++                (Ask::ActionNeeded { .. }, CardState::Open | CardState::TakenOver, Outcome::Done) => CardState::Done,
++                (Ask::ActionNeeded { .. }, CardState::Open | CardState::TakenOver, Outcome::Skip) => {
++                    CardState::Skipped
++                }
+                 (_, CardState::Open, _) => return Err("That card can't be answered that way".to_owned()),
+                 _ => return Err("That card was already answered".to_owned()),
+             };
+diff --git a/crates/engine/tests/bot_cards.rs b/crates/engine/tests/bot_cards.rs
+index 6479aa79046f687d6d68700daa51c9b48f6a9dac..614ba0247ba6885685275acc3d44c2236b50ea6f 100644
+--- a/crates/engine/tests/bot_cards.rs
++++ b/crates/engine/tests/bot_cards.rs
+@@ -237,3 +237,80 @@ async fn a_card_notifies_the_person_unless_its_bots_notifications_are_off() {
+     assert_eq!(quiet["notifications"], false, "{quiet}");
+     rig.core.sessions.shutdown().await;
+ }
++
++#[tokio::test]
++async fn a_draft_is_sent_as_the_person_left_it_or_discarded_and_either_wakes_the_bot() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.create_bot("Atlas").await;
++    let draft = |title: &str, body: &str| {
++        let tools = rig.tools(&atlas);
++        let args = json!({ "sort": "pull request", "to": "zeron-nightly · main", "title": title, "body": body });
++        async move { tools.call("offer_draft", args).await.unwrap()["card_id"].as_str().unwrap().to_owned() }
++    };
++
++    let pr = draft("nightly: rebase 0056", "Upstream renamed releases_url.").await;
++    let notes = draft("Release notes", "0.3.24 ships tonight.").await;
++    let listed = rig.rpc(methods::LIST_CARDS, json!({ "chatId": atlas })).await.unwrap();
++    assert_eq!(listed["cards"][1]["kind"], "draft");
++    assert_eq!(listed["cards"][1]["body"], "Upstream renamed releases_url.");
++    assert!(rig.posted.lock().unwrap().is_empty(), "a draft waits in its chat without a notification");
++
++    rig.rpc(
++        methods::RESOLVE_CARD,
++        json!({ "cardId": pr, "outcome": "send", "title": "nightly: rebase 0056 onto feed_url", "body": "Upstream renamed releases_url to feed_url." }),
++    )
++    .await
++    .unwrap();
++    let woke = rig.woken_with("feed_url.").await;
++    assert!(woke.contains("nightly: rebase 0056 onto feed_url"), "{woke}");
++    assert!(!woke.contains("Upstream renamed releases_url."), "the bot sends the edited draft, not its own: {woke}");
++    let sent = rig.rpc(methods::LIST_CARDS, json!({ "chatId": atlas })).await.unwrap();
++    assert_eq!(sent["cards"][1]["state"], "sent");
++    assert_eq!(sent["cards"][1]["body"], "Upstream renamed releases_url to feed_url.");
++
++    rig.rpc(methods::RESOLVE_CARD, json!({ "cardId": notes, "outcome": "discard" })).await.unwrap();
++    rig.woken_with("discarded your draft").await;
++    let again = rig.rpc(methods::RESOLVE_CARD, json!({ "cardId": notes, "outcome": "send" })).await;
++    assert!(again.unwrap_err().contains("already"));
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn an_action_needed_card_waits_in_needs_you_and_each_outcome_wakes_the_bot() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.create_bot("Atlas").await;
++    let step = |step: &str| {
++        let tools = rig.tools(&atlas);
++        let args = json!({ "title": "Computer · PC", "step": step, "detail": "PS> gh auth login" });
++        async move { tools.call("hand_over_step", args).await.unwrap()["card_id"].as_str().unwrap().to_owned() }
++    };
++    let resolve = |card: &str, outcome: &str| rig.rpc(methods::RESOLVE_CARD, json!({ "cardId": card, "outcome": outcome }));
++    let open_ids = || async { rig.needs_you().await.iter().map(|c| c["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>() };
++
++    let sign_in = step("Sign in to the GitHub CLI").await;
++    let captcha = step("Solve the captcha").await;
++    let token = step("Make a registry token").await;
++    assert_eq!(open_ids().await, [token.clone(), captcha.clone(), sign_in.clone()]);
++    assert_eq!(rig.needs_you().await[0]["kind"], "actionNeeded");
++    assert_eq!(
++        rig.posted.lock().unwrap()[0],
++        ("Atlas".to_owned(), "Waiting for you: Sign in to the GitHub CLI".to_owned(), Some(atlas.clone()))
++    );
++
++    resolve(&sign_in, "takeOver").await.unwrap();
++    rig.woken_with("took over this step: Sign in to the GitHub CLI").await;
++    assert_eq!(open_ids().await, [token.clone(), captcha.clone()]);
++    resolve(&sign_in, "done").await.unwrap();
++    rig.woken_with("did this step: Sign in to the GitHub CLI").await;
++
++    resolve(&captcha, "skip").await.unwrap();
++    rig.woken_with("skipped this step: Solve the captcha").await;
++    resolve(&token, "done").await.unwrap();
++    rig.woken_with("did this step: Make a registry token").await;
++    assert!(open_ids().await.is_empty());
++    assert!(resolve(&captcha, "done").await.unwrap_err().contains("already"));
++    assert!(resolve(&token, "send").await.unwrap_err().contains("already"));
++    rig.core.sessions.shutdown().await;
++}
+diff --git a/crates/mcp/src/tools/cards.rs b/crates/mcp/src/tools/cards.rs
+index a23252b83de835ec2a81a905276b670761812b71..37a932925fcc49436870e77ed8923ae944d05496 100644
+--- a/crates/mcp/src/tools/cards.rs
++++ b/crates/mcp/src/tools/cards.rs
+@@ -7,7 +7,10 @@ pub(super) const ASK_QUESTION: &str = "ask_question";
+ pub(super) const REQUEST_APPROVAL: &str = "request_approval";
+ pub(super) const REQUEST_SECRET: &str = "request_secret";
+ 
+-pub(super) const NAMES: [&str; 3] = [ASK_QUESTION, REQUEST_APPROVAL, REQUEST_SECRET];
++pub(super) const OFFER_DRAFT: &str = "offer_draft";
++pub(super) const HAND_OVER_STEP: &str = "hand_over_step";
++
++pub(super) const NAMES: [&str; 5] = [ASK_QUESTION, REQUEST_APPROVAL, REQUEST_SECRET, OFFER_DRAFT, HAND_OVER_STEP];
+ 
+ const ASK_DESCRIPTION: &str = "\
+ Only in a bot's chat. Ask the person a question as a card they answer when they can: it waits in their Needs \
+@@ -27,6 +30,17 @@ field. Never ask for one in your reply. What they type goes straight into this d
+ see it. Returns at once; when they save it, a new message in this chat headed [Zeron card …] says how to use it \
+ in a command (through $ZERON_BOT_SECRETS). Never print it or write it into a reply, a file or memory.";
+ 
++const DRAFT_DESCRIPTION: &str = "\
++Only in a bot's chat. Hand the person something you wrote for them to send (a pull request, a reply, an email) \
++as a draft card they can edit, then Send or Discard. Returns at once; what they chose comes later as a new \
++message in this chat, headed [Zeron card …], with the text as they left it. Send exactly that text, and only \
++once it says so.";
++
++const STEP_DESCRIPTION: &str = "\
++Only in a bot's chat. Hand the person a step only a human can do (sign in, solve a captcha, plug in a key) as \
++an action-needed card with Take over / I'm done / Skip. It waits in their Needs you list. Returns at once; each \
++choice comes later as a new message in this chat, headed [Zeron card …]. Carry on with what doesn't need it.";
++
+ pub(super) fn catalog() -> Vec<ToolDef> {
+     let text = |what: &str| json!({ "type": "string", "description": what });
+     vec![
+@@ -68,13 +82,47 @@ pub(super) fn catalog() -> Vec<ToolDef> {
+                 "required": ["name"]
+             }),
+         },
++        ToolDef {
++            name: OFFER_DRAFT,
++            description: DRAFT_DESCRIPTION,
++            input_schema: json!({
++                "type": "object",
++                "properties": {
++                    "sort": text("What it is, in a few words (\"pull request\", \"reply to Lan\")."),
++                    "to": text("Where it goes (\"zeron-nightly · feature → main\")."),
++                    "title": text("Its title or subject, when it has one."),
++                    "body": text("The text itself.")
++                },
++                "required": ["sort", "body"]
++            }),
++        },
++        ToolDef {
++            name: HAND_OVER_STEP,
++            description: STEP_DESCRIPTION,
++            input_schema: json!({
++                "type": "object",
++                "properties": {
++                    "step": text("What the person has to do, in one line."),
++                    "title": text("Where it happens (\"Computer · PC\")."),
++                    "detail": text("What they'll see there: a terminal's lines, a code to type.")
++                },
++                "required": ["step"]
++            }),
++        },
+     ]
+ }
+ 
+ impl Tools {
+     pub(super) async fn cards(&self, tool: &str, args: Value) -> Result<Value, String> {
+         let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty());
+-        let params = if tool == ASK_QUESTION {
++        let params = if tool == OFFER_DRAFT {
++            let sort = text("sort").ok_or("Say what the draft is")?;
++            let body = text("body").ok_or("A draft needs words")?;
++            json!({ "kind": "draft", "sort": sort, "to": text("to"), "title": text("title"), "body": body })
++        } else if tool == HAND_OVER_STEP {
++            let step = text("step").ok_or("Say what the person has to do")?;
++            json!({ "kind": "actionNeeded", "step": step, "title": text("title"), "detail": text("detail") })
++        } else if tool == ASK_QUESTION {
+             let question = text("question").ok_or("A question needs words")?;
+             let options: Vec<&str> = args
+                 .get("options")
+-- 
+2.50.1
+
