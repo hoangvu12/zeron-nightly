@@ -1,0 +1,477 @@
+From 9d72e9431d14e4e00e7aa349bdc7510d048518f7 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hoangvu12@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 23:12:11 +0000
+Subject: [PATCH] Routines: nightly memory tidy
+
+---
+ crates/engine/src/bot_memory.rs    |   6 +-
+ crates/engine/src/lib.rs           |   2 +
+ crates/engine/src/memory_tidy.rs   |  96 +++++++++++++
+ crates/engine/src/scheduled.rs     |  32 ++++-
+ crates/engine/tests/memory_tidy.rs | 219 +++++++++++++++++++++++++++++
+ 5 files changed, 351 insertions(+), 4 deletions(-)
+ create mode 100644 crates/engine/src/memory_tidy.rs
+ create mode 100644 crates/engine/tests/memory_tidy.rs
+
+diff --git a/crates/engine/src/bot_memory.rs b/crates/engine/src/bot_memory.rs
+index 2600815405ed8c6478984404ca43eee54c7f34a7..a2644dc71a4c5a363f17e7fa8cd125b2d9352bce 100644
+--- a/crates/engine/src/bot_memory.rs
++++ b/crates/engine/src/bot_memory.rs
+@@ -11,7 +11,7 @@ use crate::workspace_host::WorkspaceHost;
+ pub const REPO_NAME: &str = "zeron-bot-memory";
+ pub const CHECKOUTS: &str = "bot-memory";
+ pub const INDEX_CAP: usize = 200;
+-const INDEX: &str = "MEMORY.md";
++pub(crate) const INDEX: &str = "MEMORY.md";
+ const GIT_TIMEOUT: Duration = Duration::from_secs(60);
+ 
+ const README: &str = "# Zeron bot memory\n\nWhat Zeron's bots remember across chats: one folder per bot and `shared/` for all of them. \
+@@ -173,11 +173,11 @@ async fn fast_forward_unless_diverged(checkout: &Path) -> Result<(), String> {
+     Ok(())
+ }
+ 
+-fn path_arg(path: &Path) -> String {
++pub(crate) fn path_arg(path: &Path) -> String {
+     path.display().to_string()
+ }
+ 
+-async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
++pub(crate) async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+     let mut command = tokio::process::Command::new("git");
+     #[cfg(windows)]
+     {
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index a84465bc05888986f433958819a7f08c49ec0df8..f32aab4291978b1cd540da86710eb41c1fd95fe4 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -40,6 +40,7 @@ mod change_request_store;
+ mod bot_guard;
+ mod bot_memory;
+ mod bots;
++mod memory_tidy;
+ mod groups;
+ pub mod change_requests;
+ pub mod chat_search;
+@@ -567,6 +568,7 @@ impl EngineCore {
+             registry.clone(),
+             default_harness,
+             commands.clone(),
++            data_dir.join(bot_memory::CHECKOUTS),
+         );
+         scheduler.clone().spawn();
+         let chat_search = chat_search::ChatSearch::new(profile.store_root());
+diff --git a/crates/engine/src/memory_tidy.rs b/crates/engine/src/memory_tidy.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..67c7254783a0f3a0f0205c7e6c37eff335d9ed82
+--- /dev/null
++++ b/crates/engine/src/memory_tidy.rs
+@@ -0,0 +1,96 @@
++use std::path::Path;
++
++use chrono::Local;
++use zeron_proto::scheduled::{NOTHING_TO_REPORT, Schedule, ScheduledTask, Target};
++
++use crate::bot_memory::{INDEX, INDEX_CAP, git, path_arg};
++use crate::workspace_host::WorkspaceHost;
++
++pub const TASK_ID: &str = "memory-tidy";
++const TITLE: &str = "Memory tidy";
++const AT: &str = "03:00";
++
++fn prompt() -> String {
++    format!(
++        "Tidy the bots' memory. In your memory checkout, go through every folder's {INDEX} (each bot's folder and \
++         shared/):\n\n\
++         - Merge entries that say the same thing into one, keeping every source and the earliest added date.\n\
++         - Prune stale entries: ones a later entry replaced, about work that's finished, or no longer true.\n\
++         - Keep each {INDEX} under {INDEX_CAP} lines: move detail into the folder's topic files and link them \
++         (`[[topic.md]]`).\n\n\
++         Don't change what an entry says it remembers, and keep the topic files entries still link to. Commit it all \
++         as one change and `git push` (on a rejected push, `git pull` and push again). Unless something needs the \
++         person, answer with only {NOTHING_TO_REPORT}."
++    )
++}
++
++pub fn primary_chat_here(workspace: &WorkspaceHost, device_id: &str) -> Option<String> {
++    workspace.bot_memory_remote()?;
++    let primary = workspace.bots().into_iter().find(|bot| bot.primary)?;
++    let chat = workspace.chat(&primary.chat_id).ok().flatten()?;
++    (chat.device_id == device_id).then_some(primary.chat_id)
++}
++
++pub fn task(chat_id: &str, device_id: &str, now: i64) -> ScheduledTask {
++    let schedule = Schedule::Daily { time: AT.to_owned(), weekdays: Vec::new() };
++    ScheduledTask {
++        id: TASK_ID.to_owned(),
++        title: TITLE.to_owned(),
++        prompt: prompt(),
++        next_run_at: crate::scheduled::next_run(&schedule, &Local, now),
++        schedule,
++        target: Target::Chat { chat_id: chat_id.to_owned() },
++        device_id: device_id.to_owned(),
++        model: None,
++        access: None,
++        enabled: true,
++        paused_reason: None,
++        finished: false,
++        created_by_chat: Some(chat_id.to_owned()),
++        created_at: now,
++        updated_at: now,
++        revision: 1,
++        runs: Vec::new(),
++        last_chat_id: None,
++        blocked_until: None,
++        watch: None,
++    }
++}
++
++pub async fn census(workspace: &WorkspaceHost, scratch: &Path) -> String {
++    let counted = match workspace.bot_memory_remote() {
++        Some(remote) => index_lengths(&remote, scratch).await,
++        None => Err("memory isn't set up".to_owned()),
++    };
++    match counted {
++        Ok(lengths) => {
++            let over: Vec<String> = lengths
++                .into_iter()
++                .filter(|(_, lines)| *lines > INDEX_CAP)
++                .map(|(path, lines)| format!("- {path}: {lines} lines"))
++                .collect();
++            if over.is_empty() {
++                format!("Every {INDEX} is under the {INDEX_CAP}-line cap.")
++            } else {
++                format!("Over the {INDEX_CAP}-line cap now:\n\n{}", over.join("\n"))
++            }
++        }
++        Err(err) => format!("The indexes couldn't be counted before this run ({err}): count them in your checkout."),
++    }
++}
++
++async fn index_lengths(remote: &str, scratch: &Path) -> Result<Vec<(String, usize)>, String> {
++    std::fs::create_dir_all(scratch).map_err(|e| e.to_string())?;
++    let dir = tempfile::tempdir_in(scratch).map_err(|e| e.to_string())?;
++    let checkout = dir.path().join("repo");
++    git(scratch, &["clone", "-q", "--depth", "1", remote, &path_arg(&checkout)]).await?;
++    let mut lengths = Vec::new();
++    for entry in std::fs::read_dir(&checkout).map_err(|e| e.to_string())?.flatten() {
++        let folder = entry.file_name().to_string_lossy().into_owned();
++        if let Ok(text) = std::fs::read_to_string(entry.path().join(INDEX)) {
++            lengths.push((format!("{folder}/{INDEX}"), text.lines().count()));
++        }
++    }
++    lengths.sort();
++    Ok(lengths)
++}
+diff --git a/crates/engine/src/scheduled.rs b/crates/engine/src/scheduled.rs
+index 2692f1b984ef6a18a1f579bd6eaf7942cbd483a7..bef467293d232b847068220f4e9aa814e9847cb6 100644
+--- a/crates/engine/src/scheduled.rs
++++ b/crates/engine/src/scheduled.rs
+@@ -15,6 +15,7 @@ use zeron_proto::{AccessMode, ChatConfig, DoneStatus, HarnessId, SandboxLevel, S
+ 
+ use crate::agent_accounts::AgentAccounts;
+ use crate::commands::Commands;
++use crate::memory_tidy;
+ use crate::registry::HarnessRegistry;
+ use crate::sessions::SessionsEngine;
+ use crate::workspace_host::WorkspaceHost;
+@@ -486,6 +487,7 @@ pub struct Scheduler {
+     registry: Arc<HarnessRegistry>,
+     default_harness: HarnessId,
+     commands: Commands,
++    memory_root: PathBuf,
+     sending: Arc<Mutex<HashSet<String>>>,
+     checking: Arc<Mutex<HashSet<String>>>,
+ }
+@@ -500,6 +502,7 @@ impl Scheduler {
+         registry: Arc<HarnessRegistry>,
+         default_harness: HarnessId,
+         commands: Commands,
++        memory_root: PathBuf,
+     ) -> Self {
+         Self {
+             store,
+@@ -510,6 +513,7 @@ impl Scheduler {
+             registry,
+             default_harness,
+             commands,
++            memory_root,
+             sending: Arc::default(),
+             checking: Arc::default(),
+         }
+@@ -538,6 +542,7 @@ impl Scheduler {
+             for (chat, event) in happened {
+                 self.on_chat_event(&chat, event).await;
+             }
++            self.keep_memory_tidy();
+             let wait = self.look().await;
+             tokio::select! {
+                 c = chats.changed() => if c.is_err() { return },
+@@ -548,6 +553,26 @@ impl Scheduler {
+         }
+     }
+ 
++    fn keep_memory_tidy(&self) {
++        let device = &self.store.inner.device_id;
++        let kept = self.store.task(memory_tidy::TASK_ID);
++        match (memory_tidy::primary_chat_here(&self.workspace, device), kept) {
++            (Some(chat), None) => {
++                self.store.update_and_persist(|tasks| tasks.push(memory_tidy::task(&chat, device, now_ms())));
++            }
++            (Some(chat), Some(task)) if task.bound_chat() != Some(chat.as_str()) => {
++                self.store.update_task(memory_tidy::TASK_ID, |t| {
++                    t.target = Target::Chat { chat_id: chat };
++                    t.revision += 1;
++                });
++            }
++            (None, Some(_)) => {
++                let _ = self.store.delete(memory_tidy::TASK_ID);
++            }
++            _ => {}
++        }
++    }
++
+     /// One pass: settle runs, send held ones, start what's due. Answers how
+     /// long until the next.
+     pub async fn look(&self) -> Duration {
+@@ -833,7 +858,12 @@ impl Scheduler {
+         if self.doc_host.has_message(&chat, run_id) {
+             return Ok(true);
+         }
+-        let prompt = match &run.trigger {
++        let trigger = match &run.trigger {
++            Some(trigger) => Some(trigger.clone()),
++            None if task.id == memory_tidy::TASK_ID => Some(memory_tidy::census(&self.workspace, &self.memory_root).await),
++            None => None,
++        };
++        let prompt = match trigger {
+             Some(trigger) => format!("{}\n\n{trigger}", task.prompt),
+             None => task.prompt.clone(),
+         };
+diff --git a/crates/engine/tests/memory_tidy.rs b/crates/engine/tests/memory_tidy.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f5a1eecf6df959b8a28cb89c22011f63941c678a
+--- /dev/null
++++ b/crates/engine/tests/memory_tidy.rs
+@@ -0,0 +1,219 @@
++use std::path::{Path, PathBuf};
++use std::process::Command;
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use async_trait::async_trait;
++use futures::StreamExt;
++use futures::stream::BoxStream;
++use serde_json::{Value, json};
++use tokio::sync::mpsc;
++
++use zeron_engine::scheduled::Timing;
++use zeron_engine::{EngineCore, HarnessRegistry};
++use zeron_harness::{Harness, HarnessError, RunControls};
++use zeron_proto::scheduled::{RunStatus, ScheduledTask, Schedule, run_notice};
++use zeron_proto::{AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SteeringMode};
++use zeron_rpc::methods;
++
++const CHECKOUT: &str = "Your memory checkout: ";
++
++#[derive(Default)]
++struct Ledger {
++    prompts: Mutex<Vec<String>>,
++}
++
++fn sh(dir: &Path, script: &str) -> (bool, String) {
++    let out = Command::new("sh").arg("-c").arg(script).current_dir(dir).output().unwrap();
++    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
++    (out.status.success(), text)
++}
++
++struct TidyingAgent(Arc<Ledger>);
++
++fn over_cap_in(prompt: &str) -> Vec<String> {
++    prompt
++        .lines()
++        .filter_map(|line| line.strip_prefix("- ")?.split_once(": ").map(|(path, _)| path.to_owned()))
++        .filter(|path| path.ends_with("/MEMORY.md"))
++        .collect()
++}
++
++#[async_trait]
++impl Harness for TidyingAgent {
++    fn id(&self) -> HarnessId {
++        HarnessId::Mock
++    }
++    fn display_name(&self) -> &str {
++        "Tidying agent"
++    }
++    fn supports_steering(&self) -> bool {
++        false
++    }
++    fn steering_mode(&self) -> SteeringMode {
++        SteeringMode::TurnBoundary
++    }
++    fn reasoning_levels(&self) -> &[ReasoningLevel] {
++        &[]
++    }
++    fn deterministic_turn_end(&self) -> bool {
++        true
++    }
++    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
++        Ok(vec![])
++    }
++    async fn run(
++        &self,
++        request: RunRequest,
++        _controls: RunControls,
++    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
++        let ledger = self.0.clone();
++        let (tx, rx) = mpsc::channel(16);
++        tokio::spawn(async move {
++            let checkout = request
++                .system_instructions
++                .as_deref()
++                .and_then(|text| text.lines().find_map(|line| line.strip_prefix(CHECKOUT)))
++                .map(PathBuf::from);
++            let indexes = over_cap_in(&request.prompt);
++            if let (Some(checkout), false) = (checkout, indexes.is_empty()) {
++                for index in &indexes {
++                    let (ok, out) = sh(&checkout, &format!("awk '!seen[$0]++' {index} > tidy.tmp && mv tidy.tmp {index}"));
++                    assert!(ok, "{out}");
++                }
++                let (ok, out) = sh(&checkout, "git add -A && git commit -qm 'Tidy memory' && git push -q");
++                assert!(ok, "{out}");
++            }
++            ledger.prompts.lock().unwrap().push(request.prompt.clone());
++            let done = AgentEvent::Done {
++                status: DoneStatus::Completed,
++                result: None,
++                error: None,
++                session_id: Some("provider-session".into()),
++            };
++            let _ = tx.send(Ok(AgentEvent::TextDelta { text: "Tidied.".into() })).await;
++            let _ = tx.send(Ok(done)).await;
++        });
++        Ok(futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|e| (e, rx)) }).boxed())
++    }
++}
++
++struct Rig {
++    core: EngineCore,
++    ledger: Arc<Ledger>,
++}
++
++impl Rig {
++    fn new(dir: &Path) -> Self {
++        let ledger = Arc::new(Ledger::default());
++        let registry = HarnessRegistry::new();
++        registry.register(Arc::new(TidyingAgent(ledger.clone())));
++        let core = EngineCore::assemble(dir, Arc::new(registry), HarnessId::Mock, None).unwrap();
++        core.sessions.set_no_ipc_port();
++        core.scheduler.store.set_timing(Timing { tick: Duration::from_millis(100), settle_ms: 300, reattach_ms: 300 });
++        Self { core, ledger }
++    }
++
++    async fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
++        zeron_rpc::memory_client(self.core.rpc_service()).call(method, params).await.map_err(|e| e.to_string())
++    }
++
++    async fn create_bot(&self, name: &str) -> Value {
++        let reply = self.rpc(methods::CREATE_BOT, json!({ "name": name, "role": "Keep notes." })).await.unwrap();
++        reply["bot"].clone()
++    }
++
++    async fn tasks(&self) -> Vec<ScheduledTask> {
++        let listed = self.rpc(methods::LIST_SCHEDULED_TASKS, json!({})).await.unwrap();
++        serde_json::from_value(listed["tasks"].clone()).unwrap()
++    }
++
++    async fn until_tasks(&self, what: &str, check: impl Fn(&[ScheduledTask]) -> bool) -> Vec<ScheduledTask> {
++        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
++        loop {
++            let tasks = self.tasks().await;
++            if check(&tasks) {
++                return tasks;
++            }
++            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {what}: {tasks:?}");
++            tokio::time::sleep(Duration::from_millis(30)).await;
++        }
++    }
++}
++
++fn bare_repo(dir: &Path) -> PathBuf {
++    let remote = dir.join("remote.git");
++    assert!(Command::new("git").args(["init", "-q", "--bare", "-b", "main"]).arg(&remote).status().unwrap().success());
++    remote
++}
++
++fn push_from_outside(dir: &Path, remote: &Path, script: &str) {
++    let outside = dir.join(format!("outside-{}", uuid::Uuid::new_v4()));
++    let (ok, out) = sh(dir, &format!("git clone -q '{}' '{}'", remote.display(), outside.display()));
++    assert!(ok, "{out}");
++    let (ok, out) = sh(&outside, &format!("{script} && git add -A && git -c user.name=Owner -c user.email=o@o commit -qm outside && git push -q"));
++    assert!(ok, "{out}");
++}
++
++async fn set_up_memory(rig: &Rig, remote: &Path) {
++    rig.rpc(methods::SET_UP_BOT_MEMORY, json!({ "remote": remote.display().to_string() })).await.unwrap();
++}
++
++fn bound_to<'a>(tasks: &'a [ScheduledTask], chat: &str) -> Vec<&'a ScheduledTask> {
++    tasks.iter().filter(|task| task.bound_chat() == Some(chat)).collect()
++}
++
++#[tokio::test]
++async fn a_nightly_tidy_run_brings_an_over_cap_index_under_the_cap() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(&dir.path().join("engine"));
++    let remote = bare_repo(dir.path());
++    set_up_memory(&rig, &remote).await;
++    let atlas = rig.create_bot("Atlas").await;
++    let (atlas, folder) = (atlas["chatId"].as_str().unwrap().to_owned(), atlas["memoryFolder"].as_str().unwrap().to_owned());
++    push_from_outside(
++        dir.path(),
++        &remote,
++        &format!(
++            "mkdir -p {folder} && (for n in $(seq 1 150); do echo \"- note $n\"; done; for n in $(seq 1 100); do echo \"- note $n\"; done) > {folder}/MEMORY.md \
++             && printf -- '- shared note\\n- shared note\\n' > shared/MEMORY.md"
++        ),
++    );
++
++    let tasks = rig.until_tasks("the tidy routine", |tasks| bound_to(tasks, &atlas).len() == 1).await;
++    let tidy = bound_to(&tasks, &atlas)[0].clone();
++    assert!(matches!(tidy.schedule, Schedule::Daily { .. }), "{tidy:?}");
++    rig.core.scheduler.store.set_next_run(&tidy.id, chrono::Utc::now().timestamp_millis() - 1);
++    rig.until_tasks("the tidy run to complete", |tasks| {
++        tasks.iter().any(|t| t.id == tidy.id && t.runs.last().is_some_and(|run| run.status == RunStatus::Completed))
++    })
++    .await;
++
++    let prompt = rig.ledger.prompts.lock().unwrap().iter().find(|p| run_notice(p).is_some()).cloned().unwrap();
++    assert_eq!(over_cap_in(&prompt), [format!("{folder}/MEMORY.md")], "only the over-cap index is named: {prompt}");
++    let (ok, index) = sh(&remote, &format!("git show main:{folder}/MEMORY.md"));
++    assert!(ok, "{index}");
++    let lines: Vec<&str> = index.lines().collect();
++    assert!(lines.len() <= 200, "{} lines", lines.len());
++    assert!(lines.contains(&"- note 1") && lines.contains(&"- note 150"), "{index}");
++    let (_, author) = sh(&remote, "git log -1 --format=%an main");
++    assert_eq!(author.trim(), "Atlas");
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn the_tidy_routine_exists_once_a_primary_bot_and_the_memory_repo_do_and_follows_the_primary() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(&dir.path().join("engine"));
++    let atlas = rig.create_bot("Atlas").await["chatId"].as_str().unwrap().to_owned();
++    tokio::time::sleep(Duration::from_millis(500)).await;
++    assert!(rig.tasks().await.is_empty(), "no memory repo, no tidy");
++
++    set_up_memory(&rig, &bare_repo(dir.path())).await;
++    rig.until_tasks("the tidy routine on Atlas", |tasks| tasks.len() == 1 && bound_to(tasks, &atlas).len() == 1).await;
++
++    let scout = rig.create_bot("Scout").await["chatId"].as_str().unwrap().to_owned();
++    rig.rpc(methods::SET_PRIMARY_BOT, json!({ "chatId": scout })).await.unwrap();
++    rig.until_tasks("the tidy routine on Scout", |tasks| tasks.len() == 1 && bound_to(tasks, &scout).len() == 1).await;
++    rig.core.sessions.shutdown().await;
++}
+-- 
+2.50.1
+

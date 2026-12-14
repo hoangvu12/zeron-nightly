@@ -1,0 +1,1425 @@
+From 78a788e2947a36b76ffa67d47396da7373ba9e8d Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Sun, 13 Dec 2026 22:17:05 +0000
+Subject: [PATCH] Talk: reply to and copy a message in a bot or group chat
+
+---
+ apps/zgx/src/chat.rs                  |  28 ++-
+ apps/zgx/ui/assets/icons/ui/reply.svg |   1 +
+ apps/zgx/ui/chat_fixture.luau         |  34 +++-
+ apps/zgx/ui/ds/composer_cargo.luau    |  42 +++-
+ apps/zgx/ui/ds/icon.luau              |   1 +
+ apps/zgx/ui/ds/icon_svgs.luau         |   1 +
+ apps/zgx/ui/ds/locale_en.luau         |   4 +
+ apps/zgx/ui/ds/reply.luau             | 123 ++++++++++++
+ apps/zgx/ui/ds/transcript.luau        | 273 ++++++++++++++++++--------
+ apps/zgx/ui/ds/user_message.luau      | 138 ++++++-------
+ apps/zgx/ui/locales/en.json           |   6 +
+ apps/zgx/ui/locales/zh-Hans.json      |   6 +
+ apps/zgx/ui/screens/chat/carried.luau |   8 +-
+ apps/zgx/ui/screens/chat/session.luau |  17 ++
+ apps/zgx/ui/screens/chat/shared.luau  |  11 ++
+ apps/zgx/ui/tests/talk.test.luau      | 126 ++++++++++++
+ crates/engine/tests/bots.rs           |  42 +++-
+ crates/proto/src/lib.rs               |   1 +
+ crates/proto/src/reply.rs             |  47 +++++
+ 19 files changed, 750 insertions(+), 159 deletions(-)
+ create mode 100644 apps/zgx/ui/assets/icons/ui/reply.svg
+ create mode 100644 apps/zgx/ui/ds/reply.luau
+ create mode 100644 apps/zgx/ui/tests/talk.test.luau
+ create mode 100644 crates/proto/src/reply.rs
+
+diff --git a/apps/zgx/src/chat.rs b/apps/zgx/src/chat.rs
+index 3e57cd7421b0d1899e614f8de3de8cd802049286..45d97828fefda94215ad813a5982c3eff8ab1a82 100644
+--- a/apps/zgx/src/chat.rs
++++ b/apps/zgx/src/chat.rs
+@@ -915,13 +915,15 @@ struct Pending {
+ impl Pending {
+     fn value(&self) -> Value {
+         // (Its passages as chips, as the sent message shows them.)
+-        let (words, chats) = split_chats(&self.words);
++        let (reply, words) = split_reply(&self.words);
++        let (words, chats) = split_chats(words);
+         let (words, comments) = split_comments(&words);
+         let (words, quotes) = split_quotes(&words);
+         let (words, picks) = split_annotations(&words);
+         Value::record([
+             ("id", Value::from(self.id.as_str())),
+             ("role", Value::from("user")),
++            ("reply", reply),
+             ("text", Value::from(words.as_str())),
+             ("attachments", carried_value(&self.paths, &quotes, &picks, &comments, &chats)),
+             ("waiting", Value::from(self.waiting)),
+@@ -5889,6 +5891,7 @@ pub(crate) fn message(entry: &Json, model: Option<&str>) -> Option<Value> {
+             let sender = sender.as_ref().map_or(Value::Nil, |(from, _)| {
+                 Value::record([("chat", Value::from(from.chat_id.as_str())), ("title", Value::from(from.title.as_str()))])
+             });
++            let (reply, body) = split_reply(body);
+             let (words, mut paths) = split_attachments(body);
+             // (An Appshot's context isn't what the person said: its picture
+             // says which app instead.)
+@@ -5916,6 +5919,7 @@ pub(crate) fn message(entry: &Json, model: Option<&str>) -> Option<Value> {
+                 ("at", stamp(created as i64).map_or(Value::Nil, |at| Value::from(at.as_str()))),
+                 ("copy", copy_value(&words)),
+                 ("sender", sender),
++                ("reply", reply),
+             ]))
+         }
+         "assistant" => {
+@@ -6024,6 +6028,13 @@ fn single_line(text: &str) -> String {
+     text.split_whitespace().collect::<Vec<_>>().join(" ")
+ }
+ 
++fn split_reply(text: &str) -> (Value, &str) {
++    match zeron_proto::reply::split_reply(text) {
++        Some((quote, words)) => (Value::record([("who", Value::from(quote.who)), ("text", Value::from(quote.text.as_str()))]), words),
++        None => (Value::Nil, text),
++    }
++}
++
+ /// What a message's copy action copies; nil (no action) with nothing to copy.
+ fn copy_value(text: &str) -> Value {
+     if text.trim().is_empty() { Value::Nil } else { Value::from(text) }
+@@ -9251,6 +9262,21 @@ mod tests {
+         assert!(is(m.field("text"), typed));
+     }
+ 
++    #[test]
++    fn a_reply_shows_its_words_under_the_quote_it_answers() {
++        let sent = "Replying to Atlas:\n> The refresh token is read first.\n>\n> Then saved.\n\nDoes logout have the same bug?";
++        let m = message(&json!({ "id": "u", "role": "user", "parts": [{ "kind": "text", "id": "t", "text": sent }] }), None).unwrap();
++        let is = |v: Option<&Value>, want: &str| matches!(v, Some(Value::Str(s)) if s.as_ref() == want);
++        assert!(is(m.field("text"), "Does logout have the same bug?"));
++        assert!(is(m.field("copy"), "Does logout have the same bug?"));
++        let reply = m.field("reply").unwrap();
++        assert!(is(reply.field("who"), "Atlas"));
++        assert!(is(reply.field("text"), "The refresh token is read first.\n\nThen saved."));
++        let plain = message(&json!({ "id": "u", "role": "user", "parts": [{ "kind": "text", "id": "t", "text": "Replying to Atlas: thanks" }] }), None).unwrap();
++        assert!(plain.field("reply").is_none_or(|r| matches!(r, Value::Nil)));
++        assert!(is(plain.field("text"), "Replying to Atlas: thanks"));
++    }
++
+     /// Chats attached travel in a block after the words (carried.luau
+     /// `with_chats`): the sent message shows each as a card, with its
+     /// agent's mark when the chat is known, and the words without them. A
+diff --git a/apps/zgx/ui/assets/icons/ui/reply.svg b/apps/zgx/ui/assets/icons/ui/reply.svg
+new file mode 100644
+index 0000000000000000000000000000000000000000..633ed13ea0914bfdaf1fa9f9c93b22f3c2e4b520
+--- /dev/null
++++ b/apps/zgx/ui/assets/icons/ui/reply.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 6.5 4.5 11.5l5 5"/><path d="M4.5 11.5H14a5.5 5.5 0 0 1 5.5 5.5v1"/></svg>
+diff --git a/apps/zgx/ui/chat_fixture.luau b/apps/zgx/ui/chat_fixture.luau
+index 14cbd870fc457f2ab80f6786cd1409ae5db687be..32a5068f3bc66ecdadfac49bcd5206017e10c95a 100644
+--- a/apps/zgx/ui/chat_fixture.luau
++++ b/apps/zgx/ui/chat_fixture.luau
+@@ -349,13 +349,16 @@ do
+ 				{ chatId = "atlas", name = "Atlas", role = "", createdAt = 1 },
+ 				{ chatId = "patchy", name = "Patchy", role = "", createdAt = 2 },
+ 			}
++			require("@account/groups").now:set {
++				{ chatId = "s2", name = "Nightly plan", members = { "atlas", "patchy" }, lead = "atlas", seats = {}, createdAt = 1 },
++			}
+ 			store.messages:set {
+-				{ id = "g0", role = "user", text = "What breaks in 0.4?" },
+-				{ id = "group.said.atlas.1", role = "group", speech = "said", bot = "atlas", text = "The updater moves." },
++				{ id = "g0", role = "user", text = "What breaks in 0.4?", copy = "What breaks in 0.4?" },
++				{ id = "group.said.atlas.1", role = "group", speech = "said", bot = "atlas", text = "The updater moves.", copy = "The updater moves." },
+ 				{ id = "group.passed.patchy.2", role = "group", speech = "passed", bot = "patchy", text = "" },
+ 				{ id = "group.passed.atlas.3", role = "group", speech = "passed", bot = "atlas", text = "" },
+ 				{ id = "group.ended..4", role = "group", speech = "ended", bot = "", text = "" },
+-				{ id = "group.wrapup.atlas.5", role = "group", speech = "wrapup", bot = "atlas", text = "Ship Monday. Patchy rebases 0072." },
++				{ id = "group.wrapup.atlas.5", role = "group", speech = "wrapup", bot = "atlas", text = "Ship Monday. Patchy rebases 0072.", copy = "Ship Monday. Patchy rebases 0072." },
+ 			}
+ 		end,
+ 	}
+@@ -3027,7 +3030,7 @@ local function bot_turn(bot: boolean)
+ 	local now = ui.now() / 1000
+ 	local thought = { id = "bc-r", kind = "thought", verb = "Thought for 2s", call = "Saving happens after the read.", prose = true, started_at_ms = 1, ended_at_ms = 2 }
+ 	local edit = { id = "bc-x1", kind = "edit", verb = "Edited", target = "refresh.ts", added = 12, removed = 4, started_at_ms = 1, ended_at_ms = 2 }
+-	store.messages:push { id = "bc-q", role = "user", text = "Login fails after the token refresh. Fix it and run the tests." }
++	store.messages:push { id = "bc-q", role = "user", text = "Login fails after the token refresh. Fix it and run the tests.", copy = "Login fails after the token refresh. Fix it and run the tests." }
+ 	store.messages:push {
+ 		id = "bc-a",
+ 		role = "assistant",
+@@ -3058,6 +3061,7 @@ ui.command {
+ 		table.insert(blocks, { id = "d:bc-m", kind = "delegated", what = "message", live = false, tasks = { { title = "Lint", chat = "lint1", pending = false } } })
+ 		store.messages:set_key({ n, "blocks" }, blocks)
+ 		store.messages:set_key({ n, "streaming" }, false)
++		store.messages:set_key({ n, "copy" }, blocks[1].text)
+ 		publish("s1", { running = false, settled_turn = "t-bot" })
+ 		store.messages:push { id = "bc-from", role = "user", text = "Approved, one naming nit.", sender = { chat = "lint1", title = "Lint" } }
+ 		store.messages:push {
+@@ -3066,11 +3070,33 @@ ui.command {
+ 			model = "Opus",
+ 			text = "",
+ 			at = "Dec 14, 9:12 AM",
++			copy = "Fixed: refresh.ts now saves first, then reads. All 48 tests pass, and Lint approved the change.",
+ 			blocks = { { id = "bc-t2", kind = "text", text = "Fixed: refresh.ts now saves first, then reads. All 48 tests pass, and Lint approved the change." } },
+ 			changes = { files = { { path = "auth/refresh.ts", added = 12, removed = 4 } }, tests = { ok = true, passed = 48, failed = 0 } },
+ 		}
+ 	end,
+ }
++ui.command {
++	id = "bot_reply_answered",
++	title = "The owner replied to the bot's first message, and the bot answered",
++	run = function()
++		store.messages:push {
++			id = "bc-r1",
++			role = "user",
++			text = "Does logout have the same bug?",
++			copy = "Does logout have the same bug?",
++			reply = { who = "Atlas", text = "The refresh token is read before the new one is saved. I'll fix the order and run the tests." },
++		}
++		store.messages:push {
++			id = "bc-r2",
++			role = "assistant",
++			model = "Opus",
++			text = "",
++			copy = "No. Logout clears both tokens and never reads the old one.",
++			blocks = { { id = "bc-t3", kind = "text", text = "No. Logout clears both tokens and never reads the old one." } },
++		}
++	end,
++}
+ 
+ return ui.overlay {
+ 	w_full = true,
+diff --git a/apps/zgx/ui/ds/composer_cargo.luau b/apps/zgx/ui/ds/composer_cargo.luau
+index 130ec14a299416fb5fd1153a2d92c125097cf621..bd59d3272a08e2aba7ed7da5b66baf501c16013e 100644
+--- a/apps/zgx/ui/ds/composer_cargo.luau
++++ b/apps/zgx/ui/ds/composer_cargo.luau
+@@ -35,11 +35,12 @@ local FileIcon = require("@self/file_icons")
+ local FadeText = require("@self/fade_text")
+ local control = require("@self/control")
+ local locale = require("@self/locale")
++local Reply = require("@self/reply")
+ 
+ local M = {}
+ 
+ -- ("comment": a review comment left on a file.)
+-export type Kind = "image" | "file" | "text" | "annotation" | "comment" | "appshot"
++export type Kind = "image" | "file" | "text" | "annotation" | "comment" | "appshot" | "reply"
+ export type Item = {
+ 	id: string,
+ 	kind: Kind,
+@@ -60,6 +61,7 @@ export type Item = {
+ 	html: string?,
+ 	-- A quoted passage, whole: its card shows it.
+ 	quote: string?,
++	who: string?,
+ 	-- An Appshot (screens/chat/appshots): its picture is `src`, its app's
+ 	-- icon `icon`; what the host writes of it rides in `appshot`.
+ 	icon: string?,
+@@ -721,7 +723,23 @@ end
+ -- The strip: the chips, wrapping; past eight, six and "+N more"; opened,
+ -- "Show less" where that was.
+ M.Strip = ui.component(function(props: Props): Node
+-	local all = props.items
++	local all = ui.computed(function(): { Item }
++		local out: { Item } = {}
++		for _, it in props.items:get() do
++			if it.kind ~= "reply" then
++				table.insert(out, it)
++			end
++		end
++		return out
++	end)
++	local replying = ui.computed(function(): Item?
++		for _, it in props.items:get() do
++			if it.kind == "reply" then
++				return it
++			end
++		end
++		return nil
++	end)
+ 	local opened = ui.use_state(false)
+ 	local FOLD = "\0fold"
+ 	local function folds(): boolean
+@@ -767,7 +785,7 @@ M.Strip = ui.component(function(props: Props): Node
+ 			return item
+ 		end)
+ 	end
+-	return ui.row {
++	local chips = ui.row {
+ 		w_full = true,
+ 		flex_wrap = true,
+ 		items = "center",
+@@ -820,6 +838,24 @@ M.Strip = ui.component(function(props: Props): Node
+ 			exit = { opacity = 0, duration = 120, ease = "outCubic" },
+ 		}),
+ 	}
++	return ui.column {
++		w_full = true,
++		ui.presence(function(): string?
++			local r = replying:get()
++			return if r then r.id else nil
++		end, function(): Node
++			local r = replying:peek() :: Item
++			local on_remove = props.on_remove
++			return Reply.Strip({ name = r.name, quote = r.quote or "" }, if on_remove
++				then function()
++					on_remove(r.id)
++				end
++				else nil)
++		end, { w_full = true }),
++		ui.show(function(): boolean
++			return #all:get() > 0
++		end, chips),
++	}
+ end)
+ 
+ return M
+diff --git a/apps/zgx/ui/ds/icon.luau b/apps/zgx/ui/ds/icon.luau
+index 270963733773dcb271342cf7e85906177bdc599a..5db9b1965fbbc87d12be07e8ed7ef361767e1c4e 100644
+--- a/apps/zgx/ui/ds/icon.luau
++++ b/apps/zgx/ui/ds/icon.luau
+@@ -11,6 +11,7 @@ export type Name =
+ 	| "close"
+ 	| "close-thin"
+ 	| "copy"
++	| "reply"
+ 	| "more-horizontal"
+ 	| "pen"
+ 	| "refresh"
+diff --git a/apps/zgx/ui/ds/icon_svgs.luau b/apps/zgx/ui/ds/icon_svgs.luau
+index 0776bf6453c6248dc332bcd1e85033209fcd5124..b5c618f796da8c7147163836c36ef5c1a8caa8fa 100644
+--- a/apps/zgx/ui/ds/icon_svgs.luau
++++ b/apps/zgx/ui/ds/icon_svgs.luau
+@@ -137,6 +137,7 @@ return {
+ 	["remote-server"] = [==[<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke-width="1.5" class="solar solar-global-linear"><path d="M22 12C22 13.3132 21.7413 14.6136 21.2388 15.8268C20.7362 17.0401 19.9997 18.1425 19.0711 19.0711C18.1425 19.9997 17.0401 20.7362 15.8268 21.2388C14.6136 21.7413 13.3132 22 12 22C10.6868 22 9.38642 21.7413 8.17317 21.2388C6.95991 20.7362 5.85752 19.9997 4.92893 19.0711C4.00035 18.1425 3.26375 17.0401 2.7612 15.8268C2.25866 14.6136 2 13.3132 2 12C2 10.6868 2.25866 9.38642 2.76121 8.17316C3.26375 6.95991 4.00035 5.85752 4.92893 4.92893C5.85752 4.00035 6.95991 3.26375 8.17317 2.7612C9.38642 2.25866 10.6868 2 12 2C13.3132 2 14.6136 2.25866 15.8268 2.76121C17.0401 3.26375 18.1425 4.00035 19.0711 4.92893C19.9997 5.85752 20.7362 6.95991 21.2388 8.17317C21.7413 9.38642 22 10.6868 22 12L22 12Z" stroke="currentColor" stroke-linecap="round"/>
+ <path d="M16 12C16 13.3132 15.8965 14.6136 15.6955 15.8268C15.4945 17.0401 15.1999 18.1425 14.8284 19.0711C14.457 19.9997 14.016 20.7362 13.5307 21.2388C13.0454 21.7413 12.5253 22 12 22C11.4747 22 10.9546 21.7413 10.4693 21.2388C9.98396 20.7362 9.54301 19.9997 9.17157 19.0711C8.80014 18.1425 8.5055 17.0401 8.30448 15.8268C8.10346 14.6136 8 13.3132 8 12C8 10.6868 8.10346 9.38642 8.30448 8.17316C8.5055 6.95991 8.80014 5.85752 9.17157 4.92893C9.54301 4.00035 9.98396 3.26375 10.4693 2.7612C10.9546 2.25866 11.4747 2 12 2C12.5253 2 13.0454 2.25866 13.5307 2.76121C14.016 3.26375 14.457 4.00035 14.8284 4.92893C15.1999 5.85752 15.4945 6.95991 15.6955 8.17317C15.8965 9.38642 16 10.6868 16 12L16 12Z" stroke="currentColor" stroke-linecap="round"/>
+ <path d="M2 12H22" stroke="currentColor" stroke-linecap="round"/></svg>]==],
++	["reply"] = [==[<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 6.5 4.5 11.5l5 5"/><path d="M4.5 11.5H14a5.5 5.5 0 0 1 5.5 5.5v1"/></svg>]==],
+ 	["restart"] = [==[<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M19.25 3.75V7.75H15.25"/><path d="M20.186 10.9688C20.2281 11.3066 20.2498 11.6508 20.2498 12C20.2498 16.5563 16.5562 20.25 11.9998 20.25C9.32325 20.25 6.88871 18.9754 5.36768 17"/><path d="M3.81383 13.0312C3.7717 12.6934 3.75 12.3492 3.75 12C3.75 7.44365 7.44365 3.75 12 3.75C14.6766 3.75 17.1111 5.02463 18.6322 7"/></g></svg>]==],
+ 	["scissors"] = [==[<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="6.5" cy="17.5" r="3"/><circle cx="17.5" cy="17.5" r="3"/><path stroke-linecap="round" d="M8.6 15.4L19 3M15.4 15.4L5 3"/></g></svg>]==],
+ 	["search"] = [==[<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4.5 4.5"/></svg>]==],
+diff --git a/apps/zgx/ui/ds/locale_en.luau b/apps/zgx/ui/ds/locale_en.luau
+index 88701ed15fc63a641049db51d1db980c7f62d047..3ecdcc230790773f8f6eff2b14e35b6496044925 100644
+--- a/apps/zgx/ui/ds/locale_en.luau
++++ b/apps/zgx/ui/ds/locale_en.luau
+@@ -636,6 +636,10 @@ return {
+ 	["ds.transcript.group_seat_speaking"] = "{name}, answering",
+ 	["ds.transcript.group_seat_listening"] = "{name}, listening",
+ 	["ds.transcript.group_seat_passed"] = "{name}, passed",
++	["ds.reply.reply"] = "Reply",
++	["ds.reply.replying_to"] = "Replying to",
++	["ds.reply.cancel"] = "Don't reply",
++	["ds.reply.you"] = "You",
+ 	["ds.transcript.several_messages"] = "Several messages",
+ 	["ds.transcript.two_names"] = "{first} and {final}",
+ 	["ds.transcript.n_messages"] = "{n} messages",
+diff --git a/apps/zgx/ui/ds/reply.luau b/apps/zgx/ui/ds/reply.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..005475f20b215f19e5d3c7f9f71bc712e2ee4c59
+--- /dev/null
++++ b/apps/zgx/ui/ds/reply.luau
+@@ -0,0 +1,123 @@
++local Icon = require("@self/icon")
++local Quote = require("@self/quote")
++local control = require("@self/control")
++local locale = require("@self/locale")
++
++local M = {}
++
++export type Reply = { who: string, text: string }
++export type Action = { label: string, icon: () -> Icon.Name, on_click: () -> () }
++
++local EXCERPT = 34
++local BUTTON = 28
++
++function M.excerpt(text: string): string
++	return Quote.excerpt(text, EXCERPT)
++end
++
++function M.with_reply(words: string, r: Reply?): string
++	if not r then
++		return words
++	end
++	local lines: { string } = {}
++	for line in string.gmatch(string.gsub(r.text, "%s+$", "") .. "\n", "(.-)\r?\n") do
++		table.insert(lines, if line == "" then ">" else `> {line}`)
++	end
++	return `Replying to {r.who}:\n{table.concat(lines, "\n")}\n\n{words}`
++end
++
++function M.QuoteLine(text: string, mine: boolean): Node
++	return ui.row {
++		class = "reply-quote",
++		w_full = true,
++		justify = if mine then "end" else "start",
++		px = "$space.3",
++		pb = "$space.2",
++		ui.row {
++			gap = "$space.2",
++			items = "center",
++			min_w = 0,
++			max_w = "80%",
++			text_size = "$font.size.sm",
++			color = "$text.secondary",
++			selectable = false,
++			ui.div { aria_hidden = true, Icon { name = "reply", size = 14 } },
++			ui.text { M.excerpt(text), literal = true, truncate = true },
++		},
++	}
++end
++
++function M.Actions(shown: () -> boolean, actions: { Action }): Node
++	local buttons: { Node } = {}
++	for _, a in actions do
++		table.insert(buttons, ui.button {
++			label = a.label,
++			tooltip = a.label,
++			w = BUTTON,
++			h = BUTTON,
++			p = 0,
++			items = "center",
++			justify = "center",
++			rounded = "$radius.md",
++			bg = "#00000000",
++			color = "$text.secondary",
++			hover = { bg = "$zeron.secondary.bg", color = "$text.primary" },
++			active = { bg = "$zeron.secondary.hover" },
++			focus = control.ring,
++			cursor = "pointer",
++			on_click = a.on_click,
++			Icon { name = a.icon, size = 16 },
++		})
++	end
++	return ui.row {
++		w = BUTTON * #actions,
++		h = BUTTON,
++		shrink = 0,
++		selectable = false,
++		ui.presence(function(): string?
++			return if shown() then "shown" else nil
++		end, function(): Node
++			return ui.row { class = "talk-actions", items = "center", table.unpack(buttons) }
++		end, { enter = { opacity = { 0, 1 }, duration = 150 } }),
++	}
++end
++
++function M.Strip(r: { name: string, quote: string }, on_close: (() -> ())?): Node
++	return ui.row {
++		class = "reply-strip",
++		w_full = true,
++		items = "center",
++		gap = "$space.2",
++		px = "$zeron.composer.chip.inset",
++		pt = "$zeron.composer.chip.top",
++		text_size = "$font.size.sm",
++		color = "$text.secondary",
++		selectable = false,
++		ui.div { aria_hidden = true, Icon { name = "reply", size = 14 } },
++		ui.text { locale.t("ds.reply.replying_to"), shrink = 0 },
++		ui.text { r.name, literal = true, shrink = 0, color = "$text.primary", weight = "$font.weight.medium" },
++		ui.text { `· {M.excerpt(r.quote)}`, literal = true, truncate = true, min_w = 0, grow = 1 },
++		if on_close
++			then ui.button {
++				label = locale.t("ds.reply.cancel"),
++				tooltip = locale.s("ds.reply.cancel"),
++				w = 24,
++				h = 24,
++				p = 0,
++				shrink = 0,
++				items = "center",
++				justify = "center",
++				rounded = "$radius.md",
++				bg = "#00000000",
++				color = "$text.secondary",
++				hover = { bg = "$hover", color = "$text.primary" },
++				focus = control.ring,
++				cursor = "pointer",
++				on_click = on_close,
++				Icon { name = "close", size = 12 },
++			}
++			else nil,
++	}
++end
++
++return M
+diff --git a/apps/zgx/ui/ds/transcript.luau b/apps/zgx/ui/ds/transcript.luau
+index edbc4eff0697601b578623378b0d35ff52e649e3..7b8ed057563687c995c422bb7d9ce83c21662567 100644
+--- a/apps/zgx/ui/ds/transcript.luau
++++ b/apps/zgx/ui/ds/transcript.luau
+@@ -62,6 +62,7 @@ local Mark = require("@self/mark")
+ local glass = require("@self/glass")
+ local control = require("@self/control")
+ local Quote = require("@self/quote")
++local Reply = require("@self/reply")
+ local SelectionMenu = require("@self/selection_menu")
+ local Rail = require("@self/rail")
+ local Compaction = require("@self/compaction")
+@@ -132,6 +133,7 @@ export type Message = {
+ 	to_mark: Mark.Name?,
+ 	-- A person's that another chat sent: which, and its title when it was sent.
+ 	sender: { chat: string, title: string }?,
++	reply: Reply.Reply?,
+ 	changes: BotChat.Changes?,
+ 	-- A compaction's (role "compaction", or a block of kind "compaction").
+ 	pre: number?,
+@@ -243,6 +245,8 @@ export type Props = {
+ 	speaker: ((bot: string) -> { name: string, look: Character.Look }?)?,
+ 	bot: (() -> BotChat.Bot?)?,
+ 	group_room: (() -> GroupRoom.Room?)?,
++	talk: (() -> boolean)?,
++	on_reply: ((r: Reply.Reply, label: string) -> ())?,
+ 	-- Those links' context menus where they aren't the web's (ds/markdown's
+ 	-- `link_menu`).
+ 	link_menu: ((target: string) -> { Markdown.LinkEntry }?)?,
+@@ -357,6 +361,7 @@ local TAIL = 32
+ -- a prompt's under the switch seam over it.
+ local TURN_GAP = 16
+ local SEAM_GAP = 6
++local NOTE_GAP = 0
+ 
+ -- `ZERON_ZGX_TRACE_TRANSCRIPT=1`: the transcript's hover and layout, a line
+ -- each to the app's output (off, nothing is made or printed).
+@@ -379,8 +384,7 @@ local LANE_TOP = 8
+ -- holding only those, not a state per message.
+ local COPIED = ui.state("transcript_copied", {} :: { [string]: boolean })
+ 
+-local function strip(m: Message, row: State<Message>, hovered: () -> boolean): Node
+-	local mine = m.role == "user"
++local function copier(m: Message, row: State<Message>): (() -> (), () -> boolean)
+ 	local function set_copied(on: boolean)
+ 		local all = table.clone(COPIED:peek())
+ 		all[m.id] = if on then true else nil
+@@ -406,6 +410,12 @@ local function strip(m: Message, row: State<Message>, hovered: () -> boolean): N
+ 			set_copied(false)
+ 		end)
+ 	end
++	return copy, is_copied
++end
++
++local function strip(m: Message, row: State<Message>, hovered: () -> boolean): Node
++	local mine = m.role == "user"
++	local copy, is_copied = copier(m, row)
+ 	return ui.row {
+ 		w_full = true,
+ 		h = LANE,
+@@ -746,9 +756,11 @@ local function said_only(blocks: { Block }): { Block }
+ 	return out
+ end
+ 
+-local function bubble(body: Node): Node
++local function bubble(body: Node, beside: Node?): Node
+ 	return ui.row {
+ 		w_full = true,
++		items = "end",
++		gap = "$space.2",
+ 		ui.column {
+ 			class = "bot-bubble",
+ 			max_w = "85%",
+@@ -759,6 +771,7 @@ local function bubble(body: Node): Node
+ 			bg = "$zeron.prose.bubble.bg",
+ 			body,
+ 		},
++		beside,
+ 	}
+ end
+ 
+@@ -769,7 +782,7 @@ local ROOM_LINES = {
+ 	stopped = "ds.transcript.group_round_stopped",
+ }
+ 
+-local function group_turn(m: Message, speaker: ((bot: string) -> { name: string, look: Character.Look }?)?): Node
++local function group_turn(m: Message, speaker: ((bot: string) -> { name: string, look: Character.Look }?)?, beside: Node?): Node
+ 	local who = if speaker and m.bot then speaker(m.bot) else nil
+ 	local name = if who then who.name else locale.s("ds.transcript.agent")
+ 	local room_line = ROOM_LINES[m.speech or ""]
+@@ -841,6 +854,7 @@ local function group_turn(m: Message, speaker: ((bot: string) -> { name: string,
+ 				Markdown { text = m.text, key = m.id },
+ 			},
+ 		},
++		beside,
+ 	}
+ end
+ 
+@@ -1145,6 +1159,8 @@ type View = {
+ 	bot: (() -> BotChat.Bot?)?,
+ 	-- A message text's find (its key: `<id>:u`, `<id>:<block>`, `<id>:r`).
+ 	find: ((key: string) -> any)?,
++	actions: (() -> Node)?,
++	answers: Reply.Reply?,
+ }
+ 
+ -- A reply's thought being written, for its row (ds/activity's `thought`): the
+@@ -1499,7 +1515,17 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message,
+ 			find = if view and view.find then view.find(`{m.id}:{b.id}`) else nil,
+ 			group = `reply:{m.id}`,
+ 		}
+-		return if view and view.bot then bubble(said) else said
++		if view and view.bot then
++			local first = nil
++			for _, other in now().blocks or {} do
++				if other.kind == "text" then
++					first = other.id
++					break
++				end
++			end
++			return bubble(said, if view.actions and b.id == first then view.actions() else nil)
++		end
++		return said
+ 	end
+ 	if view and view.bot then
+ 		local all = list
+@@ -1779,7 +1805,7 @@ local function reply(
+ 		compact = nil
+ 	end
+ 	local function framed(said: Node): Node
+-		return if bot then bubble(said) else said
++		return if bot then bubble(said, if view and view.actions then view.actions() else nil) else said
+ 	end
+ 	-- Its text: the draft's while it's being written, then its own.
+ 	local function text(): string
+@@ -1791,6 +1817,53 @@ local function reply(
+ 			end
+ 		end
+ 		return n.text
++	end
++		-- Its foot, one lane: while the turn runs, that it's working and how
++		-- long; once it settles, its time and Copy on hover. The lane keeps
++		-- its height through the change, so the end of a turn moves nothing.
++	local function lane(top: number): Node
++		return ui.overlay {
++			w_full = true,
++			h = LANE,
++			mt = ui.raw(top, "the lane sits under the text, not a block gap below it"),
++			ui.presence(function()
++				if not now().streaming then
++					return nil
++				end
++				-- (No turn to speak of: why, in the working word's place.)
++				local said = view and view.turn_state and view.turn_state(now(), false)
++				return if said then "said" else "working"
++			end, function(kind: string)
++				if kind == "said" then
++					return ui.column {
++						mt = ui.raw(8, "the block gap less the indicator's own line spacing"),
++						turn_line(function(): TurnLine?
++							return view and view.turn_state and view.turn_state(now(), false)
++						end),
++					}
++				end
++				local function since(): number
++					local m = now()
++					return m.turn_from or m.started or ui.now() / 1000
++				end
++				return ui.column {
++					-- (Where it stood as a slot of its own: the block gap less
++					-- the 4 its own line height already gives.)
++					mt = ui.raw(8, "the block gap less the indicator's own line spacing"),
++					if bot
++						then BotChat.LiveLine {
++							bot = bot,
++							seed = m.id,
++							step = function(): string
++								return BotChat.step_of(now().tools)
++							end,
++							since = since,
++						}
++						else Working { since = since, seed = seed_of(m.id) },
++				}
++			end, { exit = { opacity = 0, duration = 160 } }),
++			if bot then nil else strip(m, row, hovered),
++		}
+ 	end
+ 	return ui.column {
+ 		role = "article",
+@@ -1800,6 +1873,7 @@ local function reply(
+ 		provide = { message = m.id },
+ 		w_full = true,
+ 		gap = "$space.3",
++		if bot and view and view.answers then Reply.QuoteLine(view.answers.text, false) else nil,
+ 		if m.runs ~= nil or (m.blocks ~= nil and m.streaming)
+ 			-- Its blocks set aside by the host (a long settled reply), or
+ 			-- soon may be (one being written, once it settles): as its row
+@@ -1864,58 +1938,22 @@ local function reply(
+ 			track = track(m.id),
+ 		}),
+ 		if bot
+-			then ui.presence(function(): string?
+-				local n = now()
+-				return if n.changes and not n.streaming then "changes" else nil
+-			end, function(): Node
+-				return BotChat.ChangesCard { changes = now().changes :: BotChat.Changes }
+-			end, { w_full = true })
+-			else nil,
+-		-- Its foot, one lane: while the turn runs, that it's working and how
+-		-- long; once it settles, its time and Copy on hover. The lane keeps
+-		-- its height through the change, so the end of a turn moves nothing.
+-		ui.overlay {
+-			w_full = true,
+-			h = LANE,
+-			mt = ui.raw(-12, "the lane sits under the text, not a block gap below it"),
+-			ui.presence(function()
+-				if not now().streaming then
+-					return nil
+-				end
+-				-- (No turn to speak of: why, in the working word's place.)
+-				local said = view and view.turn_state and view.turn_state(now(), false)
+-				return if said then "said" else "working"
+-			end, function(kind: string)
+-				if kind == "said" then
+-					return ui.column {
+-						mt = ui.raw(8, "the block gap less the indicator's own line spacing"),
+-						turn_line(function(): TurnLine?
+-							return view and view.turn_state and view.turn_state(now(), false)
+-						end),
+-					}
+-				end
+-				local function since(): number
+-					local m = now()
+-					return m.turn_from or m.started or ui.now() / 1000
+-				end
+-				return ui.column {
+-					-- (Where it stood as a slot of its own: the block gap less
+-					-- the 4 its own line height already gives.)
+-					mt = ui.raw(8, "the block gap less the indicator's own line spacing"),
+-					if bot
+-						then BotChat.LiveLine {
+-							bot = bot,
+-							seed = m.id,
+-							step = function(): string
+-								return BotChat.step_of(now().tools)
+-							end,
+-							since = since,
+-						}
+-						else Working { since = since, seed = seed_of(m.id) },
+-				}
+-			end, { exit = { opacity = 0, duration = 160 } }),
+-			strip(m, row, hovered),
+-		},
++			then ui.column {
++				w_full = true,
++				mt = ui.raw(-12, "a bot's foot adds nothing under its words once settled"),
++				ui.presence(function(): string?
++					local n = now()
++					return if n.changes and not n.streaming then "changes" else nil
++				end, function(): Node
++					return ui.column { w_full = true, pt = "$space.3", BotChat.ChangesCard { changes = now().changes :: BotChat.Changes } }
++				end, { w_full = true }),
++				ui.presence(function(): string?
++					return if now().streaming then "live" else nil
++				end, function(): Node
++					return lane(0)
++				end, { w_full = true }),
++			}
++			else lane(-12),
+ 	}
+ end
+ 
+@@ -3065,6 +3103,61 @@ local function Transcript(props: Props): Node
+ 		end
+ 	end)
+ 
++	local function talking(): boolean
++		return props.talk ~= nil and props.talk()
++	end
++	local function talk_actions(state: State<Message>, hovered: () -> boolean, who: () -> (string, string)): Node
++		local copy, is_copied = copier(state:peek(), state)
++		local actions: { Reply.Action } = {}
++		if props.on_reply then
++			local on_reply = props.on_reply :: (r: Reply.Reply, label: string) -> ()
++			table.insert(actions, {
++				label = locale.s("ds.reply.reply"),
++				icon = function(): Icon.Name
++					return "reply"
++				end,
++				on_click = function()
++					local n = state:peek()
++					local w, label = who()
++					on_reply({ who = w, text = n.copy or n.text }, label)
++				end,
++			})
++		end
++		table.insert(actions, {
++			label = locale.s("ds.transcript.copy_message"),
++			icon = function(): Icon.Name
++				return if is_copied() then "check" else "copy"
++			end,
++			on_click = copy,
++		})
++		return Reply.Actions(function(): boolean
++			local n = state:get()
++			return hovered() and n.copy ~= nil and not n.streaming
++		end, actions)
++	end
++	local function owner(): (string, string)
++		return "Owner", locale.s("ds.reply.you")
++	end
++	local function answers(index: number): Reply.Reply?
++		local prev = if index > 1 then messages:at(index - 1) else nil
++		return if prev and prev.role == "user" then prev.reply else nil
++	end
++	local function group_row(m: Message, index: number, state: State<Message>, hovered: () -> boolean): Node
++		local speaking = m.speech == "said" or m.speech == "wrapup"
++		local answered = if speaking then answers(index) else nil
++		return ui.column {
++			w_full = true,
++			if answered then Reply.QuoteLine(answered.text, false) else nil,
++			group_turn(m, props.speaker, if speaking
++				then talk_actions(state, hovered, function(): (string, string)
++					local who = if props.speaker and m.bot then props.speaker(m.bot) else nil
++					local name = if who then who.name else locale.s("ds.transcript.agent")
++					return name, name
++				end)
++				else nil),
++		}
++	end
++
+ 	local function row(m: Message, index: State<number>, state: State<Message>): Node
+ 		local mine = m.role == "user"
+ 		-- The runway: the room under the newest prompt (and any provider-switch
+@@ -3124,6 +3217,9 @@ local function Transcript(props: Props): Node
+ 				if prev and prev.role == "switch" then
+ 					return SEAM_GAP
+ 				end
++				if m.sender and prev and prev.role == "assistant" and bot_now() then
++					return NOTE_GAP
++				end
+ 			end
+ 			return TURN_GAP
+ 		end
+@@ -3149,27 +3245,34 @@ local function Transcript(props: Props): Node
+ 			runways[m.id] = nil
+ 		end)
+ 		local function prompt(): Node
+-			return ui.column {
+-				hook = "chat.message.prompt",
+-				class = "message message-user",
+-				provide = { message = m.id },
+-				w_full = true,
+-				if m.sender then sender_line(m, props) else nil,
+-				UserMessage {
+-					id = m.id,
+-					text = m.text,
+-					attachments = m.attachments,
+-					now = function(): any
+-						return state:get()
+-					end,
+-					open = props.open_link,
+-					link_menu = props.link_menu,
+-					pictures = props.sent_pictures,
+-					find = if find_for then find_for(`{m.id}:u`) else nil,
+-				},
+-				strip(m, state, hovered),
+-				waiting_line(state, props.on_retry, props.on_discard, props.turn_state, bot_now),
+-			}
++			return ui.presence(function(): string
++				return if talking() then "talk" else "plain"
++			end, function(kind: string): Node
++				local talk = kind == "talk"
++				return ui.column {
++					hook = "chat.message.prompt",
++					class = "message message-user",
++					provide = { message = m.id },
++					w_full = true,
++					if m.sender then sender_line(m, props) else nil,
++					if talk and m.reply then Reply.QuoteLine(m.reply.text, true) else nil,
++					UserMessage {
++						id = m.id,
++						text = m.text,
++						attachments = m.attachments,
++						now = function(): any
++							return state:get()
++						end,
++						open = props.open_link,
++						link_menu = props.link_menu,
++						pictures = props.sent_pictures,
++						find = if find_for then find_for(`{m.id}:u`) else nil,
++						beside = if talk then talk_actions(state, hovered, owner) else nil,
++					},
++					if talk then nil else strip(m, state, hovered),
++					waiting_line(state, props.on_retry, props.on_discard, props.turn_state, bot_now),
++				}
++			end, { w_full = true })
+ 		end
+ 		return ui.row {
+ 			ref = outer,
+@@ -3240,7 +3343,7 @@ local function Transcript(props: Props): Node
+ 						scheduled_pill(m),
+ 						waiting_line(state, nil, props.turn_state),
+ 					}
+-					elseif m.role == "group" then group_turn(m, props.speaker)
++					elseif m.role == "group" then group_row(m, index:peek(), state, hovered)
+ 					elseif m.role == "compaction" then Compaction.Compaction {
+ 						id = m.id,
+ 						now = function(): any
+@@ -3266,7 +3369,15 @@ local function Transcript(props: Props): Node
+ 					else ui.presence(function(): string
+ 						return if bot_now() then "bot" else "plain"
+ 					end, function(kind: string): Node
+-						return reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = props.open_link, link_menu = props.link_menu, link_chip = props.link_chip, open_subagent = props.on_open_subagent, chat_of = props.chat_of, open_chat = props.open_sender, scheduled_line = props.scheduled_line, edit_scheduled = props.edit_scheduled, routine = props.routine, workers = props.workers, speaker = props.speaker, bot = if kind == "bot" then bot_now else nil, find = find_for })
++						return reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = props.open_link, link_menu = props.link_menu, link_chip = props.link_chip, open_subagent = props.on_open_subagent, chat_of = props.chat_of, open_chat = props.open_sender, scheduled_line = props.scheduled_line, edit_scheduled = props.edit_scheduled, routine = props.routine, workers = props.workers, speaker = props.speaker, bot = if kind == "bot" then bot_now else nil, find = find_for, actions = if kind == "bot"
++							then function(): Node
++								return talk_actions(state, hovered, function(): (string, string)
++									local b = bot_now()
++									local name = if b then b.name else locale.s("ds.transcript.agent")
++									return name, name
++								end)
++							end
++							else nil, answers = if kind == "bot" then answers(index:peek()) else nil })
+ 					end, { w_full = true }),
+ 				if props.group_room
+ 					then ui.show(function(): boolean
+diff --git a/apps/zgx/ui/ds/user_message.luau b/apps/zgx/ui/ds/user_message.luau
+index 056547dc003fe6642ee3a8d6cc4dd9b1a7ab70a2..8fbacd318a089d71dfa57b6acd07c13de3048677 100644
+--- a/apps/zgx/ui/ds/user_message.luau
++++ b/apps/zgx/ui/ds/user_message.luau
+@@ -54,6 +54,7 @@ export type Props = {
+ 	link_menu: ((target: string) -> { Markdown.LinkEntry }?)?,
+ 	pictures: ReplyPicture.Pictures?,
+ 	find: any?,
++	beside: Node?,
+ }
+ 
+ -- What a prompt carries, by the name its words give each (an `@`
+@@ -323,6 +324,73 @@ return ui.component(function(props: Props): Node
+ 			table.insert(attachments, chip(a, props.open))
+ 		end
+ 	end
++	local words = if props.text == "" then nil else ui.column {
++		min_w = 0,
++		max_w = "80%",
++		px = "$space.4",
++		py = "$zeron.space.snug",
++		rounded = "$zeron.prose.bubble.radius",
++		bg = "$zeron.prose.bubble.bg",
++		-- The clip over the whole text: five lines while folded, fading at
++		-- its foot; open, as tall as the text, the space easing between.
++		ui.column {
++			w_full = true,
++			overflow = "hidden",
++			max_h = function(): number
++				return if folded() then folded_h else 1e6
++			end,
++			layout = "height",
++			layout_clip = true,
++			layout_duration = 260,
++			layout_ease = "outQuart",
++			fade = function()
++				return { 0, if folded() and long:get() then line * FADE_LINES else 0 }
++			end,
++			ui.column {
++				ref = body,
++				w_full = true,
++				shrink = 0,
++				Markdown { text = props.text, breaks = true, open = props.open, link_menu = props.link_menu, find = props.find, attached = attached_by_name(props.attachments) },
++			},
++		},
++		-- The way to open it: a plain link under the text, at its left
++		-- edge, no pill or wash.
++		ui.show(
++			long,
++			ui.button {
++				label = function()
++					return if is_open() then locale.s("ds.user_message.collapse") else locale.s("ds.user_message.expand")
++				end,
++				expanded = is_open,
++				self = "start",
++				p = 0,
++				bg = "#00000000",
++				active = { bg = "#00000000" },
++				mt = "$space.2",
++				gap = "$space.1",
++				items = "center",
++				cursor = "pointer",
++				selectable = false,
++				text_size = "$font.size.md",
++				line_height = "$font.line.md",
++				color = "$text.secondary",
++				hover = { color = "$text.primary", bg = "#00000000" },
++				focus = { border = 0 },
++				on_click = function()
++					set_open(not is_open())
++				end,
++				ui.text(function()
++					return if is_open() then locale.s("ds.user_message.show_less") else locale.s("ds.user_message.show_more")
++				end),
++				Icon {
++					name = function()
++						return if is_open() then "alt-arrow-up" else "alt-arrow-down"
++					end,
++					size = 12,
++				},
++			}
++		),
++	}
+ 	return ui.column {
+ 		w_full = true,
+ 		items = "end",
+@@ -334,72 +402,8 @@ return ui.component(function(props: Props): Node
+ 		if #attachments > 0
+ 			then ui.row { selectable = false, max_w = "80%", flex_wrap = true, justify = "end", gap = "$space.2", attachments }
+ 			else nil,
+-		if props.text == "" then nil else ui.column {
+-			min_w = 0,
+-			max_w = "80%",
+-			px = "$space.4",
+-			py = "$zeron.space.snug",
+-			rounded = "$zeron.prose.bubble.radius",
+-			bg = "$zeron.prose.bubble.bg",
+-			-- The clip over the whole text: five lines while folded, fading at
+-			-- its foot; open, as tall as the text, the space easing between.
+-			ui.column {
+-				w_full = true,
+-				overflow = "hidden",
+-				max_h = function(): number
+-					return if folded() then folded_h else 1e6
+-				end,
+-				layout = "height",
+-				layout_clip = true,
+-				layout_duration = 260,
+-				layout_ease = "outQuart",
+-				fade = function()
+-					return { 0, if folded() and long:get() then line * FADE_LINES else 0 }
+-				end,
+-				ui.column {
+-					ref = body,
+-					w_full = true,
+-					shrink = 0,
+-					Markdown { text = props.text, breaks = true, open = props.open, link_menu = props.link_menu, find = props.find, attached = attached_by_name(props.attachments) },
+-				},
+-			},
+-			-- The way to open it: a plain link under the text, at its left
+-			-- edge, no pill or wash.
+-			ui.show(
+-				long,
+-				ui.button {
+-					label = function()
+-						return if is_open() then locale.s("ds.user_message.collapse") else locale.s("ds.user_message.expand")
+-					end,
+-					expanded = is_open,
+-					self = "start",
+-					p = 0,
+-					bg = "#00000000",
+-					active = { bg = "#00000000" },
+-					mt = "$space.2",
+-					gap = "$space.1",
+-					items = "center",
+-					cursor = "pointer",
+-					selectable = false,
+-					text_size = "$font.size.md",
+-					line_height = "$font.line.md",
+-					color = "$text.secondary",
+-					hover = { color = "$text.primary", bg = "#00000000" },
+-					focus = { border = 0 },
+-					on_click = function()
+-						set_open(not is_open())
+-					end,
+-					ui.text(function()
+-						return if is_open() then locale.s("ds.user_message.show_less") else locale.s("ds.user_message.show_more")
+-					end),
+-					Icon {
+-						name = function()
+-							return if is_open() then "alt-arrow-up" else "alt-arrow-down"
+-						end,
+-						size = 12,
+-					},
+-				}
+-			),
+-		},
++		if words and props.beside
++			then ui.row { w_full = true, justify = "end", items = "end", gap = "$space.2", props.beside, words }
++			else words,
+ 	}
+ end)
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 8d38fa1ad7eecc5d71a4f35b0977b2a422cdcccc..1325739de7232bd5c2916eecb7e1b0adf40cd1e3 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -851,6 +851,12 @@
+       "tests_failed_of": "{failed} of {total} failed",
+       "more_files": "{n} more files"
+     },
++    "reply": {
++      "reply": "Reply",
++      "replying_to": "Replying to",
++      "cancel": "Don't reply",
++      "you": "You"
++    },
+     "user_message": {
+       "open_named": "Open {name}",
+       "appshot_label": "{app} Appshot: {title}",
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index bd2a89df481d341348dfde45ea09794a88a3bd2c..057927e5f2a315945f42c7419d99915c73566749 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -851,6 +851,12 @@
+       "tests_failed_of": "{total} 个中 {failed} 个失败",
+       "more_files": "另外 {n} 个文件"
+     },
++    "reply": {
++      "reply": "回复",
++      "replying_to": "回复",
++      "cancel": "取消回复",
++      "you": "你"
++    },
+     "user_message": {
+       "open_named": "打开 {name}",
+       "appshot_label": "{app} Appshot：{title}",
+diff --git a/apps/zgx/ui/screens/chat/carried.luau b/apps/zgx/ui/screens/chat/carried.luau
+index 958e667f162b4f2f1d080adc3af7b80f349b3b19..bebe1a9992d91fac1683d13108d6c4049b209c3a 100644
+--- a/apps/zgx/ui/screens/chat/carried.luau
++++ b/apps/zgx/ui/screens/chat/carried.luau
+@@ -6,6 +6,7 @@
+ --   Carried.shown(p)                             its chips on the sent prompt
+ 
+ local Quote = require("@ds/quote")
++local Reply = require("@ds/reply")
+ local Comments = require("@app/screens/chat/comments")
+ local Annotation = require("@ds/annotation")
+ local ChatLinks = require("@app/screens/chat/chat_links")
+@@ -33,6 +34,7 @@ export type Pack = {
+ 	-- out to the agent; the sent message shows each as a card, as the
+ 	-- composer did (src/chat.rs `split_chats`).
+ 	chats: { { name: string, chat: string, mark: string? } },
++	reply: Reply.Reply?,
+ }
+ 
+ -- The block attached chats go in after the words (src/chat.rs
+@@ -86,6 +88,8 @@ function M.pack(chips: { any }, typed: string, text: string): Pack
+ 	for _, item in chips do
+ 		if item.kind == "comment" then
+ 			table.insert(p.comments, { file = item.file, line = item.line, body = item.body, to = item.to, side = item.side, snippet = item.snippet })
++		elseif item.kind == "reply" then
++			p.reply = { who = item.who, text = item.quote }
+ 		elseif item.path then
+ 			-- (A project's file: on the session's computer already.)
+ 			-- (An Appshot goes as its picture; what it shows of the app, below.)
+@@ -121,7 +125,7 @@ function M.text(words: string, p: Pack): string
+ 		end
+ 	end
+ 	-- (The chats' block last: the host takes it off first, src/chat.rs.)
+-	return with_chats(Comments.with_comments(Annotation.with_annotations(Quote.with_quotes(words, p.quotes), picks), p.comments), p.chats)
++	return Reply.with_reply(with_chats(Comments.with_comments(Annotation.with_annotations(Quote.with_quotes(words, p.quotes), picks), p.comments), p.chats), p.reply)
+ end
+ 
+ -- An attached item's name, as what the message carries says it (its
+@@ -135,7 +139,7 @@ function M.label(item: any): string?
+ 		return Quote.where({ text = item.quote, who = item.name, from = item.from })
+ 	elseif item.kind == "annotation" and item.annotation then
+ 		return Annotation.label(item.annotation.index or item.index or 0)
+-	elseif item.kind == "text" then
++	elseif item.kind == "text" or item.kind == "reply" then
+ 		return nil
+ 	end
+ 	return if type(item.name) == "string" and item.name ~= "" then item.name else nil
+diff --git a/apps/zgx/ui/screens/chat/session.luau b/apps/zgx/ui/screens/chat/session.luau
+index 6e2da752b5e1ebfe693a5442fce5b329b464e1a6..5e2dd5abbd188eebd5d86b527fd07316fdfcf5e9 100644
+--- a/apps/zgx/ui/screens/chat/session.luau
++++ b/apps/zgx/ui/screens/chat/session.luau
+@@ -13,6 +13,7 @@ local scheduled_actions = require("@app/screens/scheduled/actions")
+ local bot_workers = require("@app/screens/bots/workers")
+ local group_speaker = require("@app/screens/groups/speaker")
+ local group_room = require("@app/screens/groups/room")
++local groups = require("@account/groups")
+ local T = require("@ds/transcript")
+ local store = require("@app/screens/chat/store")
+ local route = require("@app/screens/shell/route")
+@@ -330,6 +331,22 @@ local function Session(id: Id?): Node
+ 						group_room = function(): any
+ 							return group_room.of(which(), store.messages:get())
+ 						end,
++						talk = function(): boolean
++							local s = which()
++							if not s then
++								return false
++							end
++							if group_speaker.of(s) then
++								return true
++							end
++							for _, group in groups.now:get() do
++								if group.chatId == s then
++									return true
++								end
++							end
++							return false
++						end,
++						on_reply = shared.reply_to,
+ 						open_sender = function(chat: string, title: string)
+ 							local s = which()
+ 							if s then
+diff --git a/apps/zgx/ui/screens/chat/shared.luau b/apps/zgx/ui/screens/chat/shared.luau
+index fab0f85f33e978aebbf747d48c700b102179fc1d..2bb247fb115eaff0201e64f8fd40b71f00b64111 100644
+--- a/apps/zgx/ui/screens/chat/shared.luau
++++ b/apps/zgx/ui/screens/chat/shared.luau
+@@ -403,6 +403,17 @@ function M.mention(q: Quote.Quote)
+ 	M.focus:add(1)
+ end
+ 
++function M.reply_to(r: { who: string, text: string }, label: string)
++	local list: { any } = { { id = chip_id("reply"), kind = "reply", name = label, who = r.who, quote = r.text } }
++	for _, item in M.cargo:peek() do
++		if item.kind ~= "reply" then
++			table.insert(list, item)
++		end
++	end
++	M.cargo:set(list)
++	M.focus:add(1)
++end
++
+ function M.attach_quote(q: Quote.Quote, key: string?)
+ 	-- The same passage twice (attached again, or its menu and its bar both
+ 	-- taken) is one chip.
+diff --git a/apps/zgx/ui/tests/talk.test.luau b/apps/zgx/ui/tests/talk.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..fb4dbc0b4a8e3199f96b136bffa053240fbfa537
+--- /dev/null
++++ b/apps/zgx/ui/tests/talk.test.luau
+@@ -0,0 +1,126 @@
++local function chat(...: string): any
++	local app = mount("chat_fixture.luau")
++	app:resize(1200, 900)
++	app:frames(30)
++	for _, command in { ... } do
++		app:command(command)
++		app:frames(60)
++	end
++	return app
++end
++
++local function y_in(tree: string, pattern: string): number?
++	for line in tree:gmatch("[^\n]+") do
++		if line:find(pattern, 1, true) then
++			return tonumber(line:match(" %-?%d+,(%-?%d+) "))
++		end
++	end
++	return nil
++end
++
++local BOT_SAID = "The refresh token is read before the new one is saved"
++
++test("in a bot chat, the bot's and the owner's messages offer Reply and Copy beside them on hover", function()
++	local app = chat("bot_turn", "bot_turn_done")
++	expect(app:has('role:button "Reply"')).to_be(false)
++	app:hover(`~"{BOT_SAID}"`)
++	app:frames(20)
++	expect(app:count('role:button "Reply"')).to_be(1)
++	expect(app:count('role:button "Copy message"')).to_be(1)
++	app:click('role:button "Copy message"')
++	app:frames(5)
++	expect(app:clipboard()).to_be("The refresh token is read before the new one is saved. I'll fix the order and run the tests.")
++	app:hover('~"Login fails after the token refresh"')
++	app:frames(20)
++	expect(app:count('role:button "Reply"')).to_be(1)
++	local tree = app:tree("#transcript")
++	local bubble, reply = y_in(tree, '"Login fails after the token refresh'), y_in(tree, 'button "Reply"')
++	expect(bubble ~= nil and reply ~= nil and math.abs((reply :: number) - (bubble :: number)) < 40).to_be(true)
++end)
++
++test("a normal chat's messages offer no Reply", function()
++	local app = chat("bot_turn_not_a_bot", "bot_turn_done")
++	app:hover('~"Fixed: refresh.ts now saves first"')
++	app:frames(20)
++	expect(app:has('role:button "Reply"')).to_be(false)
++	expect(app:count('role:button "Copy message"')).to_be(1)
++	app:hover('~"Login fails after the token refresh"')
++	app:frames(20)
++	expect(app:has('role:button "Reply"')).to_be(false)
++end)
++
++test("Reply quotes the message over the composer and the bot gets the quote ahead of the owner's words", function()
++	local app = chat("bot_turn", "bot_turn_done")
++	app:hover(`~"{BOT_SAID}"`)
++	app:frames(20)
++	app:click('role:button "Reply"')
++	app:frames(30)
++	local strip = app:tree(".reply-strip")
++	expect(strip).to_contain("Replying to")
++	expect(strip).to_contain("Atlas")
++	expect(strip).to_contain("The refresh token is read before…")
++	app:type("role:textbox", "Does logout have the same bug?")
++	app:key("Enter")
++	app:frames(30)
++	expect(app:state("calls")).to_contain(
++		"send:s1:Replying to Atlas:\n> The refresh token is read before the new one is saved. I'll fix the order and run the tests.\n\nDoes logout have the same bug?"
++	)
++	expect(app:has(".reply-strip")).to_be(false)
++end)
++
++test("× takes the reply back and the message goes as written", function()
++	local app = chat("bot_turn", "bot_turn_done")
++	app:hover(`~"{BOT_SAID}"`)
++	app:frames(20)
++	app:click('role:button "Reply"')
++	app:frames(30)
++	app:click('role:button "Don\'t reply"')
++	app:frames(30)
++	expect(app:has(".reply-strip")).to_be(false)
++	app:type("role:textbox", "Never mind")
++	app:key("Enter")
++	app:frames(30)
++	expect(app:state("calls")).to_contain("send:s1:Never mind")
++	expect(app:state("calls")).never.to_contain("Replying to")
++end)
++
++test("a sent reply and the bot's answer to it each carry the quote line over their bubble", function()
++	local app = chat("bot_turn", "bot_turn_done", "bot_reply_answered")
++	expect(app:count(".reply-quote")).to_be(2)
++	local tree = app:tree("#transcript")
++	local asked, answered = y_in(tree, '"Does logout have the same bug?'), y_in(tree, '"No. Logout clears both tokens')
++	local quotes: { number } = {}
++	for line in tree:gmatch("[^\n]+") do
++		if line:find("read before…", 1, true) then
++			table.insert(quotes, tonumber(line:match(" %-?%d+,(%-?%d+) ")) :: number)
++		end
++	end
++	expect(#quotes).to_be(2)
++	expect(asked ~= nil and quotes[1] < (asked :: number)).to_be(true)
++	expect(answered ~= nil and (asked :: number) < quotes[2] and quotes[2] < (answered :: number)).to_be(true)
++end)
++
++test("the Message from line sits close under the Messaged line", function()
++	local app = chat("bot_turn", "bot_turn_done")
++	local tree = app:tree("#transcript")
++	local messaged, from = y_in(tree, '"Messaged"'), y_in(tree, '"Message from"')
++	expect(messaged ~= nil and from ~= nil).to_be(true)
++	expect((from :: number) - (messaged :: number) <= 30).to_be(true)
++end)
++
++test("in a group chat, a bot's turn offers Reply, which names that bot", function()
++	local app = chat()
++	app:command("go_s2")
++	app:frames(30)
++	app:command("group_round")
++	app:frames(60)
++	app:hover('~"Ship Monday"')
++	app:frames(20)
++	expect(app:count('role:button "Reply"')).to_be(1)
++	app:click('role:button "Reply"')
++	app:frames(30)
++	expect(app:tree(".reply-strip")).to_contain("Atlas")
++	app:hover('~"What breaks in 0.4?"')
++	app:frames(20)
++	expect(app:count('role:button "Reply"')).to_be(1)
++end)
+diff --git a/crates/engine/tests/bots.rs b/crates/engine/tests/bots.rs
+index 7d8e5043fbf2fae9e33411ff52f1cb567de8b509..2f34ff51ff9d9da26c3820d55ab715626f386fa7 100644
+--- a/crates/engine/tests/bots.rs
++++ b/crates/engine/tests/bots.rs
+@@ -8,7 +8,7 @@ use futures::stream::BoxStream;
+ use serde_json::{Value, json};
+ use tokio::sync::mpsc;
+ 
+-use zeron_doc::SessionCommandPayload;
++use zeron_doc::{MessagePart, MessageRole, SessionCommandPayload};
+ use zeron_engine::{EngineCore, HarnessRegistry};
+ use zeron_harness::{Harness, HarnessError, RunControls};
+ use zeron_proto::{
+@@ -383,6 +383,46 @@ async fn a_new_bot_keeps_the_title_shape_and_colour_it_was_made_with() {
+     rig.core.sessions.shutdown().await;
+ }
+ 
++fn owner_said(core: &EngineCore, chat: &str) -> Vec<String> {
++    core.doc_host
++        .open(chat)
++        .unwrap()
++        .doc()
++        .read_entries()
++        .unwrap()
++        .into_iter()
++        .filter(|e| e.role == MessageRole::User)
++        .flat_map(|e| e.parts)
++        .filter_map(|p| match p {
++            MessagePart::Text { text, .. } => Some(text),
++            _ => None,
++        })
++        .collect()
++}
++
++#[tokio::test]
++async fn a_reply_reaches_the_bot_with_the_quoted_message_and_survives_a_restart() {
++    let dir = tempfile::tempdir().unwrap();
++    let reply = zeron_proto::reply::with_reply("Atlas", "The refresh token is read before the new one is saved.", "Does logout have the same bug?");
++    let atlas = {
++        let rig = Rig::new(dir.path());
++        let atlas = rig.create_bot("Atlas", "").await;
++        rig.turn(&atlas, &reply).await;
++        let sent = rig.ledger.turns.lock().unwrap().last().unwrap().prompt.clone();
++        assert!(sent.contains("Replying to Atlas"), "{sent}");
++        assert!(sent.contains("The refresh token is read before the new one is saved."), "{sent}");
++        assert!(sent.ends_with("Does logout have the same bug?"), "{sent}");
++        rig.core.shutdown().await;
++        atlas
++    };
++
++    let rig = Rig::new(dir.path());
++    let said = owner_said(&rig.core, &atlas);
++    let (quote, words) = zeron_proto::reply::split_reply(said.last().unwrap()).expect("still a reply");
++    assert_eq!((quote.who, quote.text.as_str(), words), ("Atlas", "The refresh token is read before the new one is saved.", "Does logout have the same bug?"));
++    rig.core.sessions.shutdown().await;
++}
++
+ fn primaries(listed: &Value) -> Vec<String> {
+     listed["bots"]
+         .as_array()
+diff --git a/crates/proto/src/lib.rs b/crates/proto/src/lib.rs
+index f27672c97c1d96bf6bb9bedf862bfa7614fdfdb8..2254b3fdfa2b4e3010c7583f9ad69ab72e940b17 100644
+--- a/crates/proto/src/lib.rs
++++ b/crates/proto/src/lib.rs
+@@ -25,6 +25,7 @@ pub mod program_status;
+ pub mod projectless;
+ pub mod redact;
+ pub mod relay_gen;
++pub mod reply;
+ pub mod providers;
+ pub mod run_errors;
+ pub mod scheduled;
+diff --git a/crates/proto/src/reply.rs b/crates/proto/src/reply.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0fc846c7ce2db1e7b58268af44d77b76ff56260c
+--- /dev/null
++++ b/crates/proto/src/reply.rs
+@@ -0,0 +1,47 @@
++const LEAD: &str = "Replying to ";
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Quoted<'a> {
++    pub who: &'a str,
++    pub text: String,
++}
++
++pub fn with_reply(who: &str, quote: &str, words: &str) -> String {
++    let quoted = quote.trim_end().lines().map(|l| if l.is_empty() { ">".to_owned() } else { format!("> {l}") }).collect::<Vec<_>>().join("\n");
++    format!("{LEAD}{who}:\n{quoted}\n\n{words}")
++}
++
++pub fn split_reply(text: &str) -> Option<(Quoted<'_>, &str)> {
++    let rest = text.strip_prefix(LEAD)?;
++    let (who, rest) = rest.split_once(":\n")?;
++    if who.is_empty() || who.contains('\n') {
++        return None;
++    }
++    let (block, words) = rest.split_once("\n\n").unwrap_or((rest, ""));
++    let mut lines = Vec::new();
++    for line in block.lines() {
++        lines.push(line.strip_prefix("> ").or_else(|| (line == ">").then_some(""))?);
++    }
++    Some((Quoted { who, text: lines.join("\n") }, words))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_reply_reads_back_as_its_quote_and_its_words() {
++        let sent = with_reply("Atlas", "The refresh token is read first.\n\nThen saved.", "Does logout have the same bug?");
++        assert_eq!(sent, "Replying to Atlas:\n> The refresh token is read first.\n>\n> Then saved.\n\nDoes logout have the same bug?");
++        let (quote, words) = split_reply(&sent).unwrap();
++        assert_eq!(quote, Quoted { who: "Atlas", text: "The refresh token is read first.\n\nThen saved.".into() });
++        assert_eq!(words, "Does logout have the same bug?");
++    }
++
++    #[test]
++    fn words_that_only_start_alike_are_not_a_reply() {
++        for typed in ["Replying to Atlas: thanks", "Replying to Atlas:\nno quote marks\n\nhi", "hello"] {
++            assert_eq!(split_reply(typed), None, "{typed}");
++        }
++    }
++}
+-- 
+2.50.1
+
