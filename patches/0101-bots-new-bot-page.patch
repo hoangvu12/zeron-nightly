@@ -1,0 +1,3035 @@
+From 43916526af5e576b4f13f3a5238ccc3122a9d36a Mon Sep 17 00:00:00 2001
+From: zeron-nightly <zeron-nightly@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 06:14:08 +0000
+Subject: [PATCH] Bots: New Bot page, first-chat setup and memory ask
+
+---
+ apps/zgx/src/bots.rs                          |  13 +-
+ apps/zgx/src/plugins/preview.rs               |   1 +
+ apps/zgx/ui/account/bots.luau                 |  26 +-
+ apps/zgx/ui/bots_stub.luau                    | 104 +++-
+ apps/zgx/ui/locales/en.json                   |  85 +--
+ apps/zgx/ui/locales/zh-Hans.json              |  83 +--
+ apps/zgx/ui/screens/bots/dialog.luau          | 457 +++++++---------
+ apps/zgx/ui/screens/bots/setup.luau           | 504 ++++++++++++++++++
+ apps/zgx/ui/screens/bots/suggestions.luau     |  42 +-
+ apps/zgx/ui/screens/chat/composer.luau        |   5 +-
+ apps/zgx/ui/screens/chat/session.luau         |  12 +
+ apps/zgx/ui/screens/settings/bots.luau        |  17 +-
+ apps/zgx/ui/screens/shell/page.luau           |  16 +
+ apps/zgx/ui/screens/shell/sidebar.luau        |  15 +-
+ apps/zgx/ui/templates/zeron-v2/.base.json     |   4 +-
+ .../zeron-v2/screens/chat/composer.luau       |   5 +-
+ .../zeron-v2/screens/shell/page.luau          |  16 +
+ apps/zgx/ui/tests/bot_setup.test.luau         | 136 +++++
+ apps/zgx/ui/tests/bots.test.luau              | 178 +++----
+ crates/doc/src/registry.rs                    |   2 +-
+ crates/doc/src/registry/bots.rs               |  54 +-
+ crates/engine/src/bot_memory.rs               |  44 +-
+ crates/engine/src/bots.rs                     |  35 +-
+ crates/engine/src/workspace_host.rs           |  12 +
+ crates/engine/tests/bot_setup.rs              | 325 +++++++++++
+ crates/rpc/src/lib.rs                         |   1 +
+ 26 files changed, 1684 insertions(+), 508 deletions(-)
+ create mode 100644 apps/zgx/ui/screens/bots/setup.luau
+ create mode 100644 apps/zgx/ui/tests/bot_setup.test.luau
+ create mode 100644 crates/engine/tests/bot_setup.rs
+
+diff --git a/apps/zgx/src/bots.rs b/apps/zgx/src/bots.rs
+index d950337605143cbcee92f13b973ebdb0c7e536fd..4ac88a443eeec4b77a14675ed454117ce99a7386 100644
+--- a/apps/zgx/src/bots.rs
++++ b/apps/zgx/src/bots.rs
+@@ -2,8 +2,10 @@
+ //! and sections live in the workspace registry, which every device of the
+ //! account shares.
+ //!
+-//!   bots.list                               `{ bots, sections }`
+-//!   bots.create { name, title, role, shape, color, primary } `{ bot }`, its chat made on this device
++//!   bots.list                               `{ bots, sections, memory, memoryDeclined }`
++//!   bots.create { name, title, role, description, shape, color, primary } `{ bot }`, its chat made
++//!                                           on this device, asking its setup question
++//!   bots.answer_setup { chatId, answer }    `{ bot }`: the answer becomes its description
+ //!   bots.file { chatId, sectionId? }        `{ bot }`, no section: Unassigned
+ //!   bots.create_section { name }            `{ section }`
+ //!   bots.rename_section { id, name }        `{ section }`
+@@ -18,8 +20,10 @@
+ //!   bots.memory_file { chatId, path, targetDeviceId? }  `{ path, content }`
+ //!   bots.edit_memory { chatId, path, content, targetDeviceId? }
+ //!                                           committed and pushed; `bots.memory`'s reply
+-//!   bots.set_up_memory { remote? }          `{ memory }`, the owner's approval of the
+-//!                                           memory repo (no remote: create it on GitHub)
++//!   bots.set_up_memory { remote?, notNow? } `{ memory }`, the owner's approval of the
++//!                                           memory repo (no remote: create it on GitHub);
++//!                                           `{ problem: { reason, hint? } }` when it failed;
++//!                                           notNow: memory stays off and isn't asked again
+ //!   cards.list                              `{ cards }`: what bots asked of you here
+ //!   cards.resolve { cardId, outcome, answer? }  `{ card }`
+ //!   bots.thread { chatId, with }            `{ messages }` between two bots, in order
+@@ -96,6 +100,7 @@ pub fn install(host: &ScriptHost) {
+     change(host, "bots.delete_section", "DeleteBotSection", || refuse("bots.delete_section"));
+     change(host, "bots.set_primary", "SetPrimaryBot", || refuse("bots.set_primary"));
+     change(host, "bots.edit", "EditBot", || refuse("bots.edit"));
++    change(host, "bots.answer_setup", "AnswerBotSetup", || refuse("bots.answer_setup"));
+     host.async_action("bots.memory", |arg| on("BotMemory", arg));
+     host.async_action("bots.memory_file", |arg| on("ReadBotMemoryFile", arg));
+     change(host, "bots.edit_memory", "EditBotMemoryFile", || refuse("bots.edit_memory"));
+diff --git a/apps/zgx/src/plugins/preview.rs b/apps/zgx/src/plugins/preview.rs
+index 3e0e03b73bd3f3761202ad70667101e2b4faf8de..89ed2f7c6f0e2e9c6427b11f0258d222b70ace59 100644
+--- a/apps/zgx/src/plugins/preview.rs
++++ b/apps/zgx/src/plugins/preview.rs
+@@ -110,6 +110,7 @@ pub const BLOCKED: &[&str] = &[
+     "groups.create",
+     "bots.edit",
+     "bots.set_up_memory",
++    "bots.answer_setup",
+     "cards.resolve",
+     "github.disconnect",
+     "github.forget",
+diff --git a/apps/zgx/ui/account/bots.luau b/apps/zgx/ui/account/bots.luau
+index f7f89dcca05c6f4dec0a5325fa1c321a0199001f..cd969857639108c91d4ffab06dcea91dbc778e16 100644
+--- a/apps/zgx/ui/account/bots.luau
++++ b/apps/zgx/ui/account/bots.luau
+@@ -9,7 +9,9 @@
+ --   bots.watch()                       keep reading them while the app runs
+ --   bots.primary()                     the primary Bot, if one is chosen
+ --   bots.create(profile)               a promise of { bot }; profile: name,
+---                                      title, role, shape, color, primary
++--                                      title, role, description, shape, color, primary
++--   bots.answer_setup(chatId, answer)  a promise of { bot }: the answer to its
++--                                      setup question becomes its description
+ --   bots.set_primary(chatId)           a promise of { bot }
+ --   bots.edit(chatId, changes)         a promise; changes: any of name, title,
+ --                                      role, notifications, deviceId (moves its chat)
+@@ -27,23 +29,29 @@
+ --   bots.edit_memory(chat, device, path, content)  committed and pushed: a
+ --                                      promise of the memory as read_memory's
+ --   bots.memory:get()                  the memory repo's URL, nil until the owner sets it up
+---   bots.set_up_memory(remote)         the owner's approval: a promise; "" creates
++--   bots.memory_declined:get()         the owner said Not now to memory
++--   bots.set_up_memory(remote)         the owner's approval: a promise of { memory }
++--                                      or { problem = { reason, hint? } }; "" creates
+ --                                      the private zeron-bot-memory on GitHub
+ --   bots.thread(chat, with)            a promise of { messages } between two
+ --                                      bots, in order
++--   bots.decline_memory()              Not now: memory stays off, never asked again
+ 
+ local M = {}
+ 
+-export type Bot = { chatId: string, name: string, title: string?, role: string, sectionId: string?, createdAt: number, shape: string?, color: string?, notifications: boolean, memoryFolder: string, primary: boolean? }
++export type Setup = "ask" | "done"
++export type Bot = { chatId: string, name: string, title: string?, role: string, sectionId: string?, createdAt: number, shape: string?, color: string?, notifications: boolean, memoryFolder: string, primary: boolean?, description: string?, setup: Setup?, setupAnswer: string?, memoryAsk: boolean? }
+ export type Section = { id: string, name: string }
+ export type TaskStatus = "queued" | "running" | "awaitingInput" | "completed" | "failed" | "cancelled"
+ export type Worker = { chat: string, title: string, status: TaskStatus, step: string?, result: string?, started: number, settled: number? }
+-export type Profile = { name: string, title: string, role: string, shape: string, color: string, primary: boolean? }
++export type Profile = { name: string, title: string, role: string, description: string, shape: string, color: string, primary: boolean? }
+ 
+ M.now = ui.state("bots", {} :: { Bot })
+ M.sections = ui.state("bots_sections", {} :: { Section })
+ M.workers = ui.state("bot_workers", {} :: { [string]: Worker })
+ M.memory = ui.state("bots_memory", nil :: string?)
++M.memory_declined = ui.state("bots_memory_declined", false)
++M.listed = ui.state("bots_listed", false)
+ 
+ function M.refresh()
+ 	ui.call("bots.list", {}):after(function(listing: any)
+@@ -51,6 +59,8 @@ function M.refresh()
+ 			M.now:set(listing.bots or {})
+ 			M.sections:set(listing.sections or {})
+ 			M.memory:set(listing.memory)
++			M.memory_declined:set(listing.memoryDeclined == true)
++			M.listed:set(true)
+ 		end
+ 	end, function() end)
+ end
+@@ -144,6 +154,10 @@ function M.edit(chat_id: string, changes: { [string]: any }): any
+ 	return call
+ end
+ 
++function M.answer_setup(chat_id: string, answer: string): any
++	return refreshed(ui.call("bots.answer_setup", { chatId = chat_id, answer = answer }))
++end
++
+ function M.set_up_memory(remote: string): any
+ 	return refreshed(ui.call("bots.set_up_memory", if remote ~= "" then { remote = remote } else {}))
+ end
+@@ -152,4 +166,8 @@ function M.thread(chat: string, with: string): any
+ 	return ui.call("bots.thread", { chatId = chat, with = with })
+ end
+ 
++function M.decline_memory(): any
++	return refreshed(ui.call("bots.set_up_memory", { notNow = true }))
++end
++
+ return M
+diff --git a/apps/zgx/ui/bots_stub.luau b/apps/zgx/ui/bots_stub.luau
+index d7e5cfa435ac0a33fbd33a6ea8251e8f53636b3c..8071593b24c80f079258725c4228d754c0497ada 100644
+--- a/apps/zgx/ui/bots_stub.luau
++++ b/apps/zgx/ui/bots_stub.luau
+@@ -17,9 +17,11 @@ local function answered(value: any): any
+ 	}
+ end
+ 
+-local function add(chat_id: string, name: string, role: string, look: { [string]: string }?)
++bots.listed:set(true)
++
++local function add(chat_id: string, name: string, role: string, look: { [string]: any }?)
+ 	local all = table.clone(bots.now:peek())
+-	local bot = { chatId = chat_id, name = name, role = role, createdAt = #all + 1, title = look and look.title or "", notifications = true, shape = look and look.shape, color = look and look.color }
++	local bot = { chatId = chat_id, name = name, role = role, createdAt = #all + 1, title = look and look.title or "", notifications = true, shape = look and look.shape, color = look and look.color, description = look and look.description or "", setup = look and look.setup }
+ 	table.insert(all, bot)
+ 	bots.now:set(all)
+ 	return bot
+@@ -103,8 +105,10 @@ end
+ bots.watch = function() end
+ bots.read_workers = function() end
+ bots.create = function(p: any): any
+-	note(`create:{p.name}|{p.title}|{p.role}|{p.shape}|{p.color}` .. (if p.primary then "|primary" else ""))
+-	local bot = add("a3", p.name, p.role, p)
++	note(`create:{p.name}|{p.title}|{p.role}|{p.shape}|{p.color}|{p.description}` .. (if p.primary then "|primary" else ""))
++	local made_bot = table.clone(p)
++	made_bot.setup = "ask"
++	local bot = add("a3", p.name, p.role, made_bot)
+ 	if p.primary or bots.primary() == nil then
+ 		choose(bot.chatId)
+ 	end
+@@ -141,13 +145,99 @@ bots.edit = function(chat_id: string, changes: { [string]: any }): any
+ 	return answered({})
+ end
+ 
++bots.answer_setup = function(chat_id: string, answer: string): any
++	note(`setup:{chat_id}:{answer}`)
++	local all = table.clone(bots.now:peek())
++	for i, bot in all do
++		if bot.chatId == chat_id then
++			local answered_bot = table.clone(bot)
++			answered_bot.setup = "done"
++			answered_bot.setupAnswer = answer
++			answered_bot.description = answer
++			answered_bot.memoryAsk = bots.memory:peek() == nil and not bots.memory_declined:peek()
++			all[i] = answered_bot
++		end
++	end
++	bots.now:set(all)
++	return answered({})
++end
++
++local signed_out = false
++local holding = false
++local held: (() -> ())? = nil
++
++local function later(settle: () -> any): any
++	return {
++		after = function(_, ok: (any) -> (), _fail: ((any) -> ())?)
++			held = function()
++				ok(settle())
++			end
++		end,
++	}
++end
++
+ bots.set_up_memory = function(remote: string): any
+ 	note(`memory:{remote}`)
+-	local made = if remote ~= "" then remote else "https://github.com/ada/zeron-bot-memory"
+-	bots.memory:set(made)
+-	return answered({ memory = made })
++	local function settle(): any
++		if remote == "" and signed_out then
++			return { problem = { reason = "The GitHub CLI isn't signed in on this device", hint = "Run: gh auth login" } }
++		end
++		local made = if remote ~= "" then remote else "https://github.com/ada/zeron-bot-memory"
++		bots.memory:set(made)
++		return { memory = made }
++	end
++	if holding then
++		return later(settle)
++	end
++	return answered(settle())
++end
++
++bots.decline_memory = function(): any
++	note("memory:not_now")
++	bots.memory_declined:set(true)
++	return answered({})
+ end
+ 
++ui.command {
++	id = "fixture.signed_in_as_vu",
++	run = function()
++		ui.shared("account", {} :: any):set({ state = "signed_in", env = "none", user = { id = "u1", email = "vu@example.com", first_name = "Vu" } })
++	end,
++}
++
++ui.command {
++	id = "fixture.gh_signed_out",
++	run = function()
++		signed_out = true
++	end,
++}
++
++ui.command {
++	id = "fixture.gh_signed_in",
++	run = function()
++		signed_out = false
++	end,
++}
++
++ui.command {
++	id = "fixture.memory_holds",
++	run = function()
++		holding = true
++	end,
++}
++
++ui.command {
++	id = "fixture.memory_answers",
++	run = function()
++		holding = false
++		if held then
++			local go = held
++			held = nil
++			go()
++		end
++	end,
++}
++
+ ui.command {
+ 	id = "fixture.bots",
+ 	run = function()
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 0775c065d378355607ec227b923f2d89d18b69fe..1c0164e9f18339749f7232d06821670f50994911 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -4514,8 +4514,7 @@
+     "events_or": " or "
+   },
+   "bots": {
+-    "new_title": "New bot",
+-    "create": "Create bot",
++    "new_title": "New Bot",
+     "name": "Name",
+     "role": "Role",
+     "role_placeholder": "What it does for you, and how. It reads this before every reply.",
+@@ -4524,7 +4523,7 @@
+     "back": "Back",
+     "shape": "Shape",
+     "colour": "Colour",
+-    "name_placeholder": "New Bot",
++    "name_placeholder": "Give your bot a name",
+     "look": "{color} {shape}",
+     "shapes": {
+       "ball": "Ball",
+@@ -4559,43 +4558,30 @@
+     },
+     "suggestions": {
+       "title": "Suggestions",
+-      "own": {
+-        "label": "Create my own",
+-        "blurb": "Start blank and tell it what to do"
+-      },
+-      "nightly": {
+-        "label": "Nightly keeper",
+-        "blurb": "Watches the nightly build and fixes dropped patches"
+-      },
+-      "reviewer": {
+-        "label": "PR reviewer",
+-        "blurb": "Reviews every PR before you do"
+-      },
+-      "scout": {
+-        "label": "Release scout",
+-        "blurb": "Tracks upstream releases and drafts changelogs"
+-      }
++      "night_shift": "Works overnight and preps your morning digest",
++      "reviewer": "Reviews every PR you open",
++      "scout": "Tracks upstream releases and drafts changelogs",
++      "docs": "Keeps the docs and setup guides current"
+     },
+-    "greeting": "Hey, I'm {name}. Fresh start on my end.",
+-    "question": "What's the main thing you want me handling?",
+     "jobs": {
+-      "daily": {
+-        "label": "Something I check every day",
+-        "hint": "The nightly, open PRs, failing builds"
++      "code": {
++        "label": "Code in my projects",
++        "hint": "Fix bugs, build features, open PRs"
+       },
+-      "project": {
+-        "label": "A specific project",
+-        "hint": "One repo and one goal, shipped"
++      "review": {
++        "label": "Review and test",
++        "hint": "Read every PR, run the tests, flag risks"
++      },
++      "run": {
++        "label": "Keep things running",
++        "hint": "Nightly checks, releases, dependency updates"
+       },
+-      "lane": {
+-        "label": "A lane of my work",
+-        "hint": "Own an area like releases or reviews"
++      "research": {
++        "label": "Research and write",
++        "hint": "Docs, changelogs, morning digests"
+       }
+     },
+-    "own_answer": "Your own answer",
+-    "own_answer_placeholder": "Type your own answer",
+     "title": "Title",
+-    "title_placeholder": "A short title, like Reviewer",
+     "meet": "Meet {name}",
+     "new_primary_title": "New primary bot",
+     "primary": "Primary bot",
+@@ -4603,7 +4589,6 @@
+     "primary_body": "Your Primary Bot is the front door. It takes your requests or hands them to the right bot, makes new bots, checks in when it needs you, and tidies every bot's memory overnight.",
+     "create_primary": "Create Primary Bot",
+     "use_existing": "Use an existing Bot",
+-    "not_now": "Not now",
+     "choose_primary": "Choose your primary bot",
+     "couldnt_choose": "Couldn't make it the primary bot",
+     "make_primary": "Make primary bot",
+@@ -4725,6 +4710,38 @@
+       "worker_done": "Done",
+       "worker_error": "Error",
+       "worker_stopped": "Stopped"
++    },
++    "first_bot": "Create your first bot",
++    "setup": {
++      "greeting": "Hi {owner}, I'm {name}. Fresh start on my end.",
++      "greeting_anon": "Hi, I'm {name}. Fresh start on my end.",
++      "greeting_more": "A couple of quick questions so I know how to help.",
++      "question": "What should I mainly do for you?",
++      "something_else": "Something else…",
++      "couldnt_answer": "Couldn't save your answer",
++      "one_more": "Got it. One more thing before I start.",
++      "ready": "Got it. I'm ready when you are.",
++      "memory": {
++        "title": "Give your bots a memory?",
++        "body": "A private GitHub repo only you can see. Your bots write down what they learn there and read it before every reply, on every device.",
++        "creates": "Creates zeron-bot-memory with the GitHub login on this device.",
++        "create": "Create private repo",
++        "use_existing": "Use existing repo",
++        "not_now": "Not now",
++        "url": "Repo URL",
++        "url_hint": "Any private repo you own. It should be empty or made by Zeron.",
++        "connect": "Connect",
++        "creating": "Creating {repo}…",
++        "connecting": "Connecting {repo}…",
++        "couldnt_create": "Couldn't create the repo",
++        "couldnt_connect": "Couldn't connect the repo",
++        "try_again": "Try again",
++        "on": "Memory is on",
++        "private": "· private",
++        "open": "Open on GitHub",
++        "remember": "Great. I'll remember what matters from here on.",
++        "off": "Okay, memory stays off. You can turn it on in Settings › Bots."
++      }
+     }
+   },
+   "groups": {
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index d1897a8bb9b89722ac402713f090696152908e9c..b345ad76d938b495072f73e50de23198a887d858 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -4515,7 +4515,6 @@
+   },
+   "bots": {
+     "new_title": "新建机器人",
+-    "create": "创建机器人",
+     "name": "名称",
+     "role": "角色",
+     "role_placeholder": "它为你做什么、怎么做。每次回复前它都会读这段。",
+@@ -4524,7 +4523,7 @@
+     "back": "返回",
+     "shape": "形状",
+     "colour": "颜色",
+-    "name_placeholder": "新机器人",
++    "name_placeholder": "给你的机器人起个名字",
+     "look": "{color}{shape}",
+     "shapes": {
+       "ball": "球",
+@@ -4559,43 +4558,30 @@
+     },
+     "suggestions": {
+       "title": "推荐",
+-      "own": {
+-        "label": "自己创建",
+-        "blurb": "从空白开始，告诉它做什么"
+-      },
+-      "nightly": {
+-        "label": "夜间构建看守",
+-        "blurb": "盯着夜间构建，修复掉队的补丁"
+-      },
+-      "reviewer": {
+-        "label": "PR 审查员",
+-        "blurb": "在你之前审查每个 PR"
+-      },
+-      "scout": {
+-        "label": "版本侦察员",
+-        "blurb": "跟踪上游版本并起草更新日志"
+-      }
++      "night_shift": "通宵工作，为你准备早间摘要",
++      "reviewer": "审查你打开的每个 PR",
++      "scout": "跟踪上游发布并起草更新日志",
++      "docs": "让文档和安装指南保持最新"
+     },
+-    "greeting": "嗨，我是 {name}。我这边是全新开始。",
+-    "question": "你最想让我负责的是什么？",
+     "jobs": {
+-      "daily": {
+-        "label": "每天都要查看的事",
+-        "hint": "夜间构建、待审 PR、失败的构建"
++      "code": {
++        "label": "在我的项目里写代码",
++        "hint": "修复错误、开发功能、提交 PR"
+       },
+-      "project": {
+-        "label": "一个具体项目",
+-        "hint": "一个仓库、一个目标，交付上线"
++      "review": {
++        "label": "审查和测试",
++        "hint": "阅读每个 PR、运行测试、指出风险"
++      },
++      "run": {
++        "label": "保持一切运转",
++        "hint": "夜间检查、发布、依赖更新"
+       },
+-      "lane": {
+-        "label": "我工作中的一块",
+-        "hint": "负责一个领域，比如发布或审查"
++      "research": {
++        "label": "调研和写作",
++        "hint": "文档、更新日志、早间摘要"
+       }
+     },
+-    "own_answer": "你自己的回答",
+-    "own_answer_placeholder": "输入你自己的回答",
+     "title": "头衔",
+-    "title_placeholder": "简短头衔，比如审查员",
+     "meet": "认识一下 {name}",
+     "new_primary_title": "新建主机器人",
+     "primary": "主机器人",
+@@ -4603,7 +4589,6 @@
+     "primary_body": "主机器人是你的入口。它接下你的请求，或交给合适的机器人；它会创建新的机器人，需要你时来找你，并在夜里整理每个机器人的记忆。",
+     "create_primary": "创建主机器人",
+     "use_existing": "使用已有的机器人",
+-    "not_now": "以后再说",
+     "choose_primary": "选择你的主机器人",
+     "couldnt_choose": "无法设为主机器人",
+     "make_primary": "设为主机器人",
+@@ -4725,6 +4710,38 @@
+       "worker_done": "已完成",
+       "worker_error": "出错",
+       "worker_stopped": "已停止"
++    },
++    "first_bot": "创建你的第一个机器人",
++    "setup": {
++      "greeting": "你好 {owner}，我是 {name}。一切从头开始。",
++      "greeting_anon": "你好，我是 {name}。一切从头开始。",
++      "greeting_more": "先问几个简单的问题，好知道怎么帮你。",
++      "question": "我主要该为你做什么？",
++      "something_else": "其他…",
++      "couldnt_answer": "无法保存你的回答",
++      "one_more": "明白了。开始之前还有一件事。",
++      "ready": "明白了。随时可以开始。",
++      "memory": {
++        "title": "给你的机器人加上记忆？",
++        "body": "一个只有你能看到的私有 GitHub 仓库。你的机器人会把学到的东西记在那里，并在每次回复前读取，在每台设备上都一样。",
++        "creates": "用这台设备上的 GitHub 登录创建 zeron-bot-memory。",
++        "create": "创建私有仓库",
++        "use_existing": "使用现有仓库",
++        "not_now": "暂不",
++        "url": "仓库地址",
++        "url_hint": "任何你拥有的私有仓库。它应为空或由 Zeron 创建。",
++        "connect": "连接",
++        "creating": "正在创建 {repo}…",
++        "connecting": "正在连接 {repo}…",
++        "couldnt_create": "无法创建仓库",
++        "couldnt_connect": "无法连接仓库",
++        "try_again": "重试",
++        "on": "记忆已开启",
++        "private": "· 私有",
++        "open": "在 GitHub 上打开",
++        "remember": "好的。从现在起我会记住重要的事。",
++        "off": "好的，记忆保持关闭。你可以在 设置 › 机器人 中开启。"
++      }
+     }
+   },
+   "groups": {
+diff --git a/apps/zgx/ui/screens/bots/dialog.luau b/apps/zgx/ui/screens/bots/dialog.luau
+index 6564e1bf80d73f49d8c32e4e893f395d74bdbbaf..b10f903026e676a0e81e07eef12954bf4b70bc95 100644
+--- a/apps/zgx/ui/screens/bots/dialog.luau
++++ b/apps/zgx/ui/screens/bots/dialog.luau
+@@ -9,61 +9,62 @@ local suggestions = require("./suggestions")
+ 
+ local M = {}
+ 
+-type Step = "create" | "onboarding" | "hello"
++type Step = "create" | "hello"
+ 
+ local open = ui.state("bot_dialog_open", false)
+-local first_run_open = ui.state("bot_first_run_open", false)
+ local intro_open = ui.state("bot_intro_open", false)
+ local pick_open = ui.state("bot_pick_open", false)
+ local as_primary = ui.state("bot_dialog_primary", false)
+ local step = ui.state("bot_dialog_step", "create" :: Step)
+ local name = ui.state("bot_dialog_name", "")
+-local title = ui.state("bot_dialog_title", "")
+-local role = ui.state("bot_dialog_role", "")
++local description = ui.state("bot_dialog_description", "")
+ local shape = ui.state("bot_dialog_shape", suggestions.FIRST_LOOK.shape)
+ local color = ui.state("bot_dialog_color", suggestions.FIRST_LOOK.color)
+-local job = ui.state("bot_dialog_job", "")
+-local own_answer = ui.state("bot_dialog_own_answer", "")
+ local busy = ui.state("bot_dialog_busy", false)
+ 
+-local PREVIEW, SHAPE_FACE, SHAPE_CELL, SUGGESTION_FACE, GREETING_FACE, HELLO_FACE = 72, 26, 40, 36, 32, 96
++local PREVIEW, SHAPE_FACE, SHAPE_CELL, SUGGESTION_FACE, HELLO_FACE, HEADER_FACE = 80, 24, 36, 40, 96, 20
+ local SHAPES_PER_ROW = 9
+-local SWATCH, SWATCH_RING = 22, 30
++local SWATCH, SWATCH_RING = 24, 34
+ 
+-local function pick(profile: { name: string, title: string, role: string, shape: string, color: string })
+-	name:set(profile.name)
+-	title:set(profile.title)
+-	role:set(profile.role)
+-	shape:set(profile.shape)
+-	color:set(profile.color)
+-end
+-
+-local function create_my_own()
+-	pick({ name = "", title = "", role = "", shape = suggestions.FIRST_LOOK.shape, color = suggestions.FIRST_LOOK.color })
+-end
+-
+-local function open_form(primary: boolean)
+-	create_my_own()
+-	job:set("")
+-	own_answer:set("")
++local function start_page(primary: boolean)
++	name:set("")
++	description:set("")
++	shape:set(suggestions.FIRST_LOOK.shape)
++	color:set(suggestions.FIRST_LOOK.color)
+ 	busy:set(false)
+ 	step:set("create")
+ 	as_primary:set(primary)
+-	first_run_open:set(false)
+ 	intro_open:set(false)
+ 	open:set(true)
+ end
+ 
+ function M.open()
+-	if bots.primary() then
+-		open_form(false)
+-	elseif #bots.now:peek() == 0 then
+-		first_run_open:set(true)
++	if bots.primary() or #bots.now:peek() == 0 then
++		start_page(false)
+ 	else
+ 		intro_open:set(true)
+ 	end
+ end
+ 
++function M.showing(): boolean
++	return open:get() and route.current:get().name ~= "settings"
++end
++
++local function where(): string
++	local c = route.current:get()
++	return `{c.name}/{c.session or ""}/{c.plugin or ""}/{c.page or ""}`
++end
++local opened_at = where()
++ui.effect(function()
++	local now = where()
++	if now ~= opened_at then
++		opened_at = now
++		if route.current:peek().name ~= "settings" then
++			open:set(false)
++		end
++	end
++end)
++
+ local function look(): Character.Look
+ 	return Character.look("new-bot", shape:get(), color:get())
+ end
+@@ -83,18 +84,6 @@ local function trimmed(text: string): string
+ 	return (string.match(text, "^%s*(.-)%s*$") :: string)
+ end
+ 
+-local function answer(): string
+-	local typed = trimmed(own_answer:get())
+-	if typed ~= "" then
+-		return typed
+-	end
+-	local picked = job:get()
+-	if picked == "" then
+-		return ""
+-	end
+-	return `{locale.s(`bots.jobs.{picked}.label`)} ({locale.s(`bots.jobs.{picked}.hint`)})`
+-end
+-
+ local function caption(key: string): Node
+ 	return ui.text { ui.t(key), text_size = "$font.size.sm", weight = "$font.weight.medium", color = "$text.secondary" }
+ end
+@@ -176,35 +165,43 @@ local function colour_choice(each: string): Node
+ 	}
+ end
+ 
+-local function suggestion_card(key: string, choose: () -> (), face: Node): Node
+-	local label = `bots.suggestions.{key}.label`
++local function suggestion_card(s: suggestions.Suggestion): Node
++	local function choose()
++		name:set(s.name)
++		description:set(locale.s(`bots.suggestions.{s.key}`))
++		shape:set(s.shape)
++		color:set(s.color)
++	end
+ 	return ui.row {
+ 		role = "button",
+-		label = function(): string
+-			return locale.s(label)
+-		end,
++		label = s.name,
+ 		focusable = true,
+ 		cursor = "pointer",
+ 		grow = 1,
+ 		basis = 0,
+ 		min_w = 0,
+-		gap = "$space.3",
++		gap = "$space.4",
+ 		items = "center",
+-		p = "$space.4",
++		px = "$space.6",
++		py = "$space.5",
+ 		rounded = "$radius.xl",
+-		border = 1,
+-		border_color = "$zeron.option.edge",
+ 		bg = "$zeron.option.bg",
+ 		hover = { bg = "$hover" },
+ 		focus = control.ring,
+ 		on_click = choose,
+ 		on_key = pressed(choose),
+-		face,
++		CharacterView.Still {
++			look = function(): Character.Look
++				return Character.look(s.key, s.shape, s.color)
++			end,
++			state = idle,
++			size = SUGGESTION_FACE,
++		},
+ 		ui.column {
+ 			grow = 1,
+ 			min_w = 0,
+-			ui.text { ui.t(label), weight = "$font.weight.medium", color = "$text.primary" },
+-			ui.text { ui.t(`bots.suggestions.{key}.blurb`), text_size = "$font.size.sm", color = "$text.secondary", wrap = true },
++			ui.text { s.name, literal = true, text_size = "$font.size.lg", weight = "$font.weight.medium", color = "$text.primary" },
++			ui.text { ui.t(`bots.suggestions.{s.key}`), color = "$text.secondary", wrap = true },
+ 		},
+ 	}
+ end
+@@ -221,118 +218,14 @@ local function rows_of(cells: { Node }, per_row: number, gap: string): Node
+ 	return ui.column(rows)
+ end
+ 
+-local function create_step(): Node
+-	local shape_cells, colour_cells = {}, {}
+-	for _, each in Character.SHAPES do
+-		table.insert(shape_cells, shape_choice(each))
+-	end
+-	for _, each in Character.COLORS do
+-		table.insert(colour_cells, colour_choice(each))
+-	end
+-	local plus = ui.row {
+-		w = SUGGESTION_FACE,
+-		h = SUGGESTION_FACE,
+-		shrink = 0,
+-		items = "center",
+-		justify = "center",
+-		rounded = "$radius.full",
+-		bg = "$hover",
+-		ds.Icon { name = "plus", size = 18 },
+-	}
+-	local cards = { suggestion_card("own", create_my_own, plus) }
+-	for _, s in suggestions.SUGGESTIONS do
+-		local face = CharacterView.Still {
+-			look = function(): Character.Look
+-				return Character.look(s.key, s.shape, s.color)
+-			end,
+-			state = idle,
+-			size = SUGGESTION_FACE,
+-		}
+-		table.insert(cards, suggestion_card(s.key, function()
+-			pick(s)
+-		end, face))
+-	end
+-	return ui.column {
+-		w_full = true,
+-		gap = "$space.3",
+-		items = "center",
+-		ui.div { role = "img", label = look_label, CharacterView.Live { look = look, state = idle, size = PREVIEW } },
+-		caption("bots.shape"),
+-		rows_of(shape_cells, SHAPES_PER_ROW, "$space.1"),
+-		caption("bots.colour"),
+-		rows_of(colour_cells, #colour_cells, "$space.1"),
+-		ui.column {
+-			w = 360,
+-			gap = "$space.1",
+-			caption("bots.name"),
+-			ds.TextField { value = name, name = locale.s("bots.name"), placeholder = locale.t("bots.name_placeholder"), w_full = true, autofocus = true },
+-		},
+-		ds.Button {
+-			ui.t("bots.get_started"),
+-			tone = "secondary",
+-			disabled = function(): boolean
+-				return trimmed(name:get()) == ""
+-			end,
+-			on_click = function()
+-				step:set("onboarding")
+-			end,
+-		},
+-		ui.column {
+-			w_full = true,
+-			gap = "$space.2",
+-			pt = "$space.3",
+-			caption("bots.suggestions.title"),
+-			rows_of(cards, 2, "$space.3"),
+-		},
+-	}
+-end
+-
+-local function job_choice(index: number, key: string): Node
+-	local function on(): boolean
+-		return job:get() == key and trimmed(own_answer:get()) == ""
+-	end
+-	local function choose()
+-		own_answer:set("")
+-		job:set(key)
+-	end
+-	return ui.row {
+-		role = "radio",
+-		checked = on,
+-		label = function(): string
+-			return locale.s(`bots.jobs.{key}.label`)
+-		end,
+-		focusable = true,
+-		cursor = "pointer",
+-		w_full = true,
+-		gap = "$space.3",
+-		items = "center",
+-		px = "$space.3",
+-		py = "$space.2",
+-		rounded = "$radius.lg",
+-		bg = function(): string
+-			return if on() then "$hover" else "transparent"
+-		end,
+-		hover = { bg = "$hover" },
+-		focus = control.ring,
+-		on_click = choose,
+-		on_key = pressed(choose),
+-		ui.text { string.char(64 + index), w = 14, text_size = "$font.size.xs", color = "$text.tertiary" },
+-		ui.column {
+-			grow = 1,
+-			min_w = 0,
+-			ui.text { ui.t(`bots.jobs.{key}.label`), color = "$text.primary" },
+-			ui.text { ui.t(`bots.jobs.{key}.hint`), text_size = "$font.size.sm", color = "$text.secondary" },
+-		},
+-	}
+-end
+-
+ local function create()
+ 	busy:set(true)
+ 	bots
+ 		.create({
+ 			name = trimmed(name:get()),
+-			title = trimmed(title:get()),
+-			role = suggestions.folded(role:get(), answer()),
++			title = "",
++			role = "",
++			description = description:get(),
+ 			shape = shape:get(),
+ 			color = color:get(),
+ 			primary = as_primary:get(),
+@@ -341,8 +234,8 @@ local function create()
+ 			busy:set(false)
+ 			step:set("hello")
+ 			ui.after(Character.ENTRANCE * 1000, function()
+-				open:set(false)
+ 				route.open_session(reply.bot.chatId)
++				open:set(false)
+ 			end)
+ 		end, function(err: any)
+ 			busy:set(false)
+@@ -354,94 +247,66 @@ local function create()
+ 		end)
+ end
+ 
+-local function onboarding_step(): Node
+-	local choices: { [any]: any } = { role = "radiogroup", w_full = true, gap = "$space.1" }
+-	for i, each in suggestions.JOBS do
+-		table.insert(choices, job_choice(i, each.key))
++local function create_step(): Node
++	local shape_cells, colour_cells = {}, {}
++	for _, each in Character.SHAPES do
++		table.insert(shape_cells, shape_choice(each))
++	end
++	for _, each in Character.COLORS do
++		table.insert(colour_cells, colour_choice(each))
++	end
++	local cards = {}
++	for _, s in suggestions.SUGGESTIONS do
++		table.insert(cards, suggestion_card(s))
+ 	end
+ 	return ui.column {
+ 		w_full = true,
+-		gap = "$space.3",
+-		ui.row {
+-			gap = "$space.2",
+-			items = "end",
+-			CharacterView.Still { look = look, state = idle, size = GREETING_FACE },
++		gap = "$space.16",
++		ui.column {
++			w_full = true,
++			gap = "$space.5",
++			items = "center",
++			ui.div { role = "img", label = look_label, pb = "$space.4", CharacterView.Live { look = look, state = idle, size = PREVIEW } },
++			ui.row { role = "radiogroup", label = locale.s("bots.colour"), rows_of(colour_cells, #colour_cells, "$space.2") },
++			ui.column { role = "radiogroup", label = locale.s("bots.shape"), rows_of(shape_cells, SHAPES_PER_ROW, "$space.2") },
+ 			ui.column {
+-				px = "$space.4",
+-				py = "$space.2",
+-				rounded = "$radius.xl",
+-				bg = "$zeron.option.bg",
+-				ui.text {
+-					function(): string
+-						return locale.s("bots.greeting", { name = trimmed(name:get()) })
++				w = 344,
++				gap = "$space.2",
++				pt = "$space.2",
++				caption("bots.name"),
++				ds.TextField {
++					value = name,
++					name = locale.s("bots.name"),
++					placeholder = locale.t("bots.name_placeholder"),
++					w_full = true,
++					autofocus = true,
++					on_key = function(e: any): boolean
++						if e.key ~= "Enter" or trimmed(name:peek()) == "" or busy:peek() then
++							return false
++						end
++						create()
++						return true
+ 					end,
+-					color = "$text.primary",
+ 				},
+-				ui.text { ui.t("bots.question"), color = "$text.primary" },
+-			},
+-		},
+-		ui.column {
+-			w_full = true,
+-			gap = "$space.3",
+-			p = "$space.4",
+-			rounded = "$radius.xl",
+-			border = 1,
+-			border_color = "$zeron.option.edge",
+-			ui.text { ui.t("bots.question"), weight = "$font.weight.medium", color = "$text.primary" },
+-			ui.column(choices),
+-			ds.TextField { value = own_answer, name = locale.s("bots.own_answer"), placeholder = locale.t("bots.own_answer_placeholder"), w_full = true },
+-		},
+-		ui.column {
+-			w_full = true,
+-			gap = "$space.1",
+-			caption("bots.title"),
+-			ds.TextField { value = title, name = locale.s("bots.title"), placeholder = locale.t("bots.title_placeholder"), w_full = true },
+-		},
+-		ui.row {
+-			w_full = true,
+-			gap = "$space.2",
+-			justify = "end",
+-			ds.Button {
+-				ui.t("bots.back"),
+-				tone = "ghost",
+-				on_click = function()
+-					step:set("create")
+-				end,
+ 			},
+ 			ds.Button {
+-				ui.t("bots.create"),
++				ui.t("bots.get_started"),
++				tone = "secondary",
+ 				busy = function(): boolean
+ 					return busy:get()
+ 				end,
++				disabled = function(): boolean
++					return trimmed(name:get()) == ""
++				end,
+ 				on_click = create,
+ 			},
+ 		},
+-	}
+-end
+-
+-local function hello_step(): Node
+-	return ui.column {
+-		w_full = true,
+-		gap = "$space.2",
+-		items = "center",
+-		py = "$space.6",
+-		ui.div { role = "img", label = look_label, CharacterView.Live { look = look, state = idle, size = HELLO_FACE, entering = true } },
+-		ui.text {
+-			function(): string
+-				return locale.s("bots.meet", { name = trimmed(name:get()) })
+-			end,
+-			heading = 2,
+-			text_size = "$font.size.lg",
+-			weight = "$font.weight.semibold",
+-			color = "$text.primary",
++		ui.column {
++			w_full = true,
++			gap = "$space.3",
++			caption("bots.suggestions.title"),
++			rows_of(cards, 2, "$space.4"),
+ 		},
+-		ui.show(function(): boolean
+-			return trimmed(title:get()) ~= ""
+-		end, ds.Badge {
+-			function(): string
+-				return trimmed(title:get())
+-			end,
+-		}),
+ 	}
+ end
+ 
+@@ -457,9 +322,9 @@ local function choose(chat_id: string)
+ 	end)
+ end
+ 
+-local function introducing(state: State<boolean>, way_out: { cancel: any, aside: any }): Node
++local function introducing(): Node
+ 	return ds.Dialog {
+-		open = state,
++		open = intro_open,
+ 		size = "md",
+ 		icon = "star-bold",
+ 		title = ui.t("bots.primary_title"),
+@@ -468,11 +333,16 @@ local function introducing(state: State<boolean>, way_out: { cancel: any, aside:
+ 			label = ui.t("bots.create_primary"),
+ 			keep_open = true,
+ 			on_click = function()
+-				open_form(true)
++				start_page(true)
++			end,
++		},
++		cancel = false,
++		aside = {
++			label = ui.t("bots.use_existing"),
++			on_click = function()
++				pick_open:set(true)
+ 			end,
+ 		},
+-		cancel = way_out.cancel,
+-		aside = way_out.aside,
+ 	}
+ end
+ 
+@@ -501,46 +371,101 @@ local function pick_primary(): Node
+ 	}
+ end
+ 
+-local function form(): Node
+-	return ds.Dialog {
+-		open = open,
+-		size = "lg",
+-		title = function(): string
+-			return locale.s(if as_primary:get() then "bots.new_primary_title" else "bots.new_title")
+-		end,
+-		cancel = false,
+-		build = function(): Node
+-			return ui.column {
+-				id = "bot-dialog",
++local function hello_step(): Node
++	return ui.column {
++		w_full = true,
++		gap = "$space.3",
++		items = "center",
++		pt = "$space.10",
++		ui.div { role = "img", label = look_label, CharacterView.Live { look = look, state = idle, size = HELLO_FACE, entering = true } },
++		ui.text {
++			function(): string
++				return locale.s("bots.meet", { name = trimmed(name:get()) })
++			end,
++			heading = 2,
++			text_size = "$font.size.lg",
++			weight = "$font.weight.semibold",
++			color = "$text.primary",
++		},
++	}
++end
++
++function M.page(): Node
++	return ui.column {
++		id = "new-bot-page",
++		w_full = true,
++		h_full = true,
++		bg = "$zeron.inset.bg",
++		rounded = "$zeron.inset.radius",
++		ui.row {
++			w_full = true,
++			shrink = 0,
++			gap = "$space.2",
++			items = "center",
++			px = "$space.5",
++			h = 40,
++			CharacterView.Still { look = look, state = idle, size = HEADER_FACE },
++			ui.text {
++				function(): string
++					return locale.s(if as_primary:get() then "bots.new_primary_title" else "bots.new_title")
++				end,
++				heading = 1,
++				weight = "$font.weight.medium",
++				color = "$text.primary",
++			},
++		},
++		ui.scroll {
++			w_full = true,
++			grow = 1,
++			min_h = 0,
++			ui.column {
+ 				w_full = true,
++				px = "$space.8",
++				pt = "$space.16",
++				pb = "$space.8",
+ 				ui.show(function(): boolean
+ 					return step:get() == "create"
+ 				end, create_step()),
+-				ui.show(function(): boolean
+-					return step:get() == "onboarding"
+-				end, onboarding_step()),
+ 				ui.show(function(): boolean
+ 					return step:get() == "hello"
+ 				end, hello_step()),
+-			}
+-		end,
++			},
++		},
++	}
++end
++
++function M.first_bot_row(): Node
++	return ui.row {
++		id = "first-bot",
++		role = "button",
++		label = locale.s("bots.first_bot"),
++		focusable = true,
++		cursor = "pointer",
++		w_full = true,
++		gap = "$space.3",
++		items = "center",
++		px = "$space.4",
++		py = "$space.3",
++		rounded = "$radius.xl",
++		bg = "$hover",
++		focus = control.ring,
++		on_click = M.open,
++		on_key = pressed(M.open),
++		CharacterView.Still {
++			look = function(): Character.Look
++				return Character.look("first-bot", suggestions.FIRST_LOOK.shape, suggestions.FIRST_LOOK.color)
++			end,
++			state = idle,
++			size = 28,
++		},
++		ui.text { ui.t("bots.first_bot"), weight = "$font.weight.medium", color = "$text.primary" },
+ 	}
+ end
+ 
+ function M.view(): Node
+ 	return ui.div {
+-		introducing(first_run_open, { cancel = ui.t("bots.not_now") }),
+-		introducing(intro_open, {
+-			cancel = false,
+-			aside = {
+-				label = ui.t("bots.use_existing"),
+-				on_click = function()
+-					pick_open:set(true)
+-				end,
+-			},
+-		}),
++		introducing(),
+ 		pick_primary(),
+-		form(),
+ 	}
+ end
+ 
+diff --git a/apps/zgx/ui/screens/bots/setup.luau b/apps/zgx/ui/screens/bots/setup.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..25ae9e87076b3689c14f8de0e3148fb0dbeb1db0
+--- /dev/null
++++ b/apps/zgx/ui/screens/bots/setup.luau
+@@ -0,0 +1,504 @@
++-- A new bot's first chat, before anything is said in it: the bot greets
++-- you, asks what it should mainly do (your answer becomes its description)
++-- and, while no memory repo is set up, ends with the memory card.
++--
++--   setup.showing(chatId, messages)   whether the chat shows it
++--   setup.Thread { chat = () -> chatId? }
++
++local ds = require("@ds")
++local locale = require("@ds/locale")
++local control = require("@ds/control")
++local auth = require("@account/auth")
++local bots = require("@account/bots")
++local suggestions = require("./suggestions")
++local Status = require("@ds/status")
++
++local M = {}
++
++type Mode = "ask" | "existing" | "working" | "problem"
++type Attempt = { remote: string }
++type Problem = { title: string, reason: string, hint: string? }
++
++local mode = ui.state("bot_setup_memory_mode", "ask" :: Mode)
++local url = ui.state("bot_setup_memory_url", "")
++local attempt = ui.state("bot_setup_memory_attempt", { remote = "" } :: Attempt)
++local problem = ui.state("bot_setup_memory_problem", nil :: Problem?)
++local answering = ui.state("bot_setup_answering", false)
++local something_else = ui.state("bot_setup_something_else", "")
++
++local LETTERS = { "A", "B", "C", "D" }
++
++local function bot_of(chat: string?): bots.Bot?
++	for _, bot in bots.now:get() do
++		if bot.chatId == chat then
++			return bot
++		end
++	end
++	return nil
++end
++
++function M.showing(chat: string?, messages: { any }): boolean
++	local bot = bot_of(chat)
++	return bot ~= nil and bot.setup ~= nil and #messages == 0
++end
++
++local function trimmed(text: string): string
++	return (string.match(text, "^%s*(.-)%s*$") :: string)
++end
++
++local function repo_of(remote: string): string
++	local path = string.match(remote, "github%.com[:/](.-)%.git$") or string.match(remote, "github%.com[:/](.+)$")
++	return path or remote
++end
++
++local function bubble(children: { any }): Node
++	local props: { [any]: any } = {
++		max_w = 600,
++		gap = "$space.3",
++		px = "$space.4",
++		py = "$space.3",
++		rounded = "$radius.xl",
++		bg = "$zeron.option.bg",
++	}
++	for _, child in children do
++		table.insert(props, child)
++	end
++	return ui.column(props)
++end
++
++local function said(text: string | () -> string): Node
++	return ui.text { text, literal = true, wrap = true, color = "$text.primary" }
++end
++
++local function bot_says(text: string | () -> string): Node
++	return ui.row { w_full = true, bubble { said(text) } }
++end
++
++local function card(children: { [any]: any }): Node
++	local props: { [any]: any } = {
++		w_full = true,
++		max_w = 600,
++		gap = "$space.3",
++		p = "$space.4",
++		rounded = "$radius.xl",
++		bg = "$zeron.option.bg",
++	}
++	for key, child in children do
++		if type(key) == "number" then
++			table.insert(props, child)
++		else
++			props[key] = child
++		end
++	end
++	return ui.column(props)
++end
++
++local function card_title(icon: string, text: string | () -> string, tone: string?): Node
++	return ui.row {
++		gap = "$space.2",
++		items = "center",
++		ds.Icon { name = icon, size = 16, color = tone or "$text.primary" },
++		ui.text { text, literal = true, weight = "$font.weight.medium", color = tone or "$text.primary" },
++	}
++end
++
++local function quiet(text: string | () -> string): Node
++	return ui.text { text, literal = true, wrap = true, text_size = "$font.size.sm", color = "$text.secondary" }
++end
++
++local function answer(chat: string, text: string)
++	if answering:peek() or trimmed(text) == "" then
++		return
++	end
++	answering:set(true)
++	bots.answer_setup(chat, trimmed(text)):after(function()
++		answering:set(false)
++		something_else:set("")
++	end, function(err: any)
++		answering:set(false)
++		ds.toast.show {
++			title = locale.s("bots.setup.couldnt_answer"),
++			body = if type(err) == "table" then err.message else tostring(err),
++			tone = "danger",
++		}
++	end)
++end
++
++local function job(chat: string, i: number, key: string): Node
++	local label = locale.s(`bots.jobs.{key}.label`)
++	local function choose()
++		answer(chat, label)
++	end
++	return ui.row {
++		role = "button",
++		label = label,
++		focusable = true,
++		cursor = "pointer",
++		w_full = true,
++		gap = "$space.3",
++		items = "center",
++		px = "$space.3",
++		py = "$space.2",
++		rounded = "$radius.lg",
++		hover = { bg = "$hover" },
++		focus = control.ring,
++		on_click = choose,
++		on_key = function(e: any): boolean
++			if e.key == "Enter" or e.key == " " then
++				choose()
++				return true
++			end
++			return false
++		end,
++		ui.row {
++			w = 24,
++			h = 24,
++			shrink = 0,
++			items = "center",
++			justify = "center",
++			rounded = "$radius.md",
++			border = 1,
++			border_color = "$zeron.option.edge",
++			ui.text { LETTERS[i], text_size = "$font.size.xs", color = "$text.secondary" },
++		},
++		ui.column {
++			grow = 1,
++			min_w = 0,
++			ui.text { label, literal = true, color = "$text.primary" },
++			quiet(locale.s(`bots.jobs.{key}.hint`)),
++		},
++	}
++end
++
++local function question(chat: string): Node
++	local jobs: { [any]: any } = { w_full = true, gap = "$space.1", p = "$space.1", rounded = "$radius.lg", bg = "$hover" }
++	for i, each in suggestions.JOBS do
++		table.insert(jobs, job(chat, i, each.key))
++	end
++	return card {
++		id = "setup-question",
++		ui.text { ui.t("bots.setup.question"), weight = "$font.weight.medium", color = "$text.primary" },
++		ui.column(jobs),
++		ds.TextField {
++			value = something_else,
++			name = locale.s("bots.setup.something_else"),
++			placeholder = locale.t("bots.setup.something_else"),
++			w_full = true,
++			on_key = function(e: any): boolean
++				if e.key ~= "Enter" then
++					return false
++				end
++				answer(chat, something_else:peek())
++				return true
++			end,
++		},
++	}
++end
++
++local function set_up(remote: string)
++	attempt:set({ remote = remote })
++	mode:set("working")
++	local function failed(reason: string, hint: string?)
++		problem:set({
++			title = locale.s(if remote == "" then "bots.setup.memory.couldnt_create" else "bots.setup.memory.couldnt_connect"),
++			reason = reason,
++			hint = hint,
++		})
++		mode:set("problem")
++	end
++	bots.set_up_memory(remote):after(function(reply: any)
++		if type(reply) == "table" and reply.problem then
++			failed(reply.problem.reason, reply.problem.hint)
++		else
++			mode:set("ask")
++		end
++	end, function(err: any)
++		failed(if type(err) == "table" then err.message else tostring(err), nil)
++	end)
++end
++
++local function button(tone: string, key: string, on_click: () -> (), disabled: (() -> boolean)?): Node
++	return ds.Button { ui.t(key), tone = tone :: any, size = "sm", on_click = on_click, disabled = disabled }
++end
++
++local function working(): boolean
++	return mode:get() == "working"
++end
++
++local function asking(): Node
++	return ui.column {
++		w_full = true,
++		gap = "$space.3",
++		ui.show(function(): boolean
++			return mode:get() == "working"
++		end, ui.row {
++			gap = "$space.2",
++			items = "center",
++			Status.Spinner { size = 16 },
++			ui.text {
++				function(): string
++					local remote = attempt:get().remote
++					return if remote == ""
++						then locale.s("bots.setup.memory.creating", { repo = "zeron-bot-memory" })
++						else locale.s("bots.setup.memory.connecting", { repo = repo_of(remote) })
++				end,
++				color = "$text.primary",
++			},
++		}),
++		ui.show(function(): boolean
++			return mode:get() == "ask"
++		end, quiet(ui.t("bots.setup.memory.creates") :: any)),
++		ui.row {
++			w_full = true,
++			gap = "$space.2",
++			items = "center",
++			button("primary", "bots.setup.memory.create", function()
++				set_up("")
++			end, working),
++			button("secondary", "bots.setup.memory.use_existing", function()
++				mode:set("existing")
++			end, working),
++			ui.div { grow = 1 },
++			button("ghost", "bots.setup.memory.not_now", function()
++				bots.decline_memory()
++			end, working),
++		},
++	}
++end
++
++local function existing(): Node
++	return ui.column {
++		w_full = true,
++		gap = "$space.2",
++		ds.TextField {
++			value = url,
++			name = locale.s("bots.setup.memory.url"),
++			placeholder = "github.com/you/my-memory",
++			inputmode = "url",
++			w_full = true,
++			autofocus = true,
++		},
++		quiet(ui.t("bots.setup.memory.url_hint") :: any),
++		ui.row {
++			gap = "$space.2",
++			pt = "$space.1",
++			button("primary", "bots.setup.memory.connect", function()
++				set_up(trimmed(url:peek()))
++			end, function(): boolean
++				return trimmed(url:get()) == ""
++			end),
++			button("secondary", "bots.back", function()
++				mode:set("ask")
++			end),
++		},
++	}
++end
++
++local function failed(): Node
++	return card {
++		id = "setup-memory",
++		card_title("danger-triangle", function(): string
++			local p = problem:get()
++			return if p then p.title else ""
++		end, "$danger"),
++		said(function(): string
++			local p = problem:get()
++			return if p then p.reason else ""
++		end),
++		ui.show(function(): boolean
++			local p = problem:get()
++			return p ~= nil and p.hint ~= nil
++		end, ui.row {
++			w_full = true,
++			px = "$space.3",
++			py = "$space.2",
++			rounded = "$radius.md",
++			bg = "$hover",
++			ui.text {
++				function(): string
++					local p = problem:get()
++					return if p and p.hint then p.hint else ""
++				end,
++				literal = true,
++				font = "$font.mono",
++				text_size = "$font.size.sm",
++				color = "$text.primary",
++			},
++		}),
++		ui.row {
++			gap = "$space.2",
++			button("primary", "bots.setup.memory.try_again", function()
++				set_up(attempt:peek().remote)
++			end),
++			button("secondary", "bots.setup.memory.use_existing", function()
++				mode:set("existing")
++			end),
++		},
++	}
++end
++
++local function offer(): Node
++	return ui.presence(function(): string
++		return if mode:get() == "problem" then "problem" else "offer"
++	end, function(kind: string): Node
++		if kind == "problem" then
++			return failed()
++		end
++		return card {
++			id = "setup-memory",
++			card_title("lightbulb-minimalistic", ui.t("bots.setup.memory.title") :: any),
++			said(ui.t("bots.setup.memory.body") :: any),
++			ui.show(function(): boolean
++				return mode:get() ~= "existing"
++			end, asking()),
++			ui.show(function(): boolean
++				return mode:get() == "existing"
++			end, existing()),
++		}
++	end, { w_full = true })
++end
++
++local function memory_on(): Node
++	local function remote(): string
++		return bots.memory:get() or ""
++	end
++	return ui.column {
++		w_full = true,
++		gap = "$space.3",
++		card {
++			id = "setup-memory",
++			card_title("check-circle", ui.t("bots.setup.memory.on") :: any, "$success"),
++			ui.row {
++				w_full = true,
++				gap = "$space.2",
++				items = "center",
++				pl = "$space.6",
++				ui.text {
++					function(): string
++						return repo_of(remote())
++					end,
++					literal = true,
++					font = "$font.mono",
++					text_size = "$font.size.sm",
++					color = "$text.primary",
++				},
++				quiet(ui.t("bots.setup.memory.private") :: any),
++				ui.div { grow = 1 },
++				ui.show(function(): boolean
++					return string.find(remote(), "github%.com") ~= nil
++				end, ds.Button {
++					ui.t("bots.setup.memory.open"),
++					ds.Icon { name = "arrow-up-right", size = 14 },
++					tone = "ghost",
++					size = "sm",
++					on_click = function()
++						local path = repo_of(remote())
++						ui.invoke("open_url", `https://github.com/{path}`)
++					end,
++				}),
++			},
++		},
++		bot_says(ui.t("bots.setup.memory.remember") :: any),
++	}
++end
++
++local function after_answer(bot: bots.Bot): Node
++	if not bot.memoryAsk then
++		return bot_says(ui.t("bots.setup.ready") :: any)
++	end
++	return ui.column {
++		w_full = true,
++		gap = "$space.3",
++		bot_says(ui.t("bots.setup.one_more") :: any),
++		ui.presence(function(): string
++			if bots.memory:get() ~= nil then
++				return "on"
++			end
++			return if bots.memory_declined:get() then "off" else "ask"
++		end, function(state: string): Node
++			if state == "on" then
++				return memory_on()
++			end
++			if state == "off" then
++				return bot_says(ui.t("bots.setup.memory.off") :: any)
++			end
++			return offer()
++		end, { w_full = true }),
++	}
++end
++
++local function owner(): string?
++	local u = auth.user:get()
++	local first = if u and u.first_name then trimmed(u.first_name :: string) else ""
++	return if first ~= "" then first else nil
++end
++
++M.Thread = ui.component(function(props: { chat: () -> string? }): Node
++	return ui.scroll {
++		w_full = true,
++		h_full = true,
++		bg = "$zeron.inset.bg",
++		ui.column {
++			id = "bot-setup",
++			w_full = true,
++			items = "center",
++			px = "$space.5",
++			pt = "$space.10",
++			pb = 128,
++			ui.row {
++				w_full = true,
++				justify = "center",
++					ui.presence(function(): string
++					local bot = bot_of(props.chat())
++					if not bot then
++						return ""
++					end
++					return `{bot.chatId}|{bot.name}|{bot.setup}|{bot.setupAnswer or ""}|{tostring(bot.memoryAsk)}`
++				end, function(_key: string): Node
++					local bot = bot_of(props.chat())
++					if not bot then
++						return ui.div {}
++					end
++					local done = bot.setup == "done"
++					return ui.column {
++						w_full = true,
++						max_w = 760,
++						gap = "$space.3",
++						ui.row {
++							w_full = true,
++							bubble {
++								said(function(): string
++									local name = owner()
++									return if name
++										then locale.s("bots.setup.greeting", { owner = name, name = bot.name })
++										else locale.s("bots.setup.greeting_anon", { name = bot.name })
++								end),
++								said(ui.t("bots.setup.greeting_more") :: any),
++							},
++						},
++						if done
++							then ui.column {
++								w_full = true,
++								gap = "$space.3",
++								ui.row {
++									w_full = true,
++									justify = "end",
++									ui.row {
++										px = "$space.4",
++										py = "$space.3",
++										rounded = "$radius.xl",
++										bg = "$zeron.primary.bg",
++										ui.text { bot.setupAnswer or "", literal = true, wrap = true, color = "$zeron.primary.text" },
++									},
++								},
++								after_answer(bot),
++							}
++							else question(bot.chatId),
++					}
++				end, { w_full = true, max_w = 760 }),
++			},
++		},
++	}
++end)
++
++return M
+diff --git a/apps/zgx/ui/screens/bots/suggestions.luau b/apps/zgx/ui/screens/bots/suggestions.luau
+index 3146a03afa161d94f17b4453dda416128e9642ff..714a98c5b1808363813208d84917f668db19e4b2 100644
+--- a/apps/zgx/ui/screens/bots/suggestions.luau
++++ b/apps/zgx/ui/screens/bots/suggestions.luau
+@@ -1,45 +1,17 @@
+ local M = {}
+ 
+-export type Suggestion = { key: string, name: string, title: string, role: string, shape: string, color: string }
++export type Suggestion = { key: string, name: string, shape: string, color: string }
+ export type Job = { key: string }
+ 
+ M.SUGGESTIONS = {
+-	{
+-		key = "nightly",
+-		name = "Patchy",
+-		title = "Nightly",
+-		role = "Watch the nightly build every morning. When a patch drops or the build fails, find out why, fix what you can and tell me what you couldn't.",
+-		shape = "drop",
+-		color = "orange",
+-	},
+-	{
+-		key = "reviewer",
+-		name = "Lint",
+-		title = "Reviewer",
+-		role = "Review every pull request before I do: read the change, run what it touches, and leave me a short verdict with anything that needs my eye.",
+-		shape = "capsule",
+-		color = "amber",
+-	},
+-	{
+-		key = "scout",
+-		name = "Scout",
+-		title = "Upstream",
+-		role = "Track upstream releases and commits. Tell me what changed that matters to us, and draft the changelog for each release.",
+-		shape = "house",
+-		color = "green",
+-	},
++	{ key = "night_shift", name = "Night Shift", shape = "drop", color = "orange" },
++	{ key = "reviewer", name = "Reviewer", shape = "cloud", color = "teal" },
++	{ key = "scout", name = "Scout", shape = "house", color = "green" },
++	{ key = "docs", name = "Docs", shape = "capsule", color = "violet" },
+ } :: { Suggestion }
+ 
+-M.JOBS = { { key = "daily" }, { key = "project" }, { key = "lane" } } :: { Job }
++M.JOBS = { { key = "code" }, { key = "review" }, { key = "run" }, { key = "research" } } :: { Job }
+ 
+-M.FIRST_LOOK = { shape = "house", color = "teal" }
+-
+-function M.folded(role: string, answer: string): string
+-	if string.match(answer, "%S") == nil then
+-		return role
+-	end
+-	local said = `The main thing I want you handling: {answer}`
+-	return if string.match(role, "%S") then `{role}\n\n{said}` else said
+-end
++M.FIRST_LOOK = { shape = "ball", color = "blue" }
+ 
+ return M
+diff --git a/apps/zgx/ui/screens/chat/composer.luau b/apps/zgx/ui/screens/chat/composer.luau
+index 0550cac63ccd8665692302086df0d697e79b2f66..bb26add07222df77ba50af681e64d7bbfc73abe0 100644
+--- a/apps/zgx/ui/screens/chat/composer.luau
++++ b/apps/zgx/ui/screens/chat/composer.luau
+@@ -26,6 +26,7 @@ local prefs = require("@app/screens/settings/prefs")
+ local store = require("@app/screens/chat/store")
+ local lanes = require("@app/screens/chat/lanes")
+ local route = require("@app/screens/shell/route")
++local new_bot = require("@app/screens/bots/dialog")
+ local art = require("@app/screens/shell/art")
+ local shared = require("@app/screens/chat/shared")
+ local sessions = require("@account/sessions")
+@@ -1868,7 +1869,7 @@ local function Composer(): Node
+ 		-- Not seen over a plugin's page (the chat's is kept unseen under it),
+ 		-- nor anything placed round the composer: the page takes the pointer.
+ 		opacity = function(): number
+-			return if route.current:get().name == "plugin" then 0 else 1
++			return if route.current:get().name == "plugin" or new_bot.showing() then 0 else 1
+ 		end,
+ 		on_resize = function(size: { w: number, h: number })
+ 			-- (Hidden, Settings standing in its place, it has no height: not somewhere to
+@@ -1946,7 +1947,7 @@ local function Composer(): Node
+ 				-- (And not over a plugin's page: the chat's page is kept unseen
+ 				-- under it, and so is this.)
+ 				ui.show(function(): boolean
+-					return not route.needs_project:get() and route.current:get().name ~= "plugin"
++					return not route.needs_project:get() and route.current:get().name ~= "plugin" and not new_bot.showing()
+ 				end, composer()),
+ 			},
+ 		},
+diff --git a/apps/zgx/ui/screens/chat/session.luau b/apps/zgx/ui/screens/chat/session.luau
+index ff2ef650a139cb7142a1edbd5f70f209cdbc1a9e..5b4d9af380d4d36943e503c48038750750d3768a 100644
+--- a/apps/zgx/ui/screens/chat/session.luau
++++ b/apps/zgx/ui/screens/chat/session.luau
+@@ -17,6 +17,7 @@ local group_room = require("@app/screens/groups/room")
+ local groups = require("@account/groups")
+ local forwarding = require("@app/screens/chat/forward")
+ local BotCard = require("@app/screens/bots/card")
++local BotSetup = require("@app/screens/bots/setup")
+ local T = require("@ds/transcript")
+ local store = require("@app/screens/chat/store")
+ local route = require("@app/screens/shell/route")
+@@ -224,6 +225,7 @@ local function Session(id: Id?): Node
+ 		w_full = true,
+ 		h_full = true,
+ 		min_h = 0,
++		relative = true,
+ 		-- A bare Escape that reached the page (nothing inside took it): the
+ 		-- setting's "Escape stops the agent".
+ 		on_key = function(e): boolean
+@@ -438,6 +440,16 @@ local function Session(id: Id?): Node
+ 				},
+ 			}
+ 		end, { w_full = true, grow = 1, min_h = 0 }),
++		ui.show(function(): boolean
++			return BotSetup.showing(which(), store.messages:get())
++		end, ui.column {
++			absolute = true,
++			left = 0,
++			right = 0,
++			top = 0,
++			bottom = 0,
++			BotSetup.Thread { chat = which },
++		}),
+ 		lanes.Overlay(),
+ 	}
+ end
+diff --git a/apps/zgx/ui/screens/settings/bots.luau b/apps/zgx/ui/screens/settings/bots.luau
+index 20fda7ff01ff1f94e3f9104b488b9b4e69a6c53b..a51e978a266490064ccf02ce0d92bcb751217410 100644
+--- a/apps/zgx/ui/screens/settings/bots.luau
++++ b/apps/zgx/ui/screens/settings/bots.luau
+@@ -17,15 +17,18 @@ local busy = ui.state("settings_bots_busy", false)
+ 
+ local function set_up()
+ 	busy:set(true)
+-	bots.set_up_memory(string.match(existing:get(), "^%s*(.-)%s*$") or ""):after(function()
++	local function failed(body: string)
+ 		busy:set(false)
++		ds.toast.show { title = locale.s("settings.bots.memory.couldnt"), body = body, tone = "danger" }
++	end
++	bots.set_up_memory(string.match(existing:get(), "^%s*(.-)%s*$") or ""):after(function(reply: any)
++		if type(reply) == "table" and reply.problem then
++			failed(if reply.problem.hint then `{reply.problem.reason}\n{reply.problem.hint}` else reply.problem.reason)
++		else
++			busy:set(false)
++		end
+ 	end, function(err: any)
+-		busy:set(false)
+-		ds.toast.show {
+-			title = locale.s("settings.bots.memory.couldnt"),
+-			body = if type(err) == "table" then err.message else tostring(err),
+-			tone = "danger",
+-		}
++		failed(if type(err) == "table" then err.message else tostring(err))
+ 	end)
+ end
+ 
+diff --git a/apps/zgx/ui/screens/shell/page.luau b/apps/zgx/ui/screens/shell/page.luau
+index fc37782b84e5064b7e2942a8c8c790d53b8a59cb..4067f3a60ea0f6a858f2049f48bfdb56e10ae13d 100644
+--- a/apps/zgx/ui/screens/shell/page.luau
++++ b/apps/zgx/ui/screens/shell/page.luau
+@@ -17,6 +17,7 @@ local motion = require("@ds/motion")
+ local seam = require("@ds/seam")
+ local locale = require("@ds/locale")
+ local route = require("@app/screens/shell/route")
++local new_bot = require("@app/screens/bots/dialog")
+ local shell_view = require("@app/screens/shell/view")
+ local fit = require("@app/screens/shell/fit")
+ local sessions = require("@account/sessions")
+@@ -637,6 +638,21 @@ return function(props: Props): Node
+ 			}
+ 		)
+ 	)
++	table.insert(
++		pane,
++		ui.show(
++			new_bot.showing,
++			ui.column {
++				id = "new-bot-area",
++				absolute = true,
++				left = 0,
++				right = 0,
++				top = TITLE_H - INSET,
++				bottom = 0,
++				new_bot.page(),
++			}
++		)
++	)
+ 
+ 	-- A session's files, beside it: its card growing in from the window's
+ 	-- edge as the toggle opens them, what's in it standing still at its own width as the card's edge
+diff --git a/apps/zgx/ui/screens/shell/sidebar.luau b/apps/zgx/ui/screens/shell/sidebar.luau
+index 9aacdb5a37d96169d316516f6e27e1275ec08b17..34acca3b99f96d8bbc8117cdab4af06d7099db9c 100644
+--- a/apps/zgx/ui/screens/shell/sidebar.luau
++++ b/apps/zgx/ui/screens/shell/sidebar.luau
+@@ -2053,6 +2053,19 @@ M.Sidebar = ui.component(function(props: Props): Node
+ 		M.card:set(nil)
+ 	end
+ 	local card = not props.island and props.card ~= false
++	local function no_bots_yet(): boolean
++		return shared.tab:get() == "bots" and bots.listed:get() and #bots.now:get() == 0
++	end
++	if not props.island then
++		local was_empty = false
++		ui.effect(function()
++			local empty = no_bots_yet()
++			if empty and not was_empty then
++				ui.after(0, bot_dialog.open)
++			end
++			was_empty = empty
++		end)
++	end
+ 	local bar = ds.Sidebar {
+ 		compact = shared.compact,
+ 		organize = shared.organize :: any,
+@@ -2135,7 +2148,7 @@ M.Sidebar = ui.component(function(props: Props): Node
+ 		end,
+ 		notice = if props.island
+ 			then nil
+-			else ui.column { w_full = true, gap = "$zeron.list.gap", project_filter(), filter_notice() },
++			else ui.column { w_full = true, gap = "$zeron.list.gap", project_filter(), filter_notice(), ui.show(no_bots_yet, bot_dialog.first_bot_row()) },
+ 		tip = if props.island then nil else foot_notes(),
+ 		-- (The rail has no list to scroll, and its own folds.)
+ 		offset = if props.island then nil else shared.offset,
+diff --git a/apps/zgx/ui/templates/zeron-v2/.base.json b/apps/zgx/ui/templates/zeron-v2/.base.json
+index 2aea1f9a797140da19f2947596a4fec67a600dae..8427913e51d7946e6732a7dee14ba0902f214afd 100644
+--- a/apps/zgx/ui/templates/zeron-v2/.base.json
++++ b/apps/zgx/ui/templates/zeron-v2/.base.json
+@@ -1,10 +1,10 @@
+ {
+   "ds/sidebar.luau": "a24972f902411ead",
+   "ds/tokens.luau": "0575770327f5e5f2",
+-  "screens/chat/composer.luau": "3ec71ca6b7d05d0b",
++  "screens/chat/composer.luau": "46fa56a768296d31",
+   "screens/chat/lane_tab.luau": "d742331bf6416672",
+   "screens/panel/init.luau": "eb4c75ea42c85fd5",
+   "screens/shell/init.luau": "a537b2952cca2cfb",
+-  "screens/shell/page.luau": "c60a2e8010d8068e",
++  "screens/shell/page.luau": "e9e10d1b9add503f",
+   "screens/shell/view.luau": "95dec891b31add1d"
+ }
+diff --git a/apps/zgx/ui/templates/zeron-v2/screens/chat/composer.luau b/apps/zgx/ui/templates/zeron-v2/screens/chat/composer.luau
+index cc5d12a35bff3d6108b643e3b6f084bb4728fe42..f1683ee964cc3ef2b414668589fbf8e2b87fe984 100644
+--- a/apps/zgx/ui/templates/zeron-v2/screens/chat/composer.luau
++++ b/apps/zgx/ui/templates/zeron-v2/screens/chat/composer.luau
+@@ -26,6 +26,7 @@ local prefs = require("@app/screens/settings/prefs")
+ local store = require("@app/screens/chat/store")
+ local lanes = require("@app/screens/chat/lanes")
+ local route = require("@app/screens/shell/route")
++local new_bot = require("@app/screens/bots/dialog")
+ local art = require("@app/screens/shell/art")
+ local shared = require("@app/screens/chat/shared")
+ local sessions = require("@account/sessions")
+@@ -1815,7 +1816,7 @@ local function Composer(): Node
+ 		-- Not seen over a plugin's page (the chat's is kept unseen under it),
+ 		-- nor anything placed round the composer: the page takes the pointer.
+ 		opacity = function(): number
+-			return if route.current:get().name == "plugin" then 0 else 1
++			return if route.current:get().name == "plugin" or new_bot.showing() then 0 else 1
+ 		end,
+ 		on_resize = function(size: { w: number, h: number })
+ 			-- (Hidden, Settings standing in its place, it has no height: not somewhere to
+@@ -1893,7 +1894,7 @@ local function Composer(): Node
+ 				-- (And not over a plugin's page: the chat's page is kept unseen
+ 				-- under it, and so is this.)
+ 				ui.show(function(): boolean
+-					return not route.needs_project:get() and route.current:get().name ~= "plugin"
++					return not route.needs_project:get() and route.current:get().name ~= "plugin" and not new_bot.showing()
+ 				end, composer()),
+ 			},
+ 		},
+diff --git a/apps/zgx/ui/templates/zeron-v2/screens/shell/page.luau b/apps/zgx/ui/templates/zeron-v2/screens/shell/page.luau
+index 7eda9827a9097766624bff6f4dae0bfe4c74eedc..6e927ef27746f48bde0b2039e920e14ceb26ab08 100644
+--- a/apps/zgx/ui/templates/zeron-v2/screens/shell/page.luau
++++ b/apps/zgx/ui/templates/zeron-v2/screens/shell/page.luau
+@@ -16,6 +16,7 @@ local ds = require("@ds")
+ local motion = require("@ds/motion")
+ local locale = require("@ds/locale")
+ local route = require("@app/screens/shell/route")
++local new_bot = require("@app/screens/bots/dialog")
+ local shell_view = require("@app/screens/shell/view")
+ local fit = require("@app/screens/shell/fit")
+ local sessions = require("@account/sessions")
+@@ -357,6 +358,21 @@ return function(props: Props): Node
+ 			}
+ 		)
+ 	)
++	table.insert(
++		pane,
++		ui.show(
++			new_bot.showing,
++			ui.column {
++				id = "new-bot-area",
++				absolute = true,
++				left = 0,
++				right = 0,
++				top = TITLE_H,
++				bottom = 0,
++				new_bot.page(),
++			}
++		)
++	)
+ 
+ 	-- The title bar's strip over the page moves the window (a double click
+ 	-- zooms it): over all of the page (the composer's room, the wallpaper),
+diff --git a/apps/zgx/ui/tests/bot_setup.test.luau b/apps/zgx/ui/tests/bot_setup.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..6234d054f895978168f38592bb516c4ec69e4f8d
+--- /dev/null
++++ b/apps/zgx/ui/tests/bot_setup.test.luau
+@@ -0,0 +1,136 @@
++local SETUP = "#bot-setup"
++local PAGE = "#new-bot-page"
++
++local function new_bot_chat(name: string): any
++	local app = mount("shell_fixture.luau")
++	app:resize(1200, 900)
++	app:frames(30)
++	app:command("fixture.signed_in_as_vu")
++	app:click('#sidebar-tabs >> role:radio "Bots"')
++	app:frames(30)
++	app:type(`{PAGE} >> role:textbox "Name"`, name)
++	app:frames(10)
++	app:click(`{PAGE} >> role:button "Get started"`)
++	app:frames(160)
++	return app
++end
++
++local function shows(app: any, text: string): boolean
++	return app:has(SETUP) and app:tree(SETUP):find(text, 1, true) ~= nil
++end
++
++local function in_setup(what: string): string
++	return `{SETUP} >> {what}`
++end
++
++local function answer_first_question(app: any)
++	app:click(in_setup('role:button "Code in my projects"'))
++	app:frames(20)
++end
++
++test("a new bot's first chat greets you by name and asks what it should mainly do, with lettered options", function()
++	local app = new_bot_chat("Nova")
++	expect(app:state("shell_route_path")).to_be("/session/a3")
++	expect(shows(app, "Hi Vu, I'm Nova. Fresh start on my end.")).to_be(true)
++	expect(shows(app, "What should I mainly do for you?")).to_be(true)
++	for _, option in { "Code in my projects", "Review and test", "Keep things running", "Research and write" } do
++		expect(app:has(in_setup(`role:button "{option}"`))).to_be(true)
++	end
++	expect(app:has(in_setup('role:textbox "Something else…"'))).to_be(true)
++end)
++
++test("the answer, picked or typed, becomes the bot's description and the question is asked once", function()
++	local app = new_bot_chat("Nova")
++	answer_first_question(app)
++	expect(app:state("bots_calls")).to_contain("setup:a3:Code in my projects")
++	expect(shows(app, "Code in my projects")).to_be(true)
++	expect(shows(app, "What should I mainly do for you?")).to_be(false)
++
++	local typed = new_bot_chat("Ada")
++	typed:type(in_setup('role:textbox "Something else…"'), "Sort new issues by area")
++	typed:key("Enter")
++	typed:frames(20)
++	expect(typed:state("bots_calls")).to_contain("setup:a3:Sort new issues by area")
++end)
++
++test("with no memory yet, setup ends with the memory card; Use existing shows the URL field and Back returns", function()
++	local app = new_bot_chat("Nova")
++	answer_first_question(app)
++	expect(shows(app, "Got it. One more thing before I start.")).to_be(true)
++	expect(shows(app, "Give your bots a memory?")).to_be(true)
++	for _, button in { "Create private repo", "Use existing repo", "Not now" } do
++		expect(app:has(in_setup(`role:button "{button}"`))).to_be(true)
++	end
++	app:click(in_setup('role:button "Use existing repo"'))
++	app:frames(20)
++	expect(app:has(in_setup('role:textbox "Repo URL"'))).to_be(true)
++	expect(shows(app, "Any private repo you own.")).to_be(true)
++	expect(app:has(in_setup('role:button "Back"'))).to_be(true)
++	app:type(in_setup('role:textbox "Repo URL"'), "git@github.com:ada/notes.git")
++	app:frames(10)
++	app:click(in_setup('role:button "Connect"'))
++	app:frames(20)
++	expect(app:state("bots_calls")).to_contain("memory:git@github.com:ada/notes.git")
++	expect(shows(app, "Memory is on")).to_be(true)
++	expect(shows(app, "ada/notes")).to_be(true)
++
++	local back = new_bot_chat("Ada")
++	answer_first_question(back)
++	back:click(in_setup('role:button "Use existing repo"'))
++	back:frames(20)
++	back:click(in_setup('role:button "Back"'))
++	back:frames(20)
++	expect(back:has(in_setup('role:textbox "Repo URL"'))).to_be(false)
++	expect(back:has(in_setup('role:button "Create private repo"'))).to_be(true)
++end)
++
++test("creating the repo goes through a problem with its fix, then working with the buttons off, then done", function()
++	local app = new_bot_chat("Nova")
++	answer_first_question(app)
++	app:command("fixture.gh_signed_out")
++	app:click(in_setup('role:button "Create private repo"'))
++	app:frames(20)
++	expect(shows(app, "Couldn't create the repo")).to_be(true)
++	expect(shows(app, "The GitHub CLI isn't signed in on this device")).to_be(true)
++	expect(shows(app, "Run: gh auth login")).to_be(true)
++	expect(app:has(in_setup('role:button "Use existing repo"'))).to_be(true)
++
++	app:command("fixture.gh_signed_in")
++	app:command("fixture.memory_holds")
++	app:click(in_setup('role:button "Try again"'))
++	app:frames(20)
++	expect(shows(app, "Creating zeron-bot-memory…")).to_be(true)
++	expect(app:tree(in_setup('role:button "Create private repo"')):match("^[^\n]*")).to_contain("disabled")
++	expect(app:tree(in_setup('role:button "Not now"')):match("^[^\n]*")).to_contain("disabled")
++
++	app:command("fixture.memory_answers")
++	app:frames(20)
++	expect(shows(app, "Memory is on")).to_be(true)
++	expect(shows(app, "ada/zeron-bot-memory")).to_be(true)
++	expect(app:has(in_setup('role:button "Open on GitHub"'))).to_be(true)
++	expect(shows(app, "Great. I'll remember what matters from here on.")).to_be(true)
++	expect(app:has(in_setup('role:button "Create private repo"'))).to_be(false)
++end)
++
++test("Not now leaves memory off, and a bot made later doesn't ask", function()
++	local app = new_bot_chat("Nova")
++	answer_first_question(app)
++	app:click(in_setup('role:button "Not now"'))
++	app:frames(20)
++	expect(app:state("bots_calls")).to_contain("memory:not_now")
++	expect(app:has(in_setup('role:button "Create private repo"'))).to_be(false)
++
++	app:set_state("bots", {})
++	app:frames(10)
++	app:click('#sidebar-tabs >> role:radio "Chats"')
++	app:frames(10)
++	app:click('#sidebar-tabs >> role:radio "Bots"')
++	app:frames(30)
++	app:type(`{PAGE} >> role:textbox "Name"`, "Ada")
++	app:frames(10)
++	app:click(`{PAGE} >> role:button "Get started"`)
++	app:frames(160)
++	answer_first_question(app)
++	expect(shows(app, "Got it. I'm ready when you are.")).to_be(true)
++	expect(shows(app, "Give your bots a memory?")).to_be(false)
++end)
+diff --git a/apps/zgx/ui/tests/bots.test.luau b/apps/zgx/ui/tests/bots.test.luau
+index 9eb58815ccb65ad8cdeb13abd95e7fa6fdde2e9d..5657048e39b479af7975f01cb436ba2fc1f461c5 100644
+--- a/apps/zgx/ui/tests/bots.test.luau
++++ b/apps/zgx/ui/tests/bots.test.luau
+@@ -1,5 +1,4 @@
+ local SIDE = "#sidebar"
+-local DIALOG = 'role:dialog "New bot"'
+ 
+ local function open(): any
+ 	local app = mount("shell_fixture.luau")
+@@ -46,6 +45,8 @@ test("a pinned bot moves from Bots to Pinned, listed once", function()
+ 	expect(at(tree, "Bots")).to_be_nil()
+ end)
+ 
++local PAGE = "#new-bot-page"
++
+ local function new_bot(app: any)
+ 	app:command("fixture.primary_bot")
+ 	app:frames(10)
+@@ -54,119 +55,108 @@ local function new_bot(app: any)
+ 	app:frames(30)
+ end
+ 
+-local function in_dialog(what: string): string
+-	return `{DIALOG} >> {what}`
++local function on_page(what: string): string
++	return `{PAGE} >> {what}`
++end
++
++local function made(app: any): { string }
++	local call = string.match(app:state("bots_calls"), "create:([^,]*)") or ""
++	return string.split(call, "|")
+ end
+ 
+-test("each suggestion makes a bot with its own name, title and role", function()
+-	for suggestion, made in
++test("with no bots, the Bots tab offers Create your first bot and the main area opens the New Bot page", function()
++	local app = open()
++	expect(app:has(PAGE)).to_be(false)
++	bots_tab(app)
++	expect(app:has('#first-bot')).to_be(true)
++	expect(app:tree('#first-bot'):match("^[^\n]*")).to_contain("Create your first bot")
++	expect(app:has(`{SIDE} >> "No bots yet"`)).to_be(true)
++	expect(app:has(on_page('"New Bot"'))).to_be(true)
++	expect(app:has(on_page('role:textbox "Name"'))).to_be(true)
++	expect(app:has('role:dialog "Introducing Primary Bot"')).to_be(false)
++end)
++
++test("New bot opens the page in the main area, in place of the old pop-up", function()
++	local app = open()
++	new_bot(app)
++	expect(app:has(on_page('"New Bot"'))).to_be(true)
++	expect(app:has('role:dialog "New bot"')).to_be(false)
++	app:click(`{SIDE} >> "Vega"`)
++	app:frames(30)
++	expect(app:has(PAGE)).to_be(false)
++end)
++
++test("each suggestion fills the face and the name, and gives the bot its description", function()
++	for suggestion, want in
+ 		{
+-			["Nightly keeper"] = { "Patchy", "Nightly", "Watch the nightly build" },
+-			["PR reviewer"] = { "Lint", "Reviewer", "Review every pull request" },
+-			["Release scout"] = { "Scout", "Upstream", "Track upstream releases" },
++			["Night Shift"] = { "Orange drop", "Works overnight and preps your morning digest" },
++			["Reviewer"] = { "Teal cloud", "Reviews every PR you open" },
+ 		}
+ 	do
+ 		local app = open()
+ 		new_bot(app)
+-		app:click(in_dialog(`role:button "{suggestion}"`))
++		app:click(on_page(`role:button "{suggestion}"`))
+ 		app:frames(10)
+-		expect(app:text(in_dialog('role:textbox "Name"'))).to_be(made[1])
+-		app:click(in_dialog('role:button "Get started"'))
+-		app:frames(20)
+-		app:click(in_dialog('role:button "Create bot"'))
++		expect(app:text(on_page('role:textbox "Name"'))).to_be(suggestion)
++		expect(app:has(on_page(`role:img "{want[1]}"`))).to_be(true)
++		app:click(on_page('role:button "Get started"'))
+ 		app:frames(20)
+-		local name, title, role = string.match(app:state("bots_calls"), "^create:([^|]*)|([^|]*)|([^|]*)|")
+-		expect(name).to_be(made[1])
+-		expect(title).to_be(made[2])
+-		expect(role).to_contain(made[3])
++		local call = made(app)
++		expect(call[1]).to_be(suggestion)
++		expect(call[6]).to_be(want[2])
+ 	end
+ end)
+ 
+-test("the onboarding answer is folded into the role, picked or typed", function()
++test("picking a colour or a shape changes the face at once, and the bot is made with them", function()
+ 	local app = open()
+ 	new_bot(app)
+-	app:click(in_dialog('role:button "PR reviewer"'))
++	expect(app:has(on_page('role:img "Blue ball"'))).to_be(true)
++	app:click(on_page('role:radio "Pink"'))
+ 	app:frames(10)
+-	app:click(in_dialog('role:button "Get started"'))
+-	app:frames(20)
+-	expect(app:has(in_dialog('"What\'s the main thing you want me handling?"'))).to_be(true)
+-	app:click(in_dialog('role:radio "A specific project"'))
++	expect(app:has(on_page('role:img "Pink ball"'))).to_be(true)
++	app:click(on_page('role:radio "Star"'))
+ 	app:frames(10)
+-	app:click(in_dialog('role:button "Create bot"'))
++	expect(app:has(on_page('role:img "Pink star"'))).to_be(true)
++	expect(app:tree(on_page('role:radio "Star"')):match("^[^\n]*")).to_contain("checked")
++	app:type(on_page('role:textbox "Name"'), "Twinkle")
++	app:frames(10)
++	app:click(on_page('role:button "Get started"'))
+ 	app:frames(20)
+-	local role = string.match(app:state("bots_calls"), "^create:[^|]*|[^|]*|([^|]*)|")
+-	expect(role).to_contain("Review every pull request")
+-	expect(role).to_contain("A specific project")
+-
+-	local own = open()
+-	new_bot(own)
+-	own:click(in_dialog('role:button "Create my own"'))
+-	own:type(in_dialog('role:textbox "Name"'), "Triage")
+-	own:frames(10)
+-	own:click(in_dialog('role:button "Get started"'))
+-	own:frames(20)
+-	own:type(in_dialog('role:textbox "Your own answer"'), "Sort new issues by area")
+-	own:type(in_dialog('role:textbox "Title"'), "Triage desk")
+-	own:frames(10)
+-	own:click(in_dialog('role:button "Create bot"'))
+-	own:frames(20)
+-	local name, title, own_role = string.match(own:state("bots_calls"), "^create:([^|]*)|([^|]*)|([^|]*)|")
+-	expect(name).to_be("Triage")
+-	expect(title).to_be("Triage desk")
+-	expect(own_role).to_contain("Sort new issues by area")
++	local call = made(app)
++	expect(call[1]).to_be("Twinkle")
++	expect(call[4]).to_be("star")
++	expect(call[5]).to_be("pink")
+ end)
+ 
+-test("picking a shape and then a colour changes the live preview, and the bot is made with them", function()
++test("Get started stays off until the bot has a name", function()
+ 	local app = open()
+ 	new_bot(app)
+-	app:click(in_dialog('role:button "Create my own"'))
+-	app:frames(10)
+-	expect(app:has(in_dialog('role:img "Teal house"'))).to_be(true)
+-	app:click(in_dialog('role:radio "Star"'))
+-	app:frames(10)
+-	expect(app:has(in_dialog('role:img "Teal star"'))).to_be(true)
+-	expect(app:tree(in_dialog('role:radio "Star"')):match("^[^\n]*")).to_contain("checked")
+-	app:click(in_dialog('role:radio "Pink"'))
+-	app:frames(10)
+-	expect(app:has(in_dialog('role:img "Pink star"'))).to_be(true)
+-	app:type(in_dialog('role:textbox "Name"'), "Twinkle")
+-	app:frames(10)
+-	app:click(in_dialog('role:button "Get started"'))
++	app:click(on_page('role:button "Get started"'))
+ 	app:frames(20)
+-	app:click(in_dialog('role:button "Create bot"'))
++	expect(app:state("bots_calls")).to_be("")
++	app:type(on_page('role:textbox "Name"'), "Nova")
++	app:frames(10)
++	app:click(on_page('role:button "Get started"'))
+ 	app:frames(20)
+-	expect(app:state("bots_calls")).to_contain("|star|pink")
++	expect(made(app)[1]).to_be("Nova")
+ end)
+ 
+-test("a new bot makes its entrance, then its chat opens and the bot is listed", function()
++test("Get started plays the new bot's entrance, then opens its chat and lists it", function()
+ 	local app = open()
+ 	new_bot(app)
+-	app:click(in_dialog('role:button "Release scout"'))
++	app:click(on_page('role:button "Scout"'))
+ 	app:frames(10)
+-	app:click(in_dialog('role:button "Get started"'))
+-	app:frames(20)
+-	app:click(in_dialog('role:button "Create bot"'))
++	app:click(on_page('role:button "Get started"'))
+ 	app:frames(10)
+-	expect(app:has(in_dialog('"Meet Scout"'))).to_be(true)
+-	expect(app:has(in_dialog('role:img "Green house"'))).to_be(true)
++	expect(app:has(on_page('"Meet Scout"'))).to_be(true)
++	expect(app:has(on_page('role:img "Green house"'))).to_be(true)
+ 	expect(app:state("shell_route_path")).never.to_be("/session/a3")
+ 	app:frames(150)
+-	expect((app:tree(DIALOG):match("^[^\n]*"))).to_contain("hidden")
++	expect(app:has(PAGE)).to_be(false)
+ 	expect(app:state("shell_route_path")).to_be("/session/a3")
+ 	expect(at(app:tree(SIDE), "Scout") ~= nil).to_be(true)
+ end)
+ 
+-test("New bot can't get started without a name", function()
+-	local app = open()
+-	new_bot(app)
+-	app:click(in_dialog('role:button "Create my own"'))
+-	app:frames(10)
+-	app:click(in_dialog('role:button "Get started"'))
+-	app:frames(20)
+-	expect(app:has(in_dialog('role:button "Create bot"'))).to_be(false)
+-	expect(app:state("bots_calls")).to_be("")
+-end)
+-
+ test("a bot's row leads with its face in place of its harness's mark", function()
+ 	local app = open()
+ 	app:command("fixture.bots")
+@@ -285,40 +275,18 @@ local function starred(tree: string, name: string): boolean
+ 	return stars(tree) == 1 and row ~= nil and star ~= nil and (row :: number) < (star :: number)
+ end
+ 
+-test("with no bots, New bot introduces the primary bot, and the bot it makes is the primary, starred on its row and its header", function()
++test("the first bot, made from the page, is the primary, starred on its row and its header", function()
+ 	local app = open()
+ 	bots_tab(app)
+-	app:click(`#sidebar-actions >> role:button "New bot"`)
+-	app:frames(30)
+-	expect(app:has('role:button "Use an existing Bot"')).to_be(false)
+-	app:click('role:button "Create Primary Bot"')
+-	app:frames(30)
+-	local form = 'role:dialog "New primary bot"'
+-	app:type(`{form} >> role:textbox "Name"`, "Nova")
++	app:type(on_page('role:textbox "Name"'), "Nova")
+ 	app:frames(10)
+-	app:click(`{form} >> role:button "Get started"`)
+-	app:frames(20)
+-	app:click(`{form} >> role:button "Create bot"`)
++	app:click(on_page('role:button "Get started"'))
+ 	app:frames(160)
+-	local calls = app:state("bots_calls")
+-	expect(string.match(calls, "^create:([^|]*)|")).to_be("Nova")
+-	expect(string.sub(calls, -8)).to_be("|primary")
++	expect(made(app)[1]).to_be("Nova")
+ 	expect(starred(app:tree(SIDE), "Nova")).to_be(true)
+ 	expect(app:has("#chat-header-primary")).to_be(true)
+ end)
+ 
+-test("Not now leaves the introduction without making a bot", function()
+-	local app = open()
+-	bots_tab(app)
+-	app:click(`#sidebar-actions >> role:button "New bot"`)
+-	app:frames(30)
+-	app:click('role:button "Not now"')
+-	app:frames(30)
+-	expect(app:state("bots_calls")).to_be("")
+-	expect((app:tree('role:dialog "Introducing Primary Bot"'):match("^[^\n]*"))).to_contain("hidden")
+-	expect(app:has('role:button "Create bot"')).to_be(false)
+-end)
+-
+ test("bots without a primary: Use an existing Bot makes the chosen one primary and stars it", function()
+ 	local app = open()
+ 	app:command("fixture.bots")
+diff --git a/crates/doc/src/registry.rs b/crates/doc/src/registry.rs
+index 1c48070fc7a6709a8da1bc985b41bba75a913b5a..8ebcfa551d12e279832e18f0a3dd6ecea6f820c9 100644
+--- a/crates/doc/src/registry.rs
++++ b/crates/doc/src/registry.rs
+@@ -46,7 +46,7 @@ pub const KIND_SIDEBAR_PINS: &str = "sidebarPins";
+ /// A repository's name and icon, shared by its copies; see `repository_looks`.
+ pub const KIND_REPOSITORY_LOOKS: &str = "repositoryLooks";
+ mod bots;
+-pub use bots::{Bot, BotEdit, BotSection, KIND_BOTS};
++pub use bots::{Bot, BotEdit, BotSection, BotSetup, KIND_BOTS};
+ mod groups;
+ pub use groups::{Group, KIND_GROUPS};
+ mod bot_messages;
+diff --git a/crates/doc/src/registry/bots.rs b/crates/doc/src/registry/bots.rs
+index 5cf38a2c953d3e8f9bf3b676cc627e702aa77ba7..7b92a232ee5fc7c9bb14a25a4f16321f497c4cba 100644
+--- a/crates/doc/src/registry/bots.rs
++++ b/crates/doc/src/registry/bots.rs
+@@ -6,6 +6,7 @@ pub const KIND_BOT_MEMORY: &str = "botMemory";
+ 
+ const MEMORY_REPO: &str = "repo";
+ const REMOTE: &str = "remote";
++const DECLINED: &str = "declined";
+ 
+ const NAME: &str = "name";
+ const ROLE: &str = "role";
+@@ -19,6 +20,17 @@ const ORDER: &str = "order";
+ const PRIMARY_BOT: &str = "primaryBot";
+ const CHAT_ID: &str = "chatId";
+ const MEMORY_FOLDER: &str = "memoryFolder";
++const DESCRIPTION: &str = "description";
++const SETUP: &str = "setup";
++const SETUP_ANSWER: &str = "setupAnswer";
++const MEMORY_ASK: &str = "memoryAsk";
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub enum BotSetup {
++    Ask,
++    Done,
++}
+ 
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(rename_all = "camelCase")]
+@@ -37,6 +49,10 @@ pub struct Bot {
+     pub memory_folder: String,
+     #[serde(default)]
+     pub primary: bool,
++    pub description: String,
++    pub setup: Option<BotSetup>,
++    pub setup_answer: String,
++    pub memory_ask: bool,
+ }
+ 
+ #[derive(Debug, Default)]
+@@ -81,6 +97,10 @@ impl RegistryDoc {
+             created_at: number(row, CREATED_AT),
+             primary: primary == Some(row.id.as_str()),
+             memory_folder: Some(text(row, MEMORY_FOLDER)).filter(|folder| !folder.is_empty()).unwrap_or_else(|| row.id.clone()),
++            description: text(row, DESCRIPTION),
++            setup: row.fields.get(SETUP).cloned().and_then(|v| serde_json::from_value(v).ok()),
++            setup_answer: text(row, SETUP_ANSWER),
++            memory_ask: row.fields.get(MEMORY_ASK).and_then(Value::as_bool).unwrap_or(false),
+         }
+     }
+ 
+@@ -119,7 +139,11 @@ impl RegistryDoc {
+             (NOTIFICATIONS, json!(bot.notifications)),
+             (CREATED_AT, json!(bot.created_at)),
+             (MEMORY_FOLDER, json!(bot.memory_folder)),
++            (DESCRIPTION, json!(bot.description)),
+         ]);
++        if let Some(setup) = bot.setup {
++            set.insert(SETUP.to_owned(), json!(setup));
++        }
+         for (field, value) in [(SHAPE, &bot.shape), (COLOR, &bot.color)] {
+             if let Some(value) = value {
+                 set.insert(field.to_owned(), json!(value));
+@@ -134,17 +158,41 @@ impl RegistryDoc {
+     }
+ 
+     pub fn set_bot_memory_remote(&mut self, remote: &str) {
++        self.write_bot_memory(REMOTE, json!(remote));
++    }
++
++    pub fn bot_memory_declined(&self) -> bool {
++        self.overlay_row(KIND_BOT_MEMORY, MEMORY_REPO)
++            .and_then(|row| row.fields.get(DECLINED).and_then(Value::as_bool))
++            .unwrap_or(false)
++    }
++
++    pub fn decline_bot_memory(&mut self) {
++        self.write_bot_memory(DECLINED, json!(true));
++    }
++
++    fn write_bot_memory(&mut self, field: &str, value: Value) {
+         let op = RowOp {
+             kind: KIND_BOT_MEMORY.to_owned(),
+             id: MEMORY_REPO.to_owned(),
+             op: OpKind::Upsert,
+-            set: Some(fields([(REMOTE, json!(remote))])),
++            set: Some(fields([(field, value)])),
+             hlc: self.next_hlc(),
+             clocks: None,
+         };
+         self.enqueue_ops(vec![op]);
+     }
+ 
++    pub fn finish_bot_setup(&mut self, chat_id: &str, answer: &str, memory_ask: bool) -> Result<(), String> {
++        let set = fields([
++            (DESCRIPTION, json!(answer)),
++            (SETUP, json!(BotSetup::Done)),
++            (SETUP_ANSWER, json!(answer)),
++            (MEMORY_ASK, json!(memory_ask)),
++        ]);
++        self.write_bot(chat_id, OpKind::Update, set)
++    }
++
+     /// Writes only the fields given, so an edit of the role made on one
+     /// device never undoes a rename made on another. Each field keeps its
+     /// last write: an edit beats every value of the profile this device had
+@@ -234,6 +282,10 @@ mod tests {
+             created_at: 1,
+             memory_folder: chat_id.into(),
+             primary: false,
++            description: String::new(),
++            setup: None,
++            setup_answer: String::new(),
++            memory_ask: false,
+         }
+     }
+ 
+diff --git a/crates/engine/src/bot_memory.rs b/crates/engine/src/bot_memory.rs
+index b95a70404f3aacf7238edb77a20f2c63a4e0e34b..bedeab67fe22b9297176a27086e03d28d7bbb8b7 100644
+--- a/crates/engine/src/bot_memory.rs
++++ b/crates/engine/src/bot_memory.rs
+@@ -1,7 +1,7 @@
+ use std::path::Path;
+ use std::time::Duration;
+ 
+-use serde::Deserialize;
++use serde::{Deserialize, Serialize};
+ use serde_json::{Value, json};
+ use zeron_doc::Bot;
+ 
+@@ -18,8 +18,37 @@ const README: &str = "# Zeron bot memory\n\nWhat Zeron's bots remember across ch
+ Each folder's MEMORY.md is an index of one-line entries (`[source: ...; added: YYYY-MM-DD]`) linking to topic files (`[[file.md]]`).\n";
+ 
+ #[derive(Deserialize)]
++#[serde(rename_all = "camelCase")]
+ struct SetUp {
+     remote: Option<String>,
++    #[serde(default)]
++    not_now: bool,
++}
++
++#[derive(Serialize)]
++struct Problem {
++    reason: String,
++    hint: Option<&'static str>,
++}
++
++impl Problem {
++    fn of_create(err: String) -> Self {
++        let (reason, hint) = if err.contains("isn't installed") {
++            ("The GitHub CLI (gh) isn't installed on this device".to_owned(), Some("Install gh from cli.github.com, then run: gh auth login"))
++        } else if err.contains("gh auth login") || err.contains("not logged in") {
++            ("The GitHub CLI isn't signed in on this device".to_owned(), Some("Run: gh auth login"))
++        } else if err.contains("already exists") {
++            (format!("{REPO_NAME} already exists on your GitHub"), Some("Use existing repo and paste its URL"))
++        } else {
++            (err, None)
++        };
++        Self { reason, hint }
++    }
++
++    fn of_remote(remote: &str, err: String) -> Self {
++        let hint = remote.starts_with("https://github.com/").then_some("Run: gh auth setup-git");
++        Self { reason: format!("Couldn't reach {remote}: {err}"), hint }
++    }
+ }
+ 
+ pub async fn set_up(workspace: &WorkspaceHost, github: &GitHubCli, scratch: &Path, params: Value) -> Result<Value, String> {
+@@ -27,11 +56,20 @@ pub async fn set_up(workspace: &WorkspaceHost, github: &GitHubCli, scratch: &Pat
+         return Err(format!("Bot memory is already set up at {remote}"));
+     }
+     let set_up: SetUp = serde_json::from_value(params).map_err(|e| e.to_string())?;
++    if set_up.not_now {
++        workspace.decline_bot_memory();
++        return Ok(json!({ "memory": null, "declined": true }));
++    }
+     let remote = match set_up.remote.map(|r| r.trim().to_owned()).filter(|r| !r.is_empty()) {
+         Some(remote) => remote,
+-        None => github.create_private_repo(REPO_NAME).await?,
++        None => match github.create_private_repo(REPO_NAME).await {
++            Ok(remote) => remote,
++            Err(err) => return Ok(json!({ "memory": null, "problem": Problem::of_create(err) })),
++        },
+     };
+-    seed(&remote, scratch).await?;
++    if let Err(err) = seed(&remote, scratch).await {
++        return Ok(json!({ "memory": null, "problem": Problem::of_remote(&remote, err) }));
++    }
+     workspace.set_bot_memory_remote(&remote);
+     Ok(json!({ "memory": remote }))
+ }
+diff --git a/crates/engine/src/bots.rs b/crates/engine/src/bots.rs
+index a6a7717f6ead70fb4f57c0745ff28059cce683fa..bd37353ca68fdb437509e2cfe6220d409748898f 100644
+--- a/crates/engine/src/bots.rs
++++ b/crates/engine/src/bots.rs
+@@ -1,6 +1,6 @@
+ use serde::Deserialize;
+ use serde_json::{Value, json};
+-use zeron_doc::{Bot, BotEdit};
++use zeron_doc::{Bot, BotEdit, BotSetup};
+ use zeron_proto::scheduled::NOTHING_TO_REPORT;
+ use zeron_rpc::methods;
+ 
+@@ -20,6 +20,7 @@ pub fn handles(method: &str) -> bool {
+             | methods::RENAME_BOT_SECTION
+             | methods::DELETE_BOT_SECTION
+             | methods::SET_PRIMARY_BOT
++            | methods::ANSWER_BOT_SETUP
+     )
+ }
+ 
+@@ -30,6 +31,8 @@ struct Create {
+     role: String,
+     #[serde(default)]
+     title: String,
++    #[serde(default)]
++    description: String,
+     shape: Option<String>,
+     color: Option<String>,
+     device_id: Option<String>,
+@@ -37,6 +40,13 @@ struct Create {
+     primary: bool,
+ }
+ 
++#[derive(Deserialize)]
++#[serde(rename_all = "camelCase")]
++struct Answer {
++    chat_id: String,
++    answer: String,
++}
++
+ #[derive(Deserialize)]
+ #[serde(rename_all = "camelCase")]
+ struct Choose {
+@@ -127,6 +137,7 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+             "bots": workspace.bots(),
+             "sections": workspace.bot_sections(),
+             "memory": workspace.bot_memory_remote(),
++            "memoryDeclined": workspace.bot_memory_declined(),
+         })),
+         methods::CREATE_BOT => {
+             let create: Create = parsed(params)?;
+@@ -144,6 +155,10 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+                 created_at: crate::now_ms(),
+                 primary: false,
+                 memory_folder: crate::bot_memory::folder_for(name, &taken),
++                description: create.description.trim().to_owned(),
++                setup: Some(BotSetup::Ask),
++                setup_answer: String::new(),
++                memory_ask: false,
+             };
+             workspace.create_bot(&bot)?;
+             let device = create.device_id.unwrap_or_else(|| workspace.device_id().to_owned());
+@@ -164,6 +179,20 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+             workspace.set_primary_bot(&choose.chat_id);
+             Ok(json!({ "bot": workspace.bot(&choose.chat_id) }))
+         }
++        methods::ANSWER_BOT_SETUP => {
++            let answer: Answer = parsed(params)?;
++            let bot = workspace.bot(&answer.chat_id).ok_or("No such bot")?;
++            if bot.setup != Some(BotSetup::Ask) {
++                return Err(format!("{} has already been set up", bot.name));
++            }
++            let text = answer.answer.trim();
++            if text.is_empty() {
++                return Err("Say what the bot should mainly do".into());
++            }
++            let memory_ask = workspace.bot_memory_remote().is_none() && !workspace.bot_memory_declined();
++            workspace.finish_bot_setup(&answer.chat_id, text, memory_ask)?;
++            Ok(json!({ "bot": workspace.bot(&answer.chat_id) }))
++        }
+         methods::FILE_BOT => {
+             let file: File = parsed(params)?;
+             if workspace.bot(&file.chat_id).is_none() {
+@@ -290,6 +319,10 @@ fn of_bot(bot: &Bot) -> String {
+          Don't narrate each tool call, file read or command.",
+         bot.name
+     );
++    if !bot.description.is_empty() {
++        text.push_str("\n\nWhat the person mainly wants from you: ");
++        text.push_str(&bot.description);
++    }
+     if !bot.role.is_empty() {
+         text.push_str("\n\nYour role, as the person wrote it:\n\n");
+         text.push_str(&bot.role);
+diff --git a/crates/engine/src/workspace_host.rs b/crates/engine/src/workspace_host.rs
+index c03a2c3f04976eb73e67327571bf7de1974d5baa..6b8f5e8753feea99c88f6c66df170a8b4d4c5091 100644
+--- a/crates/engine/src/workspace_host.rs
++++ b/crates/engine/src/workspace_host.rs
+@@ -1019,6 +1019,18 @@ impl WorkspaceHost {
+         })
+     }
+ 
++    pub fn bot_memory_declined(&self) -> bool {
++        self.read(|doc| doc.bot_memory_declined())
++    }
++
++    pub fn decline_bot_memory(&self) {
++        self.mutate(|doc| doc.decline_bot_memory());
++    }
++
++    pub fn finish_bot_setup(&self, chat_id: &str, answer: &str, memory_ask: bool) -> Result<(), String> {
++        self.mutate(|doc| doc.finish_bot_setup(chat_id, answer, memory_ask))
++    }
++
+     pub fn change_sidebar_pin(
+         &self,
+         change: &zeron_proto::SidebarPinChange,
+diff --git a/crates/engine/tests/bot_setup.rs b/crates/engine/tests/bot_setup.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..259b9a0a34a34b74d0fca2d815fbd96f29cb7195
+--- /dev/null
++++ b/crates/engine/tests/bot_setup.rs
+@@ -0,0 +1,325 @@
++use std::path::{Path, PathBuf};
++use std::process::Command;
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use async_trait::async_trait;
++use futures::StreamExt;
++use futures::stream::BoxStream;
++use serde_json::{Value, json};
++use tokio::sync::mpsc;
++
++use zeron_doc::SessionCommandPayload;
++use zeron_engine::{EngineCore, HarnessRegistry};
++use zeron_harness::{Harness, HarnessError, RunControls};
++use zeron_proto::{
++    AccessMode, AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SandboxLevel, SessionStatus,
++    SteeringMode,
++};
++use zeron_rpc::methods;
++
++
++#[derive(Clone)]
++struct Turn {
++    prompt: String,
++    instructions: Option<String>,
++}
++
++#[derive(Default)]
++struct Ledger {
++    turns: Mutex<Vec<Turn>>,
++}
++
++struct RecordingAgent(Arc<Ledger>);
++
++fn done() -> AgentEvent {
++    AgentEvent::Done {
++        status: DoneStatus::Completed,
++        result: None,
++        error: None,
++        session_id: Some("provider-session".into()),
++    }
++}
++
++#[async_trait]
++impl Harness for RecordingAgent {
++    fn id(&self) -> HarnessId {
++        HarnessId::Mock
++    }
++    fn display_name(&self) -> &str {
++        "Recording agent"
++    }
++    fn supports_steering(&self) -> bool {
++        true
++    }
++    fn steering_mode(&self) -> SteeringMode {
++        SteeringMode::StepBoundary
++    }
++    fn reasoning_levels(&self) -> &[ReasoningLevel] {
++        &[]
++    }
++    fn deterministic_turn_end(&self) -> bool {
++        true
++    }
++    fn stops_turn_in_place(&self) -> bool {
++        true
++    }
++    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
++        Ok(vec![])
++    }
++    async fn run(
++        &self,
++        request: RunRequest,
++        mut controls: RunControls,
++    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
++        let ledger = self.0.clone();
++        let instructions = request.system_instructions.clone();
++        let (tx, rx) = mpsc::channel(64);
++        tokio::spawn(async move {
++            let turn = |prompt: &str| {
++                ledger.turns.lock().unwrap().push(Turn { prompt: prompt.to_owned(), instructions: instructions.clone() })
++            };
++            let _ = tx
++                .send(Ok(AgentEvent::SessionStarted {
++                    harness: HarnessId::Mock,
++                    model: "recording".into(),
++                    tools: vec![],
++                    cwd: request.cwd.clone(),
++                    session_id: "provider-session".into(),
++                    assistant_message_id: "a0".into(),
++                }))
++                .await;
++            turn(&request.prompt);
++            if tx.send(Ok(done())).await.is_err() {
++                return;
++            }
++            loop {
++                tokio::select! {
++                    _ = controls.interrupt.cancelled() => return,
++                    steer = controls.steering.recv() => {
++                        let Some(steer) = steer else { return };
++                        turn(&steer.prompt);
++                        let boundary = AgentEvent::Steered { assistant_message_id: None, next_assistant_message_id: None };
++                        if tx.send(Ok(boundary)).await.is_err() || tx.send(Ok(done())).await.is_err() {
++                            return;
++                        }
++                    }
++                }
++            }
++        });
++        Ok(futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|e| (e, rx)) }).boxed())
++    }
++}
++
++fn request(prompt: &str) -> RunRequest {
++    RunRequest {
++        system_instructions: None,
++        prompt: prompt.into(),
++        harness: Some(HarnessId::Mock),
++        model: None,
++        reasoning: None,
++        model_options: Default::default(),
++        cwd: std::env::temp_dir().display().to_string(),
++        sandbox: SandboxLevel::WorkspaceWrite,
++        auto_approve: false,
++        access: AccessMode::FullAccess,
++        plan: false,
++        code_mode: false,
++        zeron_mcp_only: false,
++        resume: None,
++        attachments: Vec::new(),
++        worktree: None,
++        mcp: None,
++        env: Default::default(),
++        extra_mcp: Vec::new(),
++    }
++}
++
++fn git(dir: &Path, args: &[&str]) -> String {
++    let out = Command::new("git").args(args).current_dir(dir).output().unwrap();
++    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
++    String::from_utf8_lossy(&out.stdout).into_owned()
++}
++
++fn bare_repo(dir: &Path) -> PathBuf {
++    let remote = dir.join("remote.git");
++    git(dir, &["init", "-q", "--bare", "-b", "main", &remote.display().to_string()]);
++    remote
++}
++
++struct FakeGh {
++    root: PathBuf,
++}
++
++impl FakeGh {
++    fn install(dir: &Path) -> Self {
++        let root = dir.join("gh");
++        let bin = root.join("bin");
++        std::fs::create_dir_all(&bin).unwrap();
++        let script = bin.join("gh");
++        std::fs::write(
++            &script,
++            format!(
++                "#!/bin/sh\nif [ -e '{root}/signed-out' ]; then\n  echo 'To get started with GitHub CLI, please run:  gh auth login' >&2\n  exit 4\nfi\n\
++if [ \"$1 $2\" = 'repo create' ]; then\n  git init -q --bare -b main '{root}/'\"$3\"'.git' && echo '{root}/'\"$3\"'.git'\nfi\n",
++                root = root.display(),
++            ),
++        )
++        .unwrap();
++        use std::os::unix::fs::PermissionsExt;
++        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
++        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
++        unsafe { std::env::set_var("PATH", path) };
++        Self { root }
++    }
++
++    fn signed_in(&self, yes: bool) {
++        let marker = self.root.join("signed-out");
++        if yes {
++            let _ = std::fs::remove_file(marker);
++        } else {
++            std::fs::write(marker, "").unwrap();
++        }
++    }
++}
++
++struct Rig {
++    core: EngineCore,
++    ledger: Arc<Ledger>,
++}
++
++impl Rig {
++    fn new(dir: &Path) -> Self {
++        let ledger = Arc::new(Ledger::default());
++        let registry = HarnessRegistry::new();
++        registry.register(Arc::new(RecordingAgent(ledger.clone())));
++        let core = EngineCore::assemble(dir, Arc::new(registry), HarnessId::Mock, None).unwrap();
++        core.sessions.set_no_ipc_port();
++        Self { core, ledger }
++    }
++
++    async fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
++        zeron_rpc::memory_client(self.core.rpc_service()).call(method, params).await.map_err(|e| e.to_string())
++    }
++
++    async fn create_bot(&self, name: &str) -> String {
++        let reply = self.rpc(methods::CREATE_BOT, json!({ "name": name, "role": "" })).await.unwrap();
++        reply["bot"]["chatId"].as_str().unwrap().to_owned()
++    }
++
++    async fn listed(&self, chat: &str) -> Value {
++        let listing = self.rpc(methods::LIST_BOTS, json!({})).await.unwrap();
++        listing["bots"].as_array().unwrap().iter().find(|bot| bot["chatId"] == chat).cloned().unwrap()
++    }
++
++    async fn answer(&self, chat: &str, answer: &str) -> Result<Value, String> {
++        self.rpc(methods::ANSWER_BOT_SETUP, json!({ "chatId": chat, "answer": answer })).await
++    }
++
++    async fn turn(&self, chat: &str, prompt: &str) -> Turn {
++        let payload = SessionCommandPayload::Run { request: request(prompt), message_id: uuid::Uuid::new_v4().to_string() };
++        self.core.doc_host.queue_command(chat, payload).unwrap();
++        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
++        loop {
++            let seen = self.ledger.turns.lock().unwrap().iter().rev().find(|t| t.prompt == prompt).cloned();
++            let idle = self.core.sessions.session_status(chat).is_some_and(|s| s.status == SessionStatus::Idle);
++            if let (Some(turn), true) = (seen, idle) {
++                return turn;
++            }
++            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for the turn {prompt:?}");
++            tokio::time::sleep(Duration::from_millis(20)).await;
++        }
++    }
++}
++
++#[tokio::test]
++async fn a_new_bot_asks_its_setup_question_once_and_the_answer_becomes_its_description() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let made = rig
++        .rpc(methods::CREATE_BOT, json!({ "name": "Nova", "role": "", "description": "Works overnight" }))
++        .await
++        .unwrap();
++    let nova = made["bot"]["chatId"].as_str().unwrap().to_owned();
++    let bot = rig.listed(&nova).await;
++    assert_eq!((bot["setup"].as_str(), bot["description"].as_str()), (Some("ask"), Some("Works overnight")));
++
++    assert!(rig.answer(&nova, "  ").await.is_err(), "an empty answer is refused");
++    assert_eq!(rig.answer("not-a-bot", "Code").await.unwrap_err(), "No such bot");
++    rig.answer(&nova, " Code in my projects ").await.unwrap();
++    let bot = rig.listed(&nova).await;
++    assert_eq!(bot["description"], "Code in my projects");
++    assert_eq!(bot["setupAnswer"], "Code in my projects");
++    assert_eq!(bot["setup"], "done");
++    let again = rig.answer(&nova, "Review and test").await.unwrap_err();
++    assert!(again.contains("already been set up"), "{again}");
++    assert_eq!(rig.listed(&nova).await["description"], "Code in my projects");
++
++    let instructions = rig.turn(&nova, "hello").await.instructions.unwrap();
++    assert!(instructions.contains("What the person mainly wants from you: Code in my projects"), "{instructions}");
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn the_memory_card_creates_the_repo_after_a_problem_it_explains() {
++    let dir = tempfile::tempdir().unwrap();
++    let gh = FakeGh::install(dir.path());
++    let rig = Rig::new(&dir.path().join("engine"));
++    let nova = rig.create_bot("Nova").await;
++    rig.answer(&nova, "Code in my projects").await.unwrap();
++    assert_eq!(rig.listed(&nova).await["memoryAsk"], true, "no memory yet: the setup ends with the memory card");
++
++    gh.signed_in(false);
++    let failed = rig.rpc(methods::SET_UP_BOT_MEMORY, json!({})).await.unwrap();
++    assert_eq!(failed["problem"]["reason"], "The GitHub CLI isn't signed in on this device");
++    assert_eq!(failed["problem"]["hint"], "Run: gh auth login");
++    assert_eq!(rig.rpc(methods::LIST_BOTS, json!({})).await.unwrap()["memory"], Value::Null);
++
++    gh.signed_in(true);
++    let created = rig.rpc(methods::SET_UP_BOT_MEMORY, json!({})).await.unwrap();
++    let remote = created["memory"].as_str().unwrap().to_owned();
++    assert!(remote.ends_with("zeron-bot-memory.git"), "{created}");
++    assert_eq!(created["problem"], Value::Null);
++    assert_eq!(rig.rpc(methods::LIST_BOTS, json!({})).await.unwrap()["memory"], remote.as_str());
++    assert!(git(dir.path(), &["--git-dir", &remote, "ls-tree", "-r", "--name-only", "main"]).contains("shared/MEMORY.md"));
++
++    let later = rig.create_bot("Scout").await;
++    rig.answer(&later, "Review and test").await.unwrap();
++    assert_eq!(rig.listed(&later).await["memoryAsk"], false, "memory is on: a later bot doesn't ask");
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn the_memory_card_connects_an_existing_repo_and_says_why_a_bad_one_failed() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(&dir.path().join("engine"));
++    let missing = dir.path().join("nowhere.git").display().to_string();
++    let failed = rig.rpc(methods::SET_UP_BOT_MEMORY, json!({ "remote": missing })).await.unwrap();
++    let reason = failed["problem"]["reason"].as_str().unwrap();
++    assert!(reason.starts_with(&format!("Couldn't reach {missing}")), "{reason}");
++    assert_eq!(rig.rpc(methods::LIST_BOTS, json!({})).await.unwrap()["memory"], Value::Null);
++
++    let remote = bare_repo(dir.path()).display().to_string();
++    let connected = rig.rpc(methods::SET_UP_BOT_MEMORY, json!({ "remote": remote })).await.unwrap();
++    assert_eq!(connected["memory"], remote.as_str());
++    assert_eq!(rig.rpc(methods::LIST_BOTS, json!({})).await.unwrap()["memory"], remote.as_str());
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn not_now_leaves_memory_off_and_no_later_bot_asks_again() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let nova = rig.create_bot("Nova").await;
++    rig.answer(&nova, "Code in my projects").await.unwrap();
++    assert_eq!(rig.listed(&nova).await["memoryAsk"], true);
++
++    rig.rpc(methods::SET_UP_BOT_MEMORY, json!({ "notNow": true })).await.unwrap();
++    let listing = rig.rpc(methods::LIST_BOTS, json!({})).await.unwrap();
++    assert_eq!((listing["memory"].clone(), listing["memoryDeclined"].clone()), (Value::Null, json!(true)));
++
++    let later = rig.create_bot("Scout").await;
++    rig.answer(&later, "Review and test").await.unwrap();
++    assert_eq!(rig.listed(&later).await["memoryAsk"], false);
++    rig.core.sessions.shutdown().await;
++}
+diff --git a/crates/rpc/src/lib.rs b/crates/rpc/src/lib.rs
+index 95eefbaed31be5f2d0790d51201f7995e1c91b5c..54ddff4cc99f4ad2f26e06b71976ca0b67e0e56a 100644
+--- a/crates/rpc/src/lib.rs
++++ b/crates/rpc/src/lib.rs
+@@ -340,6 +340,7 @@ pub mod methods {
+     pub const RENAME_BOT_SECTION: &str = "RenameBotSection";
+     pub const DELETE_BOT_SECTION: &str = "DeleteBotSection";
+     pub const SET_PRIMARY_BOT: &str = "SetPrimaryBot";
++    pub const ANSWER_BOT_SETUP: &str = "AnswerBotSetup";
+     pub const CREATE_GROUP: &str = "CreateGroup";
+     pub const LIST_GROUPS: &str = "ListGroups";
+     pub const SET_UP_BOT_MEMORY: &str = "SetUpBotMemory";
+-- 
+2.50.1
+
