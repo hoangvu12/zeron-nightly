@@ -1,0 +1,329 @@
+From 186b705d26982d2568de0e0866c3927c3cddb595 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Mon, 14 Dec 2026 15:04:24 +0000
+Subject: [PATCH] Bots: a bot chat's own prompts wear a tint of the bot's
+ colour
+
+---
+ apps/zgx/src/bot_bubble_tests.rs              | 52 +++++++++++++++++++
+ apps/zgx/src/main.rs                          |  2 +
+ apps/zgx/src/themes.rs                        | 34 ++++++++++++
+ apps/zgx/ui/bots_stub.luau                    |  9 ++++
+ apps/zgx/ui/ds/character.luau                 |  4 +-
+ apps/zgx/ui/ds/tokens.luau                    |  8 +++
+ apps/zgx/ui/ds/transcript.luau                |  4 ++
+ apps/zgx/ui/ds/user_message.luau              | 17 +++++-
+ apps/zgx/ui/shell_fixture.luau                | 16 ++++++
+ apps/zgx/ui/templates/zeron-v2/.base.json     |  2 +-
+ apps/zgx/ui/templates/zeron-v2/ds/tokens.luau |  8 +++
+ apps/zgx/ui/theme_check_fixture.luau          |  1 +
+ 12 files changed, 153 insertions(+), 4 deletions(-)
+ create mode 100644 apps/zgx/src/bot_bubble_tests.rs
+
+diff --git a/apps/zgx/src/bot_bubble_tests.rs b/apps/zgx/src/bot_bubble_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6fc0633e5a2d78809de04d6ce4d22379e114902a
+--- /dev/null
++++ b/apps/zgx/src/bot_bubble_tests.rs
+@@ -0,0 +1,52 @@
++use zgx::scene::{Color, NodeKind};
++use zgx_script::{ScriptHost, testing::TestApp};
++
++fn shell(commands: &[&str]) -> TestApp {
++    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui/shell_fixture.luau");
++    let app = TestApp::new(|runtime| ScriptHost::new(runtime, path));
++    app.ui.scene.borrow_mut().resize(1400., 900.);
++    app.frames(30);
++    for command in commands {
++        assert!(app.host.run_command(command), "no command {command}");
++        app.frames(20);
++    }
++    assert_eq!(app.error(), None, "the fixture failed");
++    app
++}
++
++fn open(app: &mut TestApp, chat: &str) {
++    app.click(&format!("#shell-sidebar >> role:button \"{chat}\""));
++    app.frames(30);
++}
++
++fn bubble_fill(app: &mut TestApp) -> Color {
++    let id = app.target("#transcript >> .user-bubble").unwrap_or_else(|e| panic!("{e}"));
++    match app.ui.scene.borrow().kind(id) {
++        NodeKind::Panel { quad, .. } => quad.fill,
++        other => panic!("the bubble is a panel, not {other:?}"),
++    }
++}
++
++fn token(app: &TestApp, name: &str) -> Color {
++    app.ui.theme().root().get(zgx::theme::token(name)).color().unwrap_or_else(|| panic!("{name} isn't a colour"))
++}
++
++#[test]
++fn a_bot_chat_s_prompt_wears_its_bot_s_bubble_colour() {
++    for colour in ["violet", "orange", "teal"] {
++        let mut app = shell(&[&format!("fixture.bots_{colour}"), "fixture.bot_bubble"]);
++        app.click("#sidebar-tabs >> role:radio \"Bots\"");
++        app.frames(30);
++        open(&mut app, "Scout");
++        let fill = bubble_fill(&mut app);
++        assert_eq!(fill, token(&app, &format!("zeron.bot.bubble.{colour}.bg")), "{colour}");
++        assert_ne!(fill, token(&app, "zeron.prose.bubble.bg"), "{colour}");
++    }
++}
++
++#[test]
++fn an_ordinary_chat_s_prompt_keeps_the_plain_bubble() {
++    let mut app = shell(&["fixture.bots_violet", "fixture.plain_bubble"]);
++    open(&mut app, "Tidy the tests");
++    assert_eq!(bubble_fill(&mut app), token(&app, "zeron.prose.bubble.bg"));
++}
+diff --git a/apps/zgx/src/main.rs b/apps/zgx/src/main.rs
+index b249571869b39f09537156442a753b787d8a5bde..7be0a8a1a1dd04de9d9b43241c7a8b5bc6cf0a61 100644
+--- a/apps/zgx/src/main.rs
++++ b/apps/zgx/src/main.rs
+@@ -123,6 +123,8 @@ mod picture_aspect_tests;
+ #[cfg(test)]
+ mod chip_copy_tests;
+ #[cfg(test)]
++mod bot_bubble_tests;
++#[cfg(test)]
+ mod composer_atoms_tests;
+ #[cfg(test)]
+ mod drop_tests;
+diff --git a/apps/zgx/src/themes.rs b/apps/zgx/src/themes.rs
+index b9e6108f67837e6778dee787bfbb2840f3fd6303..9a788aa23a223875152edcf30520b8bcfc68c109 100644
+--- a/apps/zgx/src/themes.rs
++++ b/apps/zgx/src/themes.rs
+@@ -480,6 +480,40 @@ mod tests {
+         assert_eq!(seen[0], seen[2], "back in dark, dark's again");
+     }
+ 
++    #[test]
++    fn a_bot_bubble_s_words_links_code_and_quotes_read_on_every_bot_colour() {
++        let rig = Rig::new();
++        let colors = rig.wear(&json!({}), "dark")["bot_colors"].as_array().cloned().unwrap_or_default();
++        assert!(colors.len() >= 9, "every bot colour: {colors:?}");
++        let mut keys = vec![json!("text.primary"), json!("text.secondary"), json!("zeron.prose.code_wash")];
++        for hue in &colors {
++            let hue = hue.as_str().unwrap();
++            keys.push(json!(format!("zeron.bot.bubble.{hue}.bg")));
++            keys.push(json!(format!("zeron.bot.bubble.{hue}.link")));
++        }
++        rig.app.host.shared("theme_check.keys", Value::Nil).set(json_value(&Json::Array(keys)));
++        let mut failures = Vec::new();
++        for kind in ["dark", "light"] {
++            let asked = &rig.wear(&json!({}), kind)["asked"];
++            let text = color(&asked["text.primary"]);
++            let quote = color(&asked["text.secondary"]);
++            for hue in &colors {
++                let hue = hue.as_str().unwrap();
++                let bubble = color(&asked[format!("zeron.bot.bubble.{hue}.bg")]);
++                let link = color(&asked[format!("zeron.bot.bubble.{hue}.link")]);
++                let code = color(&asked["zeron.prose.code_wash"]).blend_over(bubble);
++                assert_eq!(bubble.a, 255, "{kind} {hue}: the bubble is opaque, so its contrast is its own");
++                for (what, ink, on) in [("words", text, bubble), ("a quote", quote, bubble), ("a link", link, bubble), ("inline code", text, code), ("accented inline code", link, code)] {
++                    let reads = ink.contrast(on);
++                    if reads < 4.5 {
++                        failures.push(format!("{kind} {hue}: {what} reads {reads:.2}:1"));
++                    }
++                }
++            }
++        }
++        assert!(failures.is_empty(), "{failures:#?}");
++    }
++
+     #[test]
+     fn wearing_a_theme_and_going_back_restores_zeron_s_colours() {
+         let rig = Rig::new();
+diff --git a/apps/zgx/ui/bots_stub.luau b/apps/zgx/ui/bots_stub.luau
+index 67afdbd6f3e8d22a01613f276c457bf8ac45e223..2fe676ce7161f2849f93f51f639bc04569e0a436 100644
+--- a/apps/zgx/ui/bots_stub.luau
++++ b/apps/zgx/ui/bots_stub.luau
+@@ -299,6 +299,15 @@ ui.command {
+ 	end,
+ }
+ 
++for _, colour in require("@ds/character").COLORS do
++	ui.command {
++		id = `fixture.bots_{colour}`,
++		run = function()
++			add("b2", "Scout", "Review pull requests.", { color = colour })
++		end,
++	}
++end
++
+ ui.command {
+ 	id = "fixture.primary_bot",
+ 	run = function()
+diff --git a/apps/zgx/ui/ds/character.luau b/apps/zgx/ui/ds/character.luau
+index e786bdf7eedfa8d7c29afe515978ae53d03e9257..fdd74551808fb690e4e1caa0fa71ee2265164898 100644
+--- a/apps/zgx/ui/ds/character.luau
++++ b/apps/zgx/ui/ds/character.luau
+@@ -29,7 +29,7 @@ M.FADE_STEPS = 20
+ 
+ local EYES = "eyes"
+ 
+-local function hue_of(color: string): string
++function M.hue(color: string): string
+ 	return if table.find(M.COLORS, color) then color else "violet"
+ end
+ 
+@@ -854,7 +854,7 @@ end
+ -- square), back to front.
+ function M.marks(look: Look, f: Frame, size: number, mode: Mode): { Mark }
+ 	local body = BODIES[look.shape] or BODIES.ball
+-	local hue = hue_of(look.color)
++	local hue = M.hue(look.color)
+ 	local color = ink(hue)
+ 	local box = M.box(size, mode)
+ 	local R = radius(size, mode)
+diff --git a/apps/zgx/ui/ds/tokens.luau b/apps/zgx/ui/ds/tokens.luau
+index 75a29b18a01389014696d4de5e73da1b8c217246..28db2fa74bdc5a7e0938a9270d20ecfb78519611 100644
+--- a/apps/zgx/ui/ds/tokens.luau
++++ b/apps/zgx/ui/ds/tokens.luau
+@@ -20,6 +20,14 @@ local function bot_face_tokens(): { [string]: any }
+ 		fade[hue] = steps
+ 	end
+ 	inks.fade = fade
++	local bubble: { [string]: any } = {}
++	for _, hue in Character.COLORS do
++		bubble[hue] = {
++			bg = `mix(\{zeron.window}, \{zeron.bot.{hue}}, 0.18)`,
++			link = `mix(\{text.primary}, \{zeron.bot.{hue}}, 0.4)`,
++		}
++	end
++	inks.bubble = bubble
+ 	return inks
+ end
+ 
+diff --git a/apps/zgx/ui/ds/transcript.luau b/apps/zgx/ui/ds/transcript.luau
+index 51b4077e7eb1b2d8512c96a9289be50abbdba5dc..369c630dacd451cd59cc948a6a2cd53cc8b73643 100644
+--- a/apps/zgx/ui/ds/transcript.luau
++++ b/apps/zgx/ui/ds/transcript.luau
+@@ -3337,6 +3337,10 @@ local function Transcript(props: Props): Node
+ 						pictures = props.sent_pictures,
+ 						find = if find_for then find_for(`{m.id}:u`) else nil,
+ 						beside = note_beside,
++						tint = function(): string?
++							local b = bot_now()
++							return if b then Character.hue(b.look.color) else nil
++						end,
+ 					},
+ 					if talk then nil else strip(m, state, hovered),
+ 					waiting_line(state, props.on_retry, props.on_discard, props.turn_state, bot_now, props.bot_step),
+diff --git a/apps/zgx/ui/ds/user_message.luau b/apps/zgx/ui/ds/user_message.luau
+index 7059efcb3dd17b840d7d9386a4daf2cec55a1d2e..d35d59de49e38b9aba48be57ed3f1730da4376e7 100644
+--- a/apps/zgx/ui/ds/user_message.luau
++++ b/apps/zgx/ui/ds/user_message.luau
+@@ -55,6 +55,7 @@ export type Props = {
+ 	pictures: ReplyPicture.Pictures?,
+ 	find: any?,
+ 	beside: Node?,
++	tint: (() -> string?)?,
+ }
+ 
+ -- What a prompt carries, by the name its words give each (an `@`
+@@ -324,6 +325,9 @@ return ui.component(function(props: Props): Node
+ 			table.insert(attachments, chip(a, props.open))
+ 		end
+ 	end
++	local function tint(): string?
++		return if props.tint then props.tint() else nil
++	end
+ 	local words = if props.text == "" then nil else ui.column {
+ 		class = "user-bubble",
+ 		min_w = 0,
+@@ -331,7 +335,18 @@ return ui.component(function(props: Props): Node
+ 		px = "$space.4",
+ 		py = "$zeron.space.snug",
+ 		rounded = "$zeron.prose.bubble.radius",
+-		bg = "$zeron.prose.bubble.bg",
++		bg = function(): string
++			local hue = tint()
++			return if hue then `$zeron.bot.bubble.{hue}.bg` else "$zeron.prose.bubble.bg"
++		end,
++		theme = function(): { [string]: string }?
++			local hue = tint()
++			if not hue then
++				return nil
++			end
++			local link = `$zeron.bot.bubble.{hue}.link`
++			return { ["zeron.accented.ink"] = link, accent = link }
++		end,
+ 		ui.column {
+ 			w_full = true,
+ 			overflow = "hidden",
+diff --git a/apps/zgx/ui/shell_fixture.luau b/apps/zgx/ui/shell_fixture.luau
+index 93b64e24dd753720bd957cef6cce8641d3d39bbb..2c08499697c6e1871742d9cbf3ce3361b578e52b 100644
+--- a/apps/zgx/ui/shell_fixture.luau
++++ b/apps/zgx/ui/shell_fixture.luau
+@@ -1824,6 +1824,22 @@ end }
+ ui.command { id = "fixture.bot_activity_done", title = "Fixture: Scout is done", menu = "Fixture", run = function()
+ 	bot_at_work(false)
+ end }
++local BUBBLE_PROMPT = "Pin `patches-v3.toml` to upstream [v0.4.2](https://github.com/acme/app/releases/tag/v0.4.2), then open a PR.\n\n> Keep the nightly green."
++local function bubble_chat(id: string)
++	fixture_chats:set_key(id, {
++		session = { id = id, state = "ready" },
++		messages = {
++			{ id = "u1", role = "user", text = BUBBLE_PROMPT, sent = os.time() - 120 },
++			{ id = "r1", role = "assistant", text = "Opened #64, and the nightly is green." },
++		},
++	})
++end
++ui.command { id = "fixture.bot_bubble", title = "Fixture: a prompt with a link, code and a quote in Scout's chat", menu = "Fixture", run = function()
++	bubble_chat("b2")
++end }
++ui.command { id = "fixture.plain_bubble", title = "Fixture: the same prompt in Tidy the tests", menu = "Fixture", run = function()
++	bubble_chat("a3")
++end }
+ ui.command { id = "fixture.bot_page", title = "Fixture: Scout hands over a page", menu = "Fixture", run = function()
+ 	fixture_chats:set_key("b2", {
+ 		session = { id = "b2", state = "ready" },
+diff --git a/apps/zgx/ui/templates/zeron-v2/.base.json b/apps/zgx/ui/templates/zeron-v2/.base.json
+index 3cf5191d7e8d48b1763c66de14186d535f4d0d04..9b472efa9b3ec606308f6a3da9a3782d7183ae43 100644
+--- a/apps/zgx/ui/templates/zeron-v2/.base.json
++++ b/apps/zgx/ui/templates/zeron-v2/.base.json
+@@ -1,6 +1,6 @@
+ {
+   "ds/sidebar.luau": "552d02964f60ead1",
+-  "ds/tokens.luau": "ea39bc72cc269655",
++  "ds/tokens.luau": "21e0a072773ec5b7",
+   "screens/chat/composer.luau": "e05da9cb067defa5",
+   "screens/chat/lane_tab.luau": "d742331bf6416672",
+   "screens/panel/init.luau": "3dd1c0b82cacd309",
+diff --git a/apps/zgx/ui/templates/zeron-v2/ds/tokens.luau b/apps/zgx/ui/templates/zeron-v2/ds/tokens.luau
+index 62250d62b7c81f866849b11f5addf284860df3da..2707e83965b37297a9a22d1bc75a1f7b6068e577 100644
+--- a/apps/zgx/ui/templates/zeron-v2/ds/tokens.luau
++++ b/apps/zgx/ui/templates/zeron-v2/ds/tokens.luau
+@@ -20,6 +20,14 @@ local function bot_face_tokens(): { [string]: any }
+ 		fade[hue] = steps
+ 	end
+ 	inks.fade = fade
++	local bubble: { [string]: any } = {}
++	for _, hue in Character.COLORS do
++		bubble[hue] = {
++			bg = `mix(\{zeron.window}, \{zeron.bot.{hue}}, 0.18)`,
++			link = `mix(\{text.primary}, \{zeron.bot.{hue}}, 0.4)`,
++		}
++	end
++	inks.bubble = bubble
+ 	return inks
+ end
+ 
+diff --git a/apps/zgx/ui/theme_check_fixture.luau b/apps/zgx/ui/theme_check_fixture.luau
+index 4f560bee7565ce460cdb762cee3612519d466c82..ced794896dba5a895e7887319273c858e548dbc2 100644
+--- a/apps/zgx/ui/theme_check_fixture.luau
++++ b/apps/zgx/ui/theme_check_fixture.luau
+@@ -58,6 +58,7 @@ ui.command {
+ 			written = written,
+ 			fixes = fixes,
+ 			asked = asked,
++			bot_colors = require("@ds/character").COLORS,
+ 		})
+ 	end,
+ }
+-- 
+2.50.1
+
