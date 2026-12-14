@@ -1,0 +1,1552 @@
+From 9ef7a365907735b3729a23ab90bc08e2068018d4 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Mon, 14 Dec 2026 07:03:07 +0000
+Subject: [PATCH] Bots: right panel Library tab
+
+---
+ apps/zgx/src/bots.rs                       |   6 +-
+ apps/zgx/src/plugins/preview.rs            |   1 -
+ apps/zgx/ui/account/bots.luau              |  11 +-
+ apps/zgx/ui/bots_stub.luau                 |  72 +++--
+ apps/zgx/ui/locales/en.json                |  22 +-
+ apps/zgx/ui/locales/zh-Hans.json           |  22 +-
+ apps/zgx/ui/screens/bots/library.luau      | 311 +++++++++++++++++++++
+ apps/zgx/ui/screens/bots/memory.luau       | 282 -------------------
+ apps/zgx/ui/screens/bots/panel.luau        |   8 +-
+ apps/zgx/ui/shell_fixture.luau             |   4 +-
+ apps/zgx/ui/tests/bot_library.test.luau    | 119 ++++++++
+ apps/zgx/ui/tests/bot_memory_tab.test.luau |  65 -----
+ apps/zgx/ui/tests/bots_panel.test.luau     |   2 +-
+ crates/engine/src/bot_library.rs           | 113 ++++++++
+ crates/engine/src/lib.rs                   |   1 +
+ crates/engine/src/rpc.rs                   |   5 +
+ crates/engine/tests/bot_library.rs         | 254 +++++++++++++++++
+ crates/rpc/src/lib.rs                      |   1 +
+ 18 files changed, 892 insertions(+), 407 deletions(-)
+ create mode 100644 apps/zgx/ui/screens/bots/library.luau
+ delete mode 100644 apps/zgx/ui/screens/bots/memory.luau
+ create mode 100644 apps/zgx/ui/tests/bot_library.test.luau
+ delete mode 100644 apps/zgx/ui/tests/bot_memory_tab.test.luau
+ create mode 100644 crates/engine/src/bot_library.rs
+ create mode 100644 crates/engine/tests/bot_library.rs
+
+diff --git a/apps/zgx/src/bots.rs b/apps/zgx/src/bots.rs
+index 4ac88a443eeec4b77a14675ed454117ce99a7386..1ef5e4987bfbbb6a9caff1af3113008c1d689f87 100644
+--- a/apps/zgx/src/bots.rs
++++ b/apps/zgx/src/bots.rs
+@@ -18,8 +18,8 @@
+ //!   bots.memory { chatId, targetDeviceId? } the bot's memory as its host's checkout has it:
+ //!                                           `{ repo, folder, index, files, commits }`
+ //!   bots.memory_file { chatId, path, targetDeviceId? }  `{ path, content }`
+-//!   bots.edit_memory { chatId, path, content, targetDeviceId? }
+-//!                                           committed and pushed; `bots.memory`'s reply
++//!   bots.library { chatId, dayStart, targetDeviceId? }
++//!                                           `{ groups }`: the files and pages the bot handed over
+ //!   bots.set_up_memory { remote?, notNow? } `{ memory }`, the owner's approval of the
+ //!                                           memory repo (no remote: create it on GitHub);
+ //!                                           `{ problem: { reason, hint? } }` when it failed;
+@@ -103,7 +103,7 @@ pub fn install(host: &ScriptHost) {
+     change(host, "bots.answer_setup", "AnswerBotSetup", || refuse("bots.answer_setup"));
+     host.async_action("bots.memory", |arg| on("BotMemory", arg));
+     host.async_action("bots.memory_file", |arg| on("ReadBotMemoryFile", arg));
+-    change(host, "bots.edit_memory", "EditBotMemoryFile", || refuse("bots.edit_memory"));
++    host.async_action("bots.library", |arg| on("BotLibrary", arg));
+ }
+ 
+ #[cfg(test)]
+diff --git a/apps/zgx/src/plugins/preview.rs b/apps/zgx/src/plugins/preview.rs
+index 89ed2f7c6f0e2e9c6427b11f0258d222b70ace59..6b9227a2bc0dadbe384f52a0d72fb69d05f2d8f8 100644
+--- a/apps/zgx/src/plugins/preview.rs
++++ b/apps/zgx/src/plugins/preview.rs
+@@ -106,7 +106,6 @@ pub const BLOCKED: &[&str] = &[
+     "bots.rename_section",
+     "bots.delete_section",
+     "bots.set_primary",
+-    "bots.edit_memory",
+     "groups.create",
+     "bots.edit",
+     "bots.set_up_memory",
+diff --git a/apps/zgx/ui/account/bots.luau b/apps/zgx/ui/account/bots.luau
+index cd969857639108c91d4ffab06dcea91dbc778e16..8d0735b5cc9ccd9992fd4f6654221db23eb01d76 100644
+--- a/apps/zgx/ui/account/bots.luau
++++ b/apps/zgx/ui/account/bots.luau
+@@ -26,8 +26,11 @@
+ --                                      folder, index = { lines, cap, entries },
+ --                                      files, commits }, from its host `device`
+ --   bots.memory_file(chat, device, path)  a promise of { path, content }
+---   bots.edit_memory(chat, device, path, content)  committed and pushed: a
+---                                      promise of the memory as read_memory's
++--   bots.library(chat, device, day_start)  a promise of the files and pages bot
++--                                      `chat` handed over: { groups = { { when =
++--                                      "today" | "week" | "older", items } } },
++--                                      newest first; day_start: this device's
++--                                      midnight, in seconds
+ --   bots.memory:get()                  the memory repo's URL, nil until the owner sets it up
+ --   bots.memory_declined:get()         the owner said Not now to memory
+ --   bots.set_up_memory(remote)         the owner's approval: a promise of { memory }
+@@ -83,8 +86,8 @@ function M.memory_file(chat: string, device: string?, path: string): any
+ 	return ui.call("bots.memory_file", { chatId = chat, targetDeviceId = device, path = path })
+ end
+ 
+-function M.edit_memory(chat: string, device: string?, path: string, content: string): any
+-	return ui.call("bots.edit_memory", { chatId = chat, targetDeviceId = device, path = path, content = content })
++function M.library(chat: string, device: string?, day_start: number): any
++	return ui.call("bots.library", { chatId = chat, targetDeviceId = device, dayStart = day_start })
+ end
+ 
+ function M.read_workers(chat: string, device: string?)
+diff --git a/apps/zgx/ui/bots_stub.luau b/apps/zgx/ui/bots_stub.luau
+index 8071593b24c80f079258725c4228d754c0497ada..7f76a842222f6e94234e85687503ca63ae6092d6 100644
+--- a/apps/zgx/ui/bots_stub.luau
++++ b/apps/zgx/ui/bots_stub.luau
+@@ -264,43 +264,63 @@ ui.command {
+ }
+ 
+ local memory_files: { [string]: string } = {
+-	["MEMORY.md"] = "- Commit messages are one line. [source: chat; added: 2026-12-02]\n- Nightly runs 19:30 UTC. [[nightly/schedule.md]] [source: routine; added: 2026-12-09]\n",
+-	["nightly/schedule.md"] = "Nightly runs at 19:30 UTC.\n",
+-}
+-local memory_commits = {
+-	{ subject = "add: 0056 broke on feed_url rename", author = "Patchy's worker", at = os.time() - 120 },
++	["MEMORY.md"] = "- Commit messages are one line. [source: chat; added: 2026-12-02]\n",
++	["auth-tokens.md"] = "Refresh tokens are saved before they're read.\n",
+ }
+ 
+-local function memory_now(): any
+-	return {
++bots.read_memory = function(): any
++	return answered({
+ 		repo = "zeron-bot-memory",
+ 		folder = "scout",
+-		index = {
+-			lines = 2,
+-			cap = 200,
+-			entries = {
+-				{ text = "Commit messages are one line.", source = "chat", added = "2026-12-02", links = {} },
+-				{ text = "Nightly runs 19:30 UTC.", source = "routine", added = "2026-12-09", links = { "nightly/schedule.md" } },
+-			},
++		index = { lines = 142, cap = 200, entries = {} },
++		files = {
++			{ path = "auth-tokens.md", lines = 38 },
++			{ path = "release-flow.md", lines = 24 },
++			{ path = "reviewers.md", lines = 12 },
+ 		},
+-		files = { { path = "nightly/schedule.md", lines = 1 } },
+-		commits = table.clone(memory_commits),
+-	}
+-end
+-
+-bots.read_memory = function(): any
+-	return answered(memory_now())
++		commits = {},
++	})
+ end
+ bots.memory_file = function(_chat: string, _device: string?, path: string): any
+ 	return answered({ path = path, content = memory_files[path] })
+ end
+-bots.edit_memory = function(chat: string, _device: string?, path: string, content: string): any
+-	note(`edit_memory:{chat}:{path}:{content}`)
+-	memory_files[path] = content
+-	table.insert(memory_commits, 1, { subject = `edit: scout/{path}`, author = "Owner", at = os.time() })
+-	return answered(memory_now())
++
++local DAY = 86400
++local handed: { { id: string, kind: string, age: number, path: string?, name: string?, title: string?, markdown: string? } } = {}
++
++bots.library = function(_chat: string, _device: string?, day_start: number): any
++	local now = os.time()
++	local groups = {}
++	for _, h in handed do
++		local at = now - h.age
++		local when = if at >= day_start then "today" elseif at >= day_start - 6 * DAY then "week" else "older"
++		local last = groups[#groups]
++		if not last or last.when ~= when then
++			last = { when = when, items = {} }
++			table.insert(groups, last)
++		end
++		table.insert(last.items, { id = h.id, kind = h.kind, at = at, path = h.path, name = h.name, title = h.title, markdown = h.markdown })
++	end
++	return answered({ groups = groups })
+ end
+ 
++ui.command {
++	id = "fixture.bot_library",
++	run = function()
++		local since_midnight = (function(): number
++			local d = os.date("*t", os.time()) :: any
++			return d.hour * 3600 + d.min * 60 + d.sec
++		end)()
++		handed = {
++			{ id = "h1", kind = "file", age = 0, path = "out/refresh.ts.diff", name = "refresh.ts.diff" },
++			{ id = "h2", kind = "page", age = 0, title = "Nightly health · week 50", markdown = "## Builds\n\n| Shipped | 6/7 |\n| --- | --- |" },
++			{ id = "h3", kind = "file", age = since_midnight + DAY, path = "nightly-health.md", name = "nightly-health.md" },
++			{ id = "h4", kind = "page", age = since_midnight + 2 * DAY, title = "Login fix plan", markdown = "Save first." },
++			{ id = "h5", kind = "file", age = since_midnight + 20 * DAY, path = "shots/login-error.png", name = "login-error.png" },
++		}
++	end,
++}
++
+ ui.command {
+ 	id = "fixture.bot_memory",
+ 	run = function()
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 1c0164e9f18339749f7232d06821670f50994911..42092aaa6ae47dc2a122403185bd45f1381786fd 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -4629,18 +4629,20 @@
+       "pr_titled": "PR #{n} · {title}"
+     },
+     "memory": {
+-      "tab": "Memory",
+-      "source": "source: {source}",
+       "index_lines": "{n} / {cap} lines",
+       "lines": "{n, plural, one {# line} other {# lines}}",
+-      "empty": "Nothing remembered yet",
+-      "recent_commits": "Recent commits",
+-      "no_commits": "No memory commits yet",
+-      "edit": "Edit",
+-      "cancel": "Cancel",
+-      "not_set_up": "Bot memory isn't set up yet. Set it up in Settings › Bots.",
+-      "couldnt_read": "Couldn't read the bot's memory",
+-      "couldnt_save": "Couldn't save the memory file"
++      "couldnt_read": "Couldn't read the bot's memory"
++    },
++    "library": {
++      "memory": "Memory",
++      "topic_files": "{n, plural, one {# topic file} other {# topic files}}",
++      "off": "Memory is off",
++      "set_up": "Set up",
++      "today": "Today",
++      "week": "This week",
++      "older": "Older",
++      "empty": "Nothing handed over yet",
++      "couldnt_read": "Couldn't read what the bot handed over"
+     },
+     "card_something_else": "Something else",
+     "card_computer": "Computer · {device}",
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index b345ad76d938b495072f73e50de23198a887d858..e4b31e7b950067e9e616d5bbe2b37934456910b5 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -4629,18 +4629,20 @@
+       "pr_titled": "PR #{n} · {title}"
+     },
+     "memory": {
+-      "tab": "记忆",
+-      "source": "来源：{source}",
+       "index_lines": "{n} / {cap} 行",
+       "lines": "{n} 行",
+-      "empty": "还没有记住任何内容",
+-      "recent_commits": "最近的提交",
+-      "no_commits": "还没有记忆提交",
+-      "edit": "编辑",
+-      "cancel": "取消",
+-      "not_set_up": "机器人记忆尚未设置。请在 设置 › 机器人 中设置。",
+-      "couldnt_read": "无法读取机器人的记忆",
+-      "couldnt_save": "无法保存记忆文件"
++      "couldnt_read": "无法读取机器人的记忆"
++    },
++    "library": {
++      "memory": "记忆",
++      "topic_files": "{n} 个主题文件",
++      "off": "记忆未开启",
++      "set_up": "设置",
++      "today": "今天",
++      "week": "本周",
++      "older": "更早",
++      "empty": "还没有交付任何内容",
++      "couldnt_read": "无法读取机器人交付的内容"
+     },
+     "card_something_else": "其他",
+     "card_computer": "电脑 · {device}",
+diff --git a/apps/zgx/ui/screens/bots/library.luau b/apps/zgx/ui/screens/bots/library.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..a89aaa010fa2821b0df5ab3504da16c4b2757577
+--- /dev/null
++++ b/apps/zgx/ui/screens/bots/library.luau
+@@ -0,0 +1,311 @@
++--   Library { chat }   what bot `chat` keeps and hands you: its memory files
++--                      (read-only), then the files and pages it handed over,
++--                      under Today, This week and Older
++
++local ds = require("@ds")
++local locale = require("@ds/locale")
++local Icon = require("@ds/icon")
++local FileIcon = require("@ds/file_icons")
++local Handover = require("@ds/handover")
++local bots = require("@account/bots")
++local sessions = require("@account/sessions")
++local route = require("@app/screens/shell/route")
++local boundary = require("@app/screens/shell/boundary")
++
++local M = {}
++
++type Memory = { index: { lines: number, cap: number }, files: { { path: string, lines: number } } }
++type Item = { id: string, kind: "file" | "page", at: number, path: string?, name: string?, title: string?, markdown: string? }
++type Group = { when: "today" | "week" | "older", items: { Item } }
++type Open = { memory: string } | { page: Item }
++
++local INDEX = "MEMORY.md"
++local ROW_H = 35
++
++local function device_of(chat_id: string): string?
++	for _, chat in sessions.now:peek().chats or {} do
++		if chat.id == chat_id then
++			return chat.device
++		end
++	end
++	return nil
++end
++
++local function failed(key: string, err: any)
++	ds.toast.show {
++		title = locale.s(key),
++		body = if type(err) == "table" then err.message else tostring(err),
++		tone = "danger",
++	}
++end
++
++local function day_start(now: number): number
++	local d = os.date("*t", now) :: any
++	return now - (d.hour * 3600 + d.min * 60 + d.sec)
++end
++
++local function heading(key: string, aside: string?): Node
++	return ui.row {
++		w_full = true,
++		items = "center",
++		px = "$space.2",
++		pt = "$space.2",
++		ui.text { ui.t(key), grow = 1, text_size = "$font.size.sm", color = "$text.secondary" },
++		if aside then ui.text { aside, text_size = "$font.size.sm", color = "$text.secondary" } else nil,
++	}
++end
++
++local function row(props: { id: string?, label: string, icon: Node, aside: string?, on_click: () -> (), under: Node? }): Node
++	return ui.button {
++		id = props.id,
++		class = "library-row",
++		label = props.label,
++		w_full = true,
++		min_h = ROW_H,
++		px = "$space.2",
++		py = "$space.1",
++		gap = "$space.1",
++		rounded = "$radius.md",
++		bg = "#00000000",
++		hover = { bg = "$hover" },
++		cursor = "pointer",
++		selectable = false,
++		on_click = props.on_click,
++		ui.row {
++			w_full = true,
++			gap = "$space.3",
++			items = "start",
++			ui.div { color = "$text.secondary", shrink = 0, h = 20, items = "center", props.icon },
++			ui.column {
++				grow = 1,
++				min_w = 0,
++				gap = "$space.1",
++				ui.row {
++					w_full = true,
++					gap = "$space.3",
++					items = "center",
++					ui.text { props.label, literal = true, truncate = true, grow = 1, min_w = 0, color = "$text.primary" },
++					if props.aside then ui.text { props.aside, literal = true, shrink = 0, text_size = "$font.size.sm", color = "$text.secondary" } else nil,
++				},
++				props.under,
++			},
++		},
++	}
++end
++
++local function MemoryRows(memory: Memory, open: (path: string) -> ()): { Node }
++	local fill = math.min(memory.index.lines / math.max(memory.index.cap, 1), 1)
++	local rows = {
++		heading("bots.library.memory", locale.s("bots.library.topic_files", { n = #memory.files })),
++		row {
++			label = INDEX,
++			icon = Icon { name = "lightbulb-minimalistic", size = 16 },
++			aside = locale.s("bots.memory.index_lines", { n = memory.index.lines, cap = memory.index.cap }),
++			on_click = function()
++				open(INDEX)
++			end,
++			under = ds.ProgressBar { value = function(): number?
++				return fill
++			end, size = "thin", tone = if fill >= 1 then "warning" else "neutral", label = INDEX, w_full = true },
++		},
++	}
++	for _, file in memory.files do
++		table.insert(
++			rows,
++			row {
++				label = file.path,
++				icon = Icon { name = "document", size = 16 },
++				aside = locale.s("bots.memory.lines", { n = file.lines }),
++				on_click = function()
++					open(file.path)
++				end,
++			}
++		)
++	end
++	return rows
++end
++
++local function MemoryOff(): Node
++	return ui.row {
++		id = "library-memory-off",
++		w_full = true,
++		items = "center",
++		px = "$space.2",
++		h = ROW_H,
++		gap = "$space.2",
++		ui.text { ui.t("bots.library.off"), grow = 1, color = "$text.secondary" },
++		ds.Link { locale.s("bots.library.set_up"), size = "sm", on_click = function()
++			route.settings("bots")
++		end },
++	}
++end
++
++local function when_of(group: Group, at: number): string
++	if group.when == "today" then
++		return locale.clock(at)
++	elseif group.when == "week" then
++		return locale.weekday(at)
++	end
++	return locale.month_day(at)
++end
++
++local function open_file(chat: string, path: string)
++	local panel: any = boundary.load("@app/screens/panel")
++	if panel and panel.open_file then
++		panel.open_file(chat, path, route.project:peek())
++	end
++end
++
++local function HandedOver(chat: string, groups: { Group }, show_page: (Item) -> ()): { Node }
++	local rows = {}
++	for _, group in groups do
++		table.insert(rows, heading(`bots.library.{group.when}`))
++		for _, item in group.items do
++			local label = if item.kind == "page" then item.title or "" else item.name or ""
++			table.insert(
++				rows,
++				row {
++					id = `library-item-{item.id}`,
++					label = label,
++					icon = if item.kind == "page" then Icon { name = "list", size = 16 } else FileIcon { name = label, size = 16 },
++					aside = when_of(group, item.at),
++					on_click = function()
++						if item.kind == "page" then
++							show_page(item)
++						elseif item.path then
++							open_file(chat, item.path)
++						end
++					end,
++				}
++			)
++		end
++	end
++	if #groups == 0 then
++		table.insert(rows, ui.text { ui.t("bots.library.empty"), px = "$space.2", pt = "$space.3", color = "$text.secondary" })
++	end
++	return rows
++end
++
++local function Back(title: string, back: () -> ()): Node
++	return ui.row {
++		w_full = true,
++		gap = "$space.2",
++		items = "center",
++		ds.IconButton { icon = "arrow-left", label = ui.t("bots.back"), tooltip = locale.s("bots.back"), size = "sm", on_click = back },
++		ui.text { title, literal = true, truncate = true, grow = 1, min_w = 0, text_size = "$font.size.sm" },
++	}
++end
++
++local MemoryFile = ui.component(function(props: { chat: string, path: string, back: () -> () }): Node
++	local content = ui.use_state(nil :: string?)
++	ui.on_mount(function()
++		bots.memory_file(props.chat, device_of(props.chat), props.path):after(function(reply: any)
++			content:set(reply.content)
++		end, function(err: any)
++			failed("bots.memory.couldnt_read", err)
++			props.back()
++		end)
++	end)
++	return ui.column {
++		id = "library-memory-file",
++		w_full = true,
++		gap = "$space.3",
++		Back(props.path, props.back),
++		ui.presence(function(): string?
++			return content:get()
++		end, function(shown: string?): Node
++			if shown == nil then
++				return ds.Skeleton { w_full = true }
++			end
++			return ui.text { shown, literal = true, font = "$font.mono", text_size = "$font.size.sm", wrap = true, w_full = true }
++		end),
++	}
++end)
++
++M.Library = ui.component(function(props: { chat: string }): Node
++	local memory = ui.use_state(nil :: Memory?)
++	local groups = ui.use_state(nil :: { Group }?)
++	local open = ui.use_state(nil :: Open?)
++
++	ui.on_mount(function()
++		local device = device_of(props.chat)
++		if bots.memory:peek() ~= nil then
++			bots.read_memory(props.chat, device):after(function(reply: any)
++				memory:set(reply)
++			end, function(err: any)
++				failed("bots.memory.couldnt_read", err)
++			end)
++		end
++		bots.library(props.chat, device, day_start(os.time())):after(function(reply: any)
++			groups:set(reply.groups or {})
++		end, function(err: any)
++			groups:set({})
++			failed("bots.library.couldnt_read", err)
++		end)
++	end)
++
++	local function back()
++		open:set(nil)
++	end
++
++	return ui.column {
++		id = "bot-library",
++		w_full = true,
++		gap = "$space.1",
++		ui.presence(function(): any
++			return open:get() or false
++		end, function(shown: any): Node
++			if shown and shown.memory then
++				return MemoryFile { chat = props.chat, path = shown.memory, back = back }
++			elseif shown and shown.page then
++				local page = shown.page :: Item
++				return ui.column {
++					id = "library-page",
++					w_full = true,
++					gap = "$space.3",
++					Back(page.title or "", back),
++					Handover.PageCard { title = page.title or "", markdown = page.markdown or "" },
++				}
++			end
++			return ui.column {
++				w_full = true,
++				gap = "$space.1",
++				ui.presence(function(): any
++					return if bots.memory:get() == nil then "off" else memory:get() or false
++				end, function(m: any): Node
++					if m == "off" then
++						return ui.column { w_full = true, heading("bots.library.memory"), MemoryOff() }
++					elseif m == false then
++						return ds.Skeleton { w_full = true }
++					end
++					return ui.column {
++						id = "library-memory",
++						w_full = true,
++						gap = 0,
++						table.unpack(MemoryRows(m :: Memory, function(path: string)
++							open:set { memory = path }
++						end)),
++					}
++				end),
++				ui.presence(function(): { Group }?
++					return groups:get()
++				end, function(g: { Group }?): Node
++					if g == nil then
++						return ds.Skeleton { w_full = true }
++					end
++					return ui.column {
++						id = "library-handed-over",
++						w_full = true,
++						gap = 0,
++						pt = "$space.3",
++						table.unpack(HandedOver(props.chat, g, function(item: Item)
++							open:set { page = item }
++						end)),
++					}
++				end),
++			}
++		end),
++	}
++end)
++
++return M
+diff --git a/apps/zgx/ui/screens/bots/memory.luau b/apps/zgx/ui/screens/bots/memory.luau
+deleted file mode 100644
+index 2a250c1ac48ea277cefc3b8859331748d614ef10..0000000000000000000000000000000000000000
+--- a/apps/zgx/ui/screens/bots/memory.luau
++++ /dev/null
+@@ -1,282 +0,0 @@
+---   Memory { chat }   a bot's memory as its host's checkout has it: MEMORY.md's
+---                     entries, its topic files and recent commits; a file
+---                     opens in place and can be edited, committed and pushed
+-
+-local ds = require("@ds")
+-local locale = require("@ds/locale")
+-local bots = require("@account/bots")
+-local sessions = require("@account/sessions")
+-
+-local M = {}
+-
+-type Entry = { text: string, source: string?, added: string?, links: { string } }
+-type Memory = {
+-	repo: string,
+-	folder: string,
+-	index: { lines: number, cap: number, entries: { Entry } },
+-	files: { { path: string, lines: number } },
+-	commits: { { subject: string, author: string, at: number } },
+-}
+-
+-local INDEX = "MEMORY.md"
+-
+-local function device_of(chat_id: string): string?
+-	for _, chat in sessions.now:peek().chats or {} do
+-		if chat.id == chat_id then
+-			return chat.device
+-		end
+-	end
+-	return nil
+-end
+-
+-local function failed(key: string, err: any)
+-	ds.toast.show {
+-		title = locale.s(key),
+-		body = if type(err) == "table" then err.message else tostring(err),
+-		tone = "danger",
+-	}
+-end
+-
+-local function heading(key: string): Node
+-	return ui.text { ui.t(key), text_size = "$font.size.sm", weight = "$font.weight.medium", color = "$text.secondary" }
+-end
+-
+-local function entry_line(entry: Entry): string
+-	local parts = {}
+-	for _, link in entry.links do
+-		table.insert(parts, link)
+-	end
+-	if entry.source then
+-		table.insert(parts, locale.s("bots.memory.source", { source = entry.source }))
+-	end
+-	if entry.added then
+-		table.insert(parts, entry.added)
+-	end
+-	return table.concat(parts, " · ")
+-end
+-
+-local function Overview(memory: Memory, open: (path: string) -> ()): Node
+-	local index = {
+-		ds.Settings.Row {
+-			icon = "document",
+-			label = INDEX,
+-			value = locale.s("bots.memory.index_lines", { n = memory.index.lines, cap = memory.index.cap }),
+-			on_click = function()
+-				open(INDEX)
+-			end,
+-		},
+-	}
+-	for _, entry in memory.index.entries do
+-		local link = entry.links[1]
+-		table.insert(
+-			index,
+-			ds.Settings.Row {
+-				label = entry.text,
+-				description = entry_line(entry),
+-				on_click = if link
+-					then function()
+-						open(link)
+-					end
+-					else nil,
+-			}
+-		)
+-	end
+-	if #memory.index.entries == 0 then
+-		table.insert(index, ds.Settings.Row { label = ui.t("bots.memory.empty") })
+-	end
+-
+-	local files = {}
+-	for _, file in memory.files do
+-		table.insert(
+-			files,
+-			ds.Settings.Row {
+-				icon = "document",
+-				label = file.path,
+-				value = locale.s("bots.memory.lines", { n = file.lines }),
+-				on_click = function()
+-					open(file.path)
+-				end,
+-			}
+-		)
+-	end
+-
+-	local commits = {}
+-	for _, commit in memory.commits do
+-		table.insert(
+-			commits,
+-			ds.Settings.Row {
+-				icon = "git-commit",
+-				label = commit.subject,
+-				description = commit.author,
+-				control = ui.text {
+-					locale.ago_short(os.time() - commit.at),
+-					text_size = "$font.size.sm",
+-					color = "$text.secondary",
+-				},
+-			}
+-		)
+-	end
+-
+-	return ui.column {
+-		w_full = true,
+-		gap = "$space.3",
+-		ui.row {
+-			w_full = true,
+-			gap = "$space.1",
+-			items = "center",
+-			ds.Icon { name = "folder-with-files", size = 14 },
+-			ui.text { `{memory.repo} / {memory.folder}`, font = "$font.mono", text_size = "$font.size.sm", color = "$text.secondary" },
+-		},
+-		ds.Settings.Group(index),
+-		if #files > 0 then ds.Settings.Group(files) else ui.div {},
+-		heading("bots.memory.recent_commits"),
+-		if #commits > 0 then ds.Settings.Group(commits) else ui.text { ui.t("bots.memory.no_commits"), color = "$text.secondary" },
+-	}
+-end
+-
+-local File = ui.component(function(props: { chat: string, path: string, back: () -> (), saved: (Memory) -> () }): Node
+-	local content = ui.use_state(nil :: string?)
+-	local draft = ui.use_state("")
+-	local editing = ui.use_state(false)
+-	local saving = ui.use_state(false)
+-
+-	ui.on_mount(function()
+-		bots.memory_file(props.chat, device_of(props.chat), props.path):after(function(reply: any)
+-			content:set(reply.content)
+-		end, function(err: any)
+-			failed("bots.memory.couldnt_read", err)
+-			props.back()
+-		end)
+-	end)
+-
+-	local function save()
+-		saving:set(true)
+-		local text = draft:peek()
+-		bots.edit_memory(props.chat, device_of(props.chat), props.path, text):after(function(memory: any)
+-			saving:set(false)
+-			content:set(text)
+-			editing:set(false)
+-			props.saved(memory)
+-		end, function(err: any)
+-			saving:set(false)
+-			failed("bots.memory.couldnt_save", err)
+-		end)
+-	end
+-
+-	return ui.column {
+-		id = "bot-memory-file",
+-		w_full = true,
+-		gap = "$space.3",
+-		ui.row {
+-			w_full = true,
+-			gap = "$space.2",
+-			items = "center",
+-			ds.IconButton { icon = "arrow-left", label = ui.t("bots.back"), tooltip = locale.s("bots.back"), size = "sm", on_click = props.back },
+-			ui.text { props.path, font = "$font.mono", text_size = "$font.size.sm", grow = 1, min_w = 0 },
+-			ui.presence(function(): boolean
+-				return editing:get()
+-			end, function(on: boolean): Node
+-				if on then
+-					return ui.row {
+-						gap = "$space.2",
+-						ds.Button { locale.s("bots.memory.cancel"), size = "sm", on_click = function()
+-							editing:set(false)
+-						end },
+-						ds.Button {
+-							locale.s("bots.save"),
+-							tone = "primary",
+-							size = "sm",
+-							disabled = function(): boolean
+-								return saving:get()
+-							end,
+-							on_click = save,
+-						},
+-					}
+-				end
+-				return ds.Button {
+-					locale.s("bots.memory.edit"),
+-					size = "sm",
+-					disabled = function(): boolean
+-						return content:get() == nil
+-					end,
+-					on_click = function()
+-						draft:set(content:peek() or "")
+-						editing:set(true)
+-					end,
+-				}
+-			end),
+-		},
+-		ui.presence(function(): any
+-			return if editing:get() then true else content:get()
+-		end, function(shown: any): Node
+-			if shown == true then
+-				return ds.TextArea {
+-					value = draft,
+-					name = props.path,
+-					mono = true,
+-					rows = 12,
+-					max_rows = 40,
+-					w_full = true,
+-					on_submit = save,
+-				}
+-			end
+-			if shown == nil then
+-				return ds.Skeleton { w_full = true }
+-			end
+-			return ui.text { shown, font = "$font.mono", text_size = "$font.size.sm", wrap = true, w_full = true }
+-		end),
+-	}
+-end)
+-
+-M.Memory = ui.component(function(props: { chat: string }): Node
+-	local memory = ui.use_state(nil :: Memory?)
+-	local open = ui.use_state(nil :: string?)
+-
+-	ui.on_mount(function()
+-		if bots.memory:peek() == nil then
+-			return
+-		end
+-		bots.read_memory(props.chat, device_of(props.chat)):after(function(reply: any)
+-			memory:set(reply)
+-		end, function(err: any)
+-			failed("bots.memory.couldnt_read", err)
+-		end)
+-	end)
+-
+-	return ui.column {
+-		id = "bot-memory",
+-		w_full = true,
+-		gap = "$space.3",
+-		ui.presence(function(): string
+-			return open:get() or ""
+-		end, function(path: string): Node
+-			if bots.memory:peek() == nil then
+-				return ui.text { ui.t("bots.memory.not_set_up"), color = "$text.secondary", wrap = true }
+-			end
+-			if path ~= "" then
+-				return File {
+-					chat = props.chat,
+-					path = path,
+-					back = function()
+-						open:set(nil)
+-					end,
+-					saved = function(m: Memory)
+-						memory:set(m)
+-					end,
+-				}
+-			end
+-			return ui.presence(function(): Memory?
+-				return memory:get()
+-			end, function(shown: Memory?): Node
+-				if shown == nil then
+-					return ds.Skeleton { w_full = true }
+-				end
+-				return Overview(shown, function(p: string)
+-					open:set(p)
+-				end)
+-			end)
+-		end),
+-	}
+-end)
+-
+-return M
+diff --git a/apps/zgx/ui/screens/bots/panel.luau b/apps/zgx/ui/screens/bots/panel.luau
+index 82a0846783a40ec48cf9af18f5606f73d31286fb..574f5a67b6a741cc77f064fe5eb71aa932a18d1e 100644
+--- a/apps/zgx/ui/screens/bots/panel.luau
++++ b/apps/zgx/ui/screens/bots/panel.luau
+@@ -16,7 +16,7 @@ local Where = require("@app/screens/chat/where")
+ local Character = require("@ds/character")
+ local CharacterView = require("@ds/character_view")
+ local Activity = require("@app/screens/bots/activity")
+-local Memory = require("@app/screens/bots/memory").Memory
++local Library = require("@app/screens/bots/library").Library
+ local workers = require("@app/screens/bots/workers")
+ local strip = require("@app/screens/scheduled/strip")
+ local actions = require("@app/screens/scheduled/actions")
+@@ -586,7 +586,7 @@ function M.Tab(props: { chat: string }): Node
+ 					look = "pill",
+ 					options = {
+ 						{ value = "details", label = ui.t("bots.details") },
+-						{ value = "memory", label = ui.t("bots.panel.library") },
++						{ value = "library", label = ui.t("bots.panel.library") },
+ 						{ value = "activity", label = ui.t("bots.activity.tab") },
+ 					},
+ 				},
+@@ -598,8 +598,8 @@ function M.Tab(props: { chat: string }): Node
+ 					return Details { chat = props.chat }
+ 				elseif tab == "activity" then
+ 					return Activity.Tab { chat = props.chat }
+-				elseif tab == "memory" then
+-					return Memory { chat = props.chat }
++				elseif tab == "library" then
++					return Library { chat = props.chat }
+ 				end
+ 				return ui.div {}
+ 			end),
+diff --git a/apps/zgx/ui/shell_fixture.luau b/apps/zgx/ui/shell_fixture.luau
+index 636c32dccb678cce8aa66f0254de7eadccfc18b3..2773492ac2b199cd3ee38cf043adba5de67fb302 100644
+--- a/apps/zgx/ui/shell_fixture.luau
++++ b/apps/zgx/ui/shell_fixture.luau
+@@ -191,7 +191,9 @@ end
+ files_api.list = function(): any
+ 	return settle({ checkout = "c1", can_move = false, can_delete = false, truncated = false, entries = { README } })
+ end
+-files_api.read = function(): any
++local file_read = ui.state("file_read", "")
++files_api.read = function(_target: any, path: string): any
++	file_read:set(path)
+ 	return settle({ text = "# Atlas", rev = "r1", kind = "text" })
+ end
+ -- (Watching answers whether what was read is still current: nothing kept.)
+diff --git a/apps/zgx/ui/tests/bot_library.test.luau b/apps/zgx/ui/tests/bot_library.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..ed19bee29ddea9de846acfd66fae72c51432066e
+--- /dev/null
++++ b/apps/zgx/ui/tests/bot_library.test.luau
+@@ -0,0 +1,119 @@
++local TAB = "#bot-library"
++
++local function open_library(...: string): any
++	local app = mount("shell_fixture.luau")
++	app:resize(1400, 900)
++	app:frames(30)
++	app:command("fixture.bots")
++	for _, fixture in { ... } do
++		app:command(fixture)
++	end
++	app:frames(20)
++	app:click('#sidebar-tabs >> role:radio "Bots"')
++	app:frames(30)
++	app:click('#shell-sidebar >> role:button "Scout"')
++	app:frames(20)
++	app:click('#titlebar >> role:button "Panel"')
++	expect(app:wait("#bot-details", { timeout_ms = 15000 })).to_be(true)
++	app:frames(30)
++	app:click('#shell-files >> role:tab "Library"')
++	expect(app:wait(TAB, { timeout_ms = 5000 })).to_be(true)
++	app:frames(30)
++	return app
++end
++
++local function shows(app: any, text: string): boolean
++	return string.find(app:tree(TAB), text, 1, true) ~= nil
++end
++
++local function says_any(text: string, words: { string }): boolean
++	for _, word in words do
++		if string.find(text, word, 1, true) then
++			return true
++		end
++	end
++	return false
++end
++
++local WEEKDAYS = { "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun" }
++local MONTHS = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" }
++
++local function row(name: string): string
++	return `{TAB} >> role:button "{name}"`
++end
++
++test("bot library: Memory shows MEMORY.md against its cap and the topic files with their lines", function()
++	local app = open_library("fixture.bot_memory")
++	expect(shows(app, "Memory")).to_be(true)
++	expect(shows(app, "3 topic files")).to_be(true)
++	expect(app:tree(row("MEMORY.md"))).to_contain("142 / 200 lines")
++	expect(app:tree(row("MEMORY.md"))).to_contain("71%")
++	expect(app:tree(row("auth-tokens.md"))).to_contain("38 lines")
++	expect(app:tree(row("release-flow.md"))).to_contain("24 lines")
++	expect(app:tree(row("reviewers.md"))).to_contain("12 lines")
++	expect(app:error()).to_be(nil)
++end)
++
++test("bot library: a memory file opens read-only, and Back returns to the list", function()
++	local app = open_library("fixture.bot_memory")
++	app:click(row("auth-tokens.md"))
++	expect(app:wait("#library-memory-file", { timeout_ms = 5000 })).to_be(true)
++	app:frames(20)
++	expect(app:tree("#library-memory-file")).to_contain("Refresh tokens are saved before they're read.")
++	expect(app:has('#library-memory-file >> role:button "Edit"')).to_be(false)
++	expect(app:has("#library-memory-file >> role:textbox")).to_be(false)
++	app:click('#library-memory-file >> role:button "Back"')
++	app:frames(20)
++	expect(app:has(row("reviewers.md"))).to_be(true)
++end)
++
++test("bot library: without a memory repo the section says Memory is off, and Set up opens Settings › Bots", function()
++	local app = open_library()
++	expect(app:tree("#library-memory-off")).to_contain("Memory is off")
++	expect(app:has(row("MEMORY.md"))).to_be(false)
++	app:click('#library-memory-off >> role:link "Set up"')
++	expect(app:wait('#settings-nav >> role:tab "Bots"', { timeout_ms = 5000 })).to_be(true)
++	app:frames(20)
++	expect(app:tree("#settings-page")).to_contain("Memory repo")
++end)
++
++test("bot library: handed-over files and pages sit under Today, This week and Older, newest first, with a clock, a weekday or a date", function()
++	local app = open_library("fixture.bot_memory", "fixture.bot_library")
++	local list = app:tree("#library-handed-over")
++	local order = {}
++	for _, text in { "Today", "refresh.ts.diff", "Nightly health · week 50", "This week", "nightly-health.md", "Login fix plan", "Older", "login-error.png" } do
++		table.insert(order, (string.find(list, text, 1, true)))
++	end
++	for i = 2, #order do
++		expect(order[i] ~= nil and order[i - 1] ~= nil and order[i] > order[i - 1]).to_be(true)
++	end
++	expect(string.match(app:tree(row("refresh.ts.diff")), "%d+:%d%d [AP]M") ~= nil).to_be(true)
++	expect(says_any(app:tree(row("nightly-health.md")), WEEKDAYS)).to_be(true)
++	local older = app:tree(row("login-error.png"))
++	expect(says_any(older, MONTHS)).to_be(true)
++	expect(string.match(older, "%d+:%d%d") == nil).to_be(true)
++end)
++
++test("bot library: a handed-over file opens in the chat's files, and a page opens as its report", function()
++	local app = open_library("fixture.bot_library")
++	app:click(row("refresh.ts.diff"))
++	app:frames(30)
++	expect(app:tree("#panel-strip")).to_contain('tab "refresh.ts.diff"')
++	expect(app:state("file_read")).to_be("out/refresh.ts.diff")
++
++	app:click('#panel-strip >> role:tab "Scout"')
++	app:frames(20)
++	app:click('#shell-files >> role:tab "Library"')
++	app:frames(20)
++	app:click(row("Login fix plan"))
++	expect(app:wait("#library-page", { timeout_ms = 5000 })).to_be(true)
++	expect(app:tree("#library-page")).to_contain("Save first.")
++	app:click('#library-page >> role:button "Back"')
++	app:frames(20)
++	expect(app:has(row("Nightly health · week 50"))).to_be(true)
++end)
++
++test("bot library: a bot that handed nothing over says so", function()
++	local app = open_library("fixture.bot_memory")
++	expect(app:tree("#library-handed-over")).to_contain("Nothing handed over yet")
++end)
+diff --git a/apps/zgx/ui/tests/bot_memory_tab.test.luau b/apps/zgx/ui/tests/bot_memory_tab.test.luau
+deleted file mode 100644
+index 72c8c552dac32f01a9b74772444dd5c5a3ff3eee..0000000000000000000000000000000000000000
+--- a/apps/zgx/ui/tests/bot_memory_tab.test.luau
++++ /dev/null
+@@ -1,65 +0,0 @@
+-local TAB = "#bot-memory"
+-
+-local function open_memory(set_up: boolean): any
+-	local app = mount("shell_fixture.luau")
+-	app:resize(1400, 900)
+-	app:frames(30)
+-	app:command("fixture.bots")
+-	if set_up then
+-		app:command("fixture.bot_memory")
+-	end
+-	app:frames(20)
+-	app:click('#sidebar-tabs >> role:radio "Bots"')
+-	app:frames(30)
+-	app:click('#shell-sidebar >> role:button "Scout"')
+-	app:frames(20)
+-	app:click('#titlebar >> role:button "Panel"')
+-	expect(app:wait("#bot-details", { timeout_ms = 15000 })).to_be(true)
+-	app:frames(30)
+-	app:click('#shell-files >> role:tab "Library"')
+-	expect(app:wait(TAB, { timeout_ms = 5000 })).to_be(true)
+-	app:frames(30)
+-	return app
+-end
+-
+-local function shows(app: any, text: string): boolean
+-	return string.find(app:tree(TAB), text, 1, true) ~= nil
+-end
+-
+-test("bot memory: the Memory tab lists MEMORY.md's entries with their source and date, the topic files and recent commits", function()
+-	local app = open_memory(true)
+-	expect(shows(app, "zeron-bot-memory / scout")).to_be(true)
+-	expect(shows(app, "2 / 200 lines")).to_be(true)
+-	expect(shows(app, "Commit messages are one line.")).to_be(true)
+-	expect(shows(app, "source: chat · 2026-12-02")).to_be(true)
+-	expect(app:tree(`{TAB} >> role:button "Nightly runs 19:30 UTC."`)).to_contain("nightly/schedule.md · source: routine · 2026-12-09")
+-	expect(app:tree(`{TAB} >> role:button "nightly/schedule.md"`)).to_contain("1 line")
+-	expect(shows(app, "add: 0056 broke on feed_url rename")).to_be(true)
+-	expect(shows(app, "Patchy's worker")).to_be(true)
+-	expect(app:error()).to_be(nil)
+-end)
+-
+-test("bot memory: a topic file opens, and an edit is saved, committed and shown in recent commits", function()
+-	local app = open_memory(true)
+-	app:click(`{TAB} >> role:button "nightly/schedule.md"`)
+-	expect(app:wait("#bot-memory-file", { timeout_ms = 5000 })).to_be(true)
+-	app:frames(20)
+-	expect(string.find(app:tree("#bot-memory-file"), "Nightly runs at 19:30 UTC.", 1, true) ~= nil).to_be(true)
+-	app:click('#bot-memory-file >> role:button "Edit"')
+-	app:frames(10)
+-	app:type('#bot-memory-file >> role:textbox "nightly/schedule.md"', " Check at 9:00.")
+-	app:frames(10)
+-	app:click('#bot-memory-file >> role:button "Save"')
+-	app:frames(30)
+-	expect(app:state("bots_calls")).to_be("edit_memory:b2:nightly/schedule.md:Nightly runs at 19:30 UTC.\n Check at 9:00.")
+-	expect(app:has('#bot-memory-file >> role:button "Save"')).to_be(false)
+-	app:click('#bot-memory-file >> role:button "Back"')
+-	app:frames(30)
+-	expect(shows(app, "edit: scout/nightly/schedule.md")).to_be(true)
+-end)
+-
+-test("bot memory: before the memory repo is set up the tab says where to set it up", function()
+-	local app = open_memory(false)
+-	expect(shows(app, "Settings › Bots")).to_be(true)
+-	expect(app:has(`{TAB} >> role:button "MEMORY.md"`)).to_be(false)
+-end)
+diff --git a/apps/zgx/ui/tests/bots_panel.test.luau b/apps/zgx/ui/tests/bots_panel.test.luau
+index 29d48cfa9192172bc27a9d139cfa51098f9db43a..86a92d1d867a097b8fa5eed2c201558ba0696fbc 100644
+--- a/apps/zgx/ui/tests/bots_panel.test.luau
++++ b/apps/zgx/ui/tests/bots_panel.test.luau
+@@ -109,7 +109,7 @@ test("bot panel: the Details, Library and Activity tabs switch what the panel sh
+ 	app:click('#shell-files >> role:tab "Library"')
+ 	app:frames(30)
+ 	expect(app:has("#bot-activity")).to_be(false)
+-	expect(app:has("#bot-memory")).to_be(true)
++	expect(app:has("#bot-library")).to_be(true)
+ 	app:click('#shell-files >> role:tab "Details"')
+ 	expect(app:wait(PANEL, { timeout_ms = 5000 })).to_be(true)
+ 	expect(app:has(HEADER)).to_be(true)
+diff --git a/crates/engine/src/bot_library.rs b/crates/engine/src/bot_library.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9d670f4a3a7ff711d6d8d50296b53eb9a4a00ee8
+--- /dev/null
++++ b/crates/engine/src/bot_library.rs
+@@ -0,0 +1,113 @@
++use serde::Deserialize;
++use serde_json::{Value, json};
++use zeron_doc::MessagePart;
++use zeron_proto::ToolCall;
++
++use crate::doc_host::DocHost;
++use crate::workspace_host::WorkspaceHost;
++
++const DAY: i64 = 86_400;
++const WEEK_DAYS: i64 = 6;
++
++#[derive(Deserialize)]
++#[serde(rename_all = "camelCase")]
++struct Params {
++    chat_id: String,
++    day_start: i64,
++}
++
++#[derive(Clone, Copy, PartialEq)]
++enum When {
++    Today,
++    Week,
++    Older,
++}
++
++impl When {
++    fn of(at: i64, day_start: i64) -> Self {
++        if at >= day_start {
++            When::Today
++        } else if at >= day_start - WEEK_DAYS * DAY {
++            When::Week
++        } else {
++            When::Older
++        }
++    }
++
++    fn name(self) -> &'static str {
++        match self {
++            When::Today => "today",
++            When::Week => "week",
++            When::Older => "older",
++        }
++    }
++}
++
++pub fn call(workspace: &WorkspaceHost, docs: &DocHost, params: Value) -> Result<Value, String> {
++    let params: Params = serde_json::from_value(params).map_err(|e| e.to_string())?;
++    workspace.bot(&params.chat_id).ok_or("That chat isn't a bot")?;
++    let entries = docs.open(&params.chat_id).map_err(|e| e.to_string())?.doc().read_entries_shared().map_err(|e| e.to_string())?;
++    let mut items = Vec::new();
++    for entry in entries.iter().rev() {
++        for part in entry.parts.iter().rev() {
++            let MessagePart::Tool { id, call, output: Some(output), .. } = part else { continue };
++            if let Some(item) = item(id, entry.created_at / 1000, call, output) {
++                items.push(item);
++            }
++        }
++    }
++    let mut groups: Vec<(When, Vec<Value>)> = Vec::new();
++    for (at, item) in items {
++        let when = When::of(at, params.day_start);
++        match groups.last_mut() {
++            Some((last, list)) if *last == when => list.push(item),
++            _ => groups.push((when, vec![item])),
++        }
++    }
++    let groups: Vec<Value> = groups.into_iter().map(|(when, items)| json!({ "when": when.name(), "items": items })).collect();
++    Ok(json!({ "groups": groups }))
++}
++
++#[derive(Clone, Copy)]
++enum Handover {
++    File,
++    Page,
++}
++
++fn handed_over(call: &ToolCall) -> Option<Handover> {
++    let name = match call {
++        ToolCall::Mcp { tool, .. } => tool,
++        ToolCall::Unknown { name, .. } => name,
++        _ => return None,
++    };
++    match name.rsplit("__").next()? {
++        "share_file" => Some(Handover::File),
++        "share_page" => Some(Handover::Page),
++        _ => None,
++    }
++}
++
++fn item(id: &str, at: i64, call: &ToolCall, output: &str) -> Option<(i64, Value)> {
++    let output: Value = serde_json::from_str(output).ok()?;
++    let item = match handed_over(call)? {
++        Handover::File => json!({
++            "id": id,
++            "kind": "file",
++            "at": at,
++            "path": output["path"].as_str()?,
++            "name": output["name"].as_str()?,
++            "bytes": output["bytes"],
++        }),
++        Handover::Page => {
++            let (ToolCall::Mcp { input, .. } | ToolCall::Unknown { input, .. }) = call else { return None };
++            json!({
++                "id": id,
++                "kind": "page",
++                "at": at,
++                "title": output["page"].as_str()?,
++                "markdown": input.as_ref()?["markdown"].as_str()?,
++            })
++        }
++    };
++    Some((at, item))
++}
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index ac9240001f78a8d04a9fdd8808a036e1b810e74f..1808c26bfbd7e32345a97bb5d2f9c2c670fba129 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -39,6 +39,7 @@ pub mod auth;
+ mod change_request_store;
+ mod bot_guard;
+ mod bot_memory;
++mod bot_library;
+ mod bot_memory_tab;
+ mod bot_messages;
+ mod bot_secrets;
+diff --git a/crates/engine/src/rpc.rs b/crates/engine/src/rpc.rs
+index f0712d3a2f49f5be9c879f8250b6b44348d2fa01..caa3456bdb1fb03b78f6e7f05ff411e3d27c8b4c 100644
+--- a/crates/engine/src/rpc.rs
++++ b/crates/engine/src/rpc.rs
+@@ -3157,6 +3157,7 @@ fn forwardable(method: &str) -> bool {
+             | methods::BOT_MEMORY
+             | methods::READ_BOT_MEMORY_FILE
+             | methods::EDIT_BOT_MEMORY_FILE
++            | methods::BOT_LIBRARY
+     )
+ }
+ 
+@@ -4021,6 +4022,10 @@ impl RpcService for EngineRpc {
+                 .map_err(RpcError::Failed)?;
+             return Ok(RpcReply::Value(reply));
+         }
++        if method == methods::BOT_LIBRARY {
++            let reply = crate::bot_library::call(&self.workspace, &self.doc_host, params).map_err(RpcError::Failed)?;
++            return Ok(RpcReply::Value(reply));
++        }
+         if crate::cards::handles(method) {
+             let cards = self.cards.as_ref().ok_or_else(|| RpcError::Failed("Bot cards aren't kept here".into()))?;
+             return cards.call(method, params).map(RpcReply::Value).map_err(RpcError::Failed);
+diff --git a/crates/engine/tests/bot_library.rs b/crates/engine/tests/bot_library.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..486864f1ed3a7eda1fb1c1582da0a34dd039dba5
+--- /dev/null
++++ b/crates/engine/tests/bot_library.rs
+@@ -0,0 +1,254 @@
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use async_trait::async_trait;
++use futures::StreamExt;
++use futures::stream::BoxStream;
++use serde_json::{Value, json};
++use tokio::sync::mpsc;
++
++use zeron_doc::SessionCommandPayload;
++use zeron_engine::{EngineCore, HarnessRegistry};
++use zeron_harness::{Harness, HarnessError, RunControls};
++use zeron_mcp::{Origin, Tools, Zeron};
++use zeron_proto::{
++    AccessMode, AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SandboxLevel, SessionStatus,
++    SteeringMode, ToolCall,
++};
++use zeron_rpc::methods;
++
++const DAY: i64 = 86_400;
++
++#[derive(Clone, Default)]
++struct Handing(Arc<Mutex<Option<Arc<Tools>>>>);
++
++fn zeron_tool(tool: &str, input: Value) -> ToolCall {
++    ToolCall::Mcp { server: "zeron".into(), tool: tool.into(), input: Some(input) }
++}
++
++fn script(prompt: &str) -> Vec<ToolCall> {
++    match prompt {
++        "hand over the log" => vec![zeron_tool("share_file", json!({ "path": "Cargo.toml" }))],
++        "hand over the report" => vec![
++            ToolCall::Exec { command: "cargo test".into() },
++            zeron_tool("share_page", json!({ "title": "Nightly health · week 50", "markdown": "## Builds\n\n| ok | 42 |" })),
++        ],
++        "hand over a stray file" => vec![zeron_tool("share_file", json!({ "path": "/etc/passwd" }))],
++        _ => vec![],
++    }
++}
++
++#[async_trait]
++impl Harness for Handing {
++    fn id(&self) -> HarnessId {
++        HarnessId::Mock
++    }
++    fn display_name(&self) -> &str {
++        "Handing"
++    }
++    fn supports_steering(&self) -> bool {
++        false
++    }
++    fn steering_mode(&self) -> SteeringMode {
++        SteeringMode::TurnBoundary
++    }
++    fn reasoning_levels(&self) -> &[ReasoningLevel] {
++        &[]
++    }
++    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
++        Ok(vec![])
++    }
++    async fn run(
++        &self,
++        request: RunRequest,
++        _controls: RunControls,
++    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
++        let tools = self.0.lock().unwrap().clone().expect("the rig gives each turn its chat's tools");
++        let (tx, rx) = mpsc::channel(16);
++        tokio::spawn(async move {
++            let started = AgentEvent::SessionStarted {
++                harness: HarnessId::Mock,
++                model: "handing".into(),
++                tools: vec![],
++                cwd: request.cwd.clone(),
++                session_id: "provider-session".into(),
++                assistant_message_id: "a0".into(),
++            };
++            let _ = tx.send(Ok(started)).await;
++            for (n, call) in script(&request.prompt).into_iter().enumerate() {
++                let id = format!("{}-{n}", uuid::Uuid::new_v4());
++                let zeron = match &call {
++                    ToolCall::Mcp { tool, input, .. } => Some((tool.clone(), input.clone().unwrap())),
++                    _ => None,
++                };
++                let _ = tx.send(Ok(AgentEvent::ToolCall { id: id.clone(), call })).await;
++                let (output, is_error) = match zeron {
++                    Some((tool, input)) => {
++                        tokio::time::sleep(Duration::from_millis(50)).await;
++                        (None, tools.call(&tool, input).await.is_err())
++                    }
++                    None => (Some("ok".to_owned()), false),
++                };
++                let result = AgentEvent::ToolResult {
++                    id,
++                    is_error,
++                    output,
++                    diff: None,
++                    preview_paths: Vec::new(),
++                    image_payloads: Vec::new(),
++                    exit_code: None,
++                };
++                let _ = tx.send(Ok(result)).await;
++            }
++            let _ = tx.send(Ok(AgentEvent::Done { status: DoneStatus::Completed, result: None, error: None, session_id: None })).await;
++        });
++        Ok(futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|e| (e, rx)) }).boxed())
++    }
++}
++
++fn request(prompt: &str) -> RunRequest {
++    RunRequest {
++        system_instructions: None,
++        prompt: prompt.into(),
++        harness: Some(HarnessId::Mock),
++        model: None,
++        reasoning: None,
++        model_options: Default::default(),
++        cwd: std::env::temp_dir().display().to_string(),
++        sandbox: SandboxLevel::WorkspaceWrite,
++        auto_approve: false,
++        access: AccessMode::FullAccess,
++        plan: false,
++        code_mode: false,
++        zeron_mcp_only: false,
++        resume: None,
++        attachments: Vec::new(),
++        worktree: None,
++        mcp: None,
++        env: Default::default(),
++        extra_mcp: Vec::new(),
++    }
++}
++
++struct Rig {
++    core: EngineCore,
++    harness: Handing,
++}
++
++impl Rig {
++    fn new(dir: &std::path::Path) -> Self {
++        let registry = HarnessRegistry::new();
++        let harness = Handing::default();
++        registry.register(Arc::new(harness.clone()));
++        let core = EngineCore::assemble(dir, Arc::new(registry), HarnessId::Mock, None).unwrap();
++        core.sessions.set_no_ipc_port();
++        Self { core, harness }
++    }
++
++    async fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
++        zeron_rpc::memory_client(self.core.rpc_service()).call(method, params).await.map_err(|e| e.to_string())
++    }
++
++    async fn create_bot(&self, name: &str) -> String {
++        let reply = self.rpc(methods::CREATE_BOT, json!({ "name": name, "role": "" })).await.unwrap();
++        reply["bot"]["chatId"].as_str().unwrap().to_owned()
++    }
++
++    async fn turn(&self, chat: &str, prompt: &str) {
++        let service = zeron_rpc::agent_service(self.core.rpc_service(), chat.to_owned());
++        let origin = Origin { chat_id: Some(chat.to_owned()), ..Default::default() };
++        *self.harness.0.lock().unwrap() = Some(Arc::new(Tools::new(Arc::new(Zeron::with_client(zeron_rpc::memory_client(service), origin)))));
++        let before = self.message_count(chat);
++        let payload = SessionCommandPayload::Run { request: request(prompt), message_id: uuid::Uuid::new_v4().to_string() };
++        self.core.doc_host.queue_command(chat, payload).unwrap();
++        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
++        loop {
++            let idle = self.core.sessions.session_status(chat).is_some_and(|s| s.status == SessionStatus::Idle);
++            if idle && self.message_count(chat) > before + 1 {
++                return;
++            }
++            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for the turn {prompt:?}");
++            tokio::time::sleep(Duration::from_millis(20)).await;
++        }
++    }
++
++    fn message_count(&self, chat: &str) -> usize {
++        self.core.doc_host.open(chat).unwrap().doc().read_entries_shared().unwrap().len()
++    }
++
++    async fn library(&self, chat: &str, day_start: i64) -> Value {
++        self.rpc(methods::BOT_LIBRARY, json!({ "chatId": chat, "dayStart": day_start })).await.unwrap()
++    }
++}
++
++fn now() -> i64 {
++    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
++}
++
++fn groups(library: &Value) -> Vec<(String, Vec<String>)> {
++    library["groups"]
++        .as_array()
++        .unwrap()
++        .iter()
++        .map(|g| {
++            let names = g["items"]
++                .as_array()
++                .unwrap()
++                .iter()
++                .map(|i| i["name"].as_str().or(i["title"].as_str()).unwrap().to_owned())
++                .collect();
++            (g["when"].as_str().unwrap().to_owned(), names)
++        })
++        .collect()
++}
++
++#[tokio::test]
++async fn a_bots_library_lists_the_files_and_pages_it_handed_over_newest_first() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.create_bot("Atlas").await;
++    rig.turn(&atlas, "hand over the log").await;
++    rig.turn(&atlas, "hand over a stray file").await;
++    rig.turn(&atlas, "hand over the report").await;
++
++    let library = rig.library(&atlas, now() - 3600).await;
++    let items = library["groups"][0]["items"].as_array().unwrap();
++    assert_eq!(library["groups"][0]["when"], "today");
++    assert_eq!(items.len(), 2, "a refused hand-over and other tools aren't listed: {library}");
++
++    let page = &items[0];
++    assert_eq!(page["kind"], "page");
++    assert_eq!(page["title"], "Nightly health · week 50");
++    assert_eq!(page["markdown"], "## Builds\n\n| ok | 42 |");
++
++    let file = &items[1];
++    assert_eq!(file["kind"], "file");
++    assert_eq!(file["path"], "Cargo.toml");
++    assert_eq!(file["name"], "Cargo.toml");
++    assert_eq!(file["bytes"], std::fs::metadata("Cargo.toml").unwrap().len());
++    let (file_at, page_at) = (file["at"].as_i64().unwrap(), page["at"].as_i64().unwrap());
++    assert!(page_at >= file_at && (now() - file_at).abs() < 60, "{file_at} {page_at}");
++
++    rig.turn("plain", "hand over the log").await;
++    let refused = rig.rpc(methods::BOT_LIBRARY, json!({ "chatId": "plain", "dayStart": now() })).await;
++    assert!(refused.unwrap_err().contains("isn't a bot"));
++}
++
++#[tokio::test]
++async fn hand_overs_are_grouped_by_the_viewers_today_this_week_and_older() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.create_bot("Atlas").await;
++    rig.turn(&atlas, "hand over the log").await;
++    rig.turn(&atlas, "hand over the report").await;
++    let both = vec!["Nightly health · week 50".to_owned(), "Cargo.toml".to_owned()];
++
++    let today = rig.library(&atlas, now() - 60).await;
++    assert_eq!(groups(&today), vec![("today".to_owned(), both.clone())]);
++
++    let six_days_on = rig.library(&atlas, now() + 5 * DAY).await;
++    assert_eq!(groups(&six_days_on), vec![("week".to_owned(), both.clone())]);
++
++    let eight_days_on = rig.library(&atlas, now() + 7 * DAY).await;
++    assert_eq!(groups(&eight_days_on), vec![("older".to_owned(), both)]);
++}
+diff --git a/crates/rpc/src/lib.rs b/crates/rpc/src/lib.rs
+index fa466d5a1ff3208f8b4c929484073fc0e1aaaedb..fcdb16794c7c305c0d673afdacd4b0c5d2e6ebed 100644
+--- a/crates/rpc/src/lib.rs
++++ b/crates/rpc/src/lib.rs
+@@ -347,6 +347,7 @@ pub mod methods {
+     pub const BOT_MEMORY: &str = "BotMemory";
+     pub const READ_BOT_MEMORY_FILE: &str = "ReadBotMemoryFile";
+     pub const EDIT_BOT_MEMORY_FILE: &str = "EditBotMemoryFile";
++    pub const BOT_LIBRARY: &str = "BotLibrary";
+     pub const RAISE_CARD: &str = "RaiseCard";
+     pub const LIST_CARDS: &str = "ListCards";
+     pub const RESOLVE_CARD: &str = "ResolveCard";
+-- 
+2.50.1
+
