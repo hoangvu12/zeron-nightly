@@ -1,0 +1,453 @@
+From bf0fbe86621c2d37b62e10d98f589b4682ba10c9 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Mon, 14 Dec 2026 06:17:16 +0000
+Subject: [PATCH 2/2] Bots: @mention a bot from any chat
+
+---
+ apps/zgx/ui/chat_fixture.luau             | 11 +++
+ apps/zgx/ui/ds/composer_atoms.luau        |  2 +-
+ apps/zgx/ui/ds/mention_launcher.luau      | 21 ++++++
+ apps/zgx/ui/screens/chat/completions.luau | 22 +++++-
+ apps/zgx/ui/tests/bot_mentions.test.luau  | 47 +++++++++++++
+ crates/engine/src/bot_messages.rs         | 40 ++++++++++-
+ crates/engine/src/sessions.rs             | 35 ++++++++++
+ crates/engine/tests/bot_messages.rs       | 82 ++++++++++++++++++++---
+ crates/mcp/src/http.rs                    |  5 ++
+ 9 files changed, 249 insertions(+), 16 deletions(-)
+ create mode 100644 apps/zgx/ui/tests/bot_mentions.test.luau
+
+diff --git a/apps/zgx/ui/chat_fixture.luau b/apps/zgx/ui/chat_fixture.luau
+index e58e94f9fa2911526aef0d9e23b4b58dd949f0ba..35b3d241353830682448b1098aaaa5a943067d94 100644
+--- a/apps/zgx/ui/chat_fixture.luau
++++ b/apps/zgx/ui/chat_fixture.luau
+@@ -3044,6 +3044,17 @@ local function bot_turn(bot: boolean)
+ 		},
+ 	}
+ end
++ui.command {
++	id = "bots_to_mention",
++	title = "Atlas (Long chat's) and Scout are bots",
++	run = function()
++		local bots = require("@account/bots") :: any
++		bots.now:set({
++			{ chatId = "s1", name = "Atlas", role = "", createdAt = 1, color = "violet" },
++			{ chatId = "b2", name = "Scout", role = "", createdAt = 2 },
++		})
++	end,
++}
+ ui.command { id = "bot_turn", title = "A bot runs the tests", run = function() bot_turn(true) end }
+ ui.command { id = "bot_turn_not_a_bot", title = "A normal chat runs the tests", run = function() bot_turn(false) end }
+ ui.command {
+diff --git a/apps/zgx/ui/ds/composer_atoms.luau b/apps/zgx/ui/ds/composer_atoms.luau
+index 0d7f6be87afe9f67af14ad1821ed7e1093cbdb6a..531b3e587be800fe3e3961d8d6552d98d537b1c7 100644
+--- a/apps/zgx/ui/ds/composer_atoms.luau
++++ b/apps/zgx/ui/ds/composer_atoms.luau
+@@ -242,7 +242,7 @@ function M.from_mention(item: any, trigger: string, token: string): ChipSpec?
+ 		elseif item.section == "chats" then
+ 			data = {
+ 				kind = "chat",
+-				label = item.label,
++				label = item.chip_label or item.label,
+ 				link = item.link,
+ 				icon = "side-chat",
+ 				trigger = "@",
+diff --git a/apps/zgx/ui/ds/mention_launcher.luau b/apps/zgx/ui/ds/mention_launcher.luau
+index 23d305a2ba810922c57ebf864045bfb78cc01c88..f64e3750bd3d70bfa6206626f67ad4067ae31743 100644
+--- a/apps/zgx/ui/ds/mention_launcher.luau
++++ b/apps/zgx/ui/ds/mention_launcher.luau
+@@ -7,6 +7,8 @@
+ -- chat's project, what an attachment is), and ↵ on the lit one; a legend
+ -- of the keys at its foot. The menus' glass panel, their row and type.
+ 
++local Character = require("@self/character")
++local CharacterView = require("@self/character_view")
+ local Icon = require("@self/icon")
+ local FileIcon = require("@self/file_icons")
+ local Menu = require("@self/menu")
+@@ -188,6 +190,25 @@ end
+ -- A row's tile: its file's icon, or its own glyph, on a quiet well (a menu
+ -- row's glyph box, the icon two points in).
+ local function tile(item: any): Node
++	if item.face then
++		return ui.div {
++			w = "$zeron.menu.glyph.box",
++			h = "$zeron.menu.glyph.box",
++			shrink = 0,
++			items = "center",
++			justify = "center",
++			CharacterView.Still {
++				look = function(): Character.Look
++					return item.face
++				end,
++				state = function(): Character.State
++					return "idle"
++				end,
++				size = 18,
++				seed = item.face_seed,
++			},
++		}
++	end
+ 	-- A chat in a project: its project's tile, as the sidebar draws it.
+ 	local t = item.tile
+ 	if t then
+diff --git a/apps/zgx/ui/screens/chat/completions.luau b/apps/zgx/ui/screens/chat/completions.luau
+index b781366f7797b46dbec7cc9eae81e30b933934e5..4af52a9b81d122bc3e6378e4c2e83bd34e6426ec 100644
+--- a/apps/zgx/ui/screens/chat/completions.luau
++++ b/apps/zgx/ui/screens/chat/completions.luau
+@@ -14,7 +14,9 @@
+ -- runs one of Zeron's commands.
+ 
+ local files = require("@app/screens/files/api")
++local bots = require("@account/bots")
+ local sessions = require("@account/sessions")
++local Character = require("@ds/character")
+ local Carried = require("@app/screens/chat/carried")
+ local ChatLinks = require("@app/screens/chat/chat_links")
+ local locale = require("@ds/locale")
+@@ -84,8 +86,6 @@ function M.bind(b: Bind): { [string]: any }
+ 	local function invocation_key(): string?
+ 		return Invocations.key(b.agent(), b.target())
+ 	end
+-	-- `@`'s other chats: each by its title, its project under it, when it
+-	-- last moved at its end; picked, Zeron's chat mention.
+ 	local function chats(): { any }
+ 		local here = if b.chat then b.chat() else nil
+ 		local now = sessions.now:get()
+@@ -94,8 +94,24 @@ function M.bind(b: Bind): { [string]: any }
+ 			names[p.id] = p.name
+ 		end
+ 		local out = {}
++		local is_bot = bots.ids()
++		for _, bot in bots.now:get() do
++			local link = ChatLinks.link(`@{bot.name}`, bot.chatId)
++			if bot.chatId ~= here and link then
++				table.insert(out, {
++					section = "chats",
++					value = word(bot.name),
++					label = bot.name,
++					chip_label = `@{bot.name}`,
++					detail = bot.title,
++					face = Character.look(bot.chatId, bot.shape, bot.color),
++					face_seed = Character.seed_of(bot.chatId),
++					link = link,
++				})
++			end
++		end
+ 		for _, c in now.chats or {} do
+-			if c.id ~= here and ChatLinks.valid(c.id) then
++			if c.id ~= here and not is_bot[c.id] and ChatLinks.valid(c.id) then
+ 				local title = ChatLinks.title(c.title)
+ 				table.insert(out, {
+ 					section = "chats",
+diff --git a/apps/zgx/ui/tests/bot_mentions.test.luau b/apps/zgx/ui/tests/bot_mentions.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..15db854ca7ebb87c50b62c3e56eb79f0a588f1ee
+--- /dev/null
++++ b/apps/zgx/ui/tests/bot_mentions.test.luau
+@@ -0,0 +1,47 @@
++local BOX = 'role:textbox "Message"'
++
++local function chat(): any
++	local app = mount("chat_fixture.luau")
++	app:resize(1000, 800)
++	app:command("go_s2")
++	app:command("bots_to_mention")
++	app:frames(30)
++	return app
++end
++
++local function options(app: any): { string }
++	local out = {}
++	for name in app:tree("#mention-launcher"):gmatch('option "([^"]+)"') do
++		table.insert(out, name)
++	end
++	return out
++end
++
++test("the bots lead `@`'s chats, each with its face, a bot's chat not listed again", function()
++	local app = chat()
++	app:type(BOX, "@")
++	app:frames(30)
++	app:key("Tab")
++	app:key("Tab")
++	app:frames(30)
++	local shown = options(app)
++	expect(shown[1]).to_be("Atlas")
++	expect(shown[2]).to_be("Scout")
++	expect(#shown > 2).to_be(true)
++	expect(shown).never.to_contain("Long chat")
++	local scout = app:tree('#mention-launcher >> role:option "Scout"')
++	expect(string.find(scout, "\n%s*@%d+ img ") == nil).to_be(true)
++end)
++
++test("a bot picked goes as its @name, a link to its chat", function()
++	local app = chat()
++	app:type(BOX, "@sco")
++	app:frames(30)
++	app:key("Enter")
++	app:frames(30)
++	expect(app:text(BOX)).to_contain("@Scout")
++	app:type(BOX, " look at this")
++	app:key("Enter")
++	expect(app:wait('~"look at this"', { timeout_ms = 2000 })).to_be(true)
++	expect(app:state("calls")).to_contain("[@Scout](zeron-chat:b2)")
++end)
+diff --git a/crates/engine/src/bot_messages.rs b/crates/engine/src/bot_messages.rs
+index 7c464cb794c5f793aad512ecdc7447b0968cdaa5..c8d68eacf39b797144440038c294077ad5ae6e39 100644
+--- a/crates/engine/src/bot_messages.rs
++++ b/crates/engine/src/bot_messages.rs
+@@ -1,7 +1,8 @@
+ use serde::Deserialize;
+ use serde_json::{Value, json};
+ use zeron_doc::BotMessage;
+-use zeron_proto::bot_messages::{Heard, with_messages};
++use zeron_proto::bot_messages::{Heard, messages_in, with_messages};
++use zeron_proto::chat_mentions::{chat_mention_links, chat_mention_prompt};
+ use zeron_rpc::methods;
+ 
+ use crate::workspace_host::WorkspaceHost;
+@@ -74,3 +75,40 @@ pub fn deliver_held(workspace: &WorkspaceHost, chat_id: &str, prompt: &str) -> O
+ fn heard(message: &BotMessage) -> Heard {
+     Heard { from: message.from_name.clone(), from_chat_id: message.from_chat_id.clone(), text: message.text.clone() }
+ }
++
++pub struct Mention {
++    pub bots: Vec<String>,
++    pub text: String,
++}
++
++pub fn mention(workspace: &WorkspaceHost, chat_id: &str, prompt: &str) -> Option<Mention> {
++    let words = messages_in(prompt).map_or(prompt, |(_, words)| words);
++    let links = chat_mention_links(words);
++    if links.is_empty() {
++        return None;
++    }
++    let a_seat_quoting_its_room = workspace.group_of_seat(chat_id).is_some();
++    if a_seat_quoting_its_room {
++        return None;
++    }
++    let bots = workspace.bots();
++    let mut named = Vec::new();
++    let mut text = String::new();
++    let mut at = 0;
++    for link in links {
++        if link.chat_id == chat_id || !bots.iter().any(|bot| bot.chat_id == link.chat_id) {
++            continue;
++        }
++        text.push_str(&words[at..link.range.start]);
++        text.push_str(&link.title);
++        at = link.range.end;
++        if !named.contains(&link.chat_id) {
++            named.push(link.chat_id);
++        }
++    }
++    if named.is_empty() {
++        return None;
++    }
++    text.push_str(&words[at..]);
++    Some(Mention { bots: named, text: chat_mention_prompt(&text) })
++}
+diff --git a/crates/engine/src/sessions.rs b/crates/engine/src/sessions.rs
+index 4c6212957a65efb1f0ec1fd03ef864dc7d08009a..25cf76120f05c556b4a5bfe17bcf69c94aabe7ac 100644
+--- a/crates/engine/src/sessions.rs
++++ b/crates/engine/src/sessions.rs
+@@ -832,6 +832,34 @@ impl SessionsEngine {
+         lock(&self.inner.mcp_endpoint).take();
+     }
+ 
++    fn message_mentioned_bots(&self, chat_id: &str, prompt: &str) {
++        let Some(workspace) = self.inner.workspace() else {
++            return;
++        };
++        let Some(mention) = crate::bot_messages::mention(&workspace, chat_id, prompt) else {
++            return;
++        };
++        let Some(endpoint) = lock(&self.inner.mcp_endpoint).clone() else {
++            tracing::warn!(chat = %chat_id, "bots mentioned before the agent tools are served: not messaged");
++            return;
++        };
++        let origin = zeron_mcp::Origin {
++            chat_id: Some(chat_id.to_owned()),
++            device_id: Some(self.inner.device_id.clone()),
++            ..Default::default()
++        };
++        let tools = endpoint.tools(&origin);
++        let chat = chat_id.to_owned();
++        tokio::spawn(async move {
++            for bot in mention.bots {
++                let args = serde_json::json!({ "target": bot, "text": mention.text, "wake": true });
++                if let Err(error) = tools.call("message_bot", args).await {
++                    tracing::warn!(chat = %chat, bot = %bot, %error, "mentioned bot not messaged");
++                }
++            }
++        });
++    }
++
+     /// Bind generated-image intake to the same profile store used by attachment RPCs.
+     /// Where projectless chats' scratch folders resolve (set once at boot).
+     pub(crate) fn set_scratch_root(&self, root: std::path::PathBuf) {
+@@ -1528,6 +1556,13 @@ impl SessionsEngine {
+         let quiet = message_id
+             .as_deref()
+             .is_some_and(|id| lock(&self.inner.quiet_runs).contains(id));
++        let first_send = !quiet
++            && !idle
++            && stops_seen.is_none()
++            && !message_id.as_deref().is_some_and(|id| self.inner.reviving(chat_id, id));
++        if first_send {
++            self.message_mentioned_bots(chat_id, &request.prompt);
++        }
+         if !quiet
+             && let Some(workspace) = self.inner.workspace()
+             && let Some(prompt) = crate::bot_messages::deliver_held(&workspace, chat_id, &request.prompt)
+diff --git a/crates/engine/tests/bot_messages.rs b/crates/engine/tests/bot_messages.rs
+index d855cf8d9da50d2c8582f7d988e26cc1bddebbb7..515e43ffe03ce8c593e5314d6332e76727cfce61 100644
+--- a/crates/engine/tests/bot_messages.rs
++++ b/crates/engine/tests/bot_messages.rs
+@@ -11,6 +11,8 @@ use zeron_doc::SessionCommandPayload;
+ use zeron_engine::{EngineCore, HarnessRegistry};
+ use zeron_harness::{Harness, HarnessError, RunControls};
+ use zeron_mcp::{Origin, Tools, Zeron};
++use zeron_proto::bot_messages::{Heard, messages_in};
++use zeron_proto::chat_mentions::chat_mention_link;
+ use zeron_proto::{
+     AccessMode, AgentEvent, ChatConfig, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SandboxLevel, SessionStatus,
+     SteeringMode,
+@@ -73,6 +75,18 @@ impl Harness for Answering {
+     }
+ }
+ 
++fn mock_config() -> ChatConfig {
++    ChatConfig {
++        harness: HarnessId::Mock,
++        model: None,
++        reasoning: None,
++        model_options: Default::default(),
++        sandbox: SandboxLevel::WorkspaceWrite,
++        access: AccessMode::FullAccess,
++        plan: false,
++    }
++}
++
+ struct Rig {
+     core: EngineCore,
+     prompts: Arc<Mutex<Vec<String>>>,
+@@ -95,16 +109,14 @@ impl Rig {
+     async fn bot(&self, name: &str) -> String {
+         let reply = self.rpc(methods::CREATE_BOT, json!({ "name": name, "role": "" })).await.unwrap();
+         let chat = reply["bot"]["chatId"].as_str().unwrap().to_owned();
+-        let config = ChatConfig {
+-            harness: HarnessId::Mock,
+-            model: None,
+-            reasoning: None,
+-            model_options: Default::default(),
+-            sandbox: SandboxLevel::WorkspaceWrite,
+-            access: AccessMode::FullAccess,
+-            plan: false,
+-        };
+-        self.core.workspace.set_chat_config(&chat, &config).unwrap();
++        self.core.workspace.set_chat_config(&chat, &mock_config()).unwrap();
++        chat
++    }
++
++    fn chat(&self, title: &str) -> String {
++        let chat = uuid::Uuid::new_v4().to_string();
++        self.core.workspace.create_chat(&chat, None, Some(&self.core.device_id), Some(mock_config()), None).unwrap();
++        self.core.workspace.rename_chat(&chat, title).unwrap();
+         chat
+     }
+ 
+@@ -120,6 +132,11 @@ impl Rig {
+     }
+ 
+     async fn prompt_after_sending(&self, chat: &str, prompt: &str) -> String {
++        self.send(chat, prompt);
++        self.agent_sent(chat, prompt).await
++    }
++
++    fn send(&self, chat: &str, prompt: &str) {
+         let request = RunRequest {
+             system_instructions: None,
+             prompt: prompt.into(),
+@@ -143,7 +160,6 @@ impl Rig {
+         };
+         let payload = SessionCommandPayload::Run { request, message_id: uuid::Uuid::new_v4().to_string() };
+         self.core.doc_host.queue_command(chat, payload).unwrap();
+-        self.agent_sent(chat, prompt).await
+     }
+ 
+     async fn agent_sent(&self, chat: &str, text: &str) -> String {
+@@ -159,6 +175,18 @@ impl Rig {
+         }
+     }
+ 
++    async fn request_to(&self, chat: &str) -> String {
++        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
++        loop {
++            let idle = self.core.sessions.session_status(chat).is_some_and(|s| s.status == SessionStatus::Idle);
++            if let (Some(request), true) = (self.core.sessions.last_request(chat), idle) {
++                return request.prompt;
++            }
++            assert!(tokio::time::Instant::now() < deadline, "{chat} was never sent a turn");
++            tokio::time::sleep(Duration::from_millis(20)).await;
++        }
++    }
++
+     fn prompts_holding(&self, text: &str) -> usize {
+         self.prompts.lock().unwrap().iter().filter(|p| p.contains(text)).count()
+     }
+@@ -252,3 +280,35 @@ async fn only_a_bot_can_be_messaged_and_never_by_itself() {
+     assert!(as_another.is_err(), "an agent sends as its own chat only");
+     rig.core.sessions.shutdown().await;
+ }
++
++#[tokio::test]
++async fn an_at_mention_from_a_normal_chat_reaches_the_bot_naming_that_chat() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    rig.core.sessions.serve_mcp_endpoint(rig.core.rpc_service()).await.unwrap();
++    let atlas = rig.bot("Atlas").await;
++    let scout = rig.bot("Scout").await;
++    let notes = rig.chat("Release notes");
++    let chip = chat_mention_link(&atlas, "@Atlas").unwrap();
++
++    rig.send(&notes, &format!("{chip} can you check the changelog? Thanks {chip}"));
++    rig.agent_sent(&notes, "can you check the changelog?").await;
++
++    let heard = rig.request_to(&atlas).await;
++    let head = heard.find("[Zeron bot messages ").unwrap_or_else(|| panic!("not a bot message: {heard}"));
++    let (messages, _) = messages_in(&heard[head..]).unwrap();
++    assert!(heard[..head].contains(&format!("send_message` tool, chat {notes}")), "Atlas can answer the chat: {heard}");
++    assert_eq!(
++        messages,
++        [Heard {
++            from: "Release notes".into(),
++            from_chat_id: notes.clone(),
++            text: "@Atlas can you check the changelog? Thanks @Atlas".into(),
++        }]
++    );
++    assert_eq!(rig.prompts_holding("can you check the changelog?"), 2, "the chat's own agent, and Atlas once");
++    assert!(rig.core.sessions.last_request(&scout).is_none(), "a bot not named hears nothing");
++    let thread = rig.rpc(methods::BOT_THREAD, json!({ "chatId": atlas, "with": notes })).await.unwrap();
++    assert_eq!(thread["messages"].as_array().map(Vec::len), Some(1));
++    rig.core.sessions.shutdown().await;
++}
+diff --git a/crates/mcp/src/http.rs b/crates/mcp/src/http.rs
+index db69236d035201bc37e937ae63bd7c2406207bd4..9c121feed0077999c259f4eda611250cd5d07ee8 100644
+--- a/crates/mcp/src/http.rs
++++ b/crates/mcp/src/http.rs
+@@ -266,6 +266,11 @@ impl McpHttpServer {
+         format!("http://127.0.0.1:{}/mcp/server/{}", self.inner.port, server_id)
+     }
+ 
++    /// The tools a run speaking as `origin` is served, without a token.
++    pub fn tools(&self, origin: &Origin) -> Arc<Tools> {
++        (self.inner.factory)(origin)
++    }
++
+     /// A fresh token for one run speaking as `origin`.
+     pub fn grant(&self, origin: Origin) -> std::io::Result<Grant> {
+         let token = zeron_rpc::ipc_auth::generate_token()?;
+-- 
+2.50.1
+
