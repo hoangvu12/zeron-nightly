@@ -1,0 +1,1351 @@
+From 55e434dd7e3802215881a78af7903b6ad05b6858 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Mon, 14 Dec 2026 09:45:16 +0000
+Subject: [PATCH] Bots: Always allow approvals and approval rules
+
+---
+ apps/zgx/src/bots.rs                         |   5 +
+ apps/zgx/src/plugins/preview.rs              |   1 +
+ apps/zgx/ui/account/cards.luau               |  17 +
+ apps/zgx/ui/bot_cards_look_fixture.luau      |   4 +
+ apps/zgx/ui/cards_stub.luau                  |  21 ++
+ apps/zgx/ui/locales/en.json                  |  17 +-
+ apps/zgx/ui/locales/zh-Hans.json             |  13 +-
+ apps/zgx/ui/screens/bots/approval_rules.luau |  87 +++++
+ apps/zgx/ui/screens/bots/card.luau           |  28 +-
+ apps/zgx/ui/screens/bots/panel.luau          |   2 +
+ apps/zgx/ui/screens/settings/bots.luau       |   5 +
+ apps/zgx/ui/tests/approval_rules.test.luau   |  69 ++++
+ apps/zgx/ui/tests/bot_card_look.test.luau    |  36 +-
+ apps/zgx/ui/tests/bot_cards.test.luau        |   4 +-
+ crates/engine/src/cards.rs                   | 164 ++++++++-
+ crates/engine/src/doc_host.rs                |   1 +
+ crates/engine/src/lib.rs                     |   1 +
+ crates/engine/src/sessions.rs                |  18 +
+ crates/engine/tests/bot_approvals.rs         | 346 +++++++++++++++++++
+ crates/mcp/src/tools/cards.rs                |   7 +-
+ crates/rpc/src/lib.rs                        |   2 +
+ 21 files changed, 803 insertions(+), 45 deletions(-)
+ create mode 100644 apps/zgx/ui/screens/bots/approval_rules.luau
+ create mode 100644 apps/zgx/ui/tests/approval_rules.test.luau
+ create mode 100644 crates/engine/tests/bot_approvals.rs
+
+diff --git a/apps/zgx/src/bots.rs b/apps/zgx/src/bots.rs
+index 1ef5e4987bfbbb6a9caff1af3113008c1d689f87..cd3cd936998a4f3703f63a65ad9fa200ac5ecc8d 100644
+--- a/apps/zgx/src/bots.rs
++++ b/apps/zgx/src/bots.rs
+@@ -26,6 +26,9 @@
+ //!                                           notNow: memory stays off and isn't asked again
+ //!   cards.list                              `{ cards }`: what bots asked of you here
+ //!   cards.resolve { cardId, outcome, answer? }  `{ card }`
++//!   cards.rules { chatId? }                 `{ rules }`: the approvals bots may make
++//!                                           without asking, `{ chatId, key }` each
++//!   cards.remove_rule { chatId, key }       the bot asks for that sort again
+ //!   bots.thread { chatId, with }            `{ messages }` between two bots, in order
+ 
+ use serde_json::{Value as Json, json};
+@@ -104,6 +107,8 @@ pub fn install(host: &ScriptHost) {
+     host.async_action("bots.memory", |arg| on("BotMemory", arg));
+     host.async_action("bots.memory_file", |arg| on("ReadBotMemoryFile", arg));
+     host.async_action("bots.library", |arg| on("BotLibrary", arg));
++    host.async_action("cards.rules", |arg| on("ListApprovalRules", arg));
++    change(host, "cards.remove_rule", "RemoveApprovalRule", || refuse("cards.remove_rule"));
+ }
+ 
+ #[cfg(test)]
+diff --git a/apps/zgx/src/plugins/preview.rs b/apps/zgx/src/plugins/preview.rs
+index 6b9227a2bc0dadbe384f52a0d72fb69d05f2d8f8..1bf651293c99f504ac0fc7ce3a7fd8362590632b 100644
+--- a/apps/zgx/src/plugins/preview.rs
++++ b/apps/zgx/src/plugins/preview.rs
+@@ -111,6 +111,7 @@ pub const BLOCKED: &[&str] = &[
+     "bots.set_up_memory",
+     "bots.answer_setup",
+     "cards.resolve",
++    "cards.remove_rule",
+     "github.disconnect",
+     "github.forget",
+     "engine.restart",
+diff --git a/apps/zgx/ui/account/cards.luau b/apps/zgx/ui/account/cards.luau
+index a16abf6582c7d8b791e9fb34601719237a53432d..7bb6a24749bdeec27dc73ead3834e3a8414066a6 100644
+--- a/apps/zgx/ui/account/cards.luau
++++ b/apps/zgx/ui/account/cards.luau
+@@ -14,6 +14,9 @@
+ --                                    secret's value), "send" (with the draft
+ --                                    as edited), "discard", "takeOver", "done"
+ --                                    or "skip"
++--   cards.rules:get()                { Rule }: what each bot may do without
++--                                    asking (Always allow)
++--   cards.remove_rule(rule)          the bot asks for that sort again
+ 
+ local M = {}
+ 
+@@ -41,9 +44,12 @@ export type Card = {
+ 
+ export type Draft = { title: string?, body: string }
+ 
++export type Rule = { chatId: string, key: string }
++
+ local NEEDS_YOU: { [string]: boolean } = { question = true, approval = true, actionNeeded = true }
+ 
+ M.now = ui.state("bot_cards", {} :: { Card })
++M.rules = ui.state("bot_approval_rules", {} :: { Rule })
+ 
+ function M.refresh()
+ 	ui.call("cards.list", {}):after(function(listing: any)
+@@ -51,6 +57,11 @@ function M.refresh()
+ 			M.now:set(listing.cards or {})
+ 		end
+ 	end, function() end)
++	ui.call("cards.rules", {}):after(function(listing: any)
++		if type(listing) == "table" then
++			M.rules:set(listing.rules or {})
++		end
++	end, function() end)
+ end
+ 
+ local watching = false
+@@ -95,4 +106,10 @@ function M.resolve(id: string, outcome: string, answer: string?, value: string?,
+ 	return call
+ end
+ 
++function M.remove_rule(rule: Rule): any
++	local call = ui.call("cards.remove_rule", { chatId = rule.chatId, key = rule.key })
++	call:after(M.refresh, function() end)
++	return call
++end
++
+ return M
+diff --git a/apps/zgx/ui/bot_cards_look_fixture.luau b/apps/zgx/ui/bot_cards_look_fixture.luau
+index d201fd2918f60ced67d2fa22cd3fc95f818d2212..b70e97553d69466ea1a3355bbe4de4a774abf623 100644
+--- a/apps/zgx/ui/bot_cards_look_fixture.luau
++++ b/apps/zgx/ui/bot_cards_look_fixture.luau
+@@ -44,6 +44,8 @@ cards.now:set({
+ 	{ id = "q0", chatId = "b1", createdAt = 8, kind = "question", question = "Which nightly should I rebuild?", options = { "Tonight's", "Last night's" }, state = "answered", answer = "Tonight's" },
+ 	{ id = "a1", chatId = "b1", createdAt = 7, kind = "approval", action = "Open a PR on zeron-nightly?", detail = "nightly: rebase 0056 onto feed_url · 3 commits", state = "open" },
+ 	{ id = "a0", chatId = "b1", createdAt = 6, kind = "approval", action = "Delete the stale nightly-0042 branch?", state = "denied" },
++	{ id = "a2", chatId = "b1", createdAt = 6, kind = "approval", action = "Publish the nightly to npm?", state = "expired" },
++	{ id = "a3", chatId = "b1", createdAt = 6, kind = "approval", action = "Rebuild the arm64 image?", state = "skipped" },
+ 	{ id = "s1", chatId = "b1", createdAt = 5, kind = "actionNeeded", step = "Sign in to the GitHub CLI so I can open the PR.", detail = TERMINAL, state = "open" },
+ 	{
+ 		id = "d1",
+@@ -72,6 +74,8 @@ return ui.scroll {
+ 		BotCard.by_id("q0"),
+ 		BotCard.by_id("a1"),
+ 		BotCard.by_id("a0"),
++		BotCard.by_id("a2"),
++		BotCard.by_id("a3"),
+ 		BotCard.by_id("s1"),
+ 		BotCard.by_id("d1"),
+ 		BotCard.by_id("k1"),
+diff --git a/apps/zgx/ui/cards_stub.luau b/apps/zgx/ui/cards_stub.luau
+index 803f06e4ad03f57ca6645c69de4ed5c9788417e9..230ebd3bb49d811453d679a9b1da1d1588a71387 100644
+--- a/apps/zgx/ui/cards_stub.luau
++++ b/apps/zgx/ui/cards_stub.luau
+@@ -40,6 +40,7 @@ cards.resolve = function(id: string, outcome: string, answer: string?, value: st
+ 			local next = table.clone(card)
+ 			next.state = STATES[outcome]
+ 			next.answer = answer
++			next.always = outcome == "alwaysAllow"
+ 			all[i] = next
+ 		end
+ 	end
+@@ -47,6 +48,26 @@ cards.resolve = function(id: string, outcome: string, answer: string?, value: st
+ 	return answered({})
+ end
+ 
++cards.remove_rule = function(rule: cards.Rule): any
++	table.insert(said, `rule:{rule.chatId}:{rule.key}`)
++	calls:set(table.concat(said, ","))
++	local kept = {}
++	for _, r in cards.rules:peek() do
++		if r.chatId ~= rule.chatId or r.key ~= rule.key then
++			table.insert(kept, r)
++		end
++	end
++	cards.rules:set(kept)
++	return answered({})
++end
++
++ui.command {
++	id = "fixture.approval_rules",
++	run = function()
++		cards.rules:set({ { chatId = "b2", key = "git push" }, { chatId = "b1", key = "deploy the docs" } })
++	end,
++}
++
+ ui.command {
+ 	id = "fixture.bot_cards",
+ 	run = function()
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 42092aaa6ae47dc2a122403185bd45f1381786fd..cb8abe3adbbba3653383a86bcb84c9291e634ba4 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -4649,12 +4649,13 @@
+     "card_dismiss": "Dismiss",
+     "card_answer": "Answer",
+     "card_dismissed": "You dismissed: {question}",
+-    "card_deny": "Decline",
+-    "card_allow_once": "Approve",
+-    "card_always_allow": "Always allow {sort}",
+-    "card_denied": "Declined",
+-    "card_allowed_once": "Approved",
+-    "card_always_allowed": "Always approved",
++    "card_deny": "Deny",
++    "card_allow_once": "Allow once",
++    "card_always_allow": "Always allow",
++    "card_denied": "Denied",
++    "card_allowed_once": "Allowed once",
++    "card_always_allowed": "Always allowed",
++    "card_expired": "Expired",
+     "card_failed": "Couldn't answer the card",
+     "card_kind_question": "Question",
+     "card_kind_approval": "Approval",
+@@ -4687,6 +4688,10 @@
+     "card_taken_over": "You took over",
+     "card_done": "Done",
+     "card_skipped": "Skipped",
++    "rules_title": "Approval rules",
++    "rules_empty": "No approval rules yet. Always allow on an approval card adds one.",
++    "rules_remove": "Remove",
++    "rules_remove_label": "Remove {rule}",
+     "needs_you_steps": "Actions",
+     "thread": {
+       "view_only": "View only",
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index e4b31e7b950067e9e616d5bbe2b37934456910b5..a233855199808ad5735ff7298e78ab93ead48d68 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -4650,11 +4650,12 @@
+     "card_answer": "回答",
+     "card_dismissed": "你已忽略：{question}",
+     "card_deny": "拒绝",
+-    "card_allow_once": "批准",
+-    "card_always_allow": "始终允许 {sort}",
++    "card_allow_once": "允许一次",
++    "card_always_allow": "始终允许",
+     "card_denied": "已拒绝",
+-    "card_allowed_once": "已批准",
+-    "card_always_allowed": "已始终批准",
++    "card_allowed_once": "已允许一次",
++    "card_always_allowed": "已始终允许",
++    "card_expired": "已过期",
+     "card_failed": "无法回答这张卡片",
+     "card_kind_question": "问题",
+     "card_kind_approval": "审批",
+@@ -4687,6 +4688,10 @@
+     "card_taken_over": "你已接手",
+     "card_done": "已完成",
+     "card_skipped": "已跳过",
++    "rules_title": "审批规则",
++    "rules_empty": "还没有审批规则。在审批卡片上点“始终允许”即可添加。",
++    "rules_remove": "移除",
++    "rules_remove_label": "移除 {rule}",
+     "needs_you_steps": "操作",
+     "thread": {
+       "view_only": "仅查看",
+diff --git a/apps/zgx/ui/screens/bots/approval_rules.luau b/apps/zgx/ui/screens/bots/approval_rules.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..52cffea374500b6f5a44f34103f35ab6fc2b98e6
+--- /dev/null
++++ b/apps/zgx/ui/screens/bots/approval_rules.luau
+@@ -0,0 +1,87 @@
++--   Rules { chat = id? }   one bot's rules, or every bot's (with its name)
++
++local ds = require("@ds")
++local locale = require("@ds/locale")
++local cards = require("@account/cards")
++local bots = require("@account/bots")
++local Character = require("@ds/character")
++local CharacterView = require("@ds/character_view")
++
++local M = {}
++
++local function bot_of(chat_id: string): bots.Bot?
++	for _, bot in bots.now:get() do
++		if bot.chatId == chat_id then
++			return bot
++		end
++	end
++	return nil
++end
++
++local function face(chat_id: string): Node
++	return CharacterView.Still {
++		look = function(): Character.Look
++			local bot = bot_of(chat_id)
++			return Character.look(chat_id, bot and bot.shape, bot and bot.color)
++		end,
++		state = function(): Character.State
++			return Character.state_of(nil)
++		end,
++		size = 28,
++		seed = Character.seed_of(chat_id),
++	}
++end
++
++local function row(rule: cards.Rule, named: boolean): Node
++	local bot = bot_of(rule.chatId)
++	return ds.Settings.Row {
++		label = rule.key,
++		description = if named and bot then bot.name else nil,
++		lead = face(rule.chatId),
++		truncate = true,
++		control = ds.Button {
++			tone = "secondary",
++			size = "sm",
++			label = locale.s("bots.rules_remove_label", { rule = rule.key }),
++			on_click = function()
++				cards.remove_rule(rule):after(function() end, function(err: any)
++					ds.toast.show {
++						title = locale.s("bots.card_failed"),
++						body = if type(err) == "table" then err.message else tostring(err),
++						tone = "danger",
++					}
++				end)
++			end,
++			ui.text { locale.s("bots.rules_remove") },
++		},
++	}
++end
++
++M.Rules = ui.component(function(props: { chat: string? }): Node
++	ui.effect(function()
++		cards.watch()
++	end)
++	local rules = ui.computed(function(): { cards.Rule }
++		local out = {}
++		for _, rule in cards.rules:get() do
++			if props.chat == nil or rule.chatId == props.chat then
++				table.insert(out, rule)
++			end
++		end
++		return out
++	end)
++	return ui.column { w_full = true, ds.Settings.Group {
++		ui.show(function(): boolean
++			return #rules:get() == 0
++		end, ui.text { ui.t("bots.rules_empty"), px = "$space.4", py = "$space.3", wrap = true, text_size = "$font.size.md", color = "$text.tertiary" }),
++		ui.each(rules, function(rule: cards.Rule): Node
++			return row(rule, props.chat == nil)
++		end, {
++			key = function(rule: cards.Rule): string
++				return `{rule.chatId}:{rule.key}`
++			end,
++		}),
++	} }
++end)
++
++return M
+diff --git a/apps/zgx/ui/screens/bots/card.luau b/apps/zgx/ui/screens/bots/card.luau
+index f83e1ab608dc253ac54231d4e1c99bf08eedb900..1d06b0758f375c931d9203cbe66ef13d7c9b0599 100644
+--- a/apps/zgx/ui/screens/bots/card.luau
++++ b/apps/zgx/ui/screens/bots/card.luau
+@@ -217,15 +217,25 @@ local function question(card: cards.Card): Node
+ 	return open_question(card)
+ end
+ 
++local APPROVAL_FOLDS: { [string]: string } = {
++	denied = "bots.card_denied",
++	expired = "bots.card_expired",
++	skipped = "bots.card_skipped",
++}
++
+ local function approval(card: cards.Card): Node
++	local open = card.state == "open"
+ 	local said: Node? = nil
+-	if card.state ~= "open" then
+-		local denied = card.state == "denied"
++	if not open then
++		local allowed = card.state == "allowed"
+ 		said = ds.Badge {
+-			locale.s(if denied then "bots.card_denied" elseif card.always then "bots.card_always_allowed" else "bots.card_allowed_once"),
+-			tone = if denied then "neutral" else "success",
++			locale.s(
++				APPROVAL_FOLDS[card.state]
++					or if card.always then "bots.card_always_allowed" else "bots.card_allowed_once"
++			),
++			tone = if allowed then "success" else "neutral",
+ 			shape = "pill",
+-			icon = if denied then nil else "check",
++			icon = if allowed then "check" else nil,
+ 		}
+ 	end
+ 	return ui.row {
+@@ -234,17 +244,17 @@ local function approval(card: cards.Card): Node
+ 		items = "center",
+ 		ui.column { grow = 1, min_w = 0, gap = "$space.1", title(card.action or ""), if card.detail then quiet(card.detail) else nil },
+ 		said,
+-		if card.state == "open"
++		if open
+ 			then button("secondary", locale.s("bots.card_deny"), function()
+ 				resolve(card, "deny")
+ 			end)
+ 			else nil,
+-		if card.state == "open" and card.alwaysKey
+-			then button("secondary", locale.s("bots.card_always_allow", { sort = card.alwaysKey }), function()
++		if open
++			then button("secondary", locale.s("bots.card_always_allow"), function()
+ 				resolve(card, "alwaysAllow")
+ 			end)
+ 			else nil,
+-		if card.state == "open"
++		if open
+ 			then button("primary", locale.s("bots.card_allow_once"), function()
+ 				resolve(card, "allowOnce")
+ 			end)
+diff --git a/apps/zgx/ui/screens/bots/panel.luau b/apps/zgx/ui/screens/bots/panel.luau
+index 574f5a67b6a741cc77f064fe5eb71aa932a18d1e..7d8817089878b6c82e027bc122385dc988ec912c 100644
+--- a/apps/zgx/ui/screens/bots/panel.luau
++++ b/apps/zgx/ui/screens/bots/panel.luau
+@@ -20,6 +20,7 @@ local Library = require("@app/screens/bots/library").Library
+ local workers = require("@app/screens/bots/workers")
+ local strip = require("@app/screens/scheduled/strip")
+ local actions = require("@app/screens/scheduled/actions")
++local ApprovalRules = require("@app/screens/bots/approval_rules")
+ 
+ local M = {}
+ 
+@@ -563,6 +564,7 @@ local Details = ui.component(function(props: { chat: string }): Node
+ 		gap = "$space.5",
+ 		Coding(chat_id),
+ 		Routines(chat_id),
++		section("bot-approval-rules", "bots.rules_title", ApprovalRules.Rules { chat = chat_id }),
+ 		About { chat = chat_id },
+ 		Settings(chat_id),
+ 		DeleteBot(chat_id),
+diff --git a/apps/zgx/ui/screens/settings/bots.luau b/apps/zgx/ui/screens/settings/bots.luau
+index a51e978a266490064ccf02ce0d92bcb751217410..079b0c22eb58e2b8e544b260434a347bea12562c 100644
+--- a/apps/zgx/ui/screens/settings/bots.luau
++++ b/apps/zgx/ui/screens/settings/bots.luau
+@@ -2,6 +2,7 @@ local ds = require("@ds")
+ local locale = require("@ds/locale")
+ local bots = require("@account/bots")
+ local search = require("@app/screens/settings/search")
++local ApprovalRules = require("@app/screens/bots/approval_rules")
+ 
+ local M = {}
+ 
+@@ -90,6 +91,10 @@ function M.view(): Node
+ 				}),
+ 			},
+ 		},
++		ds.Settings.Section {
++			title = ui.t("bots.rules_title"),
++			ApprovalRules.Rules {},
++		},
+ 	}
+ end
+ 
+diff --git a/apps/zgx/ui/tests/approval_rules.test.luau b/apps/zgx/ui/tests/approval_rules.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..6594ce0b2a5d11fc5b84ca1755411e7912cd053f
+--- /dev/null
++++ b/apps/zgx/ui/tests/approval_rules.test.luau
+@@ -0,0 +1,69 @@
++local PAGE = "#settings-page"
++local NAV = "#settings-nav"
++local DETAILS = "#bot-approval-rules"
++
++local function bots_settings(): any
++	local app = mount("shell_fixture.luau")
++	app:resize(1200, 900)
++	app:frames(30)
++	app:command("fixture.primary_bot")
++	app:command("fixture.bots")
++	app:command("fixture.approval_rules")
++	app:command("settings_stub.sign_in")
++	app:command("shell.settings")
++	app:frames(20)
++	app:click(`{NAV} >> role:tab "Bots"`)
++	app:frames(30)
++	return app
++end
++
++test("Settings > Bots lists every bot's approval rules with its name, and Remove takes one away", function()
++	local app = bots_settings()
++	local page = app:tree(PAGE)
++	expect(page).to_contain('"Approval rules"')
++	expect(page).to_contain('"git push"')
++	expect(page).to_contain('"Scout"')
++	expect(page).to_contain('"deploy the docs"')
++	expect(page).to_contain('"Vega"')
++	app:click(`{PAGE} >> role:button "Remove git push"`)
++	app:frames(30)
++	expect(app:state("cards_calls")).to_be("rule:b2:git push")
++	expect(app:tree(PAGE)).never.to_contain('"git push"')
++	expect(app:tree(PAGE)).to_contain('"deploy the docs"')
++end)
++
++test("Settings > Bots says how an approval rule is made while there are none", function()
++	local app = mount("shell_fixture.luau")
++	app:resize(1200, 900)
++	app:frames(30)
++	app:command("settings_stub.sign_in")
++	app:command("shell.settings")
++	app:frames(20)
++	app:click(`{NAV} >> role:tab "Bots"`)
++	app:frames(30)
++	expect(app:tree(PAGE)).to_contain("No approval rules yet.")
++end)
++
++test("a bot's Details tab lists only that bot's approval rules, each removable", function()
++	local app = mount("shell_fixture.luau")
++	app:resize(1400, 900)
++	app:frames(30)
++	app:command("fixture.bots")
++	app:command("fixture.approval_rules")
++	app:frames(20)
++	app:click('#sidebar-tabs >> role:radio "Bots"')
++	app:frames(30)
++	app:click('#shell-sidebar >> role:button "Scout"')
++	app:frames(20)
++	app:click('#titlebar >> role:button "Panel"')
++	expect(app:wait(DETAILS, { timeout_ms = 15000 })).to_be(true)
++	app:frames(30)
++	local rules = app:tree(DETAILS)
++	expect(rules).to_contain('"Approval rules"')
++	expect(rules).to_contain('"git push"')
++	expect(rules).never.to_contain("deploy the docs")
++	app:click(`{DETAILS} >> role:button "Remove git push"`)
++	app:frames(30)
++	expect(app:state("cards_calls")).to_be("rule:b2:git push")
++	expect(app:tree(DETAILS)).to_contain("No approval rules yet.")
++end)
+diff --git a/apps/zgx/ui/tests/bot_card_look.test.luau b/apps/zgx/ui/tests/bot_card_look.test.luau
+index eadfb55d9df935fbd7f967f5243bf4be7939e01c..bab14b245978c19891d0cc5fffe06e2c6045a582 100644
+--- a/apps/zgx/ui/tests/bot_card_look.test.luau
++++ b/apps/zgx/ui/tests/bot_card_look.test.luau
+@@ -39,23 +39,41 @@ test("a question picked from its rows folds to the answer, and ✕ dismisses one
+ 	expect(app:has(`{CHAT} >> role:button "Last night's"`)).to_be(false)
+ end)
+ 
+-test("an approval offers Decline and Approve on its row and folds to Approved or Declined", function()
++test("an approval offers Deny, Always allow and Allow once on its row and folds to Allowed once or Denied", function()
+ 	local app = cards()
+-	expect(has_text(app, "Declined")).to_be(true)
++	expect(has_text(app, "Denied")).to_be(true)
+ 	expect(has_text(app, "nightly: rebase 0056 onto feed_url · 3 commits")).to_be(true)
+-	app:click(`{CHAT} >> role:button "Approve"`)
++	expect(app:has(`{CHAT} >> role:button "Always allow"`)).to_be(true)
++	app:click(`{CHAT} >> role:button "Allow once"`)
+ 	app:frames(30)
+ 	expect(app:state("cards_calls")).to_be("a1:allowOnce")
+-	expect(has_text(app, "Approved")).to_be(true)
+-	expect(app:has(`{CHAT} >> role:button "Approve"`)).to_be(false)
+-	expect(app:has(`{CHAT} >> role:button "Decline"`)).to_be(false)
++	expect(has_text(app, "Allowed once")).to_be(true)
++	for _, label in { "Allow once", "Always allow", "Deny" } do
++		expect(app:has(`{CHAT} >> role:button "{label}"`)).to_be(false)
++	end
+ end)
+ 
+-test("Decline declines an approval", function()
++test("Always allow folds an approval to Always allowed, and Deny denies one", function()
+ 	local app = cards()
+-	app:click(`{CHAT} >> role:button "Decline"`)
++	app:click(`{CHAT} >> role:button "Always allow"`)
+ 	app:frames(30)
+-	expect(app:state("cards_calls")).to_be("a1:deny")
++	expect(app:state("cards_calls")).to_be("a1:alwaysAllow")
++	expect(has_text(app, "Always allowed")).to_be(true)
++	local again = cards()
++	again:click(`{CHAT} >> role:button "Deny"`)
++	again:frames(30)
++	expect(again:state("cards_calls")).to_contain("a1:deny")
++end)
++
++test("an approval nobody answered in time folds to Expired, and one a new message closed to Skipped", function()
++	local app = cards()
++	local tree = app:tree(CHAT)
++	local expired = string.find(tree, '"Publish the nightly to npm?"', 1, true)
++	local skipped = string.find(tree, '"Rebuild the arm64 image?"', 1, true)
++	expect(expired ~= nil and skipped ~= nil).to_be(true)
++	expect(string.find(tree, '"Expired"', expired, true) ~= nil).to_be(true)
++	expect(string.find(tree, '"Skipped"', skipped, true) ~= nil).to_be(true)
++	expect(string.find(tree, '"Expired"', 1, true) > expired).to_be(true)
+ end)
+ 
+ test("an action-needed card names the computer it's on, says Action needed and shows the terminal", function()
+diff --git a/apps/zgx/ui/tests/bot_cards.test.luau b/apps/zgx/ui/tests/bot_cards.test.luau
+index ddbc2a8993083412d9e6725c59b9328472b26754..6563df80466717e539cb61547bd737b56b3f5f51 100644
+--- a/apps/zgx/ui/tests/bot_cards.test.luau
++++ b/apps/zgx/ui/tests/bot_cards.test.luau
+@@ -41,7 +41,7 @@ test("Needs you lists exactly the open cards and an answer there resolves the ca
+ 	expect(at(list, "git push origin main") ~= nil).to_be(true)
+ 	expect(at(list, "Rebuild the nightly now?") ~= nil).to_be(true)
+ 	expect(at(list, "Which branch?")).to_be_nil()
+-	app:click(`{NEEDS} >> role:button "Approve"`)
++	app:click(`{NEEDS} >> role:button "Allow once"`)
+ 	app:frames(30)
+ 	app:click(`{NEEDS} >> role:button "Wait for tonight"`)
+ 	app:frames(30)
+@@ -55,7 +55,7 @@ test("Always allow and Dismiss resolve their cards from Needs you", function()
+ 	local app = open()
+ 	app:click(`{ACTIONS} >> role:button "Needs you"`)
+ 	app:frames(30)
+-	app:click(`{NEEDS} >> role:button "Always allow git push"`)
++	app:click(`{NEEDS} >> role:button "Always allow"`)
+ 	app:frames(30)
+ 	app:click(`{NEEDS} >> role:button "Dismiss"`)
+ 	app:frames(30)
+diff --git a/crates/engine/src/cards.rs b/crates/engine/src/cards.rs
+index 283cfcda91a2ab7255873b4972bac539db5b44c8..8ec71944915b684a7684a9a2d8d7d16140521c3e 100644
+--- a/crates/engine/src/cards.rs
++++ b/crates/engine/src/cards.rs
+@@ -69,6 +69,7 @@ pub enum CardState {
+     TakenOver,
+     Done,
+     Skipped,
++    Expired,
+ }
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+@@ -83,6 +84,8 @@ pub struct Card {
+     pub state: CardState,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub seat: Option<String>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub expires_at: Option<i64>,
+     #[serde(default)]
+     delivered: bool,
+ }
+@@ -117,7 +120,18 @@ impl Card {
+                 "The person allowed {action}, and every \"{}\" from now on.",
+                 always_key.as_deref().unwrap_or_default()
+             ),
+-            (Ask::Approval { action, .. }, _) => format!("The person denied this: {action}. Don't do it."),
++            (Ask::Approval { action, .. }, CardState::Expired) => format!(
++                "Nobody answered your approval request, so it expired: {action}. Don't do it; ask again later if it's \
++                 still needed."
++            ),
++            (Ask::Approval { action, .. }, CardState::Skipped) => format!(
++                "The person sent a new message instead of answering, so your approval request was skipped: {action}. \
++                 Don't do it unless you ask again and they allow it."
++            ),
++            (Ask::Approval { action, .. }, _) => format!(
++                "The person denied this: {action}. Don't do it, and don't ask for it again until they send you a new \
++                 message."
++            ),
+             (Ask::Secret { name, .. }, _) => format!(
+                 "The person saved {name} in this device's secret store. Use it in a command as \
+                  \"$(cat \"$ZERON_BOT_SECRETS/{name}\")\" (PowerShell: (Get-Content \"$env:ZERON_BOT_SECRETS\\{name}\")). \
+@@ -148,16 +162,29 @@ impl Card {
+ #[serde(rename_all = "camelCase")]
+ struct Saved {
+     cards: Vec<Card>,
+-    always_allowed: Vec<AlwaysAllowed>,
++    always_allowed: Vec<Rule>,
++    #[serde(default)]
++    denied: Vec<Rule>,
+ }
+ 
+ #[derive(Clone, PartialEq, Serialize, Deserialize)]
+ #[serde(rename_all = "camelCase")]
+-struct AlwaysAllowed {
++struct Rule {
+     chat_id: String,
+     key: String,
+ }
+ 
++impl Ask {
++    fn rule_key(&self) -> Option<&str> {
++        match self {
++            Ask::Approval { action, always_key, .. } => Some(always_key.as_deref().unwrap_or(action)),
++            _ => None,
++        }
++    }
++}
++
++const EXPIRY: Duration = Duration::from_secs(30 * 60);
++
+ type Poster = Box<dyn Fn(&str, &str, Option<&str>) + Send + Sync>;
+ 
+ #[derive(Clone)]
+@@ -171,6 +198,8 @@ struct Inner {
+     saved: Mutex<Saved>,
+     changed: tokio::sync::watch::Sender<u64>,
+     poster: Mutex<Poster>,
++    expiry: Mutex<Duration>,
++    background: Mutex<HashSet<String>>,
+     workspace: WorkspaceHost,
+     doc_host: DocHost,
+ }
+@@ -187,6 +216,12 @@ struct Listing {
+     open: bool,
+ }
+ 
++#[derive(Deserialize)]
++#[serde(rename_all = "camelCase")]
++struct Rules {
++    chat_id: Option<String>,
++}
++
+ #[derive(Deserialize)]
+ #[serde(rename_all = "camelCase")]
+ struct Raise {
+@@ -223,7 +258,14 @@ struct Resolve {
+ }
+ 
+ pub fn handles(method: &str) -> bool {
+-    matches!(method, methods::RAISE_CARD | methods::LIST_CARDS | methods::RESOLVE_CARD)
++    matches!(
++        method,
++        methods::RAISE_CARD
++            | methods::LIST_CARDS
++            | methods::RESOLVE_CARD
++            | methods::LIST_APPROVAL_RULES
++            | methods::REMOVE_APPROVAL_RULE
++    )
+ }
+ 
+ fn parsed<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, String> {
+@@ -250,12 +292,19 @@ impl Cards {
+                 saved: Mutex::new(saved),
+                 changed: tokio::sync::watch::channel(0).0,
+                 poster: Mutex::new(poster),
++                expiry: Mutex::new(EXPIRY),
++                background: Mutex::default(),
+                 workspace,
+                 doc_host,
+             }),
+         }
+     }
+ 
++    #[doc(hidden)]
++    pub fn set_expiry(&self, expiry: Duration) {
++        *lock(&self.inner.expiry) = expiry;
++    }
++
+     #[doc(hidden)]
+     pub fn set_poster(&self, poster: impl Fn(&str, &str, Option<&str>) + Send + Sync + 'static) {
+         *lock(&self.inner.poster) = Box::new(poster);
+@@ -294,12 +343,28 @@ impl Cards {
+                     .collect();
+                 Ok(json!({ "cards": cards }))
+             }
++            methods::LIST_APPROVAL_RULES => {
++                let of: Rules = parsed(params)?;
++                let saved = lock(&self.inner.saved);
++                let rules: Vec<&Rule> = saved
++                    .always_allowed
++                    .iter()
++                    .filter(|r| of.chat_id.as_ref().is_none_or(|chat| &r.chat_id == chat))
++                    .collect();
++                Ok(json!({ "rules": rules }))
++            }
++            methods::REMOVE_APPROVAL_RULE => {
++                let rule: Rule = parsed(params)?;
++                self.change(|saved| saved.always_allowed.retain(|r| r != &rule));
++                Ok(json!({}))
++            }
+             _ => self.resolve(parsed(params)?),
+         }
+     }
+ 
+     fn raise(&self, raise: Raise) -> Result<Value, String> {
+         let Raise { chat_id, mut ask } = raise;
++        let from_background = lock(&self.inner.background).contains(&chat_id);
+         let (bot, seat) = match self.inner.workspace.bot(&chat_id) {
+             Some(bot) => (bot, None),
+             None => {
+@@ -311,12 +376,22 @@ impl Cards {
+         if let Ask::Secret { name, .. } = &mut ask {
+             *name = crate::bot_secrets::checked_name(name)?.to_owned();
+         }
+-        if let Ask::Approval { always_key: Some(key), .. } = &ask {
+-            let always = AlwaysAllowed { chat_id: bot.chat_id.clone(), key: key.clone() };
+-            if lock(&self.inner.saved).always_allowed.contains(&always) {
++        if let Some(key) = ask.rule_key() {
++            let rule = Rule { chat_id: bot.chat_id.clone(), key: key.to_owned() };
++            let saved = lock(&self.inner.saved);
++            if saved.always_allowed.contains(&rule) {
+                 return Ok(json!({ "allowed": true, "always": true }));
+             }
++            if saved.denied.contains(&rule) {
++                return Ok(json!({
++                    "denied": true,
++                    "note": "The person already denied this. Don't do it, and don't ask again until they send you a \
++                             new message.",
++                }));
++            }
+         }
++        let expires_at = (matches!(ask, Ask::Approval { .. }) && from_background)
++            .then(|| now_ms() + lock(&self.inner.expiry).as_millis() as i64);
+         let card = Card {
+             id: new_id(),
+             chat_id: bot.chat_id.clone(),
+@@ -324,6 +399,7 @@ impl Cards {
+             ask,
+             state: CardState::Open,
+             seat: seat.as_ref().map(|(seat, _)| seat.clone()),
++            expires_at,
+             delivered: false,
+         };
+         let asked = match &card.ask {
+@@ -381,7 +457,7 @@ impl Cards {
+                 (Ask::Question { .. }, CardState::Open, Outcome::Dismiss) => CardState::Dismissed,
+                 (Ask::Approval { .. }, CardState::Open, Outcome::Deny) => CardState::Denied,
+                 (Ask::Approval { .. }, CardState::Open, Outcome::AllowOnce) => CardState::Allowed { always: false },
+-                (Ask::Approval { always_key: Some(_), .. }, CardState::Open, Outcome::AlwaysAllow) => {
++                (Ask::Approval { .. }, CardState::Open, Outcome::AlwaysAllow) => {
+                     CardState::Allowed { always: true }
+                 }
+                 (Ask::Secret { name, .. }, CardState::Open, Outcome::Save) => {
+@@ -414,10 +490,15 @@ impl Cards {
+             card.state = state;
+             card.delivered = false;
+             let card = card.clone();
+-            if let (Ask::Approval { always_key: Some(key), .. }, CardState::Allowed { always: true }) =
+-                (&card.ask, &card.state)
+-            {
+-                saved.always_allowed.push(AlwaysAllowed { chat_id: card.chat_id.clone(), key: key.clone() });
++            if let Some(key) = card.ask.rule_key() {
++                let rule = Rule { chat_id: card.chat_id.clone(), key: key.to_owned() };
++                match card.state {
++                    CardState::Allowed { always: true } if !saved.always_allowed.contains(&rule) => {
++                        saved.always_allowed.push(rule)
++                    }
++                    CardState::Denied if !saved.denied.contains(&rule) => saved.denied.push(rule),
++                    _ => {}
++                }
+             }
+             Ok(json!({ "card": card }))
+         })
+@@ -438,18 +519,77 @@ impl Cards {
+                 self.change(|saved| {
+                     saved.cards.retain(kept);
+                     saved.always_allowed.retain(|a| present.contains(&a.chat_id));
++                    saved.denied.retain(|a| present.contains(&a.chat_id));
+                 });
+             }
++            let next_expiry = self.expire();
+             changed.borrow_and_update();
+             let held = self.deliver().await;
++            let until_expiry = Duration::from_millis(next_expiry.map_or(0, |at| (at - now_ms()).max(0) as u64));
+             tokio::select! {
+                 c = chats.changed() => if c.is_err() { return },
+                 c = changed.changed() => if c.is_err() { return },
+                 () = tokio::time::sleep(RETRY), if held => {}
++                () = tokio::time::sleep(until_expiry), if next_expiry.is_some() => {}
+             }
+         }
+     }
+ 
++    fn expire(&self) -> Option<i64> {
++        let now = now_ms();
++        let waiting = |c: &Card| c.state == CardState::Open && c.expires_at.is_some();
++        let due = |c: &Card| waiting(c) && c.expires_at.is_some_and(|at| at <= now);
++        if lock(&self.inner.saved).cards.iter().any(due) {
++            self.change(|saved| {
++                for card in saved.cards.iter_mut().filter(|c| due(c)) {
++                    card.state = CardState::Expired;
++                    card.delivered = false;
++                }
++            });
++        }
++        lock(&self.inner.saved).cards.iter().filter(|c| waiting(c)).filter_map(|c| c.expires_at).min()
++    }
++
++    /// Called as `chat_id` starts a turn. Background work (a routine's run, a
++    /// message from another bot or chat) makes the approvals it raises expire;
++    /// a person's message closes the open ones, lifts their denials, and
++    /// returns what to tell the bot. A wake Zeron wrote keeps what the turn
++    /// before it was.
++    pub fn turn_started(&self, chat_id: &str, prompt: &str, wake: bool) -> Option<String> {
++        let from_elsewhere = zeron_proto::scheduled::run_notice(prompt).is_some()
++            || zeron_proto::agent_messages::agent_message_sender(prompt).is_some();
++        if from_elsewhere {
++            lock(&self.inner.background).insert(chat_id.to_owned());
++            return None;
++        }
++        if wake {
++            return None;
++        }
++        lock(&self.inner.background).remove(chat_id);
++        let open = |c: &Card| c.chat_id == chat_id && c.state == CardState::Open && matches!(c.ask, Ask::Approval { .. });
++        let touched = {
++            let saved = lock(&self.inner.saved);
++            saved.denied.iter().any(|r| r.chat_id == chat_id) || saved.cards.iter().any(open)
++        };
++        if !touched {
++            return None;
++        }
++        let told: Vec<String> = self.change(|saved| {
++            saved.denied.retain(|r| r.chat_id != chat_id);
++            saved
++                .cards
++                .iter_mut()
++                .filter(|c| open(c))
++                .map(|card| {
++                    card.state = CardState::Skipped;
++                    card.delivered = true;
++                    card.wake_text()
++                })
++                .collect()
++        });
++        (!told.is_empty()).then(|| told.join("\n"))
++    }
++
+     async fn deliver(&self) -> bool {
+         let due: Vec<Card> = lock(&self.inner.saved)
+             .cards
+diff --git a/crates/engine/src/doc_host.rs b/crates/engine/src/doc_host.rs
+index be61fec014a07fcd741374f6779d6a14719f63be..64bd4d69678994bd7d81318fe7a81088f95ca630 100644
+--- a/crates/engine/src/doc_host.rs
++++ b/crates/engine/src/doc_host.rs
+@@ -5659,6 +5659,7 @@ impl DocHost {
+             return Ok(false);
+         }
+         let item = QueuedMessage::new(message_id, text, self.inner.config.device_id.clone());
++        sessions.note_wake(message_id);
+         self.dispatch_queued(&handle, &item, QueueSend::NextTurn).await?;
+         Ok(true)
+     }
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index 1808c26bfbd7e32345a97bb5d2f9c2c670fba129..53f8587b35b73079b3b33bb987c27b413747927a 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -590,6 +590,7 @@ impl EngineCore {
+             )
+         };
+         cards.clone().spawn();
++        sessions.set_cards(cards.clone());
+         let chat_search = chat_search::ChatSearch::new(profile.store_root());
+         chat_search.start(device_id.clone(), workspace.watch_chats(), sessions.watch_sessions());
+         doc_host.set_chat_search(chat_search.clone());
+diff --git a/crates/engine/src/sessions.rs b/crates/engine/src/sessions.rs
+index 9eebfcf5c137c1503d19b43349f421d30b501ca4..29579f6b9a1f1c3a25b31ba37e6c9e898d5b5a5e 100644
+--- a/crates/engine/src/sessions.rs
++++ b/crates/engine/src/sessions.rs
+@@ -368,6 +368,8 @@ struct Inner {
+     /// `~/.zeron/scratch`.
+     scratch_root: OnceLock<std::path::PathBuf>,
+     bot_memory_root: OnceLock<std::path::PathBuf>,
++    cards: OnceLock<crate::cards::Cards>,
++    wakes: Mutex<std::collections::HashSet<String>>,
+     /// Fired with `(chat_id, cwd)` when a user prompt starts a turn (fresh
+     /// dispatch or accepted steer) — the diff sync snapshots the checkout tree
+     /// for the Changes pane's "Latest turn" scope. Absent in bare tests.
+@@ -625,6 +627,8 @@ impl SessionsEngine {
+                 generated_images: OnceLock::new(),
+                 scratch_root: OnceLock::new(),
+                 bot_memory_root: OnceLock::new(),
++                cards: OnceLock::new(),
++                wakes: Mutex::default(),
+                 turn_listener: OnceLock::new(),
+                 plugins: OnceLock::new(),
+                 mcp_servers: OnceLock::new(),
+@@ -867,6 +871,14 @@ impl SessionsEngine {
+         let _ = self.inner.bot_memory_root.set(root);
+     }
+ 
++    pub(crate) fn set_cards(&self, cards: crate::cards::Cards) {
++        let _ = self.inner.cards.set(cards);
++    }
++
++    pub(crate) fn note_wake(&self, message_id: &str) {
++        lock(&self.inner.wakes).insert(message_id.to_owned());
++    }
++
+     pub fn set_generated_images(
+         &self,
+         uploads: crate::uploads::Uploads,
+@@ -1559,6 +1571,12 @@ impl SessionsEngine {
+             && !message_id.as_deref().is_some_and(|id| self.inner.reviving(chat_id, id));
+         if first_send {
+             self.message_mentioned_bots(chat_id, &request.prompt);
++            let wake = message_id.as_deref().is_some_and(|id| lock(&self.inner.wakes).remove(id));
++            if let Some(told) =
++                self.inner.cards.get().and_then(|cards| cards.turn_started(chat_id, &request.prompt, wake))
++            {
++                request.prompt = format!("{told}\n\n{}", request.prompt);
++            }
+         }
+         if !quiet
+             && let Some(workspace) = self.inner.workspace()
+diff --git a/crates/engine/tests/bot_approvals.rs b/crates/engine/tests/bot_approvals.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a14fcb6ef8da135e740d1b40a22eaa4865a788cc
+--- /dev/null
++++ b/crates/engine/tests/bot_approvals.rs
+@@ -0,0 +1,346 @@
++use std::sync::{Arc, Mutex, OnceLock};
++use std::time::Duration;
++
++use async_trait::async_trait;
++use futures::StreamExt;
++use futures::stream::BoxStream;
++use serde_json::{Value, json};
++use tokio::sync::mpsc;
++
++use zeron_doc::SessionCommandPayload;
++use zeron_engine::{EngineCore, HarnessRegistry};
++use zeron_harness::{Harness, HarnessError, RunControls};
++use zeron_mcp::{Origin, Tools, Zeron};
++use zeron_proto::{
++    AccessMode, AgentEvent, ChatConfig, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SandboxLevel,
++    SteeringMode,
++};
++use zeron_rpc::methods;
++
++type Asked = Arc<Mutex<Vec<(String, Value)>>>;
++
++struct AsksBeforeActing {
++    atlas: Arc<OnceLock<Tools>>,
++    prompts: Arc<Mutex<Vec<String>>>,
++    asked: Asked,
++}
++
++fn approval_for(prompt: &str) -> Option<Value> {
++    if prompt.starts_with("[Zeron card") {
++        return None;
++    }
++    if prompt.contains("push") {
++        Some(json!({ "action": "git push origin main", "always_key": "git push" }))
++    } else if prompt.contains("deploy") {
++        Some(json!({ "action": "deploy the docs" }))
++    } else {
++        None
++    }
++}
++
++#[async_trait]
++impl Harness for AsksBeforeActing {
++    fn id(&self) -> HarnessId {
++        HarnessId::Mock
++    }
++    fn display_name(&self) -> &str {
++        "Asks before acting"
++    }
++    fn supports_steering(&self) -> bool {
++        false
++    }
++    fn steering_mode(&self) -> SteeringMode {
++        SteeringMode::TurnBoundary
++    }
++    fn reasoning_levels(&self) -> &[ReasoningLevel] {
++        &[]
++    }
++    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
++        Ok(vec![])
++    }
++    async fn run(
++        &self,
++        request: RunRequest,
++        _controls: RunControls,
++    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
++        self.prompts.lock().unwrap().push(request.prompt.clone());
++        let atlas = self.atlas.clone();
++        let asked = self.asked.clone();
++        let (tx, rx) = mpsc::channel(8);
++        tokio::spawn(async move {
++            let started = AgentEvent::SessionStarted {
++                harness: HarnessId::Mock,
++                model: "asking".into(),
++                tools: vec![],
++                cwd: request.cwd.clone(),
++                session_id: "provider-session".into(),
++                assistant_message_id: "a0".into(),
++            };
++            let _ = tx.send(Ok(started)).await;
++            if let Some(args) = approval_for(&request.prompt) {
++                let result = atlas.get().unwrap().call("request_approval", args).await.unwrap();
++                asked.lock().unwrap().push((request.prompt.clone(), result));
++            }
++            let done = AgentEvent::Done { status: DoneStatus::Completed, result: None, error: None, session_id: None };
++            let _ = tx.send(Ok(done)).await;
++        });
++        Ok(futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|e| (e, rx)) }).boxed())
++    }
++}
++
++fn mock_config() -> ChatConfig {
++    ChatConfig {
++        harness: HarnessId::Mock,
++        model: None,
++        reasoning: None,
++        model_options: Default::default(),
++        sandbox: SandboxLevel::WorkspaceWrite,
++        access: AccessMode::FullAccess,
++        plan: false,
++    }
++}
++
++fn request(prompt: &str) -> RunRequest {
++    RunRequest {
++        system_instructions: None,
++        prompt: prompt.into(),
++        harness: Some(HarnessId::Mock),
++        model: None,
++        reasoning: None,
++        model_options: Default::default(),
++        cwd: std::env::temp_dir().display().to_string(),
++        sandbox: SandboxLevel::WorkspaceWrite,
++        auto_approve: false,
++        access: AccessMode::FullAccess,
++        plan: false,
++        code_mode: false,
++        zeron_mcp_only: false,
++        resume: None,
++        attachments: Vec::new(),
++        worktree: None,
++        mcp: None,
++        env: Default::default(),
++        extra_mcp: Vec::new(),
++    }
++}
++
++struct Rig {
++    core: EngineCore,
++    atlas: String,
++    scout: String,
++    prompts: Arc<Mutex<Vec<String>>>,
++    asked: Asked,
++}
++
++impl Rig {
++    async fn new(dir: &std::path::Path) -> Self {
++        let tools = Arc::new(OnceLock::new());
++        let prompts = Arc::new(Mutex::new(Vec::new()));
++        let asked = Asked::default();
++        let registry = HarnessRegistry::new();
++        registry.register(Arc::new(AsksBeforeActing { atlas: tools.clone(), prompts: prompts.clone(), asked: asked.clone() }));
++        let core = EngineCore::assemble(dir, Arc::new(registry), HarnessId::Mock, None).unwrap();
++        core.sessions.set_no_ipc_port();
++        let mut rig = Self { core, atlas: String::new(), scout: String::new(), prompts, asked };
++        rig.atlas = rig.bot("Atlas").await;
++        rig.scout = rig.bot("Scout").await;
++        let _ = tools.set(rig.tools(&rig.atlas));
++        rig
++    }
++
++    async fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
++        zeron_rpc::memory_client(self.core.rpc_service()).call(method, params).await.map_err(|e| e.to_string())
++    }
++
++    async fn bot(&self, name: &str) -> String {
++        let reply = self.rpc(methods::CREATE_BOT, json!({ "name": name, "role": "" })).await.unwrap();
++        let chat = reply["bot"]["chatId"].as_str().unwrap().to_owned();
++        self.core.workspace.set_chat_config(&chat, &mock_config()).unwrap();
++        chat
++    }
++
++    fn tools(&self, chat: &str) -> Tools {
++        let service = zeron_rpc::agent_service(self.core.rpc_service(), chat.into());
++        let origin = Origin { chat_id: Some(chat.into()), ..Default::default() };
++        Tools::new(Arc::new(Zeron::with_client(zeron_rpc::memory_client(service), origin)))
++    }
++
++    async fn until<T>(&self, what: &str, mut found: impl FnMut() -> Option<T>) -> T {
++        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
++        loop {
++            if let Some(found) = found() {
++                return found;
++            }
++            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {what}: {:?}", self.prompts.lock().unwrap());
++            tokio::time::sleep(Duration::from_millis(20)).await;
++        }
++    }
++
++    async fn idle(&self) {
++        self.until("Atlas idle", || (!self.core.sessions.turn_in_flight(&self.atlas)).then_some(())).await;
++    }
++
++    async fn turn_with(&self, words: &str) -> String {
++        self.until(words, || self.prompts.lock().unwrap().iter().find(|p| p.contains(words)).cloned()).await
++    }
++
++    async fn asked_in(&self, words: &str) -> Value {
++        let asked = self.until(words, || {
++            self.asked.lock().unwrap().iter().find(|(prompt, _)| prompt.contains(words)).map(|(_, r)| r.clone())
++        });
++        let asked = asked.await;
++        self.idle().await;
++        asked
++    }
++
++    async fn say(&self, text: &str) -> Value {
++        self.idle().await;
++        let payload = SessionCommandPayload::Run { request: request(text), message_id: uuid::Uuid::new_v4().to_string() };
++        self.core.doc_host.queue_command(&self.atlas, payload).unwrap();
++        self.turn_with(text).await;
++        self.idle().await;
++        self.asked.lock().unwrap().iter().find(|(prompt, _)| prompt.contains(text)).map(|(_, r)| r.clone()).unwrap_or(Value::Null)
++    }
++
++    async fn from_scout(&self, text: &str) -> Value {
++        self.idle().await;
++        let args = json!({ "target": "Atlas", "text": text, "wake": true });
++        self.tools(&self.scout).call("message_bot", args).await.unwrap();
++        self.asked_in(text).await
++    }
++
++    async fn from_routine(&self, prompt: &str) -> Value {
++        self.idle().await;
++        let made = self
++            .tools(&self.atlas)
++            .call("schedule_task", json!({ "title": "Nightly", "prompt": prompt, "schedule": { "type": "every", "minutes": 60 } }))
++            .await
++            .unwrap();
++        self.rpc(methods::RUN_SCHEDULED_TASK, json!({ "id": made["scheduled_task_id"] })).await.unwrap();
++        self.asked_in(prompt).await
++    }
++
++    async fn card(&self, id: &Value) -> Value {
++        let listed = self.rpc(methods::LIST_CARDS, json!({ "chatId": self.atlas })).await.unwrap();
++        listed["cards"].as_array().unwrap().iter().find(|c| &c["id"] == id).cloned().expect("the card")
++    }
++
++    async fn needs_you(&self) -> usize {
++        self.rpc(methods::LIST_CARDS, json!({ "open": true })).await.unwrap()["cards"].as_array().unwrap().len()
++    }
++
++    async fn resolve(&self, card: &Value, outcome: &str) {
++        self.rpc(methods::RESOLVE_CARD, json!({ "cardId": card, "outcome": outcome })).await.unwrap();
++    }
++
++    async fn rules(&self, of: Option<&str>) -> Vec<Value> {
++        let reply = self.rpc(methods::LIST_APPROVAL_RULES, json!({ "chatId": of })).await.unwrap();
++        reply["rules"].as_array().unwrap().clone()
++    }
++}
++
++#[tokio::test]
++async fn always_allow_saves_a_rule_the_next_matching_action_runs_without_a_card_and_removing_it_brings_the_card_back() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path()).await;
++
++    let first = rig.say("push the fix").await;
++    let card = first["card_id"].clone();
++    assert!(card.is_string(), "{first}");
++    rig.resolve(&card, "alwaysAllow").await;
++    assert_eq!(rig.card(&card).await["state"], "allowed");
++    assert_eq!(rig.card(&card).await["always"], true);
++    rig.turn_with("every \"git push\" from now on").await;
++    assert_eq!(rig.rules(None).await, [json!({ "chatId": rig.atlas, "key": "git push" })]);
++    assert_eq!(rig.rules(Some(&rig.atlas)).await.len(), 1);
++    assert!(rig.rules(Some(&rig.scout)).await.is_empty(), "a bot's Details lists its own rules only");
++
++    let next = rig.say("push the docs").await;
++    assert_eq!(next["allowed"], true, "{next}");
++    assert!(next.get("card_id").is_none(), "{next}");
++    assert_eq!(rig.needs_you().await, 0);
++
++    let unkeyed = rig.say("deploy now").await;
++    rig.resolve(&unkeyed["card_id"], "alwaysAllow").await;
++    let rules = rig.rules(Some(&rig.atlas)).await;
++    assert!(rules.contains(&json!({ "chatId": rig.atlas, "key": "deploy the docs" })), "{rules:?}");
++    assert_eq!(rig.say("deploy again").await["allowed"], true);
++
++    rig.rpc(methods::REMOVE_APPROVAL_RULE, json!({ "chatId": rig.atlas, "key": "git push" })).await.unwrap();
++    assert_eq!(rig.rules(None).await, [json!({ "chatId": rig.atlas, "key": "deploy the docs" })]);
++    let back = rig.say("push the site").await;
++    assert!(back["card_id"].is_string(), "removing the rule brings the card back: {back}");
++    assert_eq!(rig.needs_you().await, 1);
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn deny_stops_the_bot_asking_again_until_the_person_sends_a_new_message() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path()).await;
++
++    let first = rig.say("push the fix").await;
++    rig.resolve(&first["card_id"], "deny").await;
++    rig.turn_with("denied this: git push origin main").await;
++
++    let retried = rig.from_scout("push it anyway").await;
++    assert_eq!(retried["denied"], true, "{retried}");
++    assert!(retried.get("card_id").is_none(), "{retried}");
++    assert!(retried["note"].as_str().unwrap().contains("new message"), "{retried}");
++    assert_eq!(rig.needs_you().await, 0);
++
++    let asked_again = rig.say("ok, push it now").await;
++    assert!(asked_again["card_id"].is_string(), "a new message lets it ask again: {asked_again}");
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn a_card_raised_by_background_work_expires_and_the_bot_is_told_while_one_from_your_turn_waits() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path()).await;
++    rig.core.cards.set_expiry(Duration::from_millis(800));
++
++    let yours = rig.say("push the fix").await["card_id"].clone();
++    let routine = rig.from_routine("push the nightly").await["card_id"].clone();
++    let messaged = rig.from_scout("push the hotfix").await["card_id"].clone();
++    assert!(routine.is_string() && messaged.is_string() && yours.is_string());
++
++    let routine_card = rig.card(&routine).await;
++    let expires = routine_card["expiresAt"].as_i64().expect("a background card says when it expires");
++    assert!(expires > routine_card["createdAt"].as_i64().unwrap());
++    assert!(rig.card(&yours).await.get("expiresAt").is_none());
++
++    for card in [&routine, &messaged] {
++        let state = || async { rig.card(card).await["state"].clone() };
++        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
++        while state().await != "expired" {
++            assert!(tokio::time::Instant::now() < deadline, "{card} never expired");
++            tokio::time::sleep(Duration::from_millis(50)).await;
++        }
++    }
++    tokio::time::sleep(Duration::from_millis(1600)).await;
++    assert_eq!(rig.card(&yours).await["state"], "open", "a card from the person's own turn never expires");
++    let told = rig.turn_with("expired").await;
++    assert!(told.contains("git push origin main"), "{told}");
++    assert_eq!(rig.needs_you().await, 1);
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn a_new_message_closes_the_bots_open_approval_cards_as_skipped_and_tells_it() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path()).await;
++
++    let card = rig.from_routine("push the nightly").await["card_id"].clone();
++    let other = rig.from_scout("deploy the docs").await["card_id"].clone();
++    assert_eq!(rig.needs_you().await, 2);
++
++    rig.say("never mind, what's the status?").await;
++    assert_eq!(rig.card(&card).await["state"], "skipped");
++    assert_eq!(rig.card(&other).await["state"], "skipped");
++    assert_eq!(rig.needs_you().await, 0);
++    let told = rig.turn_with("what's the status?").await;
++    assert!(told.contains("skipped") && told.contains("git push origin main") && told.contains("deploy the docs"), "{told}");
++    assert!(told.ends_with("never mind, what's the status?"), "the person's words come last: {told}");
++    rig.core.sessions.shutdown().await;
++}
+diff --git a/crates/mcp/src/tools/cards.rs b/crates/mcp/src/tools/cards.rs
+index 37a932925fcc49436870e77ed8923ae944d05496..aca421acbd3922b60b693350744423dea18e08bf 100644
+--- a/crates/mcp/src/tools/cards.rs
++++ b/crates/mcp/src/tools/cards.rs
+@@ -20,9 +20,10 @@ answer is one of a few; they can always type their own.";
+ 
+ const APPROVAL_DESCRIPTION: &str = "\
+ Only in a bot's chat. Ask the person to allow something before you do it (a push, a deploy, a message sent \
+-for them), as a card with Deny / Allow once, plus Always allow when you give `always_key`. Returns at once; \
+-the decision comes later as a new message in this chat, headed [Zeron card …]. Don't do the action until it \
+-says allowed. With an `always_key` the person always allowed, it returns allowed at once.";
++for them), as a card with Allow once / Always allow / Deny. Returns at once; the decision comes later as a new \
++message in this chat, headed [Zeron card …]. Don't do the action until it says allowed. Always allow covers every \
++action of the sort you name in `always_key` (or this exact action without one): then it returns allowed at once. \
++After a deny it returns denied at once until the person sends you a new message: don't ask again before that.";
+ 
+ const SECRET_DESCRIPTION: &str = "\
+ Only in a bot's chat. Ask the person for a secret (a token, a password, an API key) as a card with a masked \
+diff --git a/crates/rpc/src/lib.rs b/crates/rpc/src/lib.rs
+index fcdb16794c7c305c0d673afdacd4b0c5d2e6ebed..cd63a321b71a1f11451f8f88beb8ac251e13453b 100644
+--- a/crates/rpc/src/lib.rs
++++ b/crates/rpc/src/lib.rs
+@@ -351,6 +351,8 @@ pub mod methods {
+     pub const RAISE_CARD: &str = "RaiseCard";
+     pub const LIST_CARDS: &str = "ListCards";
+     pub const RESOLVE_CARD: &str = "ResolveCard";
++    pub const LIST_APPROVAL_RULES: &str = "ListApprovalRules";
++    pub const REMOVE_APPROVAL_RULE: &str = "RemoveApprovalRule";
+     pub const MESSAGE_BOT: &str = "MessageBot";
+     pub const BOT_THREAD: &str = "BotThread";
+     pub const LIST_SCHEDULED_TASKS: &str = "ListScheduledTasks";
+-- 
+2.50.1
+
