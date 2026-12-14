@@ -1,0 +1,1012 @@
+From f32ab9b5349d1e36d43c9994b2820c5b40481d6f Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Mon, 14 Dec 2026 15:43:45 +0000
+Subject: [PATCH] Bots: the pinned row of face tiles wraps, pins and reorders
+ by drag, primary first with a main badge
+
+---
+ apps/zgx/ui/ds/locale_en.luau                 |   2 +
+ apps/zgx/ui/ds/sidebar.luau                   | 244 ++++++++++++++++--
+ apps/zgx/ui/locales/en.json                   |   2 +
+ apps/zgx/ui/locales/zh-Hans.json              |   2 +
+ apps/zgx/ui/screens/bots/menu.luau            |   2 +-
+ apps/zgx/ui/screens/shell/sidebar.luau        |   3 +-
+ apps/zgx/ui/shell_fixture.luau                |   8 +
+ apps/zgx/ui/templates/zeron-v2/.base.json     |   2 +-
+ .../zgx/ui/templates/zeron-v2/ds/sidebar.luau | 244 ++++++++++++++++--
+ apps/zgx/ui/tests/bot_tiles.test.luau         | 162 ++++++++++++
+ apps/zgx/ui/tests/bots_sidebar.test.luau      |   9 +-
+ crates/engine/tests/bots_sync.rs              |  49 ++++
+ 12 files changed, 681 insertions(+), 48 deletions(-)
+ create mode 100644 apps/zgx/ui/tests/bot_tiles.test.luau
+
+diff --git a/apps/zgx/ui/ds/locale_en.luau b/apps/zgx/ui/ds/locale_en.luau
+index d15ff7c67a9921091891217e5a3025f078681c85..4befa88bb177d444e9a8a04dafc9b5e1d9b58101 100644
+--- a/apps/zgx/ui/ds/locale_en.luau
++++ b/apps/zgx/ui/ds/locale_en.luau
+@@ -346,6 +346,8 @@ return {
+ 	["ds.sidebar.search"] = "Search",
+ 	["ds.sidebar.pinned"] = "Pinned",
+ 	["ds.sidebar.drop_to_pin"] = "Drop here to pin",
++	["ds.sidebar.drag_to_pin"] = "Drag here to pin",
++	["ds.sidebar.main"] = "main",
+ 	["ds.sidebar.drop_sessions"] = "Drop sessions here",
+ 	["ds.sidebar.archived"] = "Archived",
+ 	["ds.sidebar.section_options"] = "Section options",
+diff --git a/apps/zgx/ui/ds/sidebar.luau b/apps/zgx/ui/ds/sidebar.luau
+index 10c7d54e409cb1fcc51d4bc863707295cd90bc53..c61364189e634720b370e34a11ddadfb370c9e3b 100644
+--- a/apps/zgx/ui/ds/sidebar.luau
++++ b/apps/zgx/ui/ds/sidebar.luau
+@@ -322,6 +322,7 @@ local MIN_W, MAX_W = 242, 400
+ local TALL = 46
+ local BOT_ROW, BOT_SLOT, BOT_FACE = 52, 48, 32
+ local TILE_H, TILE_FACE = 116, 44
++local TILE_GAP, TILE_MIN = 4, 76
+ -- A section's title (Pinned, yours, the groups'): a short row over its
+ -- sessions.
+ local TITLE = 24
+@@ -3102,7 +3103,7 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 			end
+ 			return chain
+ 		end
+-		if #pins > 0 or d ~= nil then
++		if not on_bots() and (#pins > 0 or d ~= nil) then
+ 			local f = pinned_fold()
+ 			local for_drag = #pins == 0
+ 			add({ kind = "title", key = "title:pinned", place = "pinned", chain = zoned({}, for_drag), title = "ds.sidebar.pinned", n = #pins, fold = pinned_fold, open = pins_open, base = title_h })
+@@ -4803,14 +4804,18 @@ fn layer(input:LayerInput)->vec4<f32> {
+ 				-- to it from there in one move (the drop zone's room closing
+ 				-- under the rows as they come up).
+ 				local before = positions()
+-				if top_y then
+-					before[`s:{payload.session}`] = e.y - top_y + list_offset:peek() - grab_dy
++				local key = `s:{payload.session}`
++				local listed = before[key] ~= nil
++				if top_y and listed then
++					before[key] = e.y - top_y + list_offset:peek() - grab_dy
+ 				end
+ 				end_drag()
+ 				if o then
+ 					place(payload.session, if o.list == "regular" then nil else o.list, o.index)
+ 				end
+-				slide_from(before)
++				if listed then
++					slide_from(before)
++				end
+ 			end,
+ 		}
+ 	end
+@@ -4846,9 +4851,113 @@ fn layer(input:LayerInput)->vec4<f32> {
+ 		local tiles = ui.computed(function(): { Session }
+ 			return follow(props.tiles, {} :: { Session })
+ 		end)
+-		return ui.show(function(): boolean
+-			return on_bots() and #tiles:get() > 0
+-		end, ui.each(tiles, function(first: Session): Node
++		local HINT = "\0drag-to-pin"
++		local keys = ui.computed(function(): { string }
++			local out: { string } = {}
++			local pinned = 0
++			for _, s in tiles:get() do
++				table.insert(out, s.id)
++				if not s.star then
++					pinned += 1
++				end
++			end
++			if pinned == 0 then
++				table.insert(out, HINT)
++			end
++			return out
++		end)
++		local function tile_w(): number
++			local inner = room() - PAD * 2
++			local cols = math.max(1, math.floor((inner + TILE_GAP) / (TILE_MIN + TILE_GAP)))
++			return math.floor((inner - TILE_GAP * (cols - 1)) / cols)
++		end
++		type Mark = { id: string, after: boolean }
++		local mark = ui.use_state(nil :: Mark?)
++		local lifted = ui.use_state(nil :: string?)
++		local function droppable(payload: any): boolean
++			return type(payload) == "table" and payload.split_pane == nil and payload.session ~= nil
++		end
++		local function is_primary(id: string): boolean
++			local first = tiles:peek()[1]
++			return first ~= nil and first.id == id and first.star ~= nil
++		end
++		local function first_pinned(except: string): string?
++			for _, s in tiles:peek() do
++				if not s.star and s.id ~= except then
++					return s.id
++				end
++			end
++			return nil
++		end
++		local function pin_at(id: string, anchor: string?, after: boolean)
++			mark:set(nil)
++			if anchor == id then
++				return
++			end
++			local rest: { string } = {}
++			for _, other in places:peek().pinned do
++				if other ~= id then
++					table.insert(rest, other)
++				end
++			end
++			local at = if anchor then table.find(rest, anchor) else nil
++			place(id, "pinned", if at == nil then #rest + 1 elseif after then at + 1 else at)
++		end
++		local function edge(id: string, after: boolean): Node
++			return ui.div {
++				absolute = true,
++				top = 0,
++				bottom = 0,
++				w = 2,
++				rounded = "$radius.full",
++				bg = "$accent",
++				aria_hidden = true,
++				left = if after then nil else -TILE_GAP / 2 - 1,
++				right = if after then -TILE_GAP / 2 - 1 else nil,
++				hidden = function(): boolean
++					local m = mark:get()
++					return not (m and m.id == id and m.after == after)
++				end,
++			}
++		end
++
++		local function hint(): Node
++			return ui.div {
++				id = "bot-tiles-hint",
++				w = tile_w,
++				h = TILE_H,
++				shrink = 0,
++				items = "center",
++				justify = "center",
++				px = "$space.1",
++				rounded = "$radius.lg",
++				border = 1,
++				border_dash = { 4, 4 },
++				border_color = function(): string
++					local m = mark:get()
++					return if m and m.id == HINT then "$accent" else "$border"
++				end,
++				drop_when = droppable,
++				on_drag_over = function()
++					mark:set({ id = HINT, after = false })
++				end,
++				on_drag_leave = function()
++					mark:set(nil)
++				end,
++				on_drop = function(payload: any)
++					pin_at(payload.session, nil, true)
++				end,
++				ui.text {
++					locale.t("ds.sidebar.drag_to_pin"),
++					text_size = "$font.size.xs",
++					color = "$text.tertiary",
++					align = "center",
++					wrap = true,
++				},
++			}
++		end
++
++		local function tile_of(first: Session): Node
+ 			local cur = now_of(first)
+ 			local tile: Node = Surface {
+ 				depth = "flat",
+@@ -4863,9 +4972,7 @@ fn layer(input:LayerInput)->vec4<f32> {
+ 					unmark_all()
+ 					selected:set(first.id)
+ 				end,
+-				grow = 1,
+-				basis = 0,
+-				min_w = 0,
++				w_full = true,
+ 				h = TILE_H,
+ 				border = 0,
+ 				ui.column {
+@@ -4875,7 +4982,31 @@ fn layer(input:LayerInput)->vec4<f32> {
+ 					gap = "$space.1",
+ 					items = "center",
+ 					justify = "center",
+-					SessionRow.face(cur, TILE_FACE),
++					ui.div {
++						relative = true,
++						SessionRow.face(cur, TILE_FACE),
++						ui.show(function(): boolean
++							return cur().star ~= nil
++						end, ui.div {
++							class = "primary-badge",
++							absolute = true,
++							top = -4,
++							right = -14,
++							h = 16,
++							px = "$space.1",
++							items = "center",
++							rounded = "$radius.full",
++							bg = "$text.primary",
++							border = 1,
++							border_color = "$zeron.window",
++							ui.text {
++								locale.t("ds.sidebar.main"),
++								text_size = "$font.size.xs",
++								weight = "$font.weight.medium",
++								color = "$zeron.window",
++							},
++						}),
++					},
+ 					FadeText {
+ 						function(): string
+ 							return cur().title
+@@ -4895,26 +5026,103 @@ fn layer(input:LayerInput)->vec4<f32> {
+ 				tile = ContextMenu {
+ 					label = locale.t("ds.sidebar.session_actions"),
+ 					ring = "$radius.lg",
+-					grow = 1,
+-					basis = 0,
+-					min_w = 0,
++					w_full = true,
+ 					items = function()
+ 						return menu(first.id)
+ 					end,
+ 					tile,
+ 				}
+ 			end
+-			return tile
++			return ui.div {
++				relative = true,
++				w = tile_w,
++				shrink = 0,
++				opacity = function(): number
++					return if lifted:get() == first.id then 0.4 else 1
++				end,
++				on_drag = function(): any
++					if is_primary(first.id) then
++						return nil
++					end
++					lifted:set(first.id)
++					return { session = first.id }
++				end,
++				drag_preview = function()
++					return ui.div {
++						w = TILE_FACE,
++						h = TILE_FACE,
++						SessionRow.face(cur, TILE_FACE),
++					}
++				end,
++				on_drag_end = function()
++					lifted:set(nil)
++					mark:set(nil)
++				end,
++				drop_when = droppable,
++				on_drag_over = function(payload: any, e)
++					if payload.session == first.id then
++						mark:set(nil)
++					elseif is_primary(first.id) then
++						mark:set({ id = first.id, after = true })
++					else
++						mark:set({ id = first.id, after = e.local_x > e.w / 2 })
++					end
++				end,
++				on_drag_leave = function()
++					local m = mark:peek()
++					if m and m.id == first.id then
++						mark:set(nil)
++					end
++				end,
++				on_drop = function(payload: any, e)
++					local id = payload.session
++					if is_primary(first.id) then
++						pin_at(id, first_pinned(id), false)
++					else
++						pin_at(id, first.id, e.local_x > e.w / 2)
++					end
++				end,
++				tile,
++				edge(first.id, false),
++				edge(first.id, true),
++			}
++		end
++
++		return ui.show(function(): boolean
++			return on_bots() and #tiles:get() > 0
++		end, ui.each(keys, function(key: string): Node
++			if key == HINT then
++				return hint()
++			end
++			for _, s in tiles:peek() do
++				if s.id == key then
++					return tile_of(s)
++				end
++			end
++			return ui.div {}
+ 		end, {
+-			key = function(s: Session): string
+-				return s.id
++			key = function(key: string): string
++				return key
+ 			end,
+ 			id = "bot-tiles",
+ 			direction = "row",
++			flex_wrap = true,
+ 			w_full = true,
+ 			shrink = 0,
+-			gap = "$space.1",
++			gap = ui.raw(TILE_GAP, "counted in each tile's width"),
+ 			pb = "$space.2",
++			drop_when = droppable,
++			on_drag_over = function()
++				local ids = keys:peek()
++				local last = ids[#ids]
++				mark:set(if last and last ~= HINT then { id = last, after = true } else nil)
++			end,
++			on_drag_leave = function()
++				mark:set(nil)
++			end,
++			on_drop = function(payload: any)
++				pin_at(payload.session, nil, true)
++			end,
+ 		}))
+ 	end
+ 
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 99391c88b786631314d8dacfbca67faf1cc37a0b..4d643f5864fca854264d573c9c9b12f48b9fc8a5 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -459,6 +459,8 @@
+       "search": "Search",
+       "pinned": "Pinned",
+       "drop_to_pin": "Drop here to pin",
++      "drag_to_pin": "Drag here to pin",
++      "main": "main",
+       "drop_sessions": "Drop sessions here",
+       "archived": "Archived",
+       "section_options": "Section options",
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index cb75ecb587a72210af0ce74099e879c517bbdf36..e3bc0663bf6aef7d68c9187a254dbab0eafe7c96 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -459,6 +459,8 @@
+       "search": "搜索",
+       "pinned": "已置顶",
+       "drop_to_pin": "拖到此处以置顶",
++      "drag_to_pin": "拖到这里置顶",
++      "main": "主",
+       "drop_sessions": "将会话拖到此处",
+       "archived": "已归档",
+       "section_options": "分区选项",
+diff --git a/apps/zgx/ui/screens/bots/menu.luau b/apps/zgx/ui/screens/bots/menu.luau
+index af74c7a19ad57af5c339ee113d438e690e89fdaa..e04f44d22aec05f0b1a27a1450836a0cd04bd63f 100644
+--- a/apps/zgx/ui/screens/bots/menu.luau
++++ b/apps/zgx/ui/screens/bots/menu.luau
+@@ -59,7 +59,7 @@ function M.entries(bot: bots.Bot, place: Place): { any }
+ 	local all: { any } = {
+ 		{ label = locale.s("common.rename"), icon = "pen", on_select = place.rename },
+ 		{ label = locale.s("bots.menu.move_to_section"), icon = "folder-with-files", submenu = place.sections },
+-		{
++		not bot.primary and {
+ 			label = locale.s(if place.pinned then "bots.menu.unpin" else "bots.menu.pin"),
+ 			icon = "pin",
+ 			on_select = function()
+diff --git a/apps/zgx/ui/screens/shell/sidebar.luau b/apps/zgx/ui/screens/shell/sidebar.luau
+index d6090af2ac8ceefb6757037f742afe6952056720..54cfc0218aebad031445f22a7b595216e308a323 100644
+--- a/apps/zgx/ui/screens/shell/sidebar.luau
++++ b/apps/zgx/ui/screens/shell/sidebar.luau
+@@ -679,7 +679,6 @@ local activity_on_chats = {
+ 	end,
+ }
+ 
+-local MAX_TILES = 3
+ local MAX_MARKS = 2
+ local RAIL_SEGMENT = 28
+ local bot_tiles = ui.computed(function(): { ds.Session }
+@@ -697,7 +696,7 @@ local bot_tiles = ui.computed(function(): { ds.Session }
+ 	end
+ 	for _, id in shared.places:get().pinned do
+ 		local s = rows[id]
+-		if #out < MAX_TILES and s and s ~= first then
++		if s and s ~= first then
+ 			table.insert(out, s)
+ 		end
+ 	end
+diff --git a/apps/zgx/ui/shell_fixture.luau b/apps/zgx/ui/shell_fixture.luau
+index 93b64e24dd753720bd957cef6cce8641d3d39bbb..8d7b109f44b6a29c6aed532bfcda421e462950b1 100644
+--- a/apps/zgx/ui/shell_fixture.luau
++++ b/apps/zgx/ui/shell_fixture.luau
+@@ -1918,6 +1918,14 @@ ui.command { id = "fixture.bot_sidebar", title = "Fixture: the Bots side, tiles
+ 	})
+ 	publish()
+ end }
++ui.command { id = "fixture.bot_sidebar_pinned", title = "Fixture: Scout, Lint, Patchy and Ame pinned", menu = "Fixture", run = function()
++	model.places.pinned = { "c2", "c3", "c4", "c5" }
++	publish()
++end }
++ui.command { id = "fixture.bot_sidebar_unpinned", title = "Fixture: no bot pinned", menu = "Fixture", run = function()
++	model.places.pinned = {}
++	publish()
++end }
+ ui.command { id = "fixture.bot_sidebar_answered", title = "Fixture: Patchy's approval answered", menu = "Fixture", run = function()
+ 	local cards = require("@account/cards") :: any
+ 	cards.now:set({
+diff --git a/apps/zgx/ui/templates/zeron-v2/.base.json b/apps/zgx/ui/templates/zeron-v2/.base.json
+index 3cf5191d7e8d48b1763c66de14186d535f4d0d04..02a00747d8742e6ed2fb7da5c6badb50143c2060 100644
+--- a/apps/zgx/ui/templates/zeron-v2/.base.json
++++ b/apps/zgx/ui/templates/zeron-v2/.base.json
+@@ -1,5 +1,5 @@
+ {
+-  "ds/sidebar.luau": "552d02964f60ead1",
++  "ds/sidebar.luau": "98de7475a6ff90c7",
+   "ds/tokens.luau": "ea39bc72cc269655",
+   "screens/chat/composer.luau": "e05da9cb067defa5",
+   "screens/chat/lane_tab.luau": "d742331bf6416672",
+diff --git a/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau b/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau
+index 0560e28ef4968972fd850c36f50a9831321da5b3..2e4dac0a21bc21cf8cf86dac34f13d3b8b4ed840 100644
+--- a/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau
++++ b/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau
+@@ -296,6 +296,7 @@ local MIN_W, MAX_W = 242, 400
+ local TALL = 46
+ local BOT_ROW, BOT_SLOT, BOT_FACE = 52, 48, 32
+ local TILE_H, TILE_FACE = 116, 44
++local TILE_GAP, TILE_MIN = 4, 76
+ -- A section's title (Pinned, yours, the groups'): a short row over its
+ -- sessions.
+ local TITLE = 24
+@@ -3054,7 +3055,7 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 			end
+ 			return chain
+ 		end
+-		if #pins > 0 or d ~= nil then
++		if not on_bots() and (#pins > 0 or d ~= nil) then
+ 			local f = pinned_fold()
+ 			local for_drag = #pins == 0
+ 			add({ kind = "title", key = "title:pinned", place = "pinned", chain = zoned({}, for_drag), title = "ds.sidebar.pinned", n = #pins, fold = pinned_fold, open = pins_open, base = title_h })
+@@ -4754,14 +4755,18 @@ fn layer(input:LayerInput)->vec4<f32> {
+ 				-- to it from there in one move (the drop zone's room closing
+ 				-- under the rows as they come up).
+ 				local before = positions()
+-				if top_y then
+-					before[`s:{payload.session}`] = e.y - top_y + list_offset:peek() - grab_dy
++				local key = `s:{payload.session}`
++				local listed = before[key] ~= nil
++				if top_y and listed then
++					before[key] = e.y - top_y + list_offset:peek() - grab_dy
+ 				end
+ 				end_drag()
+ 				if o then
+ 					place(payload.session, if o.list == "regular" then nil else o.list, o.index)
+ 				end
+-				slide_from(before)
++				if listed then
++					slide_from(before)
++				end
+ 			end,
+ 		}
+ 	end
+@@ -4797,9 +4802,113 @@ fn layer(input:LayerInput)->vec4<f32> {
+ 		local tiles = ui.computed(function(): { Session }
+ 			return follow(props.tiles, {} :: { Session })
+ 		end)
+-		return ui.show(function(): boolean
+-			return on_bots() and #tiles:get() > 0
+-		end, ui.each(tiles, function(first: Session): Node
++		local HINT = "\0drag-to-pin"
++		local keys = ui.computed(function(): { string }
++			local out: { string } = {}
++			local pinned = 0
++			for _, s in tiles:get() do
++				table.insert(out, s.id)
++				if not s.star then
++					pinned += 1
++				end
++			end
++			if pinned == 0 then
++				table.insert(out, HINT)
++			end
++			return out
++		end)
++		local function tile_w(): number
++			local inner = room() - PAD * 2
++			local cols = math.max(1, math.floor((inner + TILE_GAP) / (TILE_MIN + TILE_GAP)))
++			return math.floor((inner - TILE_GAP * (cols - 1)) / cols)
++		end
++		type Mark = { id: string, after: boolean }
++		local mark = ui.use_state(nil :: Mark?)
++		local lifted = ui.use_state(nil :: string?)
++		local function droppable(payload: any): boolean
++			return type(payload) == "table" and payload.split_pane == nil and payload.session ~= nil
++		end
++		local function is_primary(id: string): boolean
++			local first = tiles:peek()[1]
++			return first ~= nil and first.id == id and first.star ~= nil
++		end
++		local function first_pinned(except: string): string?
++			for _, s in tiles:peek() do
++				if not s.star and s.id ~= except then
++					return s.id
++				end
++			end
++			return nil
++		end
++		local function pin_at(id: string, anchor: string?, after: boolean)
++			mark:set(nil)
++			if anchor == id then
++				return
++			end
++			local rest: { string } = {}
++			for _, other in places:peek().pinned do
++				if other ~= id then
++					table.insert(rest, other)
++				end
++			end
++			local at = if anchor then table.find(rest, anchor) else nil
++			place(id, "pinned", if at == nil then #rest + 1 elseif after then at + 1 else at)
++		end
++		local function edge(id: string, after: boolean): Node
++			return ui.div {
++				absolute = true,
++				top = 0,
++				bottom = 0,
++				w = 2,
++				rounded = "$radius.full",
++				bg = "$accent",
++				aria_hidden = true,
++				left = if after then nil else -TILE_GAP / 2 - 1,
++				right = if after then -TILE_GAP / 2 - 1 else nil,
++				hidden = function(): boolean
++					local m = mark:get()
++					return not (m and m.id == id and m.after == after)
++				end,
++			}
++		end
++
++		local function hint(): Node
++			return ui.div {
++				id = "bot-tiles-hint",
++				w = tile_w,
++				h = TILE_H,
++				shrink = 0,
++				items = "center",
++				justify = "center",
++				px = "$space.1",
++				rounded = "$radius.lg",
++				border = 1,
++				border_dash = { 4, 4 },
++				border_color = function(): string
++					local m = mark:get()
++					return if m and m.id == HINT then "$accent" else "$border"
++				end,
++				drop_when = droppable,
++				on_drag_over = function()
++					mark:set({ id = HINT, after = false })
++				end,
++				on_drag_leave = function()
++					mark:set(nil)
++				end,
++				on_drop = function(payload: any)
++					pin_at(payload.session, nil, true)
++				end,
++				ui.text {
++					locale.t("ds.sidebar.drag_to_pin"),
++					text_size = "$font.size.xs",
++					color = "$text.tertiary",
++					align = "center",
++					wrap = true,
++				},
++			}
++		end
++
++		local function tile_of(first: Session): Node
+ 			local cur = now_of(first)
+ 			local tile: Node = Surface {
+ 				depth = "flat",
+@@ -4814,9 +4923,7 @@ fn layer(input:LayerInput)->vec4<f32> {
+ 					unmark_all()
+ 					selected:set(first.id)
+ 				end,
+-				grow = 1,
+-				basis = 0,
+-				min_w = 0,
++				w_full = true,
+ 				h = TILE_H,
+ 				border = 0,
+ 				ui.column {
+@@ -4826,7 +4933,31 @@ fn layer(input:LayerInput)->vec4<f32> {
+ 					gap = "$space.1",
+ 					items = "center",
+ 					justify = "center",
+-					SessionRow.face(cur, TILE_FACE),
++					ui.div {
++						relative = true,
++						SessionRow.face(cur, TILE_FACE),
++						ui.show(function(): boolean
++							return cur().star ~= nil
++						end, ui.div {
++							class = "primary-badge",
++							absolute = true,
++							top = -4,
++							right = -14,
++							h = 16,
++							px = "$space.1",
++							items = "center",
++							rounded = "$radius.full",
++							bg = "$text.primary",
++							border = 1,
++							border_color = "$zeron.window",
++							ui.text {
++								locale.t("ds.sidebar.main"),
++								text_size = "$font.size.xs",
++								weight = "$font.weight.medium",
++								color = "$zeron.window",
++							},
++						}),
++					},
+ 					FadeText {
+ 						function(): string
+ 							return cur().title
+@@ -4846,26 +4977,103 @@ fn layer(input:LayerInput)->vec4<f32> {
+ 				tile = ContextMenu {
+ 					label = locale.t("ds.sidebar.session_actions"),
+ 					ring = "$radius.lg",
+-					grow = 1,
+-					basis = 0,
+-					min_w = 0,
++					w_full = true,
+ 					items = function()
+ 						return menu(first.id)
+ 					end,
+ 					tile,
+ 				}
+ 			end
+-			return tile
++			return ui.div {
++				relative = true,
++				w = tile_w,
++				shrink = 0,
++				opacity = function(): number
++					return if lifted:get() == first.id then 0.4 else 1
++				end,
++				on_drag = function(): any
++					if is_primary(first.id) then
++						return nil
++					end
++					lifted:set(first.id)
++					return { session = first.id }
++				end,
++				drag_preview = function()
++					return ui.div {
++						w = TILE_FACE,
++						h = TILE_FACE,
++						SessionRow.face(cur, TILE_FACE),
++					}
++				end,
++				on_drag_end = function()
++					lifted:set(nil)
++					mark:set(nil)
++				end,
++				drop_when = droppable,
++				on_drag_over = function(payload: any, e)
++					if payload.session == first.id then
++						mark:set(nil)
++					elseif is_primary(first.id) then
++						mark:set({ id = first.id, after = true })
++					else
++						mark:set({ id = first.id, after = e.local_x > e.w / 2 })
++					end
++				end,
++				on_drag_leave = function()
++					local m = mark:peek()
++					if m and m.id == first.id then
++						mark:set(nil)
++					end
++				end,
++				on_drop = function(payload: any, e)
++					local id = payload.session
++					if is_primary(first.id) then
++						pin_at(id, first_pinned(id), false)
++					else
++						pin_at(id, first.id, e.local_x > e.w / 2)
++					end
++				end,
++				tile,
++				edge(first.id, false),
++				edge(first.id, true),
++			}
++		end
++
++		return ui.show(function(): boolean
++			return on_bots() and #tiles:get() > 0
++		end, ui.each(keys, function(key: string): Node
++			if key == HINT then
++				return hint()
++			end
++			for _, s in tiles:peek() do
++				if s.id == key then
++					return tile_of(s)
++				end
++			end
++			return ui.div {}
+ 		end, {
+-			key = function(s: Session): string
+-				return s.id
++			key = function(key: string): string
++				return key
+ 			end,
+ 			id = "bot-tiles",
+ 			direction = "row",
++			flex_wrap = true,
+ 			w_full = true,
+ 			shrink = 0,
+-			gap = "$space.1",
++			gap = ui.raw(TILE_GAP, "counted in each tile's width"),
+ 			pb = "$space.2",
++			drop_when = droppable,
++			on_drag_over = function()
++				local ids = keys:peek()
++				local last = ids[#ids]
++				mark:set(if last and last ~= HINT then { id = last, after = true } else nil)
++			end,
++			on_drag_leave = function()
++				mark:set(nil)
++			end,
++			on_drop = function(payload: any)
++				pin_at(payload.session, nil, true)
++			end,
+ 		}))
+ 	end
+ 
+diff --git a/apps/zgx/ui/tests/bot_tiles.test.luau b/apps/zgx/ui/tests/bot_tiles.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..1ca04edce1e1db59df314e03538c7e46fd602d4e
+--- /dev/null
++++ b/apps/zgx/ui/tests/bot_tiles.test.luau
+@@ -0,0 +1,162 @@
++local SIDE = "#sidebar"
++local TILES = "#bot-tiles"
++
++local function open(...: string): any
++	local app = mount("shell_fixture.luau")
++	app:resize(1200, 900)
++	app:frames(30)
++	app:command("fixture.bot_sidebar")
++	for _, extra in { ... } do
++		app:command(extra)
++	end
++	app:frames(30)
++	app:click('#sidebar-tabs >> role:radio "Bots"')
++	app:frames(30)
++	return app
++end
++
++local function tile(name: string): string
++	return `{TILES} >> role:button "{name}"`
++end
++
++local function row(name: string): string
++	return `{SIDE} >> role:button "{name}"`
++end
++
++local function rect(app: any, target: string): (number, number, number, number)
++	local x, y, w, h = app:tree(target):match("^%s*@%d+[^\n]- ([%-%d.]+),([%-%d.]+) ([%d.]+)x([%d.]+)")
++	return tonumber(x) :: number, tonumber(y) :: number, tonumber(w) :: number, tonumber(h) :: number
++end
++
++local function tiles(app: any): { string }
++	local out: { string } = {}
++	for line in app:tree(TILES):gmatch("[^\n]+") do
++		local name = line:match('^%s*@%d+ button "([^"]+)"')
++		if name and not table.find(out, name) then
++			table.insert(out, name)
++		end
++	end
++	return out
++end
++
++local function listed(app: any, name: string): boolean
++	local tile_lines = 0
++	for _ in app:tree(TILES):gmatch(`button "{name}"`) do
++		tile_lines += 1
++	end
++	local all = 0
++	for _ in app:tree(SIDE):gmatch(`button "{name}"`) do
++		all += 1
++	end
++	return all > tile_lines
++end
++
++local function sent(app: any): string?
++	local last: string? = nil
++	for call in (app:state("calls") or ""):gmatch("[^,]+") do
++		if call:sub(1, 6) == "place:" then
++			last = call
++		end
++	end
++	return last
++end
++
++local function pick(app: any, at: string, entry: string)
++	app:right_click(at)
++	app:frames(20)
++	app:click(`role:menuitem "{entry}"`)
++	app:frames(60)
++end
++
++test("the primary comes first with the main badge, and only it has one", function()
++	local app = open("fixture.bot_sidebar_pinned")
++	expect(table.concat(tiles(app), ",")).to_be("Atlas,Scout,Lint,Patchy,Ame")
++	expect(app:has(`{tile("Atlas")} >> .primary-badge`)).to_be(true)
++	expect(app:tree(`{tile("Atlas")} >> .primary-badge`)).to_contain('"main"')
++	expect(app:count(`{TILES} >> .primary-badge`)).to_be(1)
++end)
++
++test("tiles wrap onto a second row, each at least 76 wide, none spilling into the list", function()
++	local app = open("fixture.bot_sidebar_pinned")
++	local _, top = rect(app, tile("Atlas"))
++	local _, below = rect(app, tile("Patchy"))
++	expect(below > top).to_be(true)
++	for _, name in { "Atlas", "Scout", "Lint", "Patchy", "Ame" } do
++		local _, _, w = rect(app, tile(name))
++		expect(w >= 76).to_be(true)
++		expect(listed(app, name)).to_be(false)
++	end
++	expect(app:has(`{SIDE} >> role:button ~"more"`)).to_be(false)
++end)
++
++test("Pin to top adds the bot as the last tile and takes it out of the list; Unpin puts it back", function()
++	local app = open()
++	pick(app, row("Docs"), "Pin to top")
++	expect(table.concat(tiles(app), ",")).to_be("Atlas,Scout,Lint,Docs")
++	expect(listed(app, "Docs")).to_be(false)
++	expect(sent(app)).to_be("place:c2+c3+c7")
++	pick(app, tile("Docs"), "Unpin")
++	expect(table.concat(tiles(app), ",")).to_be("Atlas,Scout,Lint")
++	expect(listed(app, "Docs")).to_be(true)
++	expect(sent(app)).to_be("place:c2+c3")
++end)
++
++test("the primary's menu has no Pin or Unpin: it's always in the row", function()
++	local app = open()
++	app:right_click(tile("Atlas"))
++	app:frames(20)
++	expect(app:has('role:menuitem "Pin to top"')).to_be(false)
++	expect(app:has('role:menuitem "Unpin"')).to_be(false)
++end)
++
++test("a list row dragged onto the primary is pinned first after it, and the order is sent", function()
++	local app = open()
++	app:drag(row("Docs"), tile("Atlas"))
++	app:frames(60)
++	expect(table.concat(tiles(app), ",")).to_be("Atlas,Docs,Scout,Lint")
++	expect(listed(app, "Docs")).to_be(false)
++	expect(sent(app)).to_be("place:c7+c2+c3")
++end)
++
++test("a tile dragged onto the primary moves to the front of the pinned, and the order is sent", function()
++	local app = open()
++	app:drag(tile("Lint"), tile("Atlas"))
++	app:frames(60)
++	expect(table.concat(tiles(app), ",")).to_be("Atlas,Lint,Scout")
++	expect(sent(app)).to_be("place:c3+c2")
++end)
++
++test("the primary can't be dragged out of first place", function()
++	local app = open()
++	app:drag(tile("Atlas"), tile("Lint"))
++	app:frames(60)
++	expect(table.concat(tiles(app), ",")).to_be("Atlas,Scout,Lint")
++	expect(sent(app)).to_be_nil()
++end)
++
++test("a tile dragged onto the list is unpinned and listed again", function()
++	local app = open()
++	app:drag(tile("Scout"), row("Docs"))
++	app:frames(60)
++	expect(table.concat(tiles(app), ",")).to_be("Atlas,Lint")
++	expect(listed(app, "Scout")).to_be(true)
++	expect(sent(app)).to_be("place:c3")
++end)
++
++test("an unpinned primary shows only in the row, never in the list", function()
++	local app = open("fixture.bot_sidebar_unpinned")
++	expect(table.concat(tiles(app), ",")).to_be("Atlas")
++	expect(listed(app, "Atlas")).to_be(false)
++	expect(listed(app, "Scout")).to_be(true)
++end)
++
++test("with nothing pinned the row says Drag here to pin, and a row dropped there is pinned", function()
++	local app = open("fixture.bot_sidebar_unpinned")
++	expect(app:has(`{TILES} >> "Drag here to pin"`)).to_be(true)
++	app:drag(row("Docs"), `{TILES} >> "Drag here to pin"`)
++	app:frames(60)
++	expect(table.concat(tiles(app), ",")).to_be("Atlas,Docs")
++	expect(app:has(`{TILES} >> "Drag here to pin"`)).to_be(false)
++	expect(sent(app)).to_be("place:c7")
++end)
++
+diff --git a/apps/zgx/ui/tests/bots_sidebar.test.luau b/apps/zgx/ui/tests/bots_sidebar.test.luau
+index b88e16b68e563268f70c1172a6c3abc5ad009139..d6d92c80488dd7f201858f830b57bb34a48ac17d 100644
+--- a/apps/zgx/ui/tests/bots_sidebar.test.luau
++++ b/apps/zgx/ui/tests/bots_sidebar.test.luau
+@@ -81,20 +81,13 @@ test("the switch shows no numbers, only a dot on the side you're not on while so
+ 	expect(dotted(app, "Bots")).to_be(false)
+ end)
+ 
+-test("the tiles are the primary bot, then the pinned bots, three at most, and they're listed nowhere else", function()
++test("the tiles are the primary bot, then the pinned bots, and they're listed nowhere else", function()
+ 	local app = open()
+ 	side(app, "Bots")
+ 	expect(app:count(".bot-tile")).to_be(3)
+ 	expect(before(shown(app:tree(TILES)), "Atlas", "chief of staff", "Scout", "upstream", "Lint", "reviewer")).to_be(true)
+ 	local tree = shown(app:tree(SIDE))
+ 	expect(at(tree, "Atlas", (at(tree, "Atlas") :: number) + 1)).to_be_nil()
+-	app:right_click(row("Docs"))
+-	app:frames(20)
+-	app:click('role:menuitem "Pin to top"')
+-	app:frames(60)
+-	expect(app:count(".bot-tile")).to_be(3)
+-	expect(app:has(`{TILES} >> "Docs"`)).to_be(false)
+-	expect(at(shown(app:tree(SIDE)), "Docs") ~= nil).to_be(true)
+ end)
+ 
+ test("a tile opens its bot and stands selected", function()
+diff --git a/crates/engine/tests/bots_sync.rs b/crates/engine/tests/bots_sync.rs
+index 0758d04caefb86d388f65aa677ec4c1d72909740..cef1148d5653443850d78fb85ab14a6b43d1425e 100644
+--- a/crates/engine/tests/bots_sync.rs
++++ b/crates/engine/tests/bots_sync.rs
+@@ -383,6 +383,55 @@ async fn a_bot_hidden_marked_unread_or_pinned_on_one_device_is_so_on_the_other()
+     laptop.core.sessions.shutdown().await;
+ }
+ 
++fn pinned_order(device: &Device, bots: &[&str]) -> Vec<String> {
++    let pinned = device.core.workspace.sidebar_preferences_snapshot().pinned_session_ids;
++    pinned.into_iter().filter(|id| bots.contains(&id.as_str())).collect()
++}
++
++async fn change_pin(device: &Device, change: Value) {
++    let client = zeron_rpc::memory_client(device.core.rpc_service());
++    let call = json!({ "op": "changeSidebarPin", "change": change });
++    eventually_async("the pin change taken", || client.call(methods::MUTATE, call.clone())).await;
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn the_pinned_bots_order_set_by_pins_and_moves_reaches_the_other_device_and_outlives_a_restart() {
++    let room = MockRegistryServer::start().await;
++    let root = tempfile::tempdir().unwrap();
++    let desk = Device::new(root.path(), "desk", &room);
++    let laptop = Device::new(root.path(), "laptop", &room);
++    let mut ids = Vec::new();
++    for name in ["Atlas", "Scout", "Lint"] {
++        let made = desk.rpc(methods::CREATE_BOT, json!({ "name": name, "role": "" })).await;
++        ids.push(made["bot"]["chatId"].as_str().unwrap().to_owned());
++    }
++    let (atlas, scout, lint) = (ids[0].as_str(), ids[1].as_str(), ids[2].as_str());
++    let bots = [atlas, scout, lint];
++
++    change_pin(&desk, json!({ "action": "pin", "sessionId": atlas, "after": null, "before": null })).await;
++    change_pin(&desk, json!({ "action": "pin", "sessionId": scout, "after": atlas, "before": null })).await;
++    change_pin(&desk, json!({ "action": "pin", "sessionId": lint, "after": scout, "before": null })).await;
++    eventually("pinned in the order they were put", || pinned_order(&desk, &bots) == [atlas, scout, lint]).await;
++
++    change_pin(&desk, json!({ "action": "move", "sessionId": lint, "after": null, "before": atlas })).await;
++    eventually("Lint moved to the front on the desk", || pinned_order(&desk, &bots) == [lint, atlas, scout]).await;
++    eventually("the same order on the laptop", || pinned_order(&laptop, &bots) == [lint, atlas, scout]).await;
++
++    change_pin(&laptop, json!({ "action": "move", "sessionId": atlas, "after": scout, "before": null })).await;
++    eventually("Atlas moved last on the laptop", || pinned_order(&laptop, &bots) == [lint, scout, atlas]).await;
++    eventually("the laptop's move on the desk", || pinned_order(&desk, &bots) == [lint, scout, atlas]).await;
++
++    desk.core.sessions.shutdown().await;
++    drop(desk);
++    let desk = Device::new(root.path(), "desk", &room);
++    eventually("the order after the desk restarts", || pinned_order(&desk, &bots) == [lint, scout, atlas]).await;
++
++    change_pin(&desk, json!({ "action": "unpin", "sessionId": scout })).await;
++    eventually("Scout unpinned, the rest in order", || pinned_order(&laptop, &bots) == [lint, atlas]).await;
++    desk.core.sessions.shutdown().await;
++    laptop.core.sessions.shutdown().await;
++}
++
+ async fn eventually_async<T, E, F: std::future::Future<Output = Result<T, E>>>(what: &str, attempt: impl Fn() -> F) {
+     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+     while attempt().await.is_err() {
+-- 
+2.50.1
+
