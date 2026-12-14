@@ -1,0 +1,540 @@
+From d0b9d5bf37bf5b07be7b28c88f8b9d77912b62e9 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Mon, 14 Dec 2026 04:07:19 +0000
+Subject: [PATCH] Bots: file and page cards
+
+---
+ apps/zgx/src/chat.rs                     |  50 +++++++++++
+ apps/zgx/ui/chat_fixture.luau            |  25 ++++++
+ apps/zgx/ui/ds/handover.luau             | 109 +++++++++++++++++++++++
+ apps/zgx/ui/ds/locale_en.luau            |   3 +
+ apps/zgx/ui/ds/transcript.luau           |   9 ++
+ apps/zgx/ui/locales/en.json              |   5 ++
+ apps/zgx/ui/locales/zh-Hans.json         |   5 ++
+ apps/zgx/ui/tests/bot_handover.test.luau |  32 +++++++
+ crates/mcp/src/tools.rs                  |  41 +++++++++
+ crates/mcp/src/tools/handover.rs         |  93 +++++++++++++++++++
+ 10 files changed, 372 insertions(+)
+ create mode 100644 apps/zgx/ui/ds/handover.luau
+ create mode 100644 apps/zgx/ui/tests/bot_handover.test.luau
+ create mode 100644 crates/mcp/src/tools/handover.rs
+
+diff --git a/apps/zgx/src/chat.rs b/apps/zgx/src/chat.rs
+index 14530b92f914bd74243b0fad76ca39c3cc49aee1..164703c6c1e262bbe0b6b45375cc6a50cc54f1eb 100644
+--- a/apps/zgx/src/chat.rs
++++ b/apps/zgx/src/chat.rs
+@@ -6477,6 +6477,9 @@ fn own_card(part: &Json) -> Option<Value> {
+     }
+     let call = &part["call"];
+     let name = call["tool"].as_str().or(call["name"].as_str())?.rsplit("__").next()?;
++    if matches!(name, "share_file" | "share_page") {
++        return handed_over(part, name);
++    }
+     if !matches!(name, "schedule_task" | "ask_question" | "request_approval") {
+         return None;
+     }
+@@ -6503,6 +6506,28 @@ fn own_card(part: &Json) -> Option<Value> {
+     ]))
+ }
+ 
++fn handed_over(part: &Json, name: &str) -> Option<Value> {
++    let output = &part["output"];
++    let saved: Json = match output.as_str() {
++        Some(text) => serde_json::from_str(text).ok()?,
++        None => output.clone(),
++    };
++    let id = ("id", Value::from(part["id"].as_str().unwrap_or_default()));
++    if name == "share_page" {
++        let input = &part["call"]["input"];
++        let title = saved["page"].as_str()?;
++        let markdown = input["markdown"].as_str()?;
++        return Some(Value::record([id, ("kind", Value::from("bot_page")), ("title", Value::from(title)), ("markdown", Value::from(markdown))]));
++    }
++    Some(Value::record([
++        id,
++        ("kind", Value::from("bot_file")),
++        ("path", Value::from(saved["path"].as_str()?)),
++        ("name", Value::from(saved["name"].as_str()?)),
++        ("bytes", saved["bytes"].as_f64().map_or(Value::Nil, Value::from)),
++    ]))
++}
++
+ /// Tools whose output is what they show (a picture, a visual): drawn as
+ /// that output alone, never as a tool row, in no group, count or summary.
+ /// The images chat and the visuals chat share this rule.
+@@ -9996,6 +10021,31 @@ mod tests {
+         assert_eq!(kinds, ["tools"], "a call that failed is a tool row as any other");
+     }
+ 
++    #[test]
++    fn a_handed_over_file_or_page_is_its_card_in_place() {
++        let call = |id: &str, tool: &str, input: Json, output: Json, error: bool| {
++            json!({ "kind": "tool", "id": id, "resolved": true, "isError": error, "output": output.to_string(),
++                    "call": { "kind": "mcp", "server": "zeron", "tool": tool, "input": input } })
++        };
++        let reply = json!({ "id": "a1", "role": "assistant", "status": "complete", "parts": [
++            call("f1", "mcp__zeron__share_file", json!({ "path": "/work/atlas/out/nightly.log" }),
++                 json!({ "path": "out/nightly.log", "name": "nightly.log", "bytes": 188416 }), false),
++            call("g1", "share_page", json!({ "title": "Nightly health", "markdown": "## Week 50\n42 patches" }),
++                 json!({ "page": "Nightly health" }), false),
++            call("f2", "share_file", json!({ "path": "/tmp/stray.log" }), json!("/tmp/stray.log is outside your working folder"), true),
++        ] });
++        let shown = blocks(&reply);
++        let kinds: Vec<String> = shown.list().iter().map(|b| crate::auth::text(b.field("kind").unwrap())).collect();
++        assert_eq!(kinds, ["bot_file", "bot_page", "tools"], "a refused hand-over is a tool row");
++        let file = &shown.list()[0];
++        assert_eq!(file.field("path"), Some(&Value::from("out/nightly.log")));
++        assert_eq!(file.field("name"), Some(&Value::from("nightly.log")));
++        assert_eq!(file.field("bytes"), Some(&Value::from(188416.0)));
++        let page = &shown.list()[1];
++        assert_eq!(page.field("title"), Some(&Value::from("Nightly health")));
++        assert_eq!(page.field("markdown"), Some(&Value::from("## Week 50\n42 patches")));
++    }
++
+     #[test]
+     fn a_bots_question_or_approval_is_its_card_in_place() {
+         let call = |id: &str, tool: &str, output: Json| {
+diff --git a/apps/zgx/ui/chat_fixture.luau b/apps/zgx/ui/chat_fixture.luau
+index 839e01a0a7ae67005699187879aa0e38d36baf96..ee5e437871f4ebc6ac047b08e4f505f923e1572f 100644
+--- a/apps/zgx/ui/chat_fixture.luau
++++ b/apps/zgx/ui/chat_fixture.luau
+@@ -3047,6 +3047,31 @@ local function bot_turn(bot: boolean)
+ end
+ ui.command { id = "bot_turn", title = "A bot runs the tests", run = function() bot_turn(true) end }
+ ui.command { id = "bot_turn_not_a_bot", title = "A normal chat runs the tests", run = function() bot_turn(false) end }
++ui.command {
++	id = "bot_handover",
++	title = "Atlas, in /work/atlas, hands over the nightly log and a report",
++	run = function()
++		local bots = require("@account/bots") :: any
++		bots.now:set({ { chatId = "s1", name = "Atlas", role = "", createdAt = 1, color = "violet" } })
++		local s = table.clone(store.session:peek() or {})
++		s.cwd = "/work/atlas"
++		store.session:set(s)
++		local report = "Seven nightlies from 7 to 13 December.\n\n| Patches | Dropped | Shipped |\n| --- | --- | --- |\n| 42 | 1 | 6/7 |\n\n## Dropped\n\n- **0056** feed-url"
++		store.messages:push { id = "ho-q", role = "user", text = "How were the nightlies this week?", copy = "How were the nightlies this week?" }
++		store.messages:push {
++			id = "ho-a",
++			role = "assistant",
++			model = "Opus",
++			text = "",
++			copy = "Here's the week.",
++			blocks = {
++				{ id = "ho-t", kind = "text", text = "Here's the week." },
++				{ id = "ho-f", kind = "bot_file", path = "out/nightly-202612131930.log", name = "nightly-202612131930.log", bytes = 188416 },
++				{ id = "ho-p", kind = "bot_page", title = "Nightly health · week 50", markdown = report },
++			},
++		}
++	end,
++}
+ ui.command {
+ 	id = "bot_turn_done",
+ 	title = "The bot asks Lint, hears back, and finishes",
+diff --git a/apps/zgx/ui/ds/handover.luau b/apps/zgx/ui/ds/handover.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..68cd2c2485d3e41090f41622db121ab47482c5cd
+--- /dev/null
++++ b/apps/zgx/ui/ds/handover.luau
+@@ -0,0 +1,109 @@
++local FileIcon = require("@self/file_icons")
++local Icon = require("@self/icon")
++local Markdown = require("@self/markdown")
++local control = require("@self/control")
++local locale = require("@self/locale")
++
++local M = {}
++
++local function size(n: number): string
++	if n < 1024 then
++		return locale.s("ds.handover.bytes", { n = tostring(n) })
++	elseif n < 1024 * 1024 then
++		return string.format("%.0f KB", n / 1024)
++	elseif n < 1024 * 1024 * 1024 then
++		local mb = n / (1024 * 1024)
++		return if mb < 10 then string.format("%.1f MB", mb) else string.format("%.0f MB", mb)
++	end
++	return string.format("%.1f GB", n / (1024 * 1024 * 1024))
++end
++
++local function about(name: string, bytes: number?): string
++	local kind = string.match(name, "%.([%w]+)$")
++	local parts = {}
++	if kind then
++		table.insert(parts, string.upper(kind))
++	end
++	if bytes then
++		table.insert(parts, size(bytes))
++	end
++	return table.concat(parts, " · ")
++end
++
++local function link(path: string): string
++	return "zeron-file:" .. string.gsub(path, "[^%w%-%._~/]", function(c: string): string
++		return string.format("%%%02X", string.byte(c))
++	end)
++end
++
++local CARD = {
++	w_full = true,
++	max_w = "85%",
++	rounded = "$radius.xl",
++	bg = "$zeron.prose.bubble.bg",
++}
++
++M.FileCard = ui.component(function(props: { path: string, name: string, bytes: number?, open_link: ((target: string) -> ())? }): Node
++	local meta = about(props.name, props.bytes)
++	return ui.button {
++		class = "bot-file",
++		label = locale.s("ds.handover.open_file", { name = props.name }),
++		w_full = true,
++		max_w = CARD.max_w,
++		rounded = CARD.rounded,
++		bg = CARD.bg,
++		px = "$space.4",
++		py = "$space.3",
++		gap = "$space.3",
++		items = "center",
++		cursor = "pointer",
++		hover = { bg = "$zeron.secondary.hover" },
++		focus = control.ring,
++		on_click = function()
++			if props.open_link then
++				props.open_link(link(props.path))
++			end
++		end,
++		ui.row {
++			w = 40,
++			h = 40,
++			shrink = 0,
++			items = "center",
++			justify = "center",
++			rounded = "$radius.md",
++			bg = "$zeron.secondary.hover",
++			FileIcon { name = props.name, size = 20 },
++		},
++		ui.column {
++			grow = 1,
++			min_w = 0,
++			ui.text { props.name, literal = true, truncate = true, color = "$text.primary" },
++			if meta ~= "" then ui.text { meta, literal = true, truncate = true, text_size = "$font.size.sm", color = "$text.secondary" } else nil,
++		},
++		Icon { name = "arrow-up-right", size = 16, color = "$text.secondary" },
++	}
++end)
++
++M.PageCard = ui.component(function(props: {
++	title: string,
++	markdown: string,
++	open: ((target: string) -> ())?,
++	link_menu: ((target: string) -> any)?,
++}): Node
++	return ui.column {
++		class = "bot-page",
++		role = "group",
++		label = locale.s("ds.handover.page", { title = props.title }),
++		w_full = true,
++		max_w = CARD.max_w,
++		rounded = CARD.rounded,
++		bg = CARD.bg,
++		px = "$space.5",
++		py = "$space.4",
++		gap = "$space.3",
++		ui.text { props.title, literal = true, wrap = true, text_size = "$font.size.xl", weight = "$font.weight.semibold", color = "$text.primary" },
++		Markdown { text = props.markdown, open = props.open, link_menu = props.link_menu },
++	}
++end)
++
++return M
+diff --git a/apps/zgx/ui/ds/locale_en.luau b/apps/zgx/ui/ds/locale_en.luau
+index 9a5b6fc6db363ab9b8c7737c788c9b0a58daef81..c9df913869d6cb3f02cd24b50e50aab6430d6516 100644
+--- a/apps/zgx/ui/ds/locale_en.luau
++++ b/apps/zgx/ui/ds/locale_en.luau
+@@ -633,6 +633,9 @@ return {
+ 	["ds.bot_chat.tests_of"] = "{passed} of {total}",
+ 	["ds.bot_chat.tests_failed_of"] = "{failed} of {total} failed",
+ 	["ds.bot_chat.more_files"] = "{n} more files",
++	["ds.handover.open_file"] = "Open {name}",
++	["ds.handover.page"] = "Page: {title}",
++	["ds.handover.bytes"] = "{n} B",
+ 	["ds.transcript.group_answering"] = "{name} is answering…",
+ 	["ds.transcript.group_wrapping_up"] = "{name} is wrapping up…",
+ 	["ds.transcript.group_seat_speaking"] = "{name}, answering",
+diff --git a/apps/zgx/ui/ds/transcript.luau b/apps/zgx/ui/ds/transcript.luau
+index 032dd0b27241a3d662c9e526c9b4ac4e5677658d..6a7b35562accc54841e2a3fa7596c19315394b59 100644
+--- a/apps/zgx/ui/ds/transcript.luau
++++ b/apps/zgx/ui/ds/transcript.luau
+@@ -44,6 +44,7 @@
+ local opened_at = 0
+ local Icon = require("@self/icon")
+ local Markdown = require("@self/markdown")
++local Handover = require("@self/handover")
+ local Character = require("@self/character")
+ local CharacterView = require("@self/character_view")
+ local GroupRoom = require("@self/group_room")
+@@ -1390,6 +1391,14 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message,
+ 		if b.kind == "bot_card" then
+ 			return if view and view.bot_card then view.bot_card((b :: any).card) else ui.div {}
+ 		end
++		if b.kind == "bot_file" then
++			local file = b :: any
++			return Handover.FileCard { path = file.path, name = file.name, bytes = file.bytes, open_link = if view then view.open else nil }
++		end
++		if b.kind == "bot_page" then
++			local page = b :: any
++			return Handover.PageCard { title = page.title, markdown = page.markdown, open = if view then view.open else nil, link_menu = if view then view.link_menu else nil }
++		end
+ 		if b.kind == "scheduled_task" then
+ 			local card = b :: any
+ 			local function routine(): string?
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 8b1623c373c6e723e329debcae5c2ced35dc9e12..06abb0a305a27b85f1dd9ca4406d8e0ee6cb9343 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -1247,6 +1247,11 @@
+         "attachments": "No attachments match “{q}”"
+       },
+       "placeholder": "Search files, chats, attachments"
++    },
++    "handover": {
++      "open_file": "Open {name}",
++      "page": "Page: {title}",
++      "bytes": "{n} B"
+     }
+   },
+   "settings": {
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index 7855fb3278c0aba06a4fc93fcf528d8eb289801c..79195855b585ebe012226350b0cfd06165111dc3 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -1247,6 +1247,11 @@
+         "attachments": "没有与“{q}”匹配的附件"
+       },
+       "placeholder": "搜索文件、对话和附件"
++    },
++    "handover": {
++      "open_file": "打开 {name}",
++      "page": "页面：{title}",
++      "bytes": "{n} B"
+     }
+   },
+   "settings": {
+diff --git a/apps/zgx/ui/tests/bot_handover.test.luau b/apps/zgx/ui/tests/bot_handover.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..66a7da67ae3ef6aefcacb8c48bf3f1336e4fcd25
+--- /dev/null
++++ b/apps/zgx/ui/tests/bot_handover.test.luau
+@@ -0,0 +1,32 @@
++local function handed_over(): any
++	local app = mount("chat_fixture.luau")
++	app:resize(1200, 900)
++	app:frames(30)
++	app:command("bot_handover")
++	app:frames(60)
++	return app
++end
++
++test("a bot's file card names the file and what it is, and opens it in the chat's files", function()
++	local app = handed_over()
++	local card = app:tree(".bot-file")
++	expect(card).to_contain("nightly-202612131930.log")
++	expect(card).to_contain("LOG · 184 KB")
++	app:click(".bot-file")
++	app:frames(20)
++	expect(app:state("calls")).to_contain("open_file:s1:out/nightly-202612131930.log")
++end)
++
++test("a bot's page card draws its report in place", function()
++	local app = handed_over()
++	local page = app:tree(".bot-page")
++	expect(page).to_contain("Nightly health · week 50")
++	expect(page).to_contain("Seven nightlies from 7 to 13 December.")
++	expect(page).to_contain("Shipped")
++	expect(page).to_contain("6/7")
++	expect(page).to_contain("Dropped")
++	expect(page).to_contain("0056")
++	expect(page).never.to_contain("## Dropped")
++	expect(page).never.to_contain("| ---")
++	expect(page).never.to_contain("**0056**")
++end)
+diff --git a/crates/mcp/src/tools.rs b/crates/mcp/src/tools.rs
+index 24cf5f8c77ea3b462b5e7ebc84395a72c964ac2a..5a3017fec5d1fa4f81422e5876c4e05e93958d6e 100644
+--- a/crates/mcp/src/tools.rs
++++ b/crates/mcp/src/tools.rs
+@@ -25,6 +25,7 @@ use crate::zeron::{Delegation, HarnessInfo, TranscriptFollow, TranscriptView, Tu
+ mod cards;
+ mod commands;
+ mod delegation;
++mod handover;
+ mod mcp_servers;
+ mod plugins;
+ mod scheduled;
+@@ -346,6 +347,7 @@ fn catalog() -> Vec<ToolDef> {
+     tools.extend(plugins::catalog());
+     tools.extend(scheduled::catalog());
+     tools.extend(cards::catalog());
++    tools.extend(handover::catalog());
+     tools.push(search::catalog());
+     tools.extend(themes::catalog());
+     tools.extend(commands::catalog());
+@@ -945,6 +947,7 @@ impl Tools {
+             .into_iter()
+             .filter(|tool| match tool.name {
+                 SHOW_VISUAL | SHOW_IMAGE | REPORT => in_chat,
++                name if handover::NAMES.contains(&name) => in_chat,
+                 WAIT_ON_BACKGROUND => waits,
+                 _ => true,
+             })
+@@ -1012,6 +1015,9 @@ impl Tools {
+             tool if cards::NAMES.contains(&tool) => {
+                 return self.cards(tool, args).await;
+             }
++            tool if handover::NAMES.contains(&tool) => {
++                return self.handover(tool, args).await;
++            }
+             theme if themes::NAMES.contains(&theme) => {
+                 return self.themes(theme, args).await;
+             }
+@@ -2599,6 +2605,41 @@ mod tests {
+         assert_eq!(params["script"], "return ui.text 'chart'");
+     }
+ 
++    #[tokio::test]
++    async fn a_chat_hands_over_a_file_in_its_folder_and_a_page() {
++        let world = Arc::new(World::default());
++        let outside_chat = tools(world.clone(), Origin::default());
++        assert!(!outside_chat.has("share_file") && !outside_chat.has("share_page"));
++        let chat = tools(world, Origin { chat_id: Some("chat-alpha-1".into()), ..Default::default() });
++        assert!(chat.has("share_file") && chat.has("share_page"));
++
++        let folder = tempfile::tempdir_in(".").unwrap();
++        std::fs::create_dir(folder.path().join("out")).unwrap();
++        std::fs::write(folder.path().join("out/nightly.log"), vec![b'x'; 1500]).unwrap();
++        let name = folder.path().file_name().unwrap().to_string_lossy().into_owned();
++        for path in [format!("{name}/out/nightly.log"), folder.path().join("out/nightly.log").canonicalize().unwrap().to_string_lossy().into_owned()] {
++            let shared = chat.call("share_file", json!({ "path": path })).await.unwrap();
++            assert_eq!(shared["path"], format!("{name}/out/nightly.log"), "relative to the working folder: {path}");
++            assert_eq!(shared["name"], "nightly.log");
++            assert_eq!(shared["bytes"], 1500);
++        }
++
++        let elsewhere = tempfile::tempdir().unwrap();
++        let stray = elsewhere.path().join("stray.log");
++        std::fs::write(&stray, b"x").unwrap();
++        let refused = chat.call("share_file", json!({ "path": stray.to_string_lossy() })).await.unwrap_err();
++        assert!(refused.contains("outside your working folder"), "{refused}");
++        let missing = chat.call("share_file", json!({ "path": format!("{name}/gone.log") })).await.unwrap_err();
++        assert!(missing.contains("can't read"), "{missing}");
++        let folder_itself = chat.call("share_file", json!({ "path": name })).await.unwrap_err();
++        assert!(folder_itself.contains("is not a file"), "{folder_itself}");
++
++        let page = chat.call("share_page", json!({ "title": "Nightly health", "markdown": "# Week 50\n42 patches" })).await.unwrap();
++        assert_eq!(page["page"], "Nightly health");
++        assert!(chat.call("share_page", json!({ "title": "Nightly health", "markdown": " " })).await.is_err());
++        assert!(chat.call("share_page", json!({ "markdown": "# Week 50" })).await.is_err());
++    }
++
+     #[tokio::test]
+     async fn show_image_sends_the_file_only_from_inside_a_chat() {
+         use base64::Engine as _;
+diff --git a/crates/mcp/src/tools/handover.rs b/crates/mcp/src/tools/handover.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..eabed133f592c1720a3f83161764e7d00ab1f739
+--- /dev/null
++++ b/crates/mcp/src/tools/handover.rs
+@@ -0,0 +1,93 @@
++use std::path::{Component, Path};
++
++use serde_json::{Value, json};
++
++use super::{ToolDef, Tools};
++
++pub(super) const SHARE_FILE: &str = "share_file";
++pub(super) const SHARE_PAGE: &str = "share_page";
++
++pub(super) const NAMES: [&str; 2] = [SHARE_FILE, SHARE_PAGE];
++
++const FILE_DESCRIPTION: &str = "\
++Hand the person a file you made (a log, a report, an export) as a card in this chat that opens it. The file \
++must be inside your working folder. Nothing waits on them: carry on. Don't paste the file into your reply.";
++
++const PAGE_DESCRIPTION: &str = "\
++Hand the person a page: a report in markdown (headings, lists, tables), drawn in full as a card in this chat. \
++Use it for a result worth reading on its own (a summary of a run, a review, a plan). Nothing waits on them: \
++carry on. Don't repeat the page in your reply.";
++
++pub(super) fn catalog() -> Vec<ToolDef> {
++    let text = |what: &str| json!({ "type": "string", "description": what });
++    vec![
++        ToolDef {
++            name: SHARE_FILE,
++            description: FILE_DESCRIPTION,
++            input_schema: json!({
++                "type": "object",
++                "properties": { "path": text("The file, relative to your working folder or absolute inside it.") },
++                "required": ["path"]
++            }),
++        },
++        ToolDef {
++            name: SHARE_PAGE,
++            description: PAGE_DESCRIPTION,
++            input_schema: json!({
++                "type": "object",
++                "properties": {
++                    "title": text("The page's title, a few words."),
++                    "markdown": text("The page, in markdown.")
++                },
++                "required": ["title", "markdown"]
++            }),
++        },
++    ]
++}
++
++impl Tools {
++    pub(super) async fn handover(&self, tool: &str, args: Value) -> Result<Value, String> {
++        if self.zeron.origin().chat_id.is_none() {
++            return Err(format!("{tool} only works from an agent Zeron launched in a chat"));
++        }
++        let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty());
++        if tool == SHARE_PAGE {
++            let title = text("title").ok_or("A page needs a title")?;
++            text("markdown").ok_or("A page needs its markdown")?;
++            return Ok(json!({
++                "page": title,
++                "message": "Shown to the person as a page in this chat. Don't repeat it in your reply.",
++            }));
++        }
++        let path = text("path").ok_or("Say which file")?;
++        let (relative, bytes) = in_working_folder(path).await?;
++        let name = Path::new(&relative).file_name().map_or_else(|| relative.clone(), |n| n.to_string_lossy().into_owned());
++        Ok(json!({
++            "path": relative,
++            "name": name,
++            "bytes": bytes,
++            "message": "Shown to the person as a file card in this chat that opens it.",
++        }))
++    }
++}
++
++async fn in_working_folder(path: &str) -> Result<(String, u64), String> {
++    let unreadable = |_| format!("can't read {path}");
++    let root = tokio::fs::canonicalize(".").await.map_err(unreadable)?;
++    let file = tokio::fs::canonicalize(path).await.map_err(unreadable)?;
++    let metadata = tokio::fs::metadata(&file).await.map_err(unreadable)?;
++    if !metadata.is_file() {
++        return Err(format!("{path} is not a file"));
++    }
++    let inside = file
++        .strip_prefix(&root)
++        .map_err(|_| format!("{path} is outside your working folder ({}): copy it in first", root.display()))?;
++    let parts: Vec<String> = inside
++        .components()
++        .filter_map(|c| match c {
++            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
++            _ => None,
++        })
++        .collect();
++    Ok((parts.join("/"), metadata.len()))
++}
+-- 
+2.50.1
+
