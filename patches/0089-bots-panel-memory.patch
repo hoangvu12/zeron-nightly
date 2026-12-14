@@ -1,0 +1,926 @@
+From 775e58aacdc321f6459f394353c34775c9731568 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hoangvu12@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 21:56:23 +0000
+Subject: [PATCH] Bots: bot panel Memory tab
+
+---
+ apps/zgx/src/bots.rs                       |   8 +
+ apps/zgx/src/plugins/preview.rs            |   1 +
+ apps/zgx/ui/account/bots.luau              |  18 ++
+ apps/zgx/ui/bots_stub.luau                 |  45 ++++
+ apps/zgx/ui/locales/en.json                |  16 +-
+ apps/zgx/ui/locales/zh-Hans.json           |  16 +-
+ apps/zgx/ui/screens/bots/memory.luau       | 282 +++++++++++++++++++++
+ apps/zgx/ui/screens/bots/panel.luau        |  20 +-
+ apps/zgx/ui/tests/bot_memory_tab.test.luau |  65 +++++
+ crates/engine/src/bot_memory_tab.rs        | 173 +++++++++++++
+ crates/engine/src/lib.rs                   |   1 +
+ crates/engine/src/rpc.rs                   |  10 +
+ crates/engine/tests/bot_memory.rs          |  71 ++++++
+ crates/rpc/src/lib.rs                      |   3 +
+ 14 files changed, 721 insertions(+), 8 deletions(-)
+ create mode 100644 apps/zgx/ui/screens/bots/memory.luau
+ create mode 100644 apps/zgx/ui/tests/bot_memory_tab.test.luau
+ create mode 100644 crates/engine/src/bot_memory_tab.rs
+
+diff --git a/apps/zgx/src/bots.rs b/apps/zgx/src/bots.rs
+index 85202d18210214a3f99dc992b0643047c8b55518..de6d66d2478647f27b1f644ef3536f30a65b241d 100644
+--- a/apps/zgx/src/bots.rs
++++ b/apps/zgx/src/bots.rs
+@@ -13,6 +13,11 @@
+ //!                                           work to, from its host's delegated tasks
+ //!   bots.set_primary { chatId }             `{ bot }`
+ //!   bots.edit { chatId, name?, title?, role?, notifications?, deviceId? }
++//!   bots.memory { chatId, targetDeviceId? } the bot's memory as its host's checkout has it:
++//!                                           `{ repo, folder, index, files, commits }`
++//!   bots.memory_file { chatId, path, targetDeviceId? }  `{ path, content }`
++//!   bots.edit_memory { chatId, path, content, targetDeviceId? }
++//!                                           committed and pushed; `bots.memory`'s reply
+ //!   bots.set_up_memory { remote? }          `{ memory }`, the owner's approval of the
+ //!                                           memory repo (no remote: create it on GitHub)
+ 
+@@ -79,6 +84,9 @@ pub fn install(host: &ScriptHost) {
+     change(host, "bots.delete_section", "DeleteBotSection", || refuse("bots.delete_section"));
+     change(host, "bots.set_primary", "SetPrimaryBot", || refuse("bots.set_primary"));
+     change(host, "bots.edit", "EditBot", || refuse("bots.edit"));
++    host.async_action("bots.memory", |arg| on("BotMemory", arg));
++    host.async_action("bots.memory_file", |arg| on("ReadBotMemoryFile", arg));
++    change(host, "bots.edit_memory", "EditBotMemoryFile", || refuse("bots.edit_memory"));
+ }
+ 
+ #[cfg(test)]
+diff --git a/apps/zgx/src/plugins/preview.rs b/apps/zgx/src/plugins/preview.rs
+index a2b1f72771123dde2dd8ccf05535fff131938ee2..e07f70a57e60932addfc3c956a935e9e691e88b3 100644
+--- a/apps/zgx/src/plugins/preview.rs
++++ b/apps/zgx/src/plugins/preview.rs
+@@ -106,6 +106,7 @@ pub const BLOCKED: &[&str] = &[
+     "bots.rename_section",
+     "bots.delete_section",
+     "bots.set_primary",
++    "bots.edit_memory",
+     "groups.create",
+     "bots.edit",
+     "bots.set_up_memory",
+diff --git a/apps/zgx/ui/account/bots.luau b/apps/zgx/ui/account/bots.luau
+index 554a7c957027f866eb9b291812b9c317baa5f2eb..f38ebd41b2a74b4cb625bfc8d01ff67fcbc53c59 100644
+--- a/apps/zgx/ui/account/bots.luau
++++ b/apps/zgx/ui/account/bots.luau
+@@ -20,6 +20,12 @@
+ --   bots.workers:get()                 { [chatId] = Worker }: the chats a bot
+ --                                      handed work to, as its engine keeps them
+ --   bots.read_workers(chat, device)    read bot `chat`'s workers again
++--   bots.read_memory(chat, device)     a promise of bot `chat`'s memory: { repo,
++--                                      folder, index = { lines, cap, entries },
++--                                      files, commits }, from its host `device`
++--   bots.memory_file(chat, device, path)  a promise of { path, content }
++--   bots.edit_memory(chat, device, path, content)  committed and pushed: a
++--                                      promise of the memory as read_memory's
+ --   bots.memory:get()                  the memory repo's URL, nil until the owner sets it up
+ --   bots.set_up_memory(remote)         the owner's approval: a promise; "" creates
+ --                                      the private zeron-bot-memory on GitHub
+@@ -57,6 +63,18 @@ function M.watch()
+ 	ui.every(5000, M.refresh)
+ end
+ 
++function M.read_memory(chat: string, device: string?): any
++	return ui.call("bots.memory", { chatId = chat, targetDeviceId = device })
++end
++
++function M.memory_file(chat: string, device: string?, path: string): any
++	return ui.call("bots.memory_file", { chatId = chat, targetDeviceId = device, path = path })
++end
++
++function M.edit_memory(chat: string, device: string?, path: string, content: string): any
++	return ui.call("bots.edit_memory", { chatId = chat, targetDeviceId = device, path = path, content = content })
++end
++
+ function M.read_workers(chat: string, device: string?)
+ 	ui.call("bots.workers", { chatId = chat, targetDeviceId = device }):after(function(reply: any)
+ 		if type(reply) ~= "table" then
+diff --git a/apps/zgx/ui/bots_stub.luau b/apps/zgx/ui/bots_stub.luau
+index 193c68efb7adac97bec411856b0ee779769cd2ac..ad23f7db1395032031fd823fb2cec5b1b3ac18e0 100644
+--- a/apps/zgx/ui/bots_stub.luau
++++ b/apps/zgx/ui/bots_stub.luau
+@@ -161,3 +161,48 @@ ui.command {
+ 		section_of("b2", "ops")
+ 	end,
+ }
++
++local memory_files: { [string]: string } = {
++	["MEMORY.md"] = "- Commit messages are one line. [source: chat; added: 2026-12-02]\n- Nightly runs 19:30 UTC. [[nightly/schedule.md]] [source: routine; added: 2026-12-09]\n",
++	["nightly/schedule.md"] = "Nightly runs at 19:30 UTC.\n",
++}
++local memory_commits = {
++	{ subject = "add: 0056 broke on feed_url rename", author = "Patchy's worker", at = os.time() - 120 },
++}
++
++local function memory_now(): any
++	return {
++		repo = "zeron-bot-memory",
++		folder = "scout",
++		index = {
++			lines = 2,
++			cap = 200,
++			entries = {
++				{ text = "Commit messages are one line.", source = "chat", added = "2026-12-02", links = {} },
++				{ text = "Nightly runs 19:30 UTC.", source = "routine", added = "2026-12-09", links = { "nightly/schedule.md" } },
++			},
++		},
++		files = { { path = "nightly/schedule.md", lines = 1 } },
++		commits = table.clone(memory_commits),
++	}
++end
++
++bots.read_memory = function(): any
++	return answered(memory_now())
++end
++bots.memory_file = function(_chat: string, _device: string?, path: string): any
++	return answered({ path = path, content = memory_files[path] })
++end
++bots.edit_memory = function(chat: string, _device: string?, path: string, content: string): any
++	note(`edit_memory:{chat}:{path}:{content}`)
++	memory_files[path] = content
++	table.insert(memory_commits, 1, { subject = `edit: scout/{path}`, author = "Owner", at = os.time() })
++	return answered(memory_now())
++end
++
++ui.command {
++	id = "fixture.bot_memory",
++	run = function()
++		bots.memory:set("https://github.com/ada/zeron-bot-memory")
++	end,
++}
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 8d38fa1ad7eecc5d71a4f35b0977b2a422cdcccc..b5fe8d3a0af65fa382664d2c08063a05f52068dc 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -4576,7 +4576,21 @@
+     "home_device": "Home device",
+     "model": "Model",
+     "notifications": "Notifications",
+-    "couldnt_save": "Couldn't save the bot"
++    "couldnt_save": "Couldn't save the bot",
++    "memory": {
++      "tab": "Memory",
++      "source": "source: {source}",
++      "index_lines": "{n} / {cap} lines",
++      "lines": "{n, plural, one {# line} other {# lines}}",
++      "empty": "Nothing remembered yet",
++      "recent_commits": "Recent commits",
++      "no_commits": "No memory commits yet",
++      "edit": "Edit",
++      "cancel": "Cancel",
++      "not_set_up": "Bot memory isn't set up yet. Set it up in Settings › Bots.",
++      "couldnt_read": "Couldn't read the bot's memory",
++      "couldnt_save": "Couldn't save the memory file"
++    }
+   },
+   "groups": {
+     "new_title": "New group chat",
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index bd2a89df481d341348dfde45ea09794a88a3bd2c..96fcdcae39d6aacfa08a044557ef16099669ce55 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -4576,7 +4576,21 @@
+     "home_device": "所在设备",
+     "model": "模型",
+     "notifications": "通知",
+-    "couldnt_save": "无法保存机器人"
++    "couldnt_save": "无法保存机器人",
++    "memory": {
++      "tab": "记忆",
++      "source": "来源：{source}",
++      "index_lines": "{n} / {cap} 行",
++      "lines": "{n} 行",
++      "empty": "还没有记住任何内容",
++      "recent_commits": "最近的提交",
++      "no_commits": "还没有记忆提交",
++      "edit": "编辑",
++      "cancel": "取消",
++      "not_set_up": "机器人记忆尚未设置。请在 设置 › 机器人 中设置。",
++      "couldnt_read": "无法读取机器人的记忆",
++      "couldnt_save": "无法保存记忆文件"
++    }
+   },
+   "groups": {
+     "new_title": "新建群聊",
+diff --git a/apps/zgx/ui/screens/bots/memory.luau b/apps/zgx/ui/screens/bots/memory.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..2a250c1ac48ea277cefc3b8859331748d614ef10
+--- /dev/null
++++ b/apps/zgx/ui/screens/bots/memory.luau
+@@ -0,0 +1,282 @@
++--   Memory { chat }   a bot's memory as its host's checkout has it: MEMORY.md's
++--                     entries, its topic files and recent commits; a file
++--                     opens in place and can be edited, committed and pushed
++
++local ds = require("@ds")
++local locale = require("@ds/locale")
++local bots = require("@account/bots")
++local sessions = require("@account/sessions")
++
++local M = {}
++
++type Entry = { text: string, source: string?, added: string?, links: { string } }
++type Memory = {
++	repo: string,
++	folder: string,
++	index: { lines: number, cap: number, entries: { Entry } },
++	files: { { path: string, lines: number } },
++	commits: { { subject: string, author: string, at: number } },
++}
++
++local INDEX = "MEMORY.md"
++
++local function device_of(chat_id: string): string?
++	for _, chat in sessions.now:peek().chats or {} do
++		if chat.id == chat_id then
++			return chat.device
++		end
++	end
++	return nil
++end
++
++local function failed(key: string, err: any)
++	ds.toast.show {
++		title = locale.s(key),
++		body = if type(err) == "table" then err.message else tostring(err),
++		tone = "danger",
++	}
++end
++
++local function heading(key: string): Node
++	return ui.text { ui.t(key), text_size = "$font.size.sm", weight = "$font.weight.medium", color = "$text.secondary" }
++end
++
++local function entry_line(entry: Entry): string
++	local parts = {}
++	for _, link in entry.links do
++		table.insert(parts, link)
++	end
++	if entry.source then
++		table.insert(parts, locale.s("bots.memory.source", { source = entry.source }))
++	end
++	if entry.added then
++		table.insert(parts, entry.added)
++	end
++	return table.concat(parts, " · ")
++end
++
++local function Overview(memory: Memory, open: (path: string) -> ()): Node
++	local index = {
++		ds.Settings.Row {
++			icon = "document",
++			label = INDEX,
++			value = locale.s("bots.memory.index_lines", { n = memory.index.lines, cap = memory.index.cap }),
++			on_click = function()
++				open(INDEX)
++			end,
++		},
++	}
++	for _, entry in memory.index.entries do
++		local link = entry.links[1]
++		table.insert(
++			index,
++			ds.Settings.Row {
++				label = entry.text,
++				description = entry_line(entry),
++				on_click = if link
++					then function()
++						open(link)
++					end
++					else nil,
++			}
++		)
++	end
++	if #memory.index.entries == 0 then
++		table.insert(index, ds.Settings.Row { label = ui.t("bots.memory.empty") })
++	end
++
++	local files = {}
++	for _, file in memory.files do
++		table.insert(
++			files,
++			ds.Settings.Row {
++				icon = "document",
++				label = file.path,
++				value = locale.s("bots.memory.lines", { n = file.lines }),
++				on_click = function()
++					open(file.path)
++				end,
++			}
++		)
++	end
++
++	local commits = {}
++	for _, commit in memory.commits do
++		table.insert(
++			commits,
++			ds.Settings.Row {
++				icon = "git-commit",
++				label = commit.subject,
++				description = commit.author,
++				control = ui.text {
++					locale.ago_short(os.time() - commit.at),
++					text_size = "$font.size.sm",
++					color = "$text.secondary",
++				},
++			}
++		)
++	end
++
++	return ui.column {
++		w_full = true,
++		gap = "$space.3",
++		ui.row {
++			w_full = true,
++			gap = "$space.1",
++			items = "center",
++			ds.Icon { name = "folder-with-files", size = 14 },
++			ui.text { `{memory.repo} / {memory.folder}`, font = "$font.mono", text_size = "$font.size.sm", color = "$text.secondary" },
++		},
++		ds.Settings.Group(index),
++		if #files > 0 then ds.Settings.Group(files) else ui.div {},
++		heading("bots.memory.recent_commits"),
++		if #commits > 0 then ds.Settings.Group(commits) else ui.text { ui.t("bots.memory.no_commits"), color = "$text.secondary" },
++	}
++end
++
++local File = ui.component(function(props: { chat: string, path: string, back: () -> (), saved: (Memory) -> () }): Node
++	local content = ui.use_state(nil :: string?)
++	local draft = ui.use_state("")
++	local editing = ui.use_state(false)
++	local saving = ui.use_state(false)
++
++	ui.on_mount(function()
++		bots.memory_file(props.chat, device_of(props.chat), props.path):after(function(reply: any)
++			content:set(reply.content)
++		end, function(err: any)
++			failed("bots.memory.couldnt_read", err)
++			props.back()
++		end)
++	end)
++
++	local function save()
++		saving:set(true)
++		local text = draft:peek()
++		bots.edit_memory(props.chat, device_of(props.chat), props.path, text):after(function(memory: any)
++			saving:set(false)
++			content:set(text)
++			editing:set(false)
++			props.saved(memory)
++		end, function(err: any)
++			saving:set(false)
++			failed("bots.memory.couldnt_save", err)
++		end)
++	end
++
++	return ui.column {
++		id = "bot-memory-file",
++		w_full = true,
++		gap = "$space.3",
++		ui.row {
++			w_full = true,
++			gap = "$space.2",
++			items = "center",
++			ds.IconButton { icon = "arrow-left", label = ui.t("bots.back"), tooltip = locale.s("bots.back"), size = "sm", on_click = props.back },
++			ui.text { props.path, font = "$font.mono", text_size = "$font.size.sm", grow = 1, min_w = 0 },
++			ui.presence(function(): boolean
++				return editing:get()
++			end, function(on: boolean): Node
++				if on then
++					return ui.row {
++						gap = "$space.2",
++						ds.Button { locale.s("bots.memory.cancel"), size = "sm", on_click = function()
++							editing:set(false)
++						end },
++						ds.Button {
++							locale.s("bots.save"),
++							tone = "primary",
++							size = "sm",
++							disabled = function(): boolean
++								return saving:get()
++							end,
++							on_click = save,
++						},
++					}
++				end
++				return ds.Button {
++					locale.s("bots.memory.edit"),
++					size = "sm",
++					disabled = function(): boolean
++						return content:get() == nil
++					end,
++					on_click = function()
++						draft:set(content:peek() or "")
++						editing:set(true)
++					end,
++				}
++			end),
++		},
++		ui.presence(function(): any
++			return if editing:get() then true else content:get()
++		end, function(shown: any): Node
++			if shown == true then
++				return ds.TextArea {
++					value = draft,
++					name = props.path,
++					mono = true,
++					rows = 12,
++					max_rows = 40,
++					w_full = true,
++					on_submit = save,
++				}
++			end
++			if shown == nil then
++				return ds.Skeleton { w_full = true }
++			end
++			return ui.text { shown, font = "$font.mono", text_size = "$font.size.sm", wrap = true, w_full = true }
++		end),
++	}
++end)
++
++M.Memory = ui.component(function(props: { chat: string }): Node
++	local memory = ui.use_state(nil :: Memory?)
++	local open = ui.use_state(nil :: string?)
++
++	ui.on_mount(function()
++		if bots.memory:peek() == nil then
++			return
++		end
++		bots.read_memory(props.chat, device_of(props.chat)):after(function(reply: any)
++			memory:set(reply)
++		end, function(err: any)
++			failed("bots.memory.couldnt_read", err)
++		end)
++	end)
++
++	return ui.column {
++		id = "bot-memory",
++		w_full = true,
++		gap = "$space.3",
++		ui.presence(function(): string
++			return open:get() or ""
++		end, function(path: string): Node
++			if bots.memory:peek() == nil then
++				return ui.text { ui.t("bots.memory.not_set_up"), color = "$text.secondary", wrap = true }
++			end
++			if path ~= "" then
++				return File {
++					chat = props.chat,
++					path = path,
++					back = function()
++						open:set(nil)
++					end,
++					saved = function(m: Memory)
++						memory:set(m)
++					end,
++				}
++			end
++			return ui.presence(function(): Memory?
++				return memory:get()
++			end, function(shown: Memory?): Node
++				if shown == nil then
++					return ds.Skeleton { w_full = true }
++				end
++				return Overview(shown, function(p: string)
++					open:set(p)
++				end)
++			end)
++		end),
++	}
++end)
++
++return M
+diff --git a/apps/zgx/ui/screens/bots/panel.luau b/apps/zgx/ui/screens/bots/panel.luau
+index 9f2326430d62b43ec26295c5795c3c1bfc98429f..90ece64b81a73833f2805293c5fb02949c21e4a7 100644
+--- a/apps/zgx/ui/screens/bots/panel.luau
++++ b/apps/zgx/ui/screens/bots/panel.luau
+@@ -10,6 +10,7 @@ local store = require("@app/screens/chat/store")
+ local shared = require("@app/screens/chat/shared")
+ local Character = require("@ds/character")
+ local CharacterView = require("@ds/character_view")
++local Memory = require("@app/screens/bots/memory").Memory
+ 
+ local M = {}
+ 
+@@ -249,6 +250,8 @@ local Details = ui.component(function(props: { chat: string }): Node
+ 	}
+ end)
+ 
++local tab = ui.state("bot_panel_tab", "details")
++
+ function M.Tab(props: { chat: string }): Node
+ 	return ui.scroll {
+ 		grow = 1,
+@@ -259,13 +262,18 @@ function M.Tab(props: { chat: string }): Node
+ 			gap = "$space.4",
+ 			Header(props.chat),
+ 			ds.Tabs {
+-				value = ui.state("bot_panel_tab", "details"),
+-				options = { { value = "details", label = ui.t("bots.details") } },
++				value = tab,
++				options = {
++					{ value = "details", label = ui.t("bots.details") },
++					{ value = "memory", label = ui.t("bots.memory.tab") },
++				},
+ 			},
+-			ui.presence(function(): boolean
+-				return M.is_bot(props.chat)
+-			end, function(known: boolean): Node
+-				if not known then
++			ui.presence(function(): string
++				return if M.is_bot(props.chat) then tab:get() else ""
++			end, function(shown: string): Node
++				if shown == "memory" then
++					return Memory { chat = props.chat }
++				elseif shown == "" then
+ 					return ui.div {}
+ 				end
+ 				return Details { chat = props.chat }
+diff --git a/apps/zgx/ui/tests/bot_memory_tab.test.luau b/apps/zgx/ui/tests/bot_memory_tab.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..a8021591afe135777337172e2e3ee8819d89b9a9
+--- /dev/null
++++ b/apps/zgx/ui/tests/bot_memory_tab.test.luau
+@@ -0,0 +1,65 @@
++local TAB = "#bot-memory"
++
++local function open_memory(set_up: boolean): any
++	local app = mount("shell_fixture.luau")
++	app:resize(1400, 900)
++	app:frames(30)
++	app:command("fixture.bots")
++	if set_up then
++		app:command("fixture.bot_memory")
++	end
++	app:frames(20)
++	app:click('#sidebar-tabs >> role:radio "Bots"')
++	app:frames(30)
++	app:click('#shell-sidebar >> role:button "Scout"')
++	app:frames(20)
++	app:click('#titlebar >> role:button "Panel"')
++	expect(app:wait("#bot-details", { timeout_ms = 15000 })).to_be(true)
++	app:frames(30)
++	app:click('#shell-files >> role:tab "Memory"')
++	expect(app:wait(TAB, { timeout_ms = 5000 })).to_be(true)
++	app:frames(30)
++	return app
++end
++
++local function shows(app: any, text: string): boolean
++	return string.find(app:tree(TAB), text, 1, true) ~= nil
++end
++
++test("bot memory: the Memory tab lists MEMORY.md's entries with their source and date, the topic files and recent commits", function()
++	local app = open_memory(true)
++	expect(shows(app, "zeron-bot-memory / scout")).to_be(true)
++	expect(shows(app, "2 / 200 lines")).to_be(true)
++	expect(shows(app, "Commit messages are one line.")).to_be(true)
++	expect(shows(app, "source: chat · 2026-12-02")).to_be(true)
++	expect(app:tree(`{TAB} >> role:button "Nightly runs 19:30 UTC."`)).to_contain("nightly/schedule.md · source: routine · 2026-12-09")
++	expect(app:tree(`{TAB} >> role:button "nightly/schedule.md"`)).to_contain("1 line")
++	expect(shows(app, "add: 0056 broke on feed_url rename")).to_be(true)
++	expect(shows(app, "Patchy's worker")).to_be(true)
++	expect(app:error()).to_be(nil)
++end)
++
++test("bot memory: a topic file opens, and an edit is saved, committed and shown in recent commits", function()
++	local app = open_memory(true)
++	app:click(`{TAB} >> role:button "nightly/schedule.md"`)
++	expect(app:wait("#bot-memory-file", { timeout_ms = 5000 })).to_be(true)
++	app:frames(20)
++	expect(string.find(app:tree("#bot-memory-file"), "Nightly runs at 19:30 UTC.", 1, true) ~= nil).to_be(true)
++	app:click('#bot-memory-file >> role:button "Edit"')
++	app:frames(10)
++	app:type('#bot-memory-file >> role:textbox "nightly/schedule.md"', " Check at 9:00.")
++	app:frames(10)
++	app:click('#bot-memory-file >> role:button "Save"')
++	app:frames(30)
++	expect(app:state("bots_calls")).to_be("edit_memory:b2:nightly/schedule.md:Nightly runs at 19:30 UTC.\n Check at 9:00.")
++	expect(app:has('#bot-memory-file >> role:button "Save"')).to_be(false)
++	app:click('#bot-memory-file >> role:button "Back"')
++	app:frames(30)
++	expect(shows(app, "edit: scout/nightly/schedule.md")).to_be(true)
++end)
++
++test("bot memory: before the memory repo is set up the tab says where to set it up", function()
++	local app = open_memory(false)
++	expect(shows(app, "Settings › Bots")).to_be(true)
++	expect(app:has(`{TAB} >> role:button "MEMORY.md"`)).to_be(false)
++end)
+diff --git a/crates/engine/src/bot_memory_tab.rs b/crates/engine/src/bot_memory_tab.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4cccdb2f18caef56081a89ead8da0add23ea38cd
+--- /dev/null
++++ b/crates/engine/src/bot_memory_tab.rs
+@@ -0,0 +1,173 @@
++use std::path::{Component, Path, PathBuf};
++
++use serde::Deserialize;
++use serde_json::{Value, json};
++use tokio::sync::Mutex;
++use zeron_doc::Bot;
++use zeron_rpc::methods;
++
++use crate::bot_memory::{INDEX, INDEX_CAP, git};
++use crate::workspace_host::WorkspaceHost;
++
++const OWNER_CHECKOUT: &str = "owner";
++const RECENT_COMMITS: &str = "10";
++const FIELD: char = '\u{1f}';
++
++static OWNER: Mutex<()> = Mutex::const_new(());
++
++pub fn handles(method: &str) -> bool {
++    matches!(method, methods::BOT_MEMORY | methods::READ_BOT_MEMORY_FILE | methods::EDIT_BOT_MEMORY_FILE)
++}
++
++#[derive(Deserialize)]
++#[serde(rename_all = "camelCase")]
++struct Params {
++    chat_id: String,
++    path: Option<String>,
++    content: Option<String>,
++}
++
++pub async fn call(workspace: &WorkspaceHost, root: &Path, method: &str, params: Value) -> Result<Value, String> {
++    let params: Params = serde_json::from_value(params).map_err(|e| e.to_string())?;
++    let bot = workspace.bot(&params.chat_id).ok_or("That chat isn't a bot")?;
++    let remote = workspace.bot_memory_remote().ok_or("Bot memory isn't set up yet")?;
++    let _owner = OWNER.lock().await;
++    let checkout = root.join(OWNER_CHECKOUT);
++    up_to_date(&remote, &checkout).await?;
++    let folder = checkout.join(&bot.memory_folder);
++    match method {
++        methods::READ_BOT_MEMORY_FILE => {
++            let path = params.path.ok_or("Which file?")?;
++            let content = std::fs::read_to_string(inside(&folder, &path)?).map_err(|_| format!("No memory file {path}"))?;
++            Ok(json!({ "path": path, "content": content }))
++        }
++        methods::EDIT_BOT_MEMORY_FILE => {
++            let path = params.path.ok_or("Which file?")?;
++            let file = inside(&folder, &path)?;
++            std::fs::create_dir_all(file.parent().unwrap_or(&folder)).map_err(|e| e.to_string())?;
++            std::fs::write(&file, params.content.unwrap_or_default()).map_err(|e| e.to_string())?;
++            commit_and_push(&checkout, &format!("edit: {}/{path}", bot.memory_folder)).await?;
++            overview(&checkout, &bot, &remote).await
++        }
++        _ => overview(&checkout, &bot, &remote).await,
++    }
++}
++
++fn inside(folder: &Path, path: &str) -> Result<PathBuf, String> {
++    let relative = Path::new(path);
++    let plain = relative.components().all(|c| matches!(c, Component::Normal(_)));
++    if path.is_empty() || !plain {
++        return Err(format!("{path} isn't a file in this bot's memory"));
++    }
++    Ok(folder.join(relative))
++}
++
++async fn up_to_date(remote: &str, checkout: &Path) -> Result<(), String> {
++    if !checkout.join(".git").exists() {
++        let parent = checkout.parent().unwrap_or(checkout);
++        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
++        git(parent, &["clone", "-q", remote, &checkout.display().to_string()]).await?;
++        if git(checkout, &["config", "user.name"]).await.is_err() {
++            git(checkout, &["config", "user.name", "Owner"]).await?;
++            git(checkout, &["config", "user.email", "owner@bots.zeron.invalid"]).await?;
++        }
++        return Ok(());
++    }
++    git(checkout, &["fetch", "-q", "origin"]).await?;
++    git(checkout, &["reset", "-q", "--hard", "@{u}"]).await?;
++    git(checkout, &["clean", "-qfd"]).await?;
++    Ok(())
++}
++
++async fn commit_and_push(checkout: &Path, message: &str) -> Result<(), String> {
++    git(checkout, &["add", "-A"]).await?;
++    if git(checkout, &["diff", "--cached", "--quiet"]).await.is_ok() {
++        return Ok(());
++    }
++    git(checkout, &["commit", "-q", "-m", message]).await?;
++    if git(checkout, &["push", "-q", "origin", "HEAD"]).await.is_ok() {
++        return Ok(());
++    }
++    git(checkout, &["pull", "-q", "--rebase"]).await?;
++    git(checkout, &["push", "-q", "origin", "HEAD"]).await?;
++    Ok(())
++}
++
++async fn overview(checkout: &Path, bot: &Bot, remote: &str) -> Result<Value, String> {
++    let folder = checkout.join(&bot.memory_folder);
++    let index = std::fs::read_to_string(folder.join(INDEX)).unwrap_or_default();
++    let entries: Vec<Value> = index.lines().filter_map(entry).collect();
++    let mut files = Vec::new();
++    topic_files(&folder, &folder, &mut files);
++    files.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
++    let log = git(
++        checkout,
++        &["log", "-n", RECENT_COMMITS, &format!("--format=%s{FIELD}%an{FIELD}%ct"), "--", &bot.memory_folder],
++    )
++    .await?;
++    let commits: Vec<Value> = log
++        .lines()
++        .filter_map(|line| {
++            let mut parts = line.split(FIELD);
++            let (subject, author, at) = (parts.next()?, parts.next()?, parts.next()?.parse::<i64>().ok()?);
++            Some(json!({ "subject": subject, "author": author, "at": at }))
++        })
++        .collect();
++    Ok(json!({
++        "repo": repo_name(remote),
++        "folder": bot.memory_folder,
++        "index": { "lines": index.lines().count(), "cap": INDEX_CAP, "entries": entries },
++        "files": files,
++        "commits": commits,
++    }))
++}
++
++fn repo_name(remote: &str) -> &str {
++    let last = remote.trim_end_matches('/').rsplit(['/', ':']).next().unwrap_or(remote);
++    last.strip_suffix(".git").unwrap_or(last)
++}
++
++fn topic_files(folder: &Path, dir: &Path, out: &mut Vec<Value>) {
++    let Ok(read) = std::fs::read_dir(dir) else { return };
++    for item in read.flatten() {
++        let path = item.path();
++        if path.is_dir() {
++            topic_files(folder, &path, out);
++            continue;
++        }
++        let Ok(relative) = path.strip_prefix(folder) else { continue };
++        if relative == Path::new(INDEX) {
++            continue;
++        }
++        let lines = std::fs::read_to_string(&path).map(|text| text.lines().count()).unwrap_or(0);
++        let relative = relative.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
++        out.push(json!({ "path": relative, "lines": lines }));
++    }
++}
++
++fn entry(line: &str) -> Option<Value> {
++    let line = line.trim();
++    let mut text = line.strip_prefix("- ").or_else(|| line.strip_prefix("* "))?.to_owned();
++    let (mut source, mut added) = (None, None);
++    if let Some(at) = text.find("[source:")
++        && let Some(len) = text[at..].find(']')
++    {
++        for part in text[at + "[source:".len()..at + len].split(';') {
++            match part.trim().strip_prefix("added:") {
++                Some(date) => added = Some(date.trim().to_owned()),
++                None if source.is_none() => source = Some(part.trim().to_owned()),
++                None => {}
++            }
++        }
++        text.replace_range(at..=at + len, "");
++    }
++    let mut links = Vec::new();
++    while let Some(at) = text.find("[[")
++        && let Some(len) = text[at..].find("]]")
++    {
++        links.push(text[at + 2..at + len].to_owned());
++        text.replace_range(at..at + len + 2, "");
++    }
++    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
++    Some(json!({ "text": text, "source": source, "added": added, "links": links }))
++}
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index f32aab4291978b1cd540da86710eb41c1fd95fe4..ddddf992ea3fba3576ddb90b99fcc01f0c486105 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -39,6 +39,7 @@ pub mod auth;
+ mod change_request_store;
+ mod bot_guard;
+ mod bot_memory;
++mod bot_memory_tab;
+ mod bots;
+ mod memory_tidy;
+ mod groups;
+diff --git a/crates/engine/src/rpc.rs b/crates/engine/src/rpc.rs
+index 55eaf76f9a4c699f6f76264672f8ba30103cf5b5..d159aa55cf42748504ad785cea8b4b6985570fce 100644
+--- a/crates/engine/src/rpc.rs
++++ b/crates/engine/src/rpc.rs
+@@ -3138,6 +3138,9 @@ fn forwardable(method: &str) -> bool {
+             | methods::LIST_MCP_SERVERS
+             | methods::WATCH_MCP_SERVERS
+             | methods::REFRESH_MCP_SERVERS
++            | methods::BOT_MEMORY
++            | methods::READ_BOT_MEMORY_FILE
++            | methods::EDIT_BOT_MEMORY_FILE
+     )
+ }
+ 
+@@ -3989,6 +3992,13 @@ impl RpcService for EngineRpc {
+                 .map_err(RpcError::Failed)?;
+             return Ok(RpcReply::Value(reply));
+         }
++        if crate::bot_memory_tab::handles(method) {
++            let root = self.repos.data_dir().join(crate::bot_memory::CHECKOUTS);
++            let reply = crate::bot_memory_tab::call(&self.workspace, &root, method, params)
++                .await
++                .map_err(RpcError::Failed)?;
++            return Ok(RpcReply::Value(reply));
++        }
+         if crate::bots::handles(method) {
+             let reply = crate::bots::call(&self.workspace, method, params).map_err(RpcError::Failed)?;
+             return Ok(RpcReply::Value(reply));
+diff --git a/crates/engine/tests/bot_memory.rs b/crates/engine/tests/bot_memory.rs
+index cb53626e910b214268433e917e3cd50167af4e50..48e7980a3c7925abf6cbd08542724fa7b732d1a3 100644
+--- a/crates/engine/tests/bot_memory.rs
++++ b/crates/engine/tests/bot_memory.rs
+@@ -371,3 +371,74 @@ async fn two_writing_workers_use_separate_checkouts() {
+     assert!(log.contains("w1 notes") && log.contains("w2 notes"), "{log}");
+     rig.core.sessions.shutdown().await;
+ }
++
++#[tokio::test]
++async fn the_memory_tab_lists_a_bots_index_entries_topic_files_and_recent_commits() {
++    let dir = tempfile::tempdir().unwrap();
++    let (rig, remote) = rig_with_memory(dir.path()).await;
++    let atlas = rig.create_bot("Atlas").await;
++    let (atlas, folder) = (atlas["chatId"].as_str().unwrap(), atlas["memoryFolder"].as_str().unwrap());
++    push_from_outside(
++        dir.path(),
++        &remote,
++        &format!(
++            "mkdir -p {folder}/nightly && printf '%s\\n' '# Atlas' \
++             '- Commit messages are one line. [source: chat; added: 2026-12-02]' \
++             '- Nightly runs 19:30 UTC. [[nightly/schedule.md]] [source: routine; added: 2026-12-09]' \
++             > {folder}/MEMORY.md && printf 'a\\nb\\n' > {folder}/nightly/schedule.md"
++        ),
++    );
++    push_from_outside(dir.path(), &remote, "echo '- for everyone' > shared/MEMORY.md");
++
++    let tab = rig.rpc(methods::BOT_MEMORY, json!({ "chatId": atlas })).await.unwrap();
++    assert_eq!(tab["repo"], "remote");
++    assert_eq!(tab["folder"], folder);
++    assert_eq!(tab["index"]["lines"], 3);
++    assert_eq!(tab["index"]["cap"], 200);
++    assert_eq!(
++        tab["index"]["entries"],
++        json!([
++            { "text": "Commit messages are one line.", "source": "chat", "added": "2026-12-02", "links": [] },
++            { "text": "Nightly runs 19:30 UTC.", "source": "routine", "added": "2026-12-09", "links": ["nightly/schedule.md"] },
++        ])
++    );
++    assert_eq!(tab["files"], json!([{ "path": "nightly/schedule.md", "lines": 2 }]));
++    let commits = tab["commits"].as_array().unwrap();
++    assert_eq!(commits.len(), 1, "only commits that touched the bot's folder: {commits:?}");
++    assert_eq!((commits[0]["subject"].as_str(), commits[0]["author"].as_str()), (Some("outside"), Some("Owner")));
++    assert!(commits[0]["at"].as_i64().is_some_and(|at| at > 1_700_000_000), "{commits:?}");
++
++    let topic = rig.rpc(methods::READ_BOT_MEMORY_FILE, json!({ "chatId": atlas, "path": "nightly/schedule.md" })).await.unwrap();
++    assert_eq!(topic["content"], "a\nb\n");
++    let outside = rig.rpc(methods::READ_BOT_MEMORY_FILE, json!({ "chatId": atlas, "path": "../shared/MEMORY.md" })).await;
++    assert!(outside.is_err(), "{outside:?}");
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn an_edit_from_the_memory_tab_is_committed_pushed_and_read_by_the_bots_next_turn() {
++    let dir = tempfile::tempdir().unwrap();
++    let (rig, remote) = rig_with_memory(dir.path()).await;
++    let atlas = rig.create_bot("Atlas").await;
++    let (atlas, folder) = (atlas["chatId"].as_str().unwrap(), atlas["memoryFolder"].as_str().unwrap());
++    rig.turn(atlas, "hello").await;
++    rig.rpc(methods::BOT_MEMORY, json!({ "chatId": atlas })).await.unwrap();
++    push_from_outside(dir.path(), &remote, &format!("mkdir -p {folder} && echo '- from a worker' > {folder}/worker.md"));
++    let read = rig.rpc(methods::BOT_MEMORY, json!({ "chatId": atlas })).await.unwrap();
++    assert_eq!(read["files"], json!([{ "path": "worker.md", "lines": 1 }]), "a read shows what others pushed since");
++
++    let line = "- Ship on Friday. [source: owner; added: 2026-12-14]";
++    let tab = rig
++        .rpc(methods::EDIT_BOT_MEMORY_FILE, json!({ "chatId": atlas, "path": "MEMORY.md", "content": format!("{line}\n") }))
++        .await
++        .unwrap();
++    assert_eq!(tab["index"]["entries"][0]["text"], "Ship on Friday.");
++    assert_eq!(tab["files"], json!([{ "path": "worker.md", "lines": 1 }]));
++    let log = remote_log(&remote, "%s");
++    assert_eq!(log.lines().next(), Some(format!("edit: {folder}/MEMORY.md").as_str()), "{log}");
++    assert!(log.contains("outside"), "the edit lands on top of what others pushed: {log}");
++
++    let next = rig.turn(atlas, "what do you know?").await.instructions.unwrap();
++    assert!(next.lines().any(|l| l == line), "{next}");
++    rig.core.sessions.shutdown().await;
++}
+diff --git a/crates/rpc/src/lib.rs b/crates/rpc/src/lib.rs
+index 1e3a104667a76d4895a52659a9da9e46a434952c..f239e85028966887deb08850350bf9a36bc390e2 100644
+--- a/crates/rpc/src/lib.rs
++++ b/crates/rpc/src/lib.rs
+@@ -343,6 +343,9 @@ pub mod methods {
+     pub const CREATE_GROUP: &str = "CreateGroup";
+     pub const LIST_GROUPS: &str = "ListGroups";
+     pub const SET_UP_BOT_MEMORY: &str = "SetUpBotMemory";
++    pub const BOT_MEMORY: &str = "BotMemory";
++    pub const READ_BOT_MEMORY_FILE: &str = "ReadBotMemoryFile";
++    pub const EDIT_BOT_MEMORY_FILE: &str = "EditBotMemoryFile";
+     pub const LIST_SCHEDULED_TASKS: &str = "ListScheduledTasks";
+     pub const UPSERT_SCHEDULED_TASK: &str = "UpsertScheduledTask";
+     pub const DELETE_SCHEDULED_TASK: &str = "DeleteScheduledTask";
+-- 
+2.50.1
+
