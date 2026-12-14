@@ -1,0 +1,3047 @@
+From 9f510f23fb3474ab5d487193d5a372ef68f42ebc Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Mon, 14 Dec 2026 06:22:50 +0000
+Subject: [PATCH] Bots: Settings > Bots page
+
+---
+ apps/zgx/src/bots.rs                      |   5 +-
+ apps/zgx/src/plugins/preview.rs           |   1 +
+ apps/zgx/ui/account/bots.luau             |  23 +-
+ apps/zgx/ui/bots_stub.luau                |  36 +-
+ apps/zgx/ui/ds/composer.luau              | 496 +--------------------
+ apps/zgx/ui/ds/locale_en.luau             |   1 +
+ apps/zgx/ui/ds/model_picker.luau          |   3 +
+ apps/zgx/ui/ds/work_in.luau               | 496 +++++++++++++++++++++
+ apps/zgx/ui/locales/en.json               |  46 +-
+ apps/zgx/ui/locales/zh-Hans.json          |  46 +-
+ apps/zgx/ui/screens/bots/panel.luau       |  18 +-
+ apps/zgx/ui/screens/settings/bots.luau    | 514 +++++++++++++++++++---
+ apps/zgx/ui/screens/settings/init.luau    |   8 +-
+ apps/zgx/ui/screens/shell/settings.luau   |   1 +
+ apps/zgx/ui/tests/bot_memory.test.luau    |  41 --
+ apps/zgx/ui/tests/settings_bots.test.luau | 203 +++++++++
+ crates/doc/src/registry.rs                |   2 +-
+ crates/doc/src/registry/bots.rs           |  38 ++
+ crates/engine/src/bot_memory.rs           |  88 +++-
+ crates/engine/src/bot_memory_tab.rs       |   3 +
+ crates/engine/src/bots.rs                 |  32 +-
+ crates/engine/src/lib.rs                  |   3 +
+ crates/engine/src/rpc.rs                  |  14 +-
+ crates/engine/src/workspace_host.rs       |   8 +
+ crates/engine/tests/bot_settings.rs       | 277 ++++++++++++
+ crates/rpc/src/lib.rs                     |   1 +
+ 26 files changed, 1776 insertions(+), 628 deletions(-)
+ create mode 100644 apps/zgx/ui/ds/work_in.luau
+ delete mode 100644 apps/zgx/ui/tests/bot_memory.test.luau
+ create mode 100644 apps/zgx/ui/tests/settings_bots.test.luau
+ create mode 100644 crates/engine/tests/bot_settings.rs
+
+diff --git a/apps/zgx/src/bots.rs b/apps/zgx/src/bots.rs
+index 1ef5e4987bfbbb6a9caff1af3113008c1d689f87..882f058c4a6f3ef7cdae8f16b165e29584b4133a 100644
+--- a/apps/zgx/src/bots.rs
++++ b/apps/zgx/src/bots.rs
+@@ -2,7 +2,7 @@
+ //! and sections live in the workspace registry, which every device of the
+ //! account shares.
+ //!
+-//!   bots.list                               `{ bots, sections, memory, memoryDeclined }`
++//!   bots.list                               `{ bots, sections, memory, memoryStatus, memoryDeclined, defaults }`
+ //!   bots.create { name, title, role, description, shape, color, primary } `{ bot }`, its chat made
+ //!                                           on this device, asking its setup question
+ //!   bots.answer_setup { chatId, answer }    `{ bot }`: the answer becomes its description
+@@ -24,6 +24,8 @@
+ //!                                           memory repo (no remote: create it on GitHub);
+ //!                                           `{ problem: { reason, hint? } }` when it failed;
+ //!                                           notNow: memory stays off and isn't asked again
++//!   bots.set_defaults { harness?, model?, reasoning?, deviceId?, spaceId? }
++//!                                           where and on what new bots start
+ //!   cards.list                              `{ cards }`: what bots asked of you here
+ //!   cards.resolve { cardId, outcome, answer? }  `{ card }`
+ //!   bots.thread { chatId, with }            `{ messages }` between two bots, in order
+@@ -101,6 +103,7 @@ pub fn install(host: &ScriptHost) {
+     change(host, "bots.set_primary", "SetPrimaryBot", || refuse("bots.set_primary"));
+     change(host, "bots.edit", "EditBot", || refuse("bots.edit"));
+     change(host, "bots.answer_setup", "AnswerBotSetup", || refuse("bots.answer_setup"));
++    change(host, "bots.set_defaults", "SetBotDefaults", || refuse("bots.set_defaults"));
+     host.async_action("bots.memory", |arg| on("BotMemory", arg));
+     host.async_action("bots.memory_file", |arg| on("ReadBotMemoryFile", arg));
+     host.async_action("bots.library", |arg| on("BotLibrary", arg));
+diff --git a/apps/zgx/src/plugins/preview.rs b/apps/zgx/src/plugins/preview.rs
+index 6b9227a2bc0dadbe384f52a0d72fb69d05f2d8f8..0c2b859300b52f012e9243d05eb50c4b258b9f0b 100644
+--- a/apps/zgx/src/plugins/preview.rs
++++ b/apps/zgx/src/plugins/preview.rs
+@@ -110,6 +110,7 @@ pub const BLOCKED: &[&str] = &[
+     "bots.edit",
+     "bots.set_up_memory",
+     "bots.answer_setup",
++    "bots.set_defaults",
+     "cards.resolve",
+     "github.disconnect",
+     "github.forget",
+diff --git a/apps/zgx/ui/account/bots.luau b/apps/zgx/ui/account/bots.luau
+index 8d0735b5cc9ccd9992fd4f6654221db23eb01d76..3f61610a7bd0133b232bf78e22bb9fe9137a795d 100644
+--- a/apps/zgx/ui/account/bots.luau
++++ b/apps/zgx/ui/account/bots.luau
+@@ -33,12 +33,17 @@
+ --                                      midnight, in seconds
+ --   bots.memory:get()                  the memory repo's URL, nil until the owner sets it up
+ --   bots.memory_declined:get()         the owner said Not now to memory
++--   bots.memory_status:get()           { state = "off" | "creating" | "problem" | "connected",
++--                                      reason?, hint? }: how setting it up goes
+ --   bots.set_up_memory(remote)         the owner's approval: a promise of { memory }
+ --                                      or { problem = { reason, hint? } }; "" creates
+---                                      the private zeron-bot-memory on GitHub
++--                                      the private zeron-bot-memory on GitHub; a
++--                                      remote once it's set up changes it
+ --   bots.thread(chat, with)            a promise of { messages } between two
+ --                                      bots, in order
+ --   bots.decline_memory()              Not now: memory stays off, never asked again
++--   bots.defaults:get()                Defaults: what new bots start with
++--   bots.set_defaults(defaults)        a promise
+ 
+ local M = {}
+ 
+@@ -47,6 +52,8 @@ export type Bot = { chatId: string, name: string, title: string?, role: string,
+ export type Section = { id: string, name: string }
+ export type TaskStatus = "queued" | "running" | "awaitingInput" | "completed" | "failed" | "cancelled"
+ export type Worker = { chat: string, title: string, status: TaskStatus, step: string?, result: string?, started: number, settled: number? }
++export type MemoryStatus = { state: "off" | "creating" | "problem" | "connected", reason: string?, hint: string? }
++export type Defaults = { harness: string?, model: string?, reasoning: string?, deviceId: string?, spaceId: string? }
+ export type Profile = { name: string, title: string, role: string, description: string, shape: string, color: string, primary: boolean? }
+ 
+ M.now = ui.state("bots", {} :: { Bot })
+@@ -55,6 +62,8 @@ M.workers = ui.state("bot_workers", {} :: { [string]: Worker })
+ M.memory = ui.state("bots_memory", nil :: string?)
+ M.memory_declined = ui.state("bots_memory_declined", false)
+ M.listed = ui.state("bots_listed", false)
++M.memory_status = ui.state("bots_memory_status", { state = "off" } :: MemoryStatus)
++M.defaults = ui.state("bots_defaults", {} :: Defaults)
+ 
+ function M.refresh()
+ 	ui.call("bots.list", {}):after(function(listing: any)
+@@ -64,6 +73,8 @@ function M.refresh()
+ 			M.memory:set(listing.memory)
+ 			M.memory_declined:set(listing.memoryDeclined == true)
+ 			M.listed:set(true)
++			M.memory_status:set(listing.memoryStatus)
++			M.defaults:set(listing.defaults)
+ 		end
+ 	end, function() end)
+ end
+@@ -162,7 +173,15 @@ function M.answer_setup(chat_id: string, answer: string): any
+ end
+ 
+ function M.set_up_memory(remote: string): any
+-	return refreshed(ui.call("bots.set_up_memory", if remote ~= "" then { remote = remote } else {}))
++	M.memory_status:set({ state = "creating" })
++	local call = ui.call("bots.set_up_memory", if remote ~= "" then { remote = remote } else {})
++	call:after(M.refresh, M.refresh)
++	return call
++end
++
++function M.set_defaults(defaults: Defaults): any
++	M.defaults:set(defaults)
++	return refreshed(ui.call("bots.set_defaults", defaults))
+ end
+ 
+ function M.thread(chat: string, with: string): any
+diff --git a/apps/zgx/ui/bots_stub.luau b/apps/zgx/ui/bots_stub.luau
+index 7f76a842222f6e94234e85687503ca63ae6092d6..2266900895c7b74586b2ec34fb4186544b2e303b 100644
+--- a/apps/zgx/ui/bots_stub.luau
++++ b/apps/zgx/ui/bots_stub.luau
+@@ -178,12 +178,16 @@ end
+ 
+ bots.set_up_memory = function(remote: string): any
+ 	note(`memory:{remote}`)
++	bots.memory_status:set({ state = "creating" })
+ 	local function settle(): any
+ 		if remote == "" and signed_out then
+-			return { problem = { reason = "The GitHub CLI isn't signed in on this device", hint = "Run: gh auth login" } }
++			local problem = { reason = "The GitHub CLI isn't signed in on this device", hint = "Run: gh auth login" }
++			bots.memory_status:set({ state = "problem", reason = problem.reason, hint = problem.hint })
++			return { problem = problem }
+ 		end
+ 		local made = if remote ~= "" then remote else "https://github.com/ada/zeron-bot-memory"
+ 		bots.memory:set(made)
++		bots.memory_status:set({ state = "connected" })
+ 		return { memory = made }
+ 	end
+ 	if holding then
+@@ -198,6 +202,12 @@ bots.decline_memory = function(): any
+ 	return answered({})
+ end
+ 
++bots.set_defaults = function(d: any): any
++	note(`defaults:{d.harness or "-"}|{d.model or "-"}|{d.reasoning or "-"}|{d.deviceId or "-"}|{d.spaceId or "-"}`)
++	bots.defaults:set(d)
++	return answered({ defaults = d })
++end
++
+ ui.command {
+ 	id = "fixture.signed_in_as_vu",
+ 	run = function()
+@@ -238,6 +248,30 @@ ui.command {
+ 	end,
+ }
+ 
++ui.command {
++	id = "fixture.memory_tidy",
++	run = function()
++		local scheduled = require("@account/scheduled") :: any
++		local task = {
++			id = "memory-tidy",
++			title = "Memory tidy",
++			prompt = "Tidy the memory repo.",
++			schedule = { type = "daily", time = "03:00" },
++			target = { kind = "chat", chatId = "b1" },
++			deviceId = "mac",
++			enabled = true,
++		}
++		scheduled.now:set_key({ "mac" }, { tasks = { task }, offset = 0, read = os.time() })
++		scheduled.set_enabled = function(t: any, on: boolean): any
++			note(`tidy:{t.id}:{tostring(on)}`)
++			local changed = table.clone(t)
++			changed.enabled = on
++			scheduled.now:set_key({ "mac" }, { tasks = { changed }, offset = 0, read = os.time() })
++			return answered({})
++		end
++	end,
++}
++
+ ui.command {
+ 	id = "fixture.bots",
+ 	run = function()
+diff --git a/apps/zgx/ui/ds/composer.luau b/apps/zgx/ui/ds/composer.luau
+index 0d75b7b2d225be47d4a4f8f84bb4daecb120fc8d..ff413af33bdeefe3ca9771631eeed05fbab19615 100644
+--- a/apps/zgx/ui/ds/composer.luau
++++ b/apps/zgx/ui/ds/composer.luau
+@@ -36,7 +36,6 @@ local Button = require("@self/button")
+ local Icon = require("@self/icon")
+ local control = require("@self/control")
+ local FadeText = require("@self/fade_text")
+-local Tile = require("@self/tile")
+ local Dropdown = require("@self/dropdown")
+ local ModelPicker = require("@self/model_picker")
+ local Switch = require("@self/switch")
+@@ -61,6 +60,9 @@ local Layout = require("@self/composer_layout")
+ local ComposerMotion = require("@self/composer_motion")
+ local EditorMenu = require("@self/editor_menu")
+ local ComposerAtoms = require("@self/composer_atoms")
++local WorkIn = require("@self/work_in")
++local list_of, on_cloud, NO_PROJECT = WorkIn.list_of, WorkIn.on_cloud, WorkIn.NO_PROJECT
++type Project = WorkIn.Project
+ 
+ type ViewGeometry = {
+ 	height: number, header_height: number, tray_inset: number,
+@@ -72,18 +74,7 @@ type ViewGeometry = {
+ -- it and the window's size (either may be missing).
+ export type Usage = context_usage.Usage
+ 
+--- A device it can run on: its name; Cloud (a machine of its own), this
+--- device ("You"), or one out of reach.
+--- `disabled`: shown but not to be picked, `description` saying why.
+-export type Device = {
+-	value: string,
+-	label: string,
+-	cloud: boolean?,
+-	you: boolean?,
+-	offline: boolean?,
+-	description: string?,
+-	disabled: boolean?,
+-}
++export type Device = WorkIn.Device
+ -- A line above the composer: its tone (a dot in its ink; danger, an
+ -- "Error" badge), what it says, a spinner in place of the dot while
+ -- something is on its way, an action at its end (its name; the composer's
+@@ -100,20 +91,7 @@ export type Notice = {
+ 	quiet: boolean?,
+ }
+ export type Answer = { values: { string }, text: string }
+--- Where an existing chat works (`branch_fixed`). On Cloud (`cloud`): a
+--- machine of its own, and what it reaches (`reach`: "devices" | "isolated",
+--- nil while not known).
+-export type Fixed = {
+-	device: string?,
+-	name: string?,
+-	worktree: boolean,
+-	project: string?,
+-	hue: string?,
+-	src: string?,
+-	emoji: string?,
+-	cloud: boolean?,
+-	reach: string?,
+-}
++export type Fixed = WorkIn.Fixed
+ export type Sizes = { rest: number, target: number, presented: number, active: boolean, ready: boolean, settling: boolean, context: number }
+ export type Props = {
+ 	on_sizes: ((sizes: Sizes) -> ())?,
+@@ -389,16 +367,7 @@ local function read<T>(v: T | () -> T): T
+ 	return if type(v) == "function" then (v :: () -> T)() else v :: T
+ end
+ 
+--- A table some of whose fields are words: a copy of `t` with each of
+--- `words` (field → key) its message's text now. Made where it's read (a
+--- list given as a function, read as it's shown), it follows the locale.
+-local function worded(t: { [string]: any }, words: { [string]: string }): any
+-	local out = table.clone(t)
+-	for field, key in words do
+-		out[field] = locale.s(key)
+-	end
+-	return out
+-end
++local worded = WorkIn.worded
+ 
+ -- The access modes, as Zeron offers them; their icons (Central Icons,
+ -- centralicons.com, round outlined, radius 2, stroke 1.5) say what each
+@@ -465,410 +434,6 @@ local function plan_row(plan: State<boolean>): Node
+ 	return ui.row(row)
+ end
+ 
+--- A choice in a nested menu: an item of a dropdown (its name and icon, a
+--- line under its name saying what it is, a muted tag, a warning that it is
+--- out of reach).
+-type Choice = Dropdown.Item
+-
+--- The checkouts, as Zeron offers them (made as they're read).
+-local function CHECKOUTS(): { Choice }
+-	return {
+-	worded({ value = "local", icon = "folder" }, {
+-		label = "ds.composer.checkout.local",
+-		description = "ds.composer.checkout.local_hint",
+-	}),
+-	worded({ value = "worktree", icon = "worktree" }, {
+-		label = "ds.composer.checkout.worktree",
+-		description = "ds.composer.checkout.worktree_hint",
+-	}),
+-	}
+-end
+-
+--- What a Cloud chat's machine reaches, as Zeron offers it: the person's
+--- other devices, or nothing past itself and the chats it starts.
+-local function REACHES(): { Choice }
+-	return {
+-	worded({ value = "devices", icon = "monitor" }, {
+-		label = "ds.composer.reach.devices",
+-		description = "ds.composer.reach.devices_hint",
+-	}),
+-	worded({ value = "isolated", icon = "shield-check" }, {
+-		label = "ds.composer.reach.isolated",
+-		description = "ds.composer.reach.isolated_hint",
+-	}),
+-	}
+-end
+-
+--- A menu row, the menus' own: compact, full width, washed under the
+--- pointer.
+-local function menu_row(props: ContainerProps): Node
+-	local row = table.clone(props)
+-	Menu.look(row)
+-	return ui.row(row)
+-end
+-
+--- A row's glyph, in an item tile's box: the menus'.
+-local glyph = Menu.glyph
+-
+--- A row of the panel's head that opens its choices beside the panel: a
+--- dropdown (its search, keys and list) whose trigger is the row, showing
+--- the choice made (its icon, its name, a warning, a chevron). A press
+--- anywhere else in the panel closes it, as zgx closes any popover on a
+--- press outside it.
+--- A list, however it was given (a list, or a state or function of one).
+-local function list_of(given: any): any
+-	if type(given) == "function" then
+-		local call: () -> any = given
+-		return call()
+-	elseif type(given) == "userdata" then
+-		local state: State<any> = given
+-		return state:get()
+-	end
+-	return given or {}
+-end
+-
+--- A choice's own tile (a project's hue or artwork), else its icon: one or
+--- the other, following the choice. (`ink`: the icon's, a row's that can't
+--- change.)
+-local function choice_mark(current: () -> Choice, ink: string?): Node
+-	return ui.presence(function(): string
+-		local c = current()
+-		return if c.hue or c.src or c.emoji then "tile" else "icon"
+-	end, function(kind: string): Node
+-		if kind == "tile" then
+-			return Tile {
+-				label = function(): string?
+-					return current().label
+-				end,
+-				hue = function(): string?
+-					return current().hue
+-				end,
+-				src = function(): string?
+-					return current().src
+-				end,
+-				emoji = function(): string?
+-					return current().emoji
+-				end,
+-				-- (A project's choice: its tile `.project-icon`.)
+-				project = function(): string?
+-					return (current() :: any).project
+-				end,
+-				size = 18,
+-			}
+-		end
+-		return glyph(function(): Icon.Name
+-			return current().icon or "monitor"
+-		end, ink)
+-	end)
+-end
+-
+--- A row of the panel's head saying a choice that can't be changed (where
+--- an existing chat works): a submenu row's mark and name, dimmed, opening
+--- nothing.
+-local function fixed_row(label: Message, current: () -> Choice): Node
+-	return ui.menu_item(Menu.look {
+-		label = label,
+-		disabled = true,
+-		cursor = "default",
+-		hover = {},
+-		active = {},
+-		choice_mark(current, "$text.disabled"),
+-		FadeText {
+-			function()
+-				return current().label
+-			end,
+-			text_size = "$font.size.md",
+-			color = "$text.disabled",
+-			grow = 1,
+-		},
+-	})
+-end
+-
+-local function submenu(
+-	corridor: Menu.Corridor,
+-	label: Message,
+-	value: State<string?>,
+-	choices: { Choice } | () -> { Choice },
+-	-- The row shown while nothing is chosen (a function follows a default).
+-	fallback: number | () -> number,
+-	-- (A string: Dropdown names its field by it only so.)
+-	search: string?,
+-	actions: { Dropdown.Action }?,
+-	-- Choices named by the row but not listed (one an action picks).
+-	unlisted: ({ Choice } | () -> { Choice })?,
+-	-- Told of a pick, after `value` takes it.
+-	on_choose: ((v: string) -> ())?
+-): Node
+-	local function current(): Choice
+-		local v = value:get()
+-		local listed = list_of(choices) :: { Choice }
+-		for _, list in { listed, list_of(unlisted) :: { Choice } } do
+-			for _, c in list do
+-				if c.value == v then
+-					return c
+-				end
+-			end
+-		end
+-		-- (None yet, as a list still coming: a blank row.)
+-		local at: number = if type(fallback) == "function" then fallback() else fallback
+-		return listed[at] or listed[1] or { value = "", label = "" }
+-	end
+-	return Dropdown {
+-		corridor = corridor,
+-		on_choose = on_choose,
+-		value = value,
+-		items = choices,
+-		actions = actions,
+-		-- (Dropdown hands its label on, as the trigger's name.)
+-		label = label :: any,
+-		search = search or false,
+-		width = 260,
+-		submenu = true,
+-		-- Close beside the panel, as a submenu sits: 2 from its edge (the
+-		-- row it opens from sits 5 inside it, its inset and border).
+-		placement = { side = "right", align = "start", offset = 7 },
+-		trigger = function(menu: Dropdown.Menu): Node
+-			return ui.menu_item(Menu.look {
+-				label = label,
+-				bg = function()
+-					return if menu.open:get() then "$hover" else "#00000000"
+-				end,
+-				on_mount = menu.on_mount,
+-				-- A press opens it, as hovering does; one already open stays
+-				-- open (a hover opened it just before), as a system menu's row.
+-				on_click = menu.on_click,
+-				on_hover = menu.on_hover,
+-				on_pointer_move = menu.on_pointer_move,
+-				choice_mark(current),
+-				FadeText {
+-					function()
+-						return current().label
+-					end,
+-					text_size = "$font.size.md",
+-					color = "$text.primary",
+-					grow = 1,
+-				},
+-				ui.show(function()
+-					return current().warn == true
+-				end, ui.div {
+-					self = "center",
+-					shrink = 0,
+-					color = "$warning",
+-					Icon { name = "wifi-off", size = 12 },
+-				}),
+-				Menu.chevron(),
+-			})
+-		end,
+-	}
+-end
+-
+--- The project a chat works in (or none), and the projects offered.
+--- `warn` and `disabled` (with `description` saying why): one out of reach
+--- (a project no longer where it was).
+-export type Project = {
+-	value: string,
+-	label: string,
+-	hue: string?,
+-	src: string?,
+-	emoji: string?,
+-	warn: boolean?,
+-	disabled: boolean?,
+-	description: string?,
+-	-- A folder with no git: it can't make a worktree.
+-	plain: boolean?,
+-}
+--- What working in no project is, among the projects.
+-local NO_PROJECT = "none"
+-
+--- Whether the device chosen is Cloud (a device row marked `cloud`): a
+--- machine of its own, so no checkout to choose.
+-local function on_cloud(device: State<string?>?, devices: any): boolean
+-	if not device or not devices then
+-		return false
+-	end
+-	local chosen = device:get()
+-	for _, d in list_of(devices) :: { Device } do
+-		if d.value == chosen then
+-			return d.cloud == true
+-		end
+-	end
+-	return false
+-end
+-
+--- The head of where-it-works's panel: "Work in", then the device it runs
+--- on, the project there and the checkout (on Cloud, what its machine
+--- reaches instead), each a row opening its choices beside the panel (the
+--- project's with "New project" under them).
+-local function work_in(
+-	corridor: Menu.Corridor,
+-	project: State<string?>?,
+-	projects: ({ Project } | State<{ Project }> | () -> { Project })?,
+-	on_new_project: (() -> ())?,
+-	checkout: State<string?>?,
+-	device: State<string?>?,
+-	devices: ({ Device } | State<{ Device }> | () -> { Device })?,
+-	reach: State<string?>?,
+-	reach_default: (() -> string?)?,
+-	none: Node?
+-): Node
+-	local rows: { Node } = {
+-		Menu.Heading { locale.t("ds.composer.work_in") },
+-	}
+-	if none then
+-		table.insert(rows, none)
+-	end
+-	if device and devices then
+-		-- Following the devices as they come and go; with none, no row.
+-		local function choices(): { Choice }
+-			local out: { Choice } = {}
+-			for _, d in list_of(devices) :: { Device } do
+-				local icon: Icon.Name = if d.cloud then "cloud" else "monitor"
+-				table.insert(out, {
+-					value = d.value,
+-					label = d.label,
+-					icon = icon,
+-					tag = if d.you then locale.s("ds.composer.device.you") else nil,
+-					warn = d.offline,
+-					description = d.description,
+-					disabled = d.disabled,
+-				})
+-			end
+-			return out
+-		end
+-		table.insert(
+-			rows,
+-			ui.show(function(): boolean
+-				return #choices() > 0
+-			end, submenu(corridor, locale.t("ds.composer.device.label"), device, choices, 1, locale.s("ds.composer.device.search")))
+-		)
+-	end
+-	if project and projects then
+-		-- Following the projects as they come and go.
+-		local function choices(): { Choice }
+-			local out: { Choice } = {}
+-			for _, p in list_of(projects) :: { Project } do
+-				local icon: Icon.Name? = if p.hue or p.src or p.emoji then nil else "folder"
+-				table.insert(out, {
+-					value = p.value,
+-					label = p.label,
+-					hue = p.hue,
+-					src = p.src,
+-					emoji = p.emoji,
+-					icon = icon,
+-					warn = p.warn,
+-					disabled = p.disabled,
+-					description = p.description,
+-				})
+-			end
+-			return out
+-		end
+-		-- Under the projects, together: working in none, and making one. (Not
+-		-- none on Cloud: its machine clones a project's repository.)
+-		local p = project
+-		table.insert(
+-			rows,
+-			submenu(corridor, locale.t("ds.composer.project.label"), project, choices, 1, locale.s("ds.composer.project.search"), {
+-				worded({
+-					icon = "close",
+-					on_click = function()
+-						p:set(NO_PROJECT)
+-					end,
+-					shown = function(): boolean
+-						return not on_cloud(device, devices)
+-					end,
+-				}, { label = "ds.composer.project.none_action" }),
+-				worded({ icon = "plus", on_click = on_new_project }, { label = "ds.composer.project.new" }),
+-			}, function(): { Choice }
+-				return { worded({ value = NO_PROJECT, icon = "folder" }, { label = "ds.composer.project.none" }) }
+-			end)
+-		)
+-	end
+-	if checkout then
+-		-- Whether the project chosen is a folder with no git.
+-		local function plain(): boolean
+-			if not project or not projects then
+-				return false
+-			end
+-			local v = project:get()
+-			for _, pr in list_of(projects) :: { Project } do
+-				if pr.value == v then
+-					return pr.plain == true
+-				end
+-			end
+-			return false
+-		end
+-		-- A checkout is a project's: with none, no row; nor in a folder with
+-		-- no git, with only itself to work in; nor on Cloud, whose machine
+-		-- checks the repository out on its own.
+-		table.insert(
+-			rows,
+-			ui.show(function(): boolean
+-				return (project == nil or project:get() ~= NO_PROJECT) and not plain() and not on_cloud(device, devices)
+-			end, submenu(corridor, locale.t("ds.composer.checkout.label"), checkout, CHECKOUTS, 2))
+-		)
+-	end
+-	if reach and reach_default then
+-		-- On Cloud, in the checkout's place: whether its machine reaches your
+-		-- other devices (none chosen: the account's default).
+-		table.insert(
+-			rows,
+-			ui.show(function(): boolean
+-				return on_cloud(device, devices) and reach_default() ~= nil
+-			end, submenu(corridor, locale.t("ds.composer.reach.label"), reach, REACHES, function(): number
+-				return if reach_default() == "isolated" then 2 else 1
+-			end))
+-		)
+-	end
+-	return ui.column { w_full = true, gap = "$zeron.list.gap", table.unpack(rows) }
+-end
+-
+--- The same head for an existing chat, which can't move: where it works,
+--- said in rows that open nothing; and on Cloud, what its machine reaches,
+--- which `on_reach` changes (shown at once, the chat's own following).
+-local function fixed_work_in(corridor: Menu.Corridor, fixed: () -> Fixed?, on_reach: ((reach: string) -> ())?): Node
+-	local function f(): Fixed
+-		return fixed() or { worktree = false }
+-	end
+-	local rows: { Node } = {
+-		Menu.Heading { locale.t("ds.composer.work_in") },
+-		ui.show(function(): boolean
+-			return f().device ~= nil
+-		end, fixed_row(locale.t("ds.composer.device.label"), function(): Choice
+-			local it = f()
+-			return { value = it.device or "", label = it.device or "", icon = if it.cloud then "cloud" else "monitor" }
+-		end)),
+-		fixed_row(locale.t("ds.composer.project.label"), function(): Choice
+-			local it = f()
+-			if it.project then
+-				return { value = it.project, label = it.project, hue = it.hue, src = it.src, emoji = it.emoji }
+-			end
+-			return worded({ value = NO_PROJECT, icon = "folder" }, { label = "ds.composer.project.none" })
+-		end),
+-		ui.show(function(): boolean
+-			local it = f()
+-			return it.project ~= nil and not it.cloud
+-		end, fixed_row(locale.t("ds.composer.checkout.label"), function(): Choice
+-			return CHECKOUTS()[if f().worktree then 2 else 1]
+-		end)),
+-	}
+-	if on_reach then
+-		local reach = ui.use_state(nil :: string?)
+-		ui.effect(function()
+-			local now = f().reach
+-			if reach:peek() ~= now then
+-				reach:set(now)
+-			end
+-		end)
+-		table.insert(
+-			rows,
+-			ui.show(function(): boolean
+-				return f().cloud == true and f().reach ~= nil
+-			end, submenu(corridor, locale.t("ds.composer.reach.label"), reach, REACHES, 1, nil, nil, nil, on_reach))
+-		)
+-	end
+-	return ui.column { w_full = true, gap = "$zeron.list.gap", table.unpack(rows) }
+-end
+-
+ export type FixedPlaceProps = { fixed: () -> Fixed?, on_reach: ((reach: string) -> ())?, trigger: (menu: Dropdown.Menu) -> Node }
+ 
+ local function FixedPlace(props: FixedPlaceProps): Node
+@@ -883,54 +448,11 @@ local function FixedPlace(props: FixedPlaceProps): Node
+ 		end,
+ 		width = 280,
+ 		corridor = corridor,
+-		head = fixed_work_in(corridor, props.fixed, props.on_reach),
++		head = WorkIn.fixed_head(corridor, props.fixed, props.on_reach),
+ 		trigger = props.trigger,
+ 	}
+ end
+ 
+-export type WorkInProps = {
+-	device: State<string?>,
+-	devices: { Device } | State<{ Device }> | () -> { Device },
+-	project: State<string?>,
+-	projects: { Project } | State<{ Project }> | () -> { Project },
+-	on_new_project: (() -> ())?,
+-	on_none: () -> (),
+-	trigger: (menu: Dropdown.Menu) -> Node,
+-	placement: { side: string?, align: string?, offset: number? }?,
+-}
+-
+-local function WorkIn(props: WorkInProps): Node
+-	local corridor = Menu.corridor()
+-	local opened: Dropdown.Menu? = nil
+-	local none = Menu.Row {
+-		icon = "folder",
+-		label = locale.t("ds.composer.project.scratch"),
+-		on_click = function()
+-			if opened then
+-				opened.open:set(false)
+-			end
+-			props.on_none()
+-		end,
+-	}
+-	return Dropdown {
+-		value = ui.use_state(nil :: string?),
+-		label = locale.t("ds.composer.work_in") :: any,
+-		items = {},
+-		search = false,
+-		list_when = function(): boolean
+-			return false
+-		end,
+-		width = 280,
+-		corridor = corridor,
+-		placement = props.placement,
+-		head = work_in(corridor, props.project, props.projects, props.on_new_project, nil, props.device, props.devices, nil, nil, none),
+-		trigger = function(menu: Dropdown.Menu): Node
+-			opened = menu
+-			return props.trigger(menu)
+-		end,
+-	}
+-end
+-
+ -- The ring, in a chip-high box of its own, washed under the pointer as the
+ -- chips beside it are. Given what the context holds, it opens the card
+ -- above (below, with the menus below) as the pointer rests on it or the
+@@ -2513,7 +2035,7 @@ local Composer = ui.component(function(props: Props): Node
+ 			-- Built for each chip it heads (a node lives in one place).
+ 			local function head_node(): Node?
+ 				return if picker_corridor
+-					then work_in(
++					then WorkIn.head(
+ 						picker_corridor,
+ 						props.project,
+ 						props.projects :: any,
+@@ -2995,7 +2517,7 @@ local Composer = ui.component(function(props: Props): Node
+ 	}
+ end)
+ 
+-return setmetatable({ FixedPlace = FixedPlace, WorkIn = WorkIn }, {
++return setmetatable({ FixedPlace = FixedPlace }, {
+ 	__call = function(_, props: Props): Node
+ 		return Composer(props)
+ 	end,
+diff --git a/apps/zgx/ui/ds/locale_en.luau b/apps/zgx/ui/ds/locale_en.luau
+index 21b57ab8889b6c0286581d9c4018ea43db7da0e8..8d021e593a227a9ebb36b64a1b84b973b7d56e46 100644
+--- a/apps/zgx/ui/ds/locale_en.luau
++++ b/apps/zgx/ui/ds/locale_en.luau
+@@ -486,6 +486,7 @@ return {
+ 	["ds.composer.checkout.worktree"] = "Worktree",
+ 	["ds.composer.checkout.worktree_hint"] = "An isolated copy, on a branch of its own.",
+ 	["ds.composer.work_in"] = "Work in",
++	["ds.composer.scratch"] = "None (own scratch folder)",
+ 	["ds.composer.reach.label"] = "Reaches",
+ 	["ds.composer.reach.devices"] = "All devices",
+ 	["ds.composer.reach.devices_hint"] = "Works with your other devices: their chats, and commands on them.",
+diff --git a/apps/zgx/ui/ds/model_picker.luau b/apps/zgx/ui/ds/model_picker.luau
+index ec55a3801da18ec80deba84baec257d1c814d52c..b7a2592049216aa1457bd8ca937ae7a69880fa36 100644
+--- a/apps/zgx/ui/ds/model_picker.luau
++++ b/apps/zgx/ui/ds/model_picker.luau
+@@ -119,6 +119,8 @@ export type Props = {
+ 	-- How far its chip folds (Dropdown's `fold`): 1, without the effort; 2, its
+ 	-- mark alone.
+ 	fold: (() -> number)?,
++	-- The caller's own trigger in place of the chip (Dropdown's `trigger`).
++	trigger: ((menu: Dropdown.Menu) -> Node)?,
+ }
+ 
+ -- Devin Fusion's lead (what runs), listed first among its options.
+@@ -848,6 +850,7 @@ return ui.component(function(props: Props): Node
+ 		value = shown_model,
+ 		items = items :: any,
+ 		tone = props.tone or "chip",
++		trigger = props.trigger,
+ 		mark = true,
+ 		detail = function(): string
+ 			local e = shown_effort()
+diff --git a/apps/zgx/ui/ds/work_in.luau b/apps/zgx/ui/ds/work_in.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d205bb4dc3c1898bba5205f1d1c0340f5ddd909
+--- /dev/null
++++ b/apps/zgx/ui/ds/work_in.luau
+@@ -0,0 +1,496 @@
++-- Where a chat works, as the composer's "Work in" panel picks it: the
++-- device, the project there (or none) and the checkout, each a row opening
++-- its choices beside the panel. `head` is the panel's head for a new chat,
++-- `fixed_head` the same said for one that can't move; `Popover` is the
++-- panel on its own, opened from a trigger of the caller's.
++
++local Dropdown = require("@self/dropdown")
++local Menu = require("@self/menu")
++local Icon = require("@self/icon")
++local Tile = require("@self/tile")
++local FadeText = require("@self/fade_text")
++local locale = require("@self/locale")
++
++local M = {}
++
++-- A device it can run on: its name; Cloud (a machine of its own), this
++-- device ("You"), or one out of reach.
++-- `disabled`: shown but not to be picked, `description` saying why.
++export type Device = {
++	value: string,
++	label: string,
++	cloud: boolean?,
++	you: boolean?,
++	offline: boolean?,
++	description: string?,
++	disabled: boolean?,
++}
++-- Where an existing chat works (`branch_fixed`). On Cloud (`cloud`): a
++-- machine of its own, and what it reaches (`reach`: "devices" | "isolated",
++-- nil while not known).
++export type Fixed = {
++	device: string?,
++	name: string?,
++	worktree: boolean,
++	project: string?,
++	hue: string?,
++	src: string?,
++	emoji: string?,
++	cloud: boolean?,
++	reach: string?,
++}
++-- A table some of whose fields are words: a copy of `t` with each of
++-- `words` (field → key) its message's text now. Made where it's read (a
++-- list given as a function, read as it's shown), it follows the locale.
++function M.worded(t: { [string]: any }, words: { [string]: string }): any
++	local out = table.clone(t)
++	for field, key in words do
++		out[field] = locale.s(key)
++	end
++	return out
++end
++
++local worded = M.worded
++
++-- A choice in a nested menu: an item of a dropdown (its name and icon, a
++-- line under its name saying what it is, a muted tag, a warning that it is
++-- out of reach).
++type Choice = Dropdown.Item
++
++-- The checkouts, as Zeron offers them (made as they're read).
++local function CHECKOUTS(): { Choice }
++	return {
++	worded({ value = "local", icon = "folder" }, {
++		label = "ds.composer.checkout.local",
++		description = "ds.composer.checkout.local_hint",
++	}),
++	worded({ value = "worktree", icon = "worktree" }, {
++		label = "ds.composer.checkout.worktree",
++		description = "ds.composer.checkout.worktree_hint",
++	}),
++	}
++end
++
++-- What a Cloud chat's machine reaches, as Zeron offers it: the person's
++-- other devices, or nothing past itself and the chats it starts.
++local function REACHES(): { Choice }
++	return {
++	worded({ value = "devices", icon = "monitor" }, {
++		label = "ds.composer.reach.devices",
++		description = "ds.composer.reach.devices_hint",
++	}),
++	worded({ value = "isolated", icon = "shield-check" }, {
++		label = "ds.composer.reach.isolated",
++		description = "ds.composer.reach.isolated_hint",
++	}),
++	}
++end
++
++-- A row's glyph, in an item tile's box: the menus'.
++local glyph = Menu.glyph
++
++-- A row of the panel's head that opens its choices beside the panel: a
++-- dropdown (its search, keys and list) whose trigger is the row, showing
++-- the choice made (its icon, its name, a warning, a chevron). A press
++-- anywhere else in the panel closes it, as zgx closes any popover on a
++-- press outside it.
++-- A list, however it was given (a list, or a state or function of one).
++function M.list_of(given: any): any
++	if type(given) == "function" then
++		local call: () -> any = given
++		return call()
++	elseif type(given) == "userdata" then
++		local state: State<any> = given
++		return state:get()
++	end
++	return given or {}
++end
++
++-- A choice's own tile (a project's hue or artwork), else its icon: one or
++-- the other, following the choice. (`ink`: the icon's, a row's that can't
++-- change.)
++local function choice_mark(current: () -> Choice, ink: string?): Node
++	return ui.presence(function(): string
++		local c = current()
++		return if c.hue or c.src or c.emoji then "tile" else "icon"
++	end, function(kind: string): Node
++		if kind == "tile" then
++			return Tile {
++				label = function(): string?
++					return current().label
++				end,
++				hue = function(): string?
++					return current().hue
++				end,
++				src = function(): string?
++					return current().src
++				end,
++				emoji = function(): string?
++					return current().emoji
++				end,
++				-- (A project's choice: its tile `.project-icon`.)
++				project = function(): string?
++					return (current() :: any).project
++				end,
++				size = 18,
++			}
++		end
++		return glyph(function(): Icon.Name
++			return current().icon or "monitor"
++		end, ink)
++	end)
++end
++
++-- A row of the panel's head saying a choice that can't be changed (where
++-- an existing chat works): a submenu row's mark and name, dimmed, opening
++-- nothing.
++local function fixed_row(label: Message, current: () -> Choice): Node
++	return ui.menu_item(Menu.look {
++		label = label,
++		disabled = true,
++		cursor = "default",
++		hover = {},
++		active = {},
++		choice_mark(current, "$text.disabled"),
++		FadeText {
++			function()
++				return current().label
++			end,
++			text_size = "$font.size.md",
++			color = "$text.disabled",
++			grow = 1,
++		},
++	})
++end
++
++local function submenu(
++	corridor: Menu.Corridor,
++	label: Message,
++	value: State<string?>,
++	choices: { Choice } | () -> { Choice },
++	-- The row shown while nothing is chosen (a function follows a default).
++	fallback: number | () -> number,
++	-- (A string: Dropdown names its field by it only so.)
++	search: string?,
++	actions: { Dropdown.Action }?,
++	-- Choices named by the row but not listed (one an action picks).
++	unlisted: ({ Choice } | () -> { Choice })?,
++	-- Told of a pick, after `value` takes it.
++	on_choose: ((v: string) -> ())?
++): Node
++	local function current(): Choice
++		local v = value:get()
++		local listed = M.list_of(choices) :: { Choice }
++		for _, list in { listed, M.list_of(unlisted) :: { Choice } } do
++			for _, c in list do
++				if c.value == v then
++					return c
++				end
++			end
++		end
++		-- (None yet, as a list still coming: a blank row.)
++		local at: number = if type(fallback) == "function" then fallback() else fallback
++		return listed[at] or listed[1] or { value = "", label = "" }
++	end
++	return Dropdown {
++		corridor = corridor,
++		on_choose = on_choose,
++		value = value,
++		items = choices,
++		actions = actions,
++		-- (Dropdown hands its label on, as the trigger's name.)
++		label = label :: any,
++		search = search or false,
++		width = 260,
++		submenu = true,
++		-- Close beside the panel, as a submenu sits: 2 from its edge (the
++		-- row it opens from sits 5 inside it, its inset and border).
++		placement = { side = "right", align = "start", offset = 7 },
++		trigger = function(menu: Dropdown.Menu): Node
++			return ui.menu_item(Menu.look {
++				label = label,
++				bg = function()
++					return if menu.open:get() then "$hover" else "#00000000"
++				end,
++				on_mount = menu.on_mount,
++				-- A press opens it, as hovering does; one already open stays
++				-- open (a hover opened it just before), as a system menu's row.
++				on_click = menu.on_click,
++				on_hover = menu.on_hover,
++				on_pointer_move = menu.on_pointer_move,
++				choice_mark(current),
++				FadeText {
++					function()
++						return current().label
++					end,
++					text_size = "$font.size.md",
++					color = "$text.primary",
++					grow = 1,
++				},
++				ui.show(function()
++					return current().warn == true
++				end, ui.div {
++					self = "center",
++					shrink = 0,
++					color = "$warning",
++					Icon { name = "wifi-off", size = 12 },
++				}),
++				Menu.chevron(),
++			})
++		end,
++	}
++end
++
++-- The project a chat works in (or none), and the projects offered.
++-- `warn` and `disabled` (with `description` saying why): one out of reach
++-- (a project no longer where it was).
++export type Project = {
++	value: string,
++	label: string,
++	hue: string?,
++	src: string?,
++	emoji: string?,
++	warn: boolean?,
++	disabled: boolean?,
++	description: string?,
++	-- A folder with no git: it can't make a worktree.
++	plain: boolean?,
++}
++-- What working in no project is, among the projects.
++M.NO_PROJECT = "none"
++local NO_PROJECT = M.NO_PROJECT
++
++-- Whether the device chosen is Cloud (a device row marked `cloud`): a
++-- machine of its own, so no checkout to choose.
++function M.on_cloud(device: State<string?>?, devices: any): boolean
++	if not device or not devices then
++		return false
++	end
++	local chosen = device:get()
++	for _, d in M.list_of(devices) :: { Device } do
++		if d.value == chosen then
++			return d.cloud == true
++		end
++	end
++	return false
++end
++
++-- A bot's own scratch folder in Zeron's data, offered first where a bot's
++-- folder is picked: whether it's the one chosen, and picking it.
++export type Scratch = { chosen: () -> boolean, choose: () -> () }
++
++local function scratch_row(scratch: Scratch): Node
++	return ui.menu_item(Menu.look {
++		label = locale.t("ds.composer.scratch"),
++		on_click = scratch.choose,
++		glyph("folder"),
++		ui.text { locale.t("ds.composer.scratch"), text_size = "$font.size.md", color = "$text.primary", grow = 1 },
++		Menu.check(scratch.chosen),
++	})
++end
++
++-- The head of where-it-works's panel: "Work in", then (for a bot) its own
++-- scratch folder, the device it runs on, the project there and the
++-- checkout (on Cloud, what its machine reaches instead), each a row opening
++-- its choices beside the panel (the project's with "New project" under
++-- them).
++function M.head(
++	corridor: Menu.Corridor,
++	project: State<string?>?,
++	projects: ({ Project } | State<{ Project }> | () -> { Project })?,
++	on_new_project: (() -> ())?,
++	checkout: State<string?>?,
++	device: State<string?>?,
++	devices: ({ Device } | State<{ Device }> | () -> { Device })?,
++	reach: State<string?>?,
++	reach_default: (() -> string?)?,
++	scratch: Scratch?
++): Node
++	local rows: { Node } = {
++		Menu.Heading { locale.t("ds.composer.work_in") },
++	}
++	if scratch then
++		table.insert(rows, scratch_row(scratch))
++	end
++	if device and devices then
++		-- Following the devices as they come and go; with none, no row.
++		local function choices(): { Choice }
++			local out: { Choice } = {}
++			for _, d in M.list_of(devices) :: { Device } do
++				local icon: Icon.Name = if d.cloud then "cloud" else "monitor"
++				table.insert(out, {
++					value = d.value,
++					label = d.label,
++					icon = icon,
++					tag = if d.you then locale.s("ds.composer.device.you") else nil,
++					warn = d.offline,
++					description = d.description,
++					disabled = d.disabled,
++				})
++			end
++			return out
++		end
++		table.insert(
++			rows,
++			ui.show(function(): boolean
++				return #choices() > 0
++			end, submenu(corridor, locale.t("ds.composer.device.label"), device, choices, 1, locale.s("ds.composer.device.search")))
++		)
++	end
++	if project and projects then
++		-- Following the projects as they come and go.
++		local function choices(): { Choice }
++			local out: { Choice } = {}
++			for _, p in M.list_of(projects) :: { Project } do
++				local icon: Icon.Name? = if p.hue or p.src or p.emoji then nil else "folder"
++				table.insert(out, {
++					value = p.value,
++					label = p.label,
++					hue = p.hue,
++					src = p.src,
++					emoji = p.emoji,
++					icon = icon,
++					warn = p.warn,
++					disabled = p.disabled,
++					description = p.description,
++				})
++			end
++			return out
++		end
++		-- Under the projects, together: working in none, and making one. (Not
++		-- none on Cloud: its machine clones a project's repository.)
++		local p = project
++		table.insert(
++			rows,
++			submenu(corridor, locale.t("ds.composer.project.label"), project, choices, 1, locale.s("ds.composer.project.search"), {
++				worded({
++					icon = "close",
++					on_click = function()
++						p:set(NO_PROJECT)
++					end,
++					shown = function(): boolean
++						return not M.on_cloud(device, devices)
++					end,
++				}, { label = "ds.composer.project.none_action" }),
++				worded({ icon = "plus", on_click = on_new_project }, { label = "ds.composer.project.new" }),
++			}, function(): { Choice }
++				return { worded({ value = NO_PROJECT, icon = "folder" }, { label = "ds.composer.project.none" }) }
++			end)
++		)
++	end
++	if checkout then
++		-- Whether the project chosen is a folder with no git.
++		local function plain(): boolean
++			if not project or not projects then
++				return false
++			end
++			local v = project:get()
++			for _, pr in M.list_of(projects) :: { Project } do
++				if pr.value == v then
++					return pr.plain == true
++				end
++			end
++			return false
++		end
++		-- A checkout is a project's: with none, no row; nor in a folder with
++		-- no git, with only itself to work in; nor on Cloud, whose machine
++		-- checks the repository out on its own.
++		table.insert(
++			rows,
++			ui.show(function(): boolean
++				return (project == nil or project:get() ~= NO_PROJECT) and not plain() and not M.on_cloud(device, devices)
++			end, submenu(corridor, locale.t("ds.composer.checkout.label"), checkout, CHECKOUTS, 2))
++		)
++	end
++	if reach and reach_default then
++		-- On Cloud, in the checkout's place: whether its machine reaches your
++		-- other devices (none chosen: the account's default).
++		table.insert(
++			rows,
++			ui.show(function(): boolean
++				return M.on_cloud(device, devices) and reach_default() ~= nil
++			end, submenu(corridor, locale.t("ds.composer.reach.label"), reach, REACHES, function(): number
++				return if reach_default() == "isolated" then 2 else 1
++			end))
++		)
++	end
++	return ui.column { class = "work-in-head", w_full = true, gap = "$zeron.list.gap", table.unpack(rows) }
++end
++
++-- The same head for an existing chat, which can't move: where it works,
++-- said in rows that open nothing; and on Cloud, what its machine reaches,
++-- which `on_reach` changes (shown at once, the chat's own following).
++function M.fixed_head(corridor: Menu.Corridor, fixed: () -> Fixed?, on_reach: ((reach: string) -> ())?): Node
++	local function f(): Fixed
++		return fixed() or { worktree = false }
++	end
++	local rows: { Node } = {
++		Menu.Heading { locale.t("ds.composer.work_in") },
++		ui.show(function(): boolean
++			return f().device ~= nil
++		end, fixed_row(locale.t("ds.composer.device.label"), function(): Choice
++			local it = f()
++			return { value = it.device or "", label = it.device or "", icon = if it.cloud then "cloud" else "monitor" }
++		end)),
++		fixed_row(locale.t("ds.composer.project.label"), function(): Choice
++			local it = f()
++			if it.project then
++				return { value = it.project, label = it.project, hue = it.hue, src = it.src, emoji = it.emoji }
++			end
++			return worded({ value = NO_PROJECT, icon = "folder" }, { label = "ds.composer.project.none" })
++		end),
++		ui.show(function(): boolean
++			local it = f()
++			return it.project ~= nil and not it.cloud
++		end, fixed_row(locale.t("ds.composer.checkout.label"), function(): Choice
++			return CHECKOUTS()[if f().worktree then 2 else 1]
++		end)),
++	}
++	if on_reach then
++		local reach = ui.use_state(nil :: string?)
++		ui.effect(function()
++			local now = f().reach
++			if reach:peek() ~= now then
++				reach:set(now)
++			end
++		end)
++		table.insert(
++			rows,
++			ui.show(function(): boolean
++				return f().cloud == true and f().reach ~= nil
++			end, submenu(corridor, locale.t("ds.composer.reach.label"), reach, REACHES, 1, nil, nil, nil, on_reach))
++		)
++	end
++	return ui.column { w_full = true, gap = "$zeron.list.gap", table.unpack(rows) }
++end
++
++-- The panel on its own (a bot's folder, picked away from any composer):
++-- the same head, no refs under it, opened from the caller's `trigger`.
++function M.Popover(props: {
++	trigger: (menu: Dropdown.Menu) -> Node,
++	label: Message,
++	project: State<string?>,
++	projects: { Project } | State<{ Project }> | () -> { Project },
++	on_new_project: (() -> ())?,
++	device: State<string?>,
++	devices: { Device } | State<{ Device }> | () -> { Device },
++	scratch: Scratch?,
++}): Node
++	local corridor = Menu.corridor()
++	return Dropdown {
++		value = ui.use_state(nil :: string?),
++		label = props.label :: any,
++		items = {},
++		search = false,
++		list_when = function(): boolean
++			return false
++		end,
++		width = 280,
++		placement = { side = "bottom", align = "end", offset = 6 },
++		corridor = corridor,
++		head = M.head(corridor, props.project, props.projects, props.on_new_project, nil, props.device, props.devices, nil, nil, props.scratch),
++		trigger = props.trigger,
++	}
++end
++
++return M
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 42092aaa6ae47dc2a122403185bd45f1381786fd..8636691af0562a140cdd0149c79179d0853517e0 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -617,6 +617,7 @@
+         "worktree_hint": "An isolated copy, on a branch of its own."
+       },
+       "work_in": "Work in",
++      "scratch": "None (own scratch folder)",
+       "reach": {
+         "label": "Reaches",
+         "devices": "All devices",
+@@ -2742,18 +2743,47 @@
+     },
+     "bots": {
+       "title": "Bots",
+-      "terms": "bot memory repo git github zeron-bot-memory",
+-      "description": "Named teammates that keep their own chats and remember across them.",
++      "terms": "bot memory repo git github zeron-bot-memory primary model folder defaults",
++      "section": "Bots",
+       "memory": {
+         "section": "Memory",
+         "label": "Memory repo",
+         "terms": "remember notes git github private repo zeron-bot-memory",
+-        "approve_description": "Bots remember across chats in a private git repo of short notes. Nothing is created until you click.",
+-        "create": "Create zeron-bot-memory",
+-        "use": "Use this repo",
+-        "existing": "Use a repo you have",
+-        "existing_description": "Leave empty to create a private zeron-bot-memory on your GitHub account, with this device's GitHub CLI.",
+-        "couldnt": "Couldn't set up bot memory"
++        "description": "Where your bots keep what they learn.",
++        "not_set_up": "Not set up",
++        "create": "Create private repo",
++        "use_existing": "Use existing",
++        "creating": "Creating…",
++        "try_again": "Try again",
++        "connected": "Connected",
++        "change": "Change",
++        "existing": "Repo URL",
++        "existing_description": "A git repo your bots can push to, on GitHub or anywhere this device's git reaches.",
++        "connect": "Connect",
++        "back": "Back"
++      },
++      "tidy": {
++        "label": "Nightly memory tidy",
++        "description": "Every night at 03:00, by the primary bot",
++        "needs_memory": "Needs a memory repo"
++      },
++      "primary": {
++        "label": "Primary bot",
++        "terms": "primary star main default bot",
++        "description": "Opens first, and takes what you send without picking a bot.",
++        "none": "None"
++      },
++      "model": {
++        "label": "Default model for new bots",
++        "terms": "model harness agent effort reasoning default",
++        "description": "New bots start here; each bot can change it.",
++        "unset": "Same as new chats"
++      },
++      "folder": {
++        "label": "Default folder",
++        "terms": "folder project device work in scratch default",
++        "description": "Where a new bot works until you move it.",
++        "scratch": "Own scratch folder"
+       }
+     }
+   },
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index e4b31e7b950067e9e616d5bbe2b37934456910b5..6292a73aec3325e6ac8322df2e84ae5328cac36a 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -617,6 +617,7 @@
+         "worktree_hint": "拥有独立分支的隔离副本。"
+       },
+       "work_in": "工作位置",
++      "scratch": "无（自己的草稿文件夹）",
+       "reach": {
+         "label": "访问范围",
+         "devices": "所有设备",
+@@ -2742,18 +2743,47 @@
+     },
+     "bots": {
+       "title": "机器人",
+-      "terms": "机器人 记忆 仓库 git github zeron-bot-memory",
+-      "description": "有名字的队友，各有自己的对话，并在对话之间保持记忆。",
++      "terms": "机器人 记忆 仓库 git github zeron-bot-memory 主要 模型 文件夹 默认",
++      "section": "机器人",
+       "memory": {
+         "section": "记忆",
+         "label": "记忆仓库",
+         "terms": "记住 笔记 git github 私有 仓库 zeron-bot-memory",
+-        "approve_description": "机器人把简短笔记存在一个私有 git 仓库里，在对话之间记住它们。点击之前不会创建任何东西。",
+-        "create": "创建 zeron-bot-memory",
+-        "use": "使用此仓库",
+-        "existing": "使用已有仓库",
+-        "existing_description": "留空则用此设备的 GitHub CLI 在你的 GitHub 账户上创建私有仓库 zeron-bot-memory。",
+-        "couldnt": "无法设置机器人记忆"
++        "description": "机器人保存所学内容的地方。",
++        "not_set_up": "未设置",
++        "create": "创建私有仓库",
++        "use_existing": "使用已有仓库",
++        "creating": "正在创建…",
++        "try_again": "重试",
++        "connected": "已连接",
++        "change": "更改",
++        "existing": "仓库 URL",
++        "existing_description": "机器人可以推送到的 git 仓库，可以在 GitHub 上，也可以在此设备的 git 能访问的任何地方。",
++        "connect": "连接",
++        "back": "返回"
++      },
++      "tidy": {
++        "label": "每晚整理记忆",
++        "description": "每晚 03:00，由主要机器人完成",
++        "needs_memory": "需要记忆仓库"
++      },
++      "primary": {
++        "label": "主要机器人",
++        "terms": "主要 星标 默认 机器人",
++        "description": "最先打开，并接收你没有指定机器人时发送的内容。",
++        "none": "无"
++      },
++      "model": {
++        "label": "新机器人的默认模型",
++        "terms": "模型 代理 推理 默认",
++        "description": "新机器人从这里开始；每个机器人都可以更改。",
++        "unset": "与新对话相同"
++      },
++      "folder": {
++        "label": "默认文件夹",
++        "terms": "文件夹 项目 设备 工作位置 草稿 默认",
++        "description": "新机器人在你移动它之前工作的地方。",
++        "scratch": "自己的草稿文件夹"
+       }
+     }
+   },
+diff --git a/apps/zgx/ui/screens/bots/panel.luau b/apps/zgx/ui/screens/bots/panel.luau
+index 574f5a67b6a741cc77f064fe5eb71aa932a18d1e..ced1ec29642268b68be3b83b3f17deee12d1b4ec 100644
+--- a/apps/zgx/ui/screens/bots/panel.luau
++++ b/apps/zgx/ui/screens/bots/panel.luau
+@@ -13,6 +13,7 @@ local store = require("@app/screens/chat/store")
+ local shared = require("@app/screens/chat/shared")
+ local lanes = require("@app/screens/chat/lanes")
+ local Where = require("@app/screens/chat/where")
++local WorkIn = require("@ds/work_in")
+ local Character = require("@ds/character")
+ local CharacterView = require("@ds/character_view")
+ local Activity = require("@app/screens/bots/activity")
+@@ -474,7 +475,8 @@ local FolderRow = ui.component(function(props: { chat: string }): Node
+ 		end
+ 		place(if picked == Where.NO_PROJECT then nil else picked)
+ 	end)
+-	return ds.Composer.WorkIn {
++	return WorkIn.Popover {
++		label = ui.t("bots.panel.folder"),
+ 		device = device,
+ 		devices = function(): { any }
+ 			local out = {}
+@@ -487,11 +489,15 @@ local FolderRow = ui.component(function(props: { chat: string }): Node
+ 		end,
+ 		project = project,
+ 		projects = where.projects,
+-		on_none = function()
+-			place(nil)
+-			project:set(Where.NO_PROJECT)
+-		end,
+-		placement = { side = "bottom", align = "end", offset = 6 },
++		scratch = {
++			chosen = function(): boolean
++				return project:get() == Where.NO_PROJECT
++			end,
++			choose = function()
++				place(nil)
++				project:set(Where.NO_PROJECT)
++			end,
++		},
+ 		trigger = function(menu: any): Node
+ 			return ds.Settings.Row {
+ 				icon = "folder",
+diff --git a/apps/zgx/ui/screens/settings/bots.luau b/apps/zgx/ui/screens/settings/bots.luau
+index a51e978a266490064ccf02ce0d92bcb751217410..598a3d66eb9e9ddcf5da1066c02124a891b44edb 100644
+--- a/apps/zgx/ui/screens/settings/bots.luau
++++ b/apps/zgx/ui/screens/settings/bots.luau
+@@ -1,93 +1,503 @@
+ local ds = require("@ds")
+ local locale = require("@ds/locale")
++local Icon = require("@ds/icon")
++local Dropdown = require("@ds/dropdown")
++local ModelPicker = require("@ds/model_picker")
++local WorkIn = require("@ds/work_in")
++local Character = require("@ds/character")
++local CharacterView = require("@ds/character_view")
++local Spinner = require("@ds/status").Spinner
+ local bots = require("@account/bots")
++local scheduled = require("@account/scheduled")
++local sessions = require("@account/sessions")
+ local search = require("@app/screens/settings/search")
++local chat_store = require("@app/screens/chat/store")
++local where = require("@app/screens/chat/where")
+ 
+ local M = {}
+ 
+ M.ID = "bots"
+ M.TITLE = "Bots"
+ 
++local TIDY = "memory-tidy"
++local CHEVRON = 14
++
+ search.index(M.ID, ui.t("settings.bots.title"), ui.t("settings.bots.terms"), {
+ 	{ key = "memory", title = ui.t("settings.bots.memory.label"), terms = ui.t("settings.bots.memory.terms") },
++	{ key = "primary", title = ui.t("settings.bots.primary.label"), terms = ui.t("settings.bots.primary.terms") },
++	{ key = "model", title = ui.t("settings.bots.model.label"), terms = ui.t("settings.bots.model.terms") },
++	{ key = "folder", title = ui.t("settings.bots.folder.label"), terms = ui.t("settings.bots.folder.terms") },
+ })
+ 
+-local existing = ui.state("settings_bots_existing_repo", "")
+-local busy = ui.state("settings_bots_busy", false)
++local typing = ui.state("settings_bots_typing", false)
++local typed = ui.state("settings_bots_typed", "")
++local last_try = ui.state("settings_bots_last_try", "")
++
++local function connect(remote: string)
++	last_try:set(remote)
++	typing:set(false)
++	bots.set_up_memory(remote):after(function() end, function() end)
++end
+ 
+-local function set_up()
+-	busy:set(true)
+-	local function failed(body: string)
+-		busy:set(false)
+-		ds.toast.show { title = locale.s("settings.bots.memory.couldnt"), body = body, tone = "danger" }
++local function status(): bots.MemoryStatus
++	return bots.memory_status:get()
++end
++
++local function state_is(state: string): () -> boolean
++	return function(): boolean
++		return status().state == state
+ 	end
+-	bots.set_up_memory(string.match(existing:get(), "^%s*(.-)%s*$") or ""):after(function(reply: any)
+-		if type(reply) == "table" and reply.problem then
+-			failed(if reply.problem.hint then `{reply.problem.reason}\n{reply.problem.hint}` else reply.problem.reason)
+-		else
+-			busy:set(false)
+-		end
+-	end, function(err: any)
+-		failed(if type(err) == "table" then err.message else tostring(err))
+-	end)
+ end
+ 
+-local function approval(): Node
++local function repo_name(remote: string): string
++	return string.match(remote, "github%.com[:/](.-)%.git$") or string.match(remote, "github%.com[:/](.-)/?$") or remote
++end
++
++local function quiet(text: Message): Node
++	return ui.text { text, text_size = "$font.size.md", color = "$text.secondary" }
++end
++
++local function memory_control(): Node
++	return ui.row {
++		items = "center",
++		gap = "$space.2",
++		shrink = 0,
++		ui.show(state_is("off"), ui.row {
++			items = "center",
++			gap = "$space.2",
++			quiet(ui.t("settings.bots.memory.not_set_up")),
++			ds.Button { ui.t("settings.bots.memory.create"), size = "sm", on_click = function()
++				connect("")
++			end },
++			ds.Button { ui.t("settings.bots.memory.use_existing"), size = "sm", tone = "secondary", on_click = function()
++				typed:set("")
++				typing:set(true)
++			end },
++		}),
++		ui.show(state_is("creating"), ui.row {
++			items = "center",
++			gap = "$space.2",
++			Spinner { size = 14 },
++			quiet(ui.t("settings.bots.memory.creating")),
++		}),
++		ui.show(state_is("problem"), ds.Button { ui.t("settings.bots.memory.try_again"), size = "sm", on_click = function()
++			connect(last_try:peek())
++		end }),
++		ui.show(state_is("connected"), ui.row {
++			items = "center",
++			gap = "$space.2",
++			ui.div { color = "$text.tertiary", Icon { name = "git-branch", size = 14 } },
++			ui.text {
++				function(): string
++					return repo_name(bots.memory:get() or "")
++				end,
++				font = "$font.mono",
++				text_size = "$font.size.sm",
++				color = "$text.primary",
++			},
++			ds.Badge { ui.t("settings.bots.memory.connected"), tone = "success", dot = true, shape = "pill" },
++			ds.Button { ui.t("settings.bots.memory.change"), size = "sm", tone = "secondary", on_click = function()
++				typed:set("")
++				typing:set(true)
++			end },
++		}),
++	}
++end
++
++local function problem_line(): Node
++	return ui.row {
++		items = "center",
++		gap = "$space.1",
++		color = "$danger",
++		Icon { name = "info-circle", size = 14 },
++		ui.text {
++			function(): string
++				local s = status()
++				return if s.hint then `{s.reason or ""} ·` else s.reason or ""
++			end,
++			text_size = "$font.size.sm",
++			color = "$danger",
++		},
++		ui.text {
++			function(): string
++				return status().hint or ""
++			end,
++			font = "$font.mono",
++			text_size = "$font.size.sm",
++			color = "$danger",
++		},
++	}
++end
++
++local function repo_field(): Node
++	return ds.Settings.Row {
++		label = ui.t("settings.bots.memory.existing"),
++		description = ui.t("settings.bots.memory.existing_description"),
++		stacked = true,
++		control = ui.row {
++			w_full = true,
++			gap = "$space.2",
++			items = "center",
++			ui.div {
++				grow = 1,
++				ds.TextField {
++					value = typed,
++					name = ui.t("settings.bots.memory.existing"),
++					placeholder = "git@github.com:you/zeron-bot-memory.git",
++					inputmode = "url",
++					w_full = true,
++				},
++			},
++			ds.Button { ui.t("settings.bots.memory.connect"), size = "sm", disabled = function(): boolean
++				return not string.match(typed:get(), "%S")
++			end, on_click = function()
++				connect(string.match(typed:peek(), "^%s*(.-)%s*$") or "")
++			end },
++			ds.Button { ui.t("settings.bots.memory.back"), size = "sm", tone = "ghost", on_click = function()
++				typing:set(false)
++			end },
++		},
++	}
++end
++
++local function memory_row(): Node
+ 	return ui.column {
+ 		w_full = true,
+ 		search.anchor(
+ 			"memory",
+ 			ds.Settings.Row {
+-				label = ui.t("settings.bots.memory.existing"),
+-				description = ui.t("settings.bots.memory.existing_description"),
+-				stacked = true,
+-				control = ds.TextField {
+-					value = existing,
+-					name = ui.t("settings.bots.memory.existing"),
+-					placeholder = "git@github.com:you/notes.git",
+-					inputmode = "url",
+-					w_full = true,
+-				},
++				label = ui.t("settings.bots.memory.label"),
++				description = ui.t("settings.bots.memory.description"),
++				control = memory_control(),
+ 			}
+ 		),
+-		ds.Settings.Rule(),
++		ui.show(state_is("problem"), ui.div { px = ds.Settings.inset(), pb = "$space.3", problem_line() }),
++		ui.show(function(): boolean
++			return typing:get()
++		end, repo_field()),
++	}
++end
++
++local function tidy_task(): scheduled.Task?
++	for _, task in scheduled.tasks() do
++		if task.id == TIDY then
++			return task
++		end
++	end
++	return nil
++end
++
++local function tidy_row(): Node
++	local on = ui.state("settings_bots_tidy", false)
++	ui.effect(function()
++		local task = tidy_task()
++		local now = bots.memory:get() ~= nil and task ~= nil and task.enabled
++		if on:peek() ~= now then
++			on:set(now)
++		end
++	end)
++	return ds.Settings.Row {
++		label = ui.t("settings.bots.tidy.label"),
++		description = function(): string
++			return locale.s(if bots.memory:get() then "settings.bots.tidy.description" else "settings.bots.tidy.needs_memory")
++		end,
++		disabled = function(): boolean
++			return bots.memory:get() == nil
++		end,
++		control = ds.Switch {
++			value = on,
++			label = ui.t("settings.bots.tidy.label"),
++			on_change = function(to: boolean)
++				local task = tidy_task()
++				if task and bots.memory:peek() then
++					scheduled.set_enabled(task, to)
++				else
++					on:set(false)
++				end
++			end,
++		},
++	}
++end
++
++local function face(bot: () -> bots.Bot?): Node
++	return ui.div {
++		w = 16,
++		h = 16,
++		shrink = 0,
++		aria_hidden = true,
++		CharacterView.Still {
++			look = function(): Character.Look
++				local b = bot()
++				return Character.look(if b then b.chatId else "none", b and b.shape, b and b.color)
++			end,
++			state = function(): Character.State
++				return "idle"
++			end,
++			size = 16,
++		},
++	}
++end
++
++local function trail(label: Message, lead: Node?, text: () -> string, menu: Dropdown.Menu): Node
++	return ui.button {
++		label = label :: any,
++		items = "center",
++		gap = "$space.1",
++		color = "$text.tertiary",
++		bg = "#00000000",
++		on_click = menu.toggle,
++		on_mount = menu.on_mount,
++		lead,
++		ui.text { text, text_size = "$font.size.md", color = "$text.secondary" },
++		ui.div { y = -0.5, x = CHEVRON * (1 - 15 / 24), Icon { name = "alt-arrow-right", size = CHEVRON } },
++	}
++end
++
++local function primary_row(): Node
++	local chosen = ui.state("settings_bots_primary", nil :: string?)
++	ui.effect(function()
++		local p = bots.primary()
++		local id = if p then p.chatId else nil
++		if chosen:peek() ~= id then
++			chosen:set(id)
++		end
++	end)
++	return search.anchor(
++		"primary",
+ 		ds.Settings.Row {
+-			label = ui.t("settings.bots.memory.label"),
+-			description = ui.t("settings.bots.memory.approve_description"),
+-			control = ds.Button {
+-				function(): string
+-					return if string.match(existing:get(), "%S")
+-						then locale.s("settings.bots.memory.use")
+-						else locale.s("settings.bots.memory.create")
++			label = ui.t("settings.bots.primary.label"),
++			description = ui.t("settings.bots.primary.description"),
++			control = Dropdown {
++				value = chosen,
++				label = ui.t("settings.bots.primary.label") :: any,
++				items = function(): { Dropdown.Item }
++					local out = {}
++					for _, bot in bots.now:get() do
++						table.insert(out, { value = bot.chatId, label = bot.name, hue = bot.color })
++					end
++					return out
+ 				end,
+-				size = "sm",
+-				busy = function(): boolean
+-					return busy:get()
++				on_choose = function(id: string)
++					local p = bots.primary()
++					if p == nil or p.chatId ~= id then
++						bots.set_primary(id)
++					end
++				end,
++				placement = { side = "bottom", align = "end", offset = 6 },
++				trigger = function(menu: Dropdown.Menu): Node
++					return trail(ui.t("settings.bots.primary.label"), face(bots.primary), function(): string
++						local p = bots.primary()
++						return if p then p.name else locale.s("settings.bots.primary.none")
++					end, menu)
+ 				end,
+-				on_click = set_up,
+ 			},
+-		},
++		}
++	)
++end
++
++local function harness_label(id: string): string
++	for _, h in chat_store.catalog:get().harnesses do
++		if h.id == id then
++			return h.label
++		end
++	end
++	return id
++end
++
++local function catalog_model(d: bots.Defaults): any
++	for _, m in chat_store.catalog:get().models do
++		if m.harness == d.harness and (m.value == d.model or m.value == `{d.harness}/{d.model}`) then
++			return m
++		end
++	end
++	return nil
++end
++
++local function model_text(): string
++	local d = bots.defaults:get()
++	if not d.harness then
++		return locale.s("settings.bots.model.unset")
++	end
++	local m = catalog_model(d)
++	local parts = { harness_label(d.harness), if m then m.label else d.model }
++	for _, e in (m and m.efforts) or {} do
++		if e.value == d.reasoning then
++			table.insert(parts, e.label)
++		end
++	end
++	return table.concat(parts, " · ")
++end
++
++local function save_defaults(changes: { [string]: any })
++	local next = table.clone(bots.defaults:peek())
++	local same = true
++	for field, value in changes do
++		local v = if value == false then nil else value
++		if next[field] ~= v then
++			same = false
++		end
++		next[field] = v
++	end
++	if not same then
++		bots.set_defaults(next)
++	end
++end
++
++local function model_row(): Node
++	local model = ui.state("settings_bots_model", nil :: string?)
++	local effort = ui.state("settings_bots_effort", nil :: string?)
++	ui.effect(function()
++		local d = bots.defaults:get()
++		local m = catalog_model(d)
++		model:set(if m then m.value else nil)
++		effort:set(d.reasoning)
++	end)
++	ui.effect(function()
++		local value, level = model:get(), effort:get()
++		for _, m in chat_store.catalog:peek().models do
++			if m.value == value then
++				local prefix = `{m.harness}/`
++				local id = if value:sub(1, #prefix) == prefix then value:sub(#prefix + 1) else value
++				save_defaults({ harness = m.harness, model = id, reasoning = level or false })
++			end
++		end
++	end)
++	return search.anchor(
++		"model",
++		ds.Settings.Row {
++			label = ui.t("settings.bots.model.label"),
++			description = ui.t("settings.bots.model.description"),
++			control = ModelPicker {
++				model = model,
++				effort = effort,
++				harnesses = function(): { ds.Harness }
++					return chat_store.catalog:get().harnesses
++				end,
++				models = function(): { ds.Model }
++					return chat_store.catalog:get().models
++				end,
++				loading = function(): boolean
++					return chat_store.catalog:get().state ~= "ready"
++				end,
++				placement = { side = "bottom", align = "end", offset = 6 },
++				trigger = function(menu: Dropdown.Menu): Node
++					return trail(ui.t("settings.bots.model.label"), nil, model_text, menu)
++				end,
++			},
++		}
++	)
++end
++
++local function folder_row(): Node
++	local device = ui.state("settings_bots_device", nil :: string?)
++	local project = ui.state("settings_bots_project", nil :: string?)
++	local seeded = ui.state("settings_bots_folder_seeded", false)
++	ui.effect(function()
++		local d = bots.defaults:get()
++		device:set(d.deviceId or sessions.now:peek().here)
++		project:set(d.spaceId or where.NO_PROJECT)
++		seeded:set(true)
++	end)
++	local places = where.bind {
++		device = device,
++		project = project,
++		checkout = ui.state("settings_bots_checkout", "local" :: string?),
++		branch = ui.state("settings_bots_branch", nil :: string?),
++		active = function(): boolean
++			return seeded:get()
++		end,
++		slot = "bot_defaults",
++		remember = false,
+ 	}
++	ui.effect(function()
++		local d, p = device:get(), project:get()
++		if not seeded:peek() or d == nil or p == nil then
++			return
++		end
++		local unset_here = d == sessions.now:peek().here and bots.defaults:peek().deviceId == nil
++		save_defaults({
++			deviceId = if unset_here then false else d,
++			spaceId = if p == where.NO_PROJECT then false else p,
++		})
++	end)
++	local function text(): string
++		local d, p = device:get(), project:get()
++		local name = d or ""
++		for _, dev in sessions.devices:get() do
++			if dev.id == d then
++				name = dev.name
++			end
++		end
++		if p == nil or p == where.NO_PROJECT then
++			return `{name} › {locale.s("settings.bots.folder.scratch")}`
++		end
++		for _, pr in sessions.projects:get() do
++			if pr.id == p then
++				return `{name} › {pr.path or pr.name}`
++			end
++		end
++		return name
++	end
++	return search.anchor(
++		"folder",
++		ds.Settings.Row {
++			label = ui.t("settings.bots.folder.label"),
++			description = ui.t("settings.bots.folder.description"),
++			control = WorkIn.Popover {
++				label = ui.t("settings.bots.folder.label"),
++				device = device,
++				devices = function(): { ds.ComposerDevice }
++					local out = {}
++					for _, d in WorkIn.list_of(places.devices) :: { ds.ComposerDevice } do
++						if not d.cloud then
++							table.insert(out, d)
++						end
++					end
++					return out
++				end,
++				project = project,
++				projects = places.projects,
++				on_new_project = function()
++					local add: any = require("@app/screens/shell/boundary").load("@app/screens/shell/add_project")
++					if add then
++						add.open()
++					end
++				end,
++				scratch = {
++					chosen = function(): boolean
++						return project:get() == where.NO_PROJECT
++					end,
++					choose = function()
++						project:set(where.NO_PROJECT)
++					end,
++				},
++				trigger = function(menu: Dropdown.Menu): Node
++					return trail(ui.t("settings.bots.folder.label"), nil, text, menu)
++				end,
++			},
++		}
++	)
+ end
+ 
+ function M.view(): Node
+ 	return ds.Settings.Page {
+ 		title = ui.t("settings.bots.title"),
+-		description = ui.t("settings.bots.description"),
+ 		ds.Settings.Section {
+ 			title = ui.t("settings.bots.memory.section"),
+ 			ds.Settings.Group {
+-				ui.show(function(): boolean
+-					return bots.memory:get() == nil
+-				end, approval()),
+-				ui.show(function(): boolean
+-					return bots.memory:get() ~= nil
+-				end, ds.Settings.Row {
+-					label = ui.t("settings.bots.memory.label"),
+-					description = function(): string
+-						return bots.memory:get() or ""
+-					end,
+-				}),
++				memory_row(),
++				ds.Settings.Rule(),
++				tidy_row(),
++			},
++		},
++		ds.Settings.Section {
++			title = ui.t("settings.bots.section"),
++			ds.Settings.Group {
++				primary_row(),
++				ds.Settings.Rule(),
++				model_row(),
++				ds.Settings.Rule(),
++				folder_row(),
+ 			},
+ 		},
+ 	}
+diff --git a/apps/zgx/ui/screens/settings/init.luau b/apps/zgx/ui/screens/settings/init.luau
+index d17d285ab17cbac1155d67eecaecb478c6a1f922..e990c3967548d022d6c3eab0e9d7759327b6d511 100644
+--- a/apps/zgx/ui/screens/settings/init.luau
++++ b/apps/zgx/ui/screens/settings/init.luau
+@@ -84,7 +84,6 @@ add(mcp_page, "remote-server", "Devices", true)
+ add(devices, "laptop", "Devices")
+ add(projects_page, "folder-with-files", "Devices")
+ add(scheduled_page, "calendar-clock", "Devices")
+-add(bots_page, "bot", "Devices")
+ add(members, "users-group-rounded", "Organization")
+ -- Last, under Zeron's own heading (the shipping app's About and its
+ -- updates, in its app menu): after everything, Archived too.
+@@ -95,6 +94,13 @@ settings.add {
+ 	group = "Zeron",
+ 	view = about.view,
+ }
++settings.add {
++	id = bots_page.ID,
++	title = bots_page.TITLE,
++	icon = "bot",
++	group = "Zeron",
++	view = bots_page.view,
++}
+ 
+ -- Cloud and Billing, only while the account has Cloud (the shipping app's
+ -- `cloud_offered`): listed ahead of Zeron's own, and found by the search
+diff --git a/apps/zgx/ui/screens/shell/settings.luau b/apps/zgx/ui/screens/shell/settings.luau
+index 6da0ef80541f5e73b157d0c3c957f8c081d9269b..10e0ab3b933bbc27e944cf6b7ac585959718523f 100644
+--- a/apps/zgx/ui/screens/shell/settings.luau
++++ b/apps/zgx/ui/screens/shell/settings.luau
+@@ -169,6 +169,7 @@ local TITLE_KEYS: { [string]: { string } } = {
+ 	plugins = { "Plugins", "plugins.page.title" },
+ 	themes = { "Themes", "themes.page.title" },
+ 	templates = { "Templates", "templates.page.title" },
++	bots = { "Bots", "settings.bots.title" },
+ }
+ local GROUP_KEYS: { [string]: string } = {
+ 	Personal = "settings.shell.group.personal",
+diff --git a/apps/zgx/ui/tests/bot_memory.test.luau b/apps/zgx/ui/tests/bot_memory.test.luau
+deleted file mode 100644
+index dd932f254084ec3eb995d766406f6f81cf1759e3..0000000000000000000000000000000000000000
+--- a/apps/zgx/ui/tests/bot_memory.test.luau
++++ /dev/null
+@@ -1,41 +0,0 @@
+-local PAGE = "#settings-page"
+-local NAV = "#settings-nav"
+-
+-local function bots_settings(): any
+-	local app = mount("shell_fixture.luau")
+-	app:resize(1200, 900)
+-	app:frames(30)
+-	app:command("settings_stub.sign_in")
+-	app:command("shell.settings")
+-	app:frames(20)
+-	app:click(`{NAV} >> role:tab "Bots"`)
+-	app:frames(30)
+-	return app
+-end
+-
+-local function shows(app: any, text: string): boolean
+-	return app:tree(PAGE):find(text, 1, true) ~= nil
+-end
+-
+-test("the memory repo is created only when the owner clicks, and then shows where it is", function()
+-	local app = bots_settings()
+-	expect(shows(app, "Memory repo")).to_be(true)
+-	app:frames(60)
+-	expect(app:state("bots_calls")).to_be("")
+-	app:click(`{PAGE} >> role:button "Create zeron-bot-memory"`)
+-	app:frames(30)
+-	expect(app:state("bots_calls")).to_be("memory:")
+-	expect(shows(app, "https://github.com/ada/zeron-bot-memory")).to_be(true)
+-	expect(app:has(`{PAGE} >> role:button "Create zeron-bot-memory"`)).to_be(false)
+-end)
+-
+-test("a repo the owner already has is used instead of creating one", function()
+-	local app = bots_settings()
+-	app:type(`{PAGE} >> role:textbox "Use a repo you have"`, "git@github.com:ada/notes.git")
+-	app:frames(10)
+-	app:click(`{PAGE} >> role:button "Use this repo"`)
+-	app:frames(30)
+-	expect(app:state("bots_calls")).to_be("memory:git@github.com:ada/notes.git")
+-	expect(app:has(`{PAGE} >> role:textbox "Use a repo you have"`)).to_be(false)
+-	expect(shows(app, "git@github.com:ada/notes.git")).to_be(true)
+-end)
+diff --git a/apps/zgx/ui/tests/settings_bots.test.luau b/apps/zgx/ui/tests/settings_bots.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..8fbac3d0371388bb87fb16e99ea959112412fdf1
+--- /dev/null
++++ b/apps/zgx/ui/tests/settings_bots.test.luau
+@@ -0,0 +1,203 @@
++local PAGE = "#settings-page"
++local NAV = "#settings-nav"
++
++local function bots_settings(fixtures: { string }?): any
++	local app = mount("shell_fixture.luau")
++	app:resize(1200, 900)
++	app:frames(30)
++	app:command("settings_stub.sign_in")
++	for _, f in fixtures or {} do
++		app:command(f)
++	end
++	app:command("shell.settings")
++	app:frames(20)
++	app:click(`{NAV} >> role:tab "Bots"`)
++	app:frames(30)
++	return app
++end
++
++local function shows(app: any, text: string): boolean
++	return app:tree(PAGE):find(text, 1, true) ~= nil
++end
++
++local function showing(app: any, sel: string): boolean
++	if not app:has(sel) then
++		return false
++	end
++	local first = string.match(app:tree(sel), "[^\n]+") or ""
++	return string.find(first, " hidden", 1, true) == nil
++end
++
++local function new_chat(): any
++	local composer = mount("chat_fixture.luau")
++	composer:resize(960, 760)
++	composer:command("go_home")
++	composer:frames(30)
++	return composer
++end
++
++test("Bots is the last page in Settings, under Zeron", function()
++	local app = bots_settings()
++	local tabs = {}
++	local heading_of_bots = ""
++	local heading = ""
++	for line in app:tree(NAV):gmatch("[^\n]+") do
++		local tab = line:match(' tab "([^"]*)"')
++		if tab then
++			table.insert(tabs, tab)
++			if tab == "Bots" then
++				heading_of_bots = heading
++			end
++		else
++			heading = line:match('text "([^"]*)"') or heading
++		end
++	end
++	expect(tabs[#tabs]).to_be("Bots")
++	expect(heading_of_bots).to_be("Zeron")
++	expect(shows(app, "Memory repo")).to_be(true)
++	expect(shows(app, "Default folder")).to_be(true)
++end)
++
++test("the memory repo is not set up until Create private repo is clicked, then creating", function()
++	local app = bots_settings({ "fixture.primary_bot", "fixture.memory_tidy", "fixture.memory_holds" })
++	expect(shows(app, "Not set up")).to_be(true)
++	expect(shows(app, "Needs a memory repo")).to_be(true)
++	expect(app:tree(`{PAGE} >> role:switch "Nightly memory tidy"`)).to_contain("unchecked")
++	app:frames(60)
++	expect(app:state("bots_calls")).to_be("")
++
++	app:click(`{PAGE} >> role:button "Create private repo"`)
++	app:frames(20)
++	expect(app:state("bots_calls")).to_be("memory:")
++	expect(shows(app, "Creating…")).to_be(true)
++	expect(app:has(`{PAGE} >> role:button "Create private repo"`)).to_be(false)
++	expect(shows(app, "Needs a memory repo")).to_be(true)
++end)
++
++test("a problem says why and how to fix it, and Try again connects", function()
++	local app = bots_settings({ "fixture.gh_signed_out" })
++	app:click(`{PAGE} >> role:button "Create private repo"`)
++	app:frames(30)
++	expect(shows(app, "The GitHub CLI isn't signed in on this device")).to_be(true)
++	expect(shows(app, "Run: gh auth login")).to_be(true)
++	expect(shows(app, "Needs a memory repo")).to_be(true)
++
++	app:command("fixture.gh_signed_in")
++	app:click(`{PAGE} >> role:button "Try again"`)
++	app:frames(30)
++	expect(app:state("bots_calls")).to_be("memory:,memory:")
++	expect(shows(app, "ada/zeron-bot-memory")).to_be(true)
++	expect(shows(app, "Connected")).to_be(true)
++	expect(shows(app, "Run: gh auth login")).to_be(false)
++end)
++
++test("connected memory shows its repo, the tidy switch works, and Change points it at another repo", function()
++	local app = bots_settings({ "fixture.primary_bot", "fixture.memory_tidy" })
++	app:click(`{PAGE} >> role:button "Create private repo"`)
++	app:frames(30)
++	expect(shows(app, "ada/zeron-bot-memory")).to_be(true)
++	expect(shows(app, "Every night at 03:00, by the primary bot")).to_be(true)
++	expect(app:tree(`{PAGE} >> role:switch "Nightly memory tidy"`)).never.to_contain("unchecked")
++
++	app:click(`{PAGE} >> role:switch "Nightly memory tidy"`)
++	app:frames(20)
++	expect(app:state("bots_calls")).to_contain("tidy:memory-tidy:false")
++	expect(app:tree(`{PAGE} >> role:switch "Nightly memory tidy"`)).to_contain("unchecked")
++
++	app:click(`{PAGE} >> role:button "Change"`)
++	app:frames(20)
++	app:type(`{PAGE} >> role:textbox "Repo URL"`, "git@github.com:ada/notes.git")
++	app:frames(10)
++	app:click(`{PAGE} >> role:button "Connect"`)
++	app:frames(30)
++	expect(app:state("bots_calls")).to_contain("memory:git@github.com:ada/notes.git")
++	expect(shows(app, "ada/notes")).to_be(true)
++	expect(app:has(`{PAGE} >> role:textbox "Repo URL"`)).to_be(false)
++end)
++
++test("Use existing connects a repo the owner already has", function()
++	local app = bots_settings()
++	app:click(`{PAGE} >> role:button "Use existing"`)
++	app:frames(20)
++	app:type(`{PAGE} >> role:textbox "Repo URL"`, "git@github.com:ada/notes.git")
++	app:frames(10)
++	app:click(`{PAGE} >> role:button "Connect"`)
++	app:frames(30)
++	expect(app:state("bots_calls")).to_be("memory:git@github.com:ada/notes.git")
++	expect(shows(app, "ada/notes")).to_be(true)
++end)
++
++test("the primary bot can be changed here", function()
++	local app = bots_settings({ "fixture.primary_bot", "fixture.bots" })
++	app:click(`{PAGE} >> role:button "Primary bot"`)
++	app:frames(20)
++	app:click('role:option ~"Scout"')
++	app:frames(30)
++	expect(app:state("bots_calls")).to_be("primary:b2")
++	expect(app:tree(`{PAGE} >> role:button "Primary bot"`)).to_contain("Scout")
++end)
++
++test("the default model opens the composer's own model picker and saves the pick", function()
++	local app = bots_settings()
++	expect(shows(app, "Same as new chats")).to_be(true)
++	app:click(`{PAGE} >> role:button "Default model for new bots"`)
++	app:frames(20)
++	if showing(app, ".folded") then
++		app:click(".folded")
++		app:frames(20)
++	end
++	expect(app:has('role:tab "Claude"')).to_be(true)
++	app:click('role:option "Opus"')
++	app:frames(30)
++	expect(app:state("bots_calls")).to_be("defaults:claude-code|opus|-|-|-")
++	expect(shows(app, "Claude · Opus")).to_be(true)
++
++	local composer = new_chat()
++	composer:click('role:button "Model"')
++	composer:frames(20)
++	if showing(composer, ".folded") then
++		composer:click(".folded")
++		composer:frames(20)
++	end
++	expect(composer:has('role:tab "Claude"')).to_be(true)
++end)
++
++test("the default folder opens the composer's own Work in panel, None first, and saves the pick", function()
++	local app = bots_settings()
++	expect(shows(app, "MacBook Pro › Own scratch folder")).to_be(true)
++	app:click(`{PAGE} >> role:button "Default folder"`)
++	app:frames(20)
++	expect(showing(app, ".work-in-head")).to_be(true)
++	local rows = {}
++	for line in app:tree(".work-in-head"):gmatch("[^\n]+") do
++		local item = line:match(' menuitem "([^"]*)"')
++		if item then
++			table.insert(rows, item)
++		end
++	end
++	expect(rows[1]).to_be("None (own scratch folder)")
++	expect(table.find(rows, "Device") ~= nil).to_be(true)
++	expect(table.find(rows, "Project") ~= nil).to_be(true)
++
++	app:click('role:menuitem "Project"')
++	app:frames(20)
++	app:click('role:option ~"Atlas"')
++	app:frames(30)
++	expect(app:state("bots_calls")).to_be("defaults:-|-|-|-|atlas")
++	expect(shows(app, "MacBook Pro › /work/atlas")).to_be(true)
++
++	if not showing(app, ".work-in-head") then
++		app:click(`{PAGE} >> role:button "Default folder"`)
++		app:frames(20)
++	end
++	app:click('role:menuitem "None (own scratch folder)"')
++	app:frames(30)
++	expect(app:state("bots_calls")).to_be("defaults:-|-|-|-|atlas,defaults:-|-|-|-|-")
++
++	local composer = new_chat()
++	composer:click('role:button "Branch"')
++	composer:frames(20)
++	expect(showing(composer, ".work-in-head")).to_be(true)
++	expect(composer:has('.work-in-head >> role:menuitem "Device"')).to_be(true)
++	expect(composer:has('.work-in-head >> role:menuitem "None (own scratch folder)"')).to_be(false)
++end)
+diff --git a/crates/doc/src/registry.rs b/crates/doc/src/registry.rs
+index 8ebcfa551d12e279832e18f0a3dd6ecea6f820c9..7debe06b5d09c3582ab49c7cd4fbd57511cedbee 100644
+--- a/crates/doc/src/registry.rs
++++ b/crates/doc/src/registry.rs
+@@ -46,7 +46,7 @@ pub const KIND_SIDEBAR_PINS: &str = "sidebarPins";
+ /// A repository's name and icon, shared by its copies; see `repository_looks`.
+ pub const KIND_REPOSITORY_LOOKS: &str = "repositoryLooks";
+ mod bots;
+-pub use bots::{Bot, BotEdit, BotSection, BotSetup, KIND_BOTS};
++pub use bots::{Bot, BotDefaults, BotEdit, BotSection, BotSetup, KIND_BOTS};
+ mod groups;
+ pub use groups::{Group, KIND_GROUPS};
+ mod bot_messages;
+diff --git a/crates/doc/src/registry/bots.rs b/crates/doc/src/registry/bots.rs
+index 7b92a232ee5fc7c9bb14a25a4f16321f497c4cba..40827cde811e21a23ff6ff12e051f9139af74a24 100644
+--- a/crates/doc/src/registry/bots.rs
++++ b/crates/doc/src/registry/bots.rs
+@@ -31,6 +31,8 @@ pub enum BotSetup {
+     Ask,
+     Done,
+ }
++const NEW_BOTS: &str = "newBots";
++const DEFAULT_FIELDS: [&str; 5] = ["harness", "model", "reasoning", "deviceId", "spaceId"];
+ 
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(rename_all = "camelCase")]
+@@ -55,6 +57,16 @@ pub struct Bot {
+     pub memory_ask: bool,
+ }
+ 
++#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct BotDefaults {
++    pub harness: Option<String>,
++    pub model: Option<String>,
++    pub reasoning: Option<String>,
++    pub device_id: Option<String>,
++    pub space_id: Option<String>,
++}
++
+ #[derive(Debug, Default)]
+ pub struct BotEdit<'a> {
+     pub name: Option<&'a str>,
+@@ -131,6 +143,32 @@ impl RegistryDoc {
+         self.enqueue_ops(vec![op]);
+     }
+ 
++    pub fn bot_defaults(&self) -> BotDefaults {
++        let Some(row) = self.overlay_row(KIND_PREFERENCES, NEW_BOTS) else { return BotDefaults::default() };
++        let field = |name: &str| row.fields.get(name).and_then(Value::as_str).map(str::to_owned);
++        BotDefaults {
++            harness: field("harness"),
++            model: field("model"),
++            reasoning: field("reasoning"),
++            device_id: field("deviceId"),
++            space_id: field("spaceId"),
++        }
++    }
++
++    pub fn set_bot_defaults(&mut self, defaults: &BotDefaults) {
++        let values = [&defaults.harness, &defaults.model, &defaults.reasoning, &defaults.device_id, &defaults.space_id];
++        let set = DEFAULT_FIELDS.iter().zip(values).map(|(field, value)| ((*field).to_owned(), json!(value))).collect();
++        let op = RowOp {
++            kind: KIND_PREFERENCES.to_owned(),
++            id: NEW_BOTS.to_owned(),
++            op: OpKind::Upsert,
++            set: Some(set),
++            hlc: self.next_hlc_after_row(KIND_PREFERENCES, NEW_BOTS),
++            clocks: None,
++        };
++        self.enqueue_ops(vec![op]);
++    }
++
+     pub fn create_bot(&mut self, bot: &Bot) -> Result<(), String> {
+         let mut set = fields([
+             (NAME, json!(bot.name)),
+diff --git a/crates/engine/src/bot_memory.rs b/crates/engine/src/bot_memory.rs
+index bedeab67fe22b9297176a27086e03d28d7bbb8b7..2f21aee19b879f47ed36b356bf0e63efbda08737 100644
+--- a/crates/engine/src/bot_memory.rs
++++ b/crates/engine/src/bot_memory.rs
+@@ -1,4 +1,5 @@
+ use std::path::Path;
++use std::sync::{Arc, Mutex};
+ use std::time::Duration;
+ 
+ use serde::{Deserialize, Serialize};
+@@ -25,7 +26,7 @@ struct SetUp {
+     not_now: bool,
+ }
+ 
+-#[derive(Serialize)]
++#[derive(Clone, Serialize)]
+ struct Problem {
+     reason: String,
+     hint: Option<&'static str>,
+@@ -51,27 +52,76 @@ impl Problem {
+     }
+ }
+ 
+-pub async fn set_up(workspace: &WorkspaceHost, github: &GitHubCli, scratch: &Path, params: Value) -> Result<Value, String> {
+-    if let Some(remote) = workspace.bot_memory_remote() {
+-        return Err(format!("Bot memory is already set up at {remote}"));
++#[derive(Clone, Default)]
++enum Phase {
++    #[default]
++    Settled,
++    Creating,
++    Failed(Problem),
++}
++
++#[derive(Clone, Default)]
++pub struct SetUpStatus(Arc<Mutex<Phase>>);
++
++impl SetUpStatus {
++    fn set(&self, phase: Phase) {
++        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = phase;
++    }
++
++    fn phase(&self) -> Phase {
++        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+     }
++
++    pub fn describe(&self, workspace: &WorkspaceHost) -> Value {
++        match self.phase() {
++            Phase::Creating => json!({ "state": "creating" }),
++            Phase::Failed(problem) => json!({ "state": "problem", "reason": problem.reason, "hint": problem.hint }),
++            Phase::Settled if workspace.bot_memory_remote().is_some() => json!({ "state": "connected" }),
++            Phase::Settled => json!({ "state": "off" }),
++        }
++    }
++}
++
++pub async fn set_up(
++    workspace: &WorkspaceHost,
++    github: &GitHubCli,
++    status: &SetUpStatus,
++    scratch: &Path,
++    params: Value,
++) -> Result<Value, String> {
+     let set_up: SetUp = serde_json::from_value(params).map_err(|e| e.to_string())?;
++    let given = set_up.remote.map(|r| r.trim().to_owned()).filter(|r| !r.is_empty());
++    if let (None, Some(remote)) = (&given, workspace.bot_memory_remote()) {
++        return Err(format!("Bot memory is already set up at {remote}"));
++    }
+     if set_up.not_now {
+         workspace.decline_bot_memory();
+         return Ok(json!({ "memory": null, "declined": true }));
+     }
+-    let remote = match set_up.remote.map(|r| r.trim().to_owned()).filter(|r| !r.is_empty()) {
+-        Some(remote) => remote,
+-        None => match github.create_private_repo(REPO_NAME).await {
+-            Ok(remote) => remote,
+-            Err(err) => return Ok(json!({ "memory": null, "problem": Problem::of_create(err) })),
+-        },
+-    };
+-    if let Err(err) = seed(&remote, scratch).await {
+-        return Ok(json!({ "memory": null, "problem": Problem::of_remote(&remote, err) }));
++    if matches!(status.phase(), Phase::Creating) {
++        return Err("Bot memory is being set up already".into());
++    }
++    status.set(Phase::Creating);
++    let made = async {
++        let remote = match given {
++            Some(remote) => remote,
++            None => github.create_private_repo(REPO_NAME).await.map_err(Problem::of_create)?,
++        };
++        seed(&remote, scratch).await.map_err(|err| Problem::of_remote(&remote, err))?;
++        Ok::<_, Problem>(remote)
++    }
++    .await;
++    match made {
++        Ok(remote) => {
++            workspace.set_bot_memory_remote(&remote);
++            status.set(Phase::Settled);
++            Ok(json!({ "memory": remote }))
++        }
++        Err(problem) => {
++            status.set(Phase::Failed(problem.clone()));
++            Ok(json!({ "memory": null, "problem": problem }))
++        }
+     }
+-    workspace.set_bot_memory_remote(&remote);
+-    Ok(json!({ "memory": remote }))
+ }
+ 
+ async fn seed(remote: &str, scratch: &Path) -> Result<(), String> {
+@@ -142,6 +192,10 @@ pub async fn instructions(workspace: &WorkspaceHost, chat_id: &str, root: &Path,
+     if let Some(remote) = remote {
+         let checkout = root.join(chat_id);
+         let synced = match (checkout.join(".git").exists(), turn_running) {
++            (true, false) if !cloned_from(&checkout, &remote).await => match std::fs::remove_dir_all(&checkout) {
++                Ok(()) => clone_checkout(&remote, &checkout, &bot).await,
++                Err(err) => Err(err.to_string()),
++            },
+             (false, _) => clone_checkout(&remote, &checkout, &bot).await,
+             (true, false) => fast_forward_unless_diverged(&checkout).await,
+             (true, true) => Ok(()),
+@@ -214,6 +268,10 @@ async fn fast_forward_unless_diverged(checkout: &Path) -> Result<(), String> {
+     Ok(())
+ }
+ 
++pub(crate) async fn cloned_from(checkout: &Path, remote: &str) -> bool {
++    git(checkout, &["remote", "get-url", "origin"]).await.is_ok_and(|origin| origin.trim() == remote)
++}
++
+ pub(crate) fn path_arg(path: &Path) -> String {
+     path.display().to_string()
+ }
+diff --git a/crates/engine/src/bot_memory_tab.rs b/crates/engine/src/bot_memory_tab.rs
+index 4cccdb2f18caef56081a89ead8da0add23ea38cd..3de62d0765efd87efac14d212bc3a5ab329ade5e 100644
+--- a/crates/engine/src/bot_memory_tab.rs
++++ b/crates/engine/src/bot_memory_tab.rs
+@@ -63,6 +63,9 @@ fn inside(folder: &Path, path: &str) -> Result<PathBuf, String> {
+ }
+ 
+ async fn up_to_date(remote: &str, checkout: &Path) -> Result<(), String> {
++    if checkout.join(".git").exists() && !crate::bot_memory::cloned_from(checkout, remote).await {
++        std::fs::remove_dir_all(checkout).map_err(|e| e.to_string())?;
++    }
+     if !checkout.join(".git").exists() {
+         let parent = checkout.parent().unwrap_or(checkout);
+         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+diff --git a/crates/engine/src/bots.rs b/crates/engine/src/bots.rs
+index bd37353ca68fdb437509e2cfe6220d409748898f..9f117a9862060caaf7b547b84f5f5a9ffa92e901 100644
+--- a/crates/engine/src/bots.rs
++++ b/crates/engine/src/bots.rs
+@@ -1,6 +1,7 @@
+ use serde::Deserialize;
+ use serde_json::{Value, json};
+-use zeron_doc::{Bot, BotEdit, BotSetup};
++use zeron_doc::{Bot, BotDefaults, BotEdit, BotSetup};
++use zeron_proto::{AccessMode, ChatConfig, SandboxLevel};
+ use zeron_proto::scheduled::NOTHING_TO_REPORT;
+ use zeron_rpc::methods;
+ 
+@@ -21,6 +22,7 @@ pub fn handles(method: &str) -> bool {
+             | methods::DELETE_BOT_SECTION
+             | methods::SET_PRIMARY_BOT
+             | methods::ANSWER_BOT_SETUP
++            | methods::SET_BOT_DEFAULTS
+     )
+ }
+ 
+@@ -127,6 +129,19 @@ fn look(choice: Option<String>) -> Option<String> {
+     choice.map(|value| value.trim().to_owned()).filter(|value| !value.is_empty())
+ }
+ 
++fn default_config(defaults: &BotDefaults) -> Result<Option<ChatConfig>, String> {
++    let Some(harness) = &defaults.harness else { return Ok(None) };
++    Ok(Some(ChatConfig {
++        harness: parsed(json!(harness))?,
++        model: defaults.model.clone(),
++        reasoning: defaults.reasoning.as_ref().map(|r| parsed(json!(r))).transpose()?,
++        model_options: Default::default(),
++        sandbox: SandboxLevel::DangerFullAccess,
++        access: AccessMode::FullAccess,
++        plan: false,
++    }))
++}
++
+ fn parsed<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, String> {
+     serde_json::from_value(params).map_err(|e| e.to_string())
+ }
+@@ -138,6 +153,7 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+             "sections": workspace.bot_sections(),
+             "memory": workspace.bot_memory_remote(),
+             "memoryDeclined": workspace.bot_memory_declined(),
++            "defaults": workspace.bot_defaults(),
+         })),
+         methods::CREATE_BOT => {
+             let create: Create = parsed(params)?;
+@@ -160,10 +176,14 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+                 setup_answer: String::new(),
+                 memory_ask: false,
+             };
++            let defaults = workspace.bot_defaults();
++            let config = default_config(&defaults)?;
+             workspace.create_bot(&bot)?;
+-            let device = create.device_id.unwrap_or_else(|| workspace.device_id().to_owned());
++            let device =
++                create.device_id.or(defaults.device_id).unwrap_or_else(|| workspace.device_id().to_owned());
++            let space = defaults.space_id.filter(|id| workspace.space(id).ok().flatten().is_some());
+             workspace
+-                .create_chat(&bot.chat_id, None, Some(&device), None, None)
++                .create_chat(&bot.chat_id, space.as_deref(), Some(&device), config, None)
+                 .map_err(|e| e.to_string())?;
+             workspace.rename_chat(&bot.chat_id, &bot.name).map_err(|e| e.to_string())?;
+             if create.primary || primary(workspace).is_none() {
+@@ -171,6 +191,12 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+             }
+             Ok(json!({ "bot": workspace.bot(&bot.chat_id) }))
+         }
++        methods::SET_BOT_DEFAULTS => {
++            let defaults: BotDefaults = parsed(params)?;
++            default_config(&defaults)?;
++            workspace.set_bot_defaults(&defaults);
++            Ok(json!({ "defaults": workspace.bot_defaults() }))
++        }
+         methods::SET_PRIMARY_BOT => {
+             let choose: Choose = parsed(params)?;
+             if !workspace.bots().iter().any(|bot| bot.chat_id == choose.chat_id) {
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index 1808c26bfbd7e32345a97bb5d2f9c2c670fba129..1fbfe67af889e731fc2212a45c72ce52dc0a0d4b 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -236,6 +236,7 @@ pub struct EngineCore {
+     /// Managed external MCP servers (Vault + local store + OAuth + loopback gateway).
+     pub mcp_servers: Arc<mcp_servers::McpServers>,
+     workspace_scope: WorkspaceScope,
++    memory_set_up: bot_memory::SetUpStatus,
+     /// Auth service (attached by [`Engine::run`]; a lazy dev-mode instance otherwise).
+     auth: std::sync::Mutex<Option<Auth>>,
+     /// Peer link cache for `targetDeviceId` routing (attached when edge+auth are ready).
+@@ -619,6 +620,7 @@ impl EngineCore {
+             plugins,
+             mcp_servers,
+             workspace_scope: profile.scope(),
++            memory_set_up: Default::default(),
+             auth: std::sync::Mutex::new(None),
+             links: std::sync::Mutex::new(None),
+             direct: std::sync::Mutex::new(direct),
+@@ -878,6 +880,7 @@ impl EngineCore {
+         .with_mcp_servers(self.mcp_servers.clone())
+         .with_scheduler(self.scheduler.clone())
+         .with_cards(self.cards.clone())
++        .with_memory_set_up(self.memory_set_up.clone())
+         .with_chat_search(self.chat_search.clone());
+         if let Some(roads) = self.roads() {
+             rpc = rpc.with_roads(roads);
+diff --git a/crates/engine/src/rpc.rs b/crates/engine/src/rpc.rs
+index caa3456bdb1fb03b78f6e7f05ff411e3d27c8b4c..567b8ded58a450a69ce8c2cdfe04573f4322b5fd 100644
+--- a/crates/engine/src/rpc.rs
++++ b/crates/engine/src/rpc.rs
+@@ -997,6 +997,7 @@ pub struct EngineRpc {
+     previews: Option<zeron_preview::PreviewService>,
+     change_requests: CheckoutChangeRequests,
+     github: GitHubCli,
++    memory_set_up: crate::bot_memory::SetUpStatus,
+     diff_sync: CheckoutDiffSync,
+     uploads: Uploads,
+     agent_accounts: AgentAccounts,
+@@ -1069,6 +1070,7 @@ impl EngineRpc {
+             previews: None,
+             change_requests,
+             github,
++            memory_set_up: Default::default(),
+             diff_sync,
+             uploads,
+             agent_accounts,
+@@ -1144,6 +1146,11 @@ impl EngineRpc {
+         self
+     }
+ 
++    pub(crate) fn with_memory_set_up(mut self, status: crate::bot_memory::SetUpStatus) -> Self {
++        self.memory_set_up = status;
++        self
++    }
++
+     pub fn with_cards(mut self, cards: crate::cards::Cards) -> Self {
+         self.cards = Some(cards);
+         self
+@@ -4010,7 +4017,7 @@ impl RpcService for EngineRpc {
+         }
+         if method == methods::SET_UP_BOT_MEMORY {
+             let root = self.repos.data_dir().join(crate::bot_memory::CHECKOUTS);
+-            let reply = crate::bot_memory::set_up(&self.workspace, &self.github, &root, params)
++            let reply = crate::bot_memory::set_up(&self.workspace, &self.github, &self.memory_set_up, &root, params)
+                 .await
+                 .map_err(RpcError::Failed)?;
+             return Ok(RpcReply::Value(reply));
+@@ -4035,7 +4042,10 @@ impl RpcService for EngineRpc {
+             return Ok(RpcReply::Value(reply));
+         }
+         if crate::bots::handles(method) {
+-            let reply = crate::bots::call(&self.workspace, method, params).map_err(RpcError::Failed)?;
++            let mut reply = crate::bots::call(&self.workspace, method, params).map_err(RpcError::Failed)?;
++            if method == methods::LIST_BOTS {
++                reply["memoryStatus"] = self.memory_set_up.describe(&self.workspace);
++            }
+             return Ok(RpcReply::Value(reply));
+         }
+         if matches!(
+diff --git a/crates/engine/src/workspace_host.rs b/crates/engine/src/workspace_host.rs
+index 6b8f5e8753feea99c88f6c66df170a8b4d4c5091..4092e96a590f7cf35674d21fd5b5037a694ab926 100644
+--- a/crates/engine/src/workspace_host.rs
++++ b/crates/engine/src/workspace_host.rs
+@@ -938,6 +938,14 @@ impl WorkspaceHost {
+         self.mutate(|doc| doc.set_primary_bot(chat_id))
+     }
+ 
++    pub fn bot_defaults(&self) -> zeron_doc::BotDefaults {
++        self.read(|doc| doc.bot_defaults())
++    }
++
++    pub fn set_bot_defaults(&self, defaults: &zeron_doc::BotDefaults) {
++        self.mutate(|doc| doc.set_bot_defaults(defaults))
++    }
++
+     pub fn edit_bot(&self, chat_id: &str, edit: &zeron_doc::BotEdit) -> Result<(), String> {
+         self.mutate(|doc| doc.edit_bot(chat_id, edit))
+     }
+diff --git a/crates/engine/tests/bot_settings.rs b/crates/engine/tests/bot_settings.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d585853f98392a0cf50d59bd77fa938761ea7ceb
+--- /dev/null
++++ b/crates/engine/tests/bot_settings.rs
+@@ -0,0 +1,277 @@
++use std::path::{Path, PathBuf};
++use std::process::Command;
++use std::sync::{Arc, Mutex, Once};
++use std::time::Duration;
++
++use async_trait::async_trait;
++use futures::StreamExt;
++use futures::stream::BoxStream;
++use serde_json::{Value, json};
++
++use zeron_doc::SessionCommandPayload;
++use zeron_engine::{EngineCore, HarnessRegistry};
++use zeron_harness::{Harness, HarnessError, RunControls};
++use zeron_proto::{
++    AccessMode, AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SandboxLevel, SessionStatus,
++    SteeringMode,
++};
++use zeron_rpc::methods;
++
++const CHECKOUT: &str = "Your memory checkout: ";
++
++#[derive(Default)]
++struct Ledger {
++    turns: Mutex<Vec<(String, Option<String>)>>,
++}
++
++struct RecordingAgent(Arc<Ledger>);
++
++#[async_trait]
++impl Harness for RecordingAgent {
++    fn id(&self) -> HarnessId {
++        HarnessId::Mock
++    }
++    fn display_name(&self) -> &str {
++        "Recording agent"
++    }
++    fn supports_steering(&self) -> bool {
++        false
++    }
++    fn steering_mode(&self) -> SteeringMode {
++        SteeringMode::StepBoundary
++    }
++    fn reasoning_levels(&self) -> &[ReasoningLevel] {
++        &[]
++    }
++    fn deterministic_turn_end(&self) -> bool {
++        true
++    }
++    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
++        Ok(vec![])
++    }
++    async fn run(
++        &self,
++        request: RunRequest,
++        _controls: RunControls,
++    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
++        self.0.turns.lock().unwrap().push((request.prompt.clone(), request.system_instructions.clone()));
++        let events = vec![
++            Ok(AgentEvent::SessionStarted {
++                harness: HarnessId::Mock,
++                model: "recording".into(),
++                tools: vec![],
++                cwd: request.cwd.clone(),
++                session_id: "provider-session".into(),
++                assistant_message_id: "a0".into(),
++            }),
++            Ok(AgentEvent::Done {
++                status: DoneStatus::Completed,
++                result: None,
++                error: None,
++                session_id: Some("provider-session".into()),
++            }),
++        ];
++        Ok(futures::stream::iter(events).boxed())
++    }
++}
++
++fn request(prompt: &str) -> RunRequest {
++    RunRequest {
++        system_instructions: None,
++        prompt: prompt.into(),
++        harness: Some(HarnessId::Mock),
++        model: None,
++        reasoning: None,
++        model_options: Default::default(),
++        cwd: std::env::temp_dir().display().to_string(),
++        sandbox: SandboxLevel::WorkspaceWrite,
++        auto_approve: false,
++        access: AccessMode::FullAccess,
++        plan: false,
++        code_mode: false,
++        zeron_mcp_only: false,
++        resume: None,
++        attachments: Vec::new(),
++        worktree: None,
++        mcp: None,
++        env: Default::default(),
++        extra_mcp: Vec::new(),
++    }
++}
++
++fn gh_root() -> PathBuf {
++    static SET: Once = Once::new();
++    let root = std::env::temp_dir().join(format!("zeron-bot-settings-gh-{}", std::process::id()));
++    SET.call_once(|| {
++        let bin = root.join("bin");
++        std::fs::create_dir_all(&bin).unwrap();
++        let script = bin.join("gh");
++        std::fs::write(
++            &script,
++            format!(
++                "#!/bin/sh\n\
++                 while [ -f '{root}/hold' ]; do sleep 0.05; done\n\
++                 if [ -f '{root}/signed-out' ]; then\n  \
++                   echo 'To get started with GitHub CLI, please run:  gh auth login' >&2\n  exit 4\n\
++                 fi\n\
++                 if [ \"$1 $2\" = 'repo create' ]; then\n  \
++                   git init -q --bare -b main '{root}/created/'\"$3\"'.git' && echo '{root}/created/'\"$3\"'.git'\n\
++                 fi\n",
++                root = root.display(),
++            ),
++        )
++        .unwrap();
++        use std::os::unix::fs::PermissionsExt;
++        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
++        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
++        unsafe { std::env::set_var("PATH", path) };
++    });
++    root
++}
++
++fn bare_repo(dir: &Path, name: &str) -> PathBuf {
++    let remote = dir.join(name);
++    assert!(Command::new("git").args(["init", "-q", "--bare", "-b", "main"]).arg(&remote).status().unwrap().success());
++    remote
++}
++
++fn git_out(dir: &Path, args: &[&str]) -> String {
++    let out = Command::new("git").args(args).current_dir(dir).output().unwrap();
++    String::from_utf8_lossy(&out.stdout).trim().to_owned()
++}
++
++struct Rig {
++    core: EngineCore,
++    ledger: Arc<Ledger>,
++}
++
++impl Rig {
++    fn new(dir: &Path) -> Self {
++        gh_root();
++        let ledger = Arc::new(Ledger::default());
++        let registry = HarnessRegistry::new();
++        registry.register(Arc::new(RecordingAgent(ledger.clone())));
++        let core = EngineCore::assemble(dir, Arc::new(registry), HarnessId::Mock, None).unwrap();
++        core.sessions.set_no_ipc_port();
++        Self { core, ledger }
++    }
++
++    async fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
++        zeron_rpc::memory_client(self.core.rpc_service()).call(method, params).await.map_err(|e| e.to_string())
++    }
++
++    async fn memory_status(&self) -> Value {
++        self.rpc(methods::LIST_BOTS, json!({})).await.unwrap()["memoryStatus"].clone()
++    }
++
++    async fn checkout_after_turn(&self, chat: &str, prompt: &str) -> PathBuf {
++        let payload = SessionCommandPayload::Run { request: request(prompt), message_id: uuid::Uuid::new_v4().to_string() };
++        self.core.doc_host.queue_command(chat, payload).unwrap();
++        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
++        loop {
++            let seen = self.ledger.turns.lock().unwrap().iter().find(|(p, _)| p == prompt).cloned();
++            let idle = self.core.sessions.session_status(chat).is_some_and(|s| s.status == SessionStatus::Idle);
++            if let (Some((_, Some(instructions))), true) = (seen, idle) {
++                let line = instructions.lines().find_map(|l| l.strip_prefix(CHECKOUT)).expect("a memory checkout");
++                return PathBuf::from(line);
++            }
++            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for the turn {prompt:?}");
++            tokio::time::sleep(Duration::from_millis(20)).await;
++        }
++    }
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn the_memory_repo_goes_from_off_through_creating_and_a_problem_to_connected_and_can_be_changed() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Arc::new(Rig::new(dir.path()));
++    let root = gh_root();
++
++    assert_eq!(rig.memory_status().await["state"], "off");
++
++    std::fs::write(root.join("hold"), "").unwrap();
++    std::fs::write(root.join("signed-out"), "").unwrap();
++    let first = tokio::spawn({
++        let rig = rig.clone();
++        async move { rig.rpc(methods::SET_UP_BOT_MEMORY, json!({})).await }
++    });
++    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
++    while rig.memory_status().await["state"] != "creating" {
++        assert!(tokio::time::Instant::now() < deadline, "never showed creating");
++        tokio::time::sleep(Duration::from_millis(20)).await;
++    }
++    std::fs::remove_file(root.join("hold")).unwrap();
++    let refused = first.await.unwrap().unwrap();
++    assert_eq!(refused["memory"], Value::Null);
++    assert_eq!(refused["problem"]["hint"], "Run: gh auth login", "{refused}");
++    let problem = rig.memory_status().await;
++    assert_eq!(problem["state"], "problem", "{problem}");
++    assert_eq!(problem["reason"], "The GitHub CLI isn't signed in on this device", "{problem}");
++    assert_eq!(problem["hint"], "Run: gh auth login", "{problem}");
++
++    std::fs::remove_file(root.join("signed-out")).unwrap();
++    let made = rig.rpc(methods::SET_UP_BOT_MEMORY, json!({})).await.unwrap();
++    let created = made["memory"].as_str().unwrap().to_owned();
++    let connected = rig.memory_status().await;
++    assert_eq!(connected["state"], "connected", "{connected}");
++    assert_eq!(connected["reason"], Value::Null);
++
++    let bot = rig.rpc(methods::CREATE_BOT, json!({ "name": "Atlas", "role": "Keep notes." })).await.unwrap();
++    let chat = bot["bot"]["chatId"].as_str().unwrap().to_owned();
++    let checkout = rig.checkout_after_turn(&chat, "before the change").await;
++    assert_eq!(git_out(&checkout, &["remote", "get-url", "origin"]), created);
++
++    let unreachable = dir.path().join("missing.git").display().to_string();
++    let refused = rig.rpc(methods::SET_UP_BOT_MEMORY, json!({ "remote": unreachable })).await.unwrap();
++    assert_eq!(refused["memory"], Value::Null);
++    let bad = rig.memory_status().await;
++    assert_eq!(bad["state"], "problem", "{bad}");
++    assert!(bad["reason"].as_str().unwrap().contains("missing.git"), "{bad}");
++    assert_eq!(rig.rpc(methods::LIST_BOTS, json!({})).await.unwrap()["memory"], created.as_str());
++
++    let other = bare_repo(dir.path(), "other.git");
++    let other_url = other.display().to_string();
++    rig.rpc(methods::SET_UP_BOT_MEMORY, json!({ "remote": other_url })).await.unwrap();
++    let listing = rig.rpc(methods::LIST_BOTS, json!({})).await.unwrap();
++    assert_eq!(listing["memory"], other_url.as_str());
++    assert_eq!(listing["memoryStatus"]["state"], "connected");
++    assert!(git_out(&other, &["ls-tree", "-r", "--name-only", "main"]).contains("shared/MEMORY.md"));
++
++    let after = rig.checkout_after_turn(&chat, "after the change").await;
++    assert_eq!(git_out(&after, &["remote", "get-url", "origin"]), other_url);
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn a_new_bot_starts_with_the_default_model_and_folder() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let here = rig.core.device_id.clone();
++    let folder = dir.path().join("project");
++    std::fs::create_dir_all(&folder).unwrap();
++    rig.core.workspace.create_space("proj", &here, &folder.display().to_string(), None, false).unwrap();
++
++    rig.rpc(
++        methods::SET_BOT_DEFAULTS,
++        json!({ "harness": "claude-code", "model": "opus", "reasoning": "high", "deviceId": here, "spaceId": "proj" }),
++    )
++    .await
++    .unwrap();
++    let defaults = rig.rpc(methods::LIST_BOTS, json!({})).await.unwrap()["defaults"].clone();
++    assert_eq!(defaults["model"], "opus");
++    assert_eq!(defaults["spaceId"], "proj");
++
++    let bot = rig.rpc(methods::CREATE_BOT, json!({ "name": "Atlas", "role": "" })).await.unwrap();
++    let chat = rig.core.workspace.chat(bot["bot"]["chatId"].as_str().unwrap()).unwrap().unwrap();
++    let config = chat.config.expect("a chat config");
++    assert_eq!(config.harness, HarnessId::ClaudeCode);
++    assert_eq!(config.model.as_deref(), Some("opus"));
++    assert_eq!(config.reasoning, Some(ReasoningLevel::High));
++    assert_eq!(chat.space_id.as_deref(), Some("proj"));
++    assert_eq!(chat.device_id, here);
++
++    rig.rpc(methods::SET_BOT_DEFAULTS, json!({})).await.unwrap();
++    let scratch = rig.rpc(methods::CREATE_BOT, json!({ "name": "Scout", "role": "" })).await.unwrap();
++    let chat = rig.core.workspace.chat(scratch["bot"]["chatId"].as_str().unwrap()).unwrap().unwrap();
++    assert_eq!(chat.space_id, None);
++    assert_ne!(chat.config.and_then(|c| c.model).as_deref(), Some("opus"));
++}
+diff --git a/crates/rpc/src/lib.rs b/crates/rpc/src/lib.rs
+index fcdb16794c7c305c0d673afdacd4b0c5d2e6ebed..9a9d033ed8f206f2cfb59940e8ec759f268389ec 100644
+--- a/crates/rpc/src/lib.rs
++++ b/crates/rpc/src/lib.rs
+@@ -341,6 +341,7 @@ pub mod methods {
+     pub const DELETE_BOT_SECTION: &str = "DeleteBotSection";
+     pub const SET_PRIMARY_BOT: &str = "SetPrimaryBot";
+     pub const ANSWER_BOT_SETUP: &str = "AnswerBotSetup";
++    pub const SET_BOT_DEFAULTS: &str = "SetBotDefaults";
+     pub const CREATE_GROUP: &str = "CreateGroup";
+     pub const LIST_GROUPS: &str = "ListGroups";
+     pub const SET_UP_BOT_MEMORY: &str = "SetUpBotMemory";
+-- 
+2.50.1
+
