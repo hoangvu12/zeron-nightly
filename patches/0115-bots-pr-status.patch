@@ -1,0 +1,1220 @@
+From 6c68f72db016b19b371d430c32856c40beba9b90 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Mon, 14 Dec 2026 09:58:32 +0000
+Subject: [PATCH] Bots: live pull request status on worker cards and in Coding
+
+---
+ apps/zgx/src/bots.rs                    |   2 +
+ apps/zgx/src/sessions.rs                |  13 +-
+ apps/zgx/ui/account/bots.luau           |   5 +
+ apps/zgx/ui/account/sessions.luau       |   2 +-
+ apps/zgx/ui/bots_stub.luau              |   3 +
+ apps/zgx/ui/chat_fixture.luau           |  15 +
+ apps/zgx/ui/ds/locale_en.luau           |   2 +
+ apps/zgx/ui/ds/worker_cards.luau        |  57 +++-
+ apps/zgx/ui/locales/en.json             |   3 +
+ apps/zgx/ui/locales/zh-Hans.json        |   3 +
+ apps/zgx/ui/screens/bots/panel.luau     |   5 +
+ apps/zgx/ui/screens/bots/workers.luau   |  22 +-
+ apps/zgx/ui/shell_fixture.luau          |  10 +
+ apps/zgx/ui/tests/bot_workers.test.luau |  39 +++
+ apps/zgx/ui/tests/bots_panel.test.luau  |  12 +
+ crates/engine/src/lib.rs                |   2 +
+ crates/engine/src/pull_requests.rs      | 168 ++++++++++++
+ crates/engine/src/rpc.rs                |   6 +
+ crates/engine/src/sessions.rs           |  67 ++++-
+ crates/engine/tests/chat_work.rs        |   4 +-
+ crates/engine/tests/pr_status.rs        | 349 ++++++++++++++++++++++++
+ crates/proto/src/entities.rs            |  26 ++
+ crates/rpc/src/lib.rs                   |   1 +
+ 23 files changed, 807 insertions(+), 9 deletions(-)
+ create mode 100644 crates/engine/src/pull_requests.rs
+ create mode 100644 crates/engine/tests/pr_status.rs
+
+diff --git a/apps/zgx/src/bots.rs b/apps/zgx/src/bots.rs
+index 882f058c4a6f3ef7cdae8f16b165e29584b4133a..30fada42f7bb31a75470b8d59e7ea5dac75a29cf 100644
+--- a/apps/zgx/src/bots.rs
++++ b/apps/zgx/src/bots.rs
+@@ -13,6 +13,7 @@
+ //!   bots.workers { chatId, targetDeviceId? }
+ //!                                           `{ workers }`: the chats bot `chatId` handed
+ //!                                           work to, from its host's delegated tasks
++//!   bots.check_pr { chatId, targetDeviceId? }  `{ pr }`: the chat's host asks GitHub now
+ //!   bots.set_primary { chatId }             `{ bot }`
+ //!   bots.edit { chatId, name?, title?, role?, notifications?, deviceId? }
+ //!   bots.memory { chatId, targetDeviceId? } the bot's memory as its host's checkout has it:
+@@ -104,6 +105,7 @@ pub fn install(host: &ScriptHost) {
+     change(host, "bots.edit", "EditBot", || refuse("bots.edit"));
+     change(host, "bots.answer_setup", "AnswerBotSetup", || refuse("bots.answer_setup"));
+     change(host, "bots.set_defaults", "SetBotDefaults", || refuse("bots.set_defaults"));
++    host.async_action("bots.check_pr", |arg| on("CheckPullRequest", arg));
+     host.async_action("bots.memory", |arg| on("BotMemory", arg));
+     host.async_action("bots.memory_file", |arg| on("ReadBotMemoryFile", arg));
+     host.async_action("bots.library", |arg| on("BotLibrary", arg));
+diff --git a/apps/zgx/src/sessions.rs b/apps/zgx/src/sessions.rs
+index 65de521bcf7dba972bd8358bc27f2ad49fb9e6eb..7196dbe9bd133ac871f8845dff91f5c527ed419a 100644
+--- a/apps/zgx/src/sessions.rs
++++ b/apps/zgx/src/sessions.rs
+@@ -2008,7 +2008,13 @@ fn waiting_value(on: &[zeron_proto::WaitingOn]) -> Value {
+ 
+ fn work_value(work: &zeron_proto::ChatWork) -> Value {
+     let pr = work.pr.as_ref().map_or(Value::Nil, |pr| {
+-        Value::record([("number", Value::from(pr.number as f64)), ("url", Value::from(pr.url.as_str()))])
++        let word = |value: serde_json::Value| value.as_str().map_or(Value::Nil, Value::from);
++        Value::record([
++            ("number", Value::from(pr.number as f64)),
++            ("url", Value::from(pr.url.as_str())),
++            ("state", pr.state.map_or(Value::Nil, |s| word(serde_json::json!(s)))),
++            ("review", pr.review.map_or(Value::Nil, |r| word(serde_json::json!(r)))),
++        ])
+     });
+     Value::record([
+         ("files", Value::from(f64::from(work.files))),
+@@ -2649,6 +2655,11 @@ mod tests {
+             assert_eq!(num(pr, "number"), Some(64.));
+             assert_eq!(pr.field("url").map(crate::auth::text).as_deref(), Some("https://github.com/acme/app/pull/64"));
+         }
++        s.heard(super::Slot::Live, serde_json::json!([{ "chatId": "a", "deviceId": "d", "status": "idle", "updatedAt": "2099-01-01T00:00:01Z",
++            "work": { "files": 2, "added": 12, "removed": 4, "pr": { "number": 64, "url": "https://github.com/acme/app/pull/64", "state": "open", "review": "changesRequested" } } }]));
++        let pr = kid(&s.value()).field("work").and_then(|w| w.field("pr")).cloned().unwrap();
++        assert_eq!(pr.field("state").map(crate::auth::text).as_deref(), Some("open"));
++        assert_eq!(pr.field("review").map(crate::auth::text).as_deref(), Some("changesRequested"));
+         assert!(kid(&with_children("2099-01-01T00:00:00Z").value()).field("work").is_none_or(|w| matches!(w, zgx_script::Value::Nil)));
+     }
+ 
+diff --git a/apps/zgx/ui/account/bots.luau b/apps/zgx/ui/account/bots.luau
+index 3f61610a7bd0133b232bf78e22bb9fe9137a795d..841063557411061c23afe53b7f0be15e4cdb4840 100644
+--- a/apps/zgx/ui/account/bots.luau
++++ b/apps/zgx/ui/account/bots.luau
+@@ -22,6 +22,7 @@
+ --   bots.workers:get()                 { [chatId] = Worker }: the chats a bot
+ --                                      handed work to, as its engine keeps them
+ --   bots.read_workers(chat, device)    read bot `chat`'s workers again
++--   bots.check_pr(chat, device)        ask chat's host to check its pull request now
+ --   bots.read_memory(chat, device)     a promise of bot `chat`'s memory: { repo,
+ --                                      folder, index = { lines, cap, entries },
+ --                                      files, commits }, from its host `device`
+@@ -114,6 +115,10 @@ function M.read_workers(chat: string, device: string?)
+ 	end, function() end)
+ end
+ 
++function M.check_pr(chat: string, device: string?)
++	ui.call("bots.check_pr", { chatId = chat, targetDeviceId = device }):after(function() end, function() end)
++end
++
+ function M.ids(): { [string]: boolean }
+ 	local out: { [string]: boolean } = {}
+ 	for _, bot in M.now:get() do
+diff --git a/apps/zgx/ui/account/sessions.luau b/apps/zgx/ui/account/sessions.luau
+index c038a7ee6ff175ebe97564ffab4aa4976a4a9322..612fc2d2ebb3ce2e627b879dd07f609b7b003038 100644
+--- a/apps/zgx/ui/account/sessions.luau
++++ b/apps/zgx/ui/account/sessions.luau
+@@ -110,7 +110,7 @@ export type Child = {
+ 	model: string?,
+ 	-- At work (or asking): since when, in Unix seconds.
+ 	since: number?,
+-	work: { files: number, added: number, removed: number, pr: { number: number, url: string }? }?,
++	work: { files: number, added: number, removed: number, pr: { number: number, url: string, state: ("open" | "draft" | "merged" | "closed")?, review: ("approved" | "changesRequested")? }? }?,
+ }
+ -- `github`: its GitHub repository (`owner/name`), the one a Cloud chat of it
+ -- clones.
+diff --git a/apps/zgx/ui/bots_stub.luau b/apps/zgx/ui/bots_stub.luau
+index 2266900895c7b74586b2ec34fb4186544b2e303b..99272102b64f35529d6293234f0cf4320ff68644 100644
+--- a/apps/zgx/ui/bots_stub.luau
++++ b/apps/zgx/ui/bots_stub.luau
+@@ -104,6 +104,9 @@ bots.thread = function(chat: string, with: string): any
+ end
+ bots.watch = function() end
+ bots.read_workers = function() end
++bots.check_pr = function(chat: string)
++	note(`check_pr:{chat}`)
++end
+ bots.create = function(p: any): any
+ 	note(`create:{p.name}|{p.title}|{p.role}|{p.shape}|{p.color}|{p.description}` .. (if p.primary then "|primary" else ""))
+ 	local made_bot = table.clone(p)
+diff --git a/apps/zgx/ui/chat_fixture.luau b/apps/zgx/ui/chat_fixture.luau
+index b4eedfd2f8bfe4d330ba135465ce39d7116d0ef4..eca20460548847da7ab46e3f3e5698052b7631f6 100644
+--- a/apps/zgx/ui/chat_fixture.luau
++++ b/apps/zgx/ui/chat_fixture.luau
+@@ -3002,6 +3002,21 @@ ui.command {
+ 		end)
+ 	end,
+ }
++local function change_w3_pr(state: string, review: string?)
++	local now = table.clone(sessions.now:peek() :: any)
++	local children = table.clone(now.children)
++	local list = table.clone(children.s1)
++	list[3] = table.clone(list[3])
++	list[3].work = { files = 1, added = 9, removed = 0, pr = { number = 64, url = "https://github.com/acme/ame/pull/64", state = state, review = review } }
++	children.s1 = list
++	now.children = children
++	sessions.now:set(now)
++end
++for _, state in { "open", "draft", "merged", "closed" } do
++	ui.command { id = `bot_workers_pr_{state}`, title = `The done worker's pull request is {state}`, run = function() change_w3_pr(state) end }
++end
++ui.command { id = "bot_workers_pr_approved", title = "The done worker's pull request is approved", run = function() change_w3_pr("open", "approved") end }
++ui.command { id = "bot_workers_pr_changes", title = "The done worker's pull request needs changes", run = function() change_w3_pr("open", "changesRequested") end }
+ ui.command {
+ 	id = "bot_workers_settle",
+ 	title = "The bot's running worker is done",
+diff --git a/apps/zgx/ui/ds/locale_en.luau b/apps/zgx/ui/ds/locale_en.luau
+index 9f7226679efc068db478bde5c060076f0e5f69b6..867c3e6c7931ee62eff7d72de9680773da97f661 100644
+--- a/apps/zgx/ui/ds/locale_en.luau
++++ b/apps/zgx/ui/ds/locale_en.luau
+@@ -710,6 +710,8 @@ return {
+ 	["ds.transcript.worker.stopped"] = "Stopped",
+ 	["ds.transcript.worker.files_changed"] = "{n, plural, one {± # file changed} other {± # files changed}}",
+ 	["ds.transcript.worker.view_pr"] = "View PR #{n}",
++	["ds.transcript.worker.pr_number"] = "#{n}",
++	["ds.transcript.worker.pr_ready"] = "Ready for review",
+ 	["ds.transcript.worker.open"] = "Open",
+ 	["ds.user_message.open_named"] = "Open {name}",
+ 	["ds.user_message.appshot_label"] = "{app} Appshot: {title}",
+diff --git a/apps/zgx/ui/ds/worker_cards.luau b/apps/zgx/ui/ds/worker_cards.luau
+index 577b0a5aefc18f77b058436a983a6b8064a48727..f8048dfd1699e5df044b8d5f116332e7617622cb 100644
+--- a/apps/zgx/ui/ds/worker_cards.luau
++++ b/apps/zgx/ui/ds/worker_cards.luau
+@@ -9,7 +9,8 @@ local status = require("@self/status")
+ local M = {}
+ 
+ export type Standing = "running" | "done" | "error" | "stopped"
+-export type Pr = { number: number, url: string }
++export type PrState = "open" | "draft" | "merged" | "closed"
++export type Pr = { number: number, url: string, state: PrState?, review: ("approved" | "changesRequested")? }
+ export type Worker = {
+ 	chat: string,
+ 	title: string,
+@@ -34,6 +35,56 @@ local PILL: { [Standing]: { key: string, tone: Badge.Tone } } = {
+ 	stopped = { key = "ds.transcript.worker.stopped", tone = "neutral" },
+ }
+ 
++local PR_LOOK: { [PrState]: { key: string, color: string } } = {
++	open = { key = "ds.transcript.worker.pr_ready", color = "$zeron.pr.open" },
++	draft = { key = "ds.badge.pr.draft", color = "$zeron.pr.draft" },
++	merged = { key = "ds.badge.pr.merged", color = "$palette.purple.500" },
++	closed = { key = "ds.badge.pr.closed", color = "$text.tertiary" },
++}
++
++local REVIEW_KEY = {
++	approved = "ds.badge.review.approved",
++	changesRequested = "ds.badge.review.changes",
++}
++
++function M.settled_pr(w: { standing: Standing, pr: Pr? }): Pr?
++	local pr = w.pr
++	if pr and pr.state and PR_LOOK[pr.state] and (w.standing == "done" or w.standing == "stopped") then
++		return pr
++	end
++	return nil
++end
++
++function M.pr_word(pr: Pr): string
++	return locale.s(PR_LOOK[pr.state :: PrState].key)
++end
++
++local function pr_pill(pr: Pr): Node
++	local look = PR_LOOK[pr.state :: PrState]
++	local word = locale.s(look.key)
++	if pr.review and REVIEW_KEY[pr.review] and (pr.state == "open" or pr.state == "draft") then
++		word = `{word} · {locale.s(REVIEW_KEY[pr.review])}`
++	end
++	local link = Button {
++		locale.t("ds.transcript.worker.pr_number", { n = pr.number }),
++		tone = "ghost",
++		size = "sm",
++		on_click = function()
++			Links.open(pr.url)
++		end,
++	}
++	return ui.row {
++		shrink = 0,
++		items = "center",
++		gap = "$space.1",
++		ui.row {
++			class = "worker-pr",
++			Badge.Badge { word, color = look.color, dot = true, shape = "pill", size = "md" },
++		},
++		link,
++	}
++end
++
+ local function first_line(text: string?): string
+ 	return if text then string.match(text, "^%s*([^\n]*)") or "" else ""
+ end
+@@ -71,7 +122,7 @@ end
+ local function buttons(w: Worker, on_open: ((chat: string, title: string) -> ())?): Node
+ 	local row: { [any]: any } = { gap = "$space.2", pt = "$space.1" }
+ 	local pr = w.pr
+-	if pr then
++	if pr and not M.settled_pr(w) then
+ 		table.insert(row, Button {
+ 			locale.t("ds.transcript.worker.view_pr", { n = pr.number }),
+ 			tone = "primary",
+@@ -121,7 +172,7 @@ local function card(w: Worker, on_open: ((chat: string, title: string) -> ())?):
+ 				weight = "$font.weight.semibold",
+ 				color = "$text.primary",
+ 			},
+-			pill(w.standing),
++			if M.settled_pr(w) then pr_pill(M.settled_pr(w) :: Pr) else pill(w.standing),
+ 		},
+ 	}
+ 	if w.opened then
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index cef9d077657fff295b1d76cd343cbd1ef9f2d9dd..c09115a9385c42e7047783e4cb568a15fd8ce3dd 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -818,6 +818,8 @@
+         "stopped": "Stopped",
+         "files_changed": "{n, plural, one {± # file changed} other {± # files changed}}",
+         "view_pr": "View PR #{n}",
++        "pr_number": "#{n}",
++        "pr_ready": "Ready for review",
+         "open": "Open"
+       },
+       "group_passed": "passed",
+@@ -4735,6 +4737,7 @@
+       "delete": "Delete bot",
+       "worker_running": "Running",
+       "worker_done": "Done",
++      "worker_pr": "{state} · #{n}",
+       "worker_error": "Error",
+       "worker_stopped": "Stopped"
+     },
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index b06cfe69850a2b54ce2f6fadc76ca775b3b2f2ae..89fd3c671363694d6e84ba0b1b229c7b2bef1f3f 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -818,6 +818,8 @@
+         "stopped": "已停止",
+         "files_changed": "± 改动了 {n} 个文件",
+         "view_pr": "查看 PR #{n}",
++        "pr_number": "#{n}",
++        "pr_ready": "待审阅",
+         "open": "打开"
+       },
+       "group_passed": "跳过",
+@@ -4735,6 +4737,7 @@
+       "delete": "删除机器人",
+       "worker_running": "运行中",
+       "worker_done": "已完成",
++      "worker_pr": "{state} · #{n}",
+       "worker_error": "出错",
+       "worker_stopped": "已停止"
+     },
+diff --git a/apps/zgx/ui/screens/bots/panel.luau b/apps/zgx/ui/screens/bots/panel.luau
+index cbf106962755dccc198ce89564ca70a689155e49..6562974e992d36e59a7e0f75ddbbda26c0d0cb5a 100644
+--- a/apps/zgx/ui/screens/bots/panel.luau
++++ b/apps/zgx/ui/screens/bots/panel.luau
+@@ -19,6 +19,7 @@ local CharacterView = require("@ds/character_view")
+ local Activity = require("@app/screens/bots/activity")
+ local Library = require("@app/screens/bots/library").Library
+ local workers = require("@app/screens/bots/workers")
++local WorkerCards = require("@ds/worker_cards")
+ local strip = require("@app/screens/scheduled/strip")
+ local actions = require("@app/screens/scheduled/actions")
+ local routine = require("@app/screens/bots/routine")
+@@ -251,6 +252,10 @@ local function worker_rows(chat_id: string): { any }
+ end
+ 
+ local function worker_line(w: any): string
++	local pr = WorkerCards.settled_pr(w)
++	if pr then
++		return locale.s("bots.panel.worker_pr", { state = WorkerCards.pr_word(pr), n = pr.number })
++	end
+ 	local look = WORKER_LOOK[w.standing] or WORKER_LOOK.done
+ 	local word = locale.s(look.key)
+ 	return if w.standing == "running" and w.branch then `{word} · {w.branch}` else word
+diff --git a/apps/zgx/ui/screens/bots/workers.luau b/apps/zgx/ui/screens/bots/workers.luau
+index 39d2ba8cabb0a7e37cc71085e1829d5fc9818ee1..bf10f588d2ac12e2eaa70f75a0cab3d158f80b63 100644
+--- a/apps/zgx/ui/screens/bots/workers.luau
++++ b/apps/zgx/ui/screens/bots/workers.luau
+@@ -1,7 +1,9 @@
+ --   workers.rows(bot, chats)   { Worker } for ds/worker_cards, nil if `bot`
+ --                              isn't a bot's chat
+---   workers.follow(bot)        reads `bot`'s workers every few seconds while
+---                              the effect it's called in stands
++--   workers.follow(bot)        reads `bot`'s workers every few seconds, and
++--                              asks about their open pull requests at once and
++--                              every 30 s the window is active, while the
++--                              effect it's called in stands
+ --   workers.show(bot, chat, title)  `chat` in `bot`'s panel, in place of
+ --                              its tabs' content, until workers.back(bot)
+ 
+@@ -12,6 +14,7 @@ local lanes = require("@app/screens/chat/lanes")
+ local M = {}
+ 
+ local EVERY = 2000
++local PR_EVERY = 30000
+ 
+ local SHOWN = ui.state("bot_worker_shown", {} :: { [string]: { chat: string, title: string } })
+ 
+@@ -100,15 +103,30 @@ local function device_of(chat: string): string?
+ 	return nil
+ end
+ 
++local function check_open_prs(bot: string)
++	for _, c in (sessions.now:peek().children or {})[bot] or {} do
++		local pr = c.work and c.work.pr
++		if pr and pr.state ~= "merged" and pr.state ~= "closed" then
++			bots.check_pr(c.id, c.device)
++		end
++	end
++end
++
+ function M.follow(bot: string?)
+ 	if not bot or not bots.ids()[bot] then
+ 		return
+ 	end
+ 	local device = device_of(bot)
+ 	bots.read_workers(bot, device)
++	check_open_prs(bot)
+ 	ui.every(EVERY, function()
+ 		bots.read_workers(bot, device)
+ 	end)
++	ui.every(PR_EVERY, function()
++		if ui.window.active:peek() ~= false then
++			check_open_prs(bot)
++		end
++	end)
+ end
+ 
+ return M
+diff --git a/apps/zgx/ui/shell_fixture.luau b/apps/zgx/ui/shell_fixture.luau
+index cab70506320ed144e482f14020bffaa92f766165..c4cccaec51dce9eec0e05cab8223db23dcbe0abc 100644
+--- a/apps/zgx/ui/shell_fixture.luau
++++ b/apps/zgx/ui/shell_fixture.luau
+@@ -1826,6 +1826,16 @@ ui.command { id = "fixture.bot_activity_done", title = "Fixture: Scout is done",
+ 	bot_at_work(false)
+ end }
+ 
++for _, state in { "open", "merged", "closed" } do
++	ui.command { id = `fixture.bot_details_pr_{state}`, title = `Fixture: Scout's done worker's pull request is {state}`, menu = "Fixture", run = function()
++		local kids = table.clone((model :: any).children.b2)
++		kids[2] = table.clone(kids[2])
++		kids[2].work = { files = 1, added = 3, removed = 1, pr = { number = 64, url = "https://github.com/acme/app/pull/64", state = state } }
++		;(model :: any).children = { b2 = kids }
++		publish()
++	end }
++end
++
+ ui.command { id = "fixture.bot_details", title = "Fixture: Scout's workers and routines", menu = "Fixture", run = function()
+ 	local now = os.time()
+ 	;(model :: any).children = { b2 = {
+diff --git a/apps/zgx/ui/tests/bot_workers.test.luau b/apps/zgx/ui/tests/bot_workers.test.luau
+index 8cbeee36fba617ce09922944795bc69c8aa34bbe..2efc43b533ff9e1066276a0ba95264e48616cb84 100644
+--- a/apps/zgx/ui/tests/bot_workers.test.luau
++++ b/apps/zgx/ui/tests/bot_workers.test.luau
+@@ -108,3 +108,42 @@ test("in the app: Open shows the worker's chat in the bot's panel, and Back take
+ 	expect(app:has("#bot-details")).to_be(true)
+ 	expect(app:has("#worker-w-lint >> .worker-outline")).to_be(false)
+ end)
++
++test("a done worker's card says its pull request is Open, Draft, Merged or Closed in place, then #64 opens it", function()
++	local app = bot_chat()
++	for _, case in { { "bot_workers_pr_open", "Ready for review" }, { "bot_workers_pr_draft", "Draft" }, { "bot_workers_pr_merged", "Merged" }, { "bot_workers_pr_closed", "Closed" } } do
++		app:command(case[1])
++		app:frames(30)
++		local done = app:tree(DONE)
++		expect(app:tree(`{DONE} >> .worker-pr`)).to_contain(case[2])
++		expect(done).to_contain('button "#64"')
++		expect(done).never.to_contain("View PR")
++		expect(done).never.to_contain("Done")
++	end
++	app:click(`{DONE} >> role:button "#64"`)
++	app:frames(10)
++	expect(app:state("links_last")).to_be("system:https://github.com/acme/ame/pull/64")
++end)
++
++test("a worker's open pull request says its review once there is one", function()
++	local app = bot_chat()
++	app:command("bot_workers_pr_open")
++	app:frames(30)
++	expect(app:tree(DONE)).never.to_contain("Approved")
++	app:command("bot_workers_pr_approved")
++	app:frames(30)
++	expect(app:tree(`{DONE} >> .worker-pr`)).to_contain("Ready for review")
++	expect(app:tree(`{DONE} >> .worker-pr`)).to_contain("Approved")
++	app:command("bot_workers_pr_changes")
++	app:frames(30)
++	expect(app:tree(DONE)).to_contain("Changes requested")
++	expect(app:tree(DONE)).never.to_contain("Approved")
++end)
++
++test("a bot's chat asks its workers' hosts about their pull requests when the cards show", function()
++	local app = bot_chat()
++	local calls = app:state("bots_calls")
++	expect(calls).to_contain("check_pr:w3")
++	expect(calls).never.to_contain("check_pr:w1")
++	expect(calls).never.to_contain("check_pr:w2")
++end)
+diff --git a/apps/zgx/ui/tests/bots_panel.test.luau b/apps/zgx/ui/tests/bots_panel.test.luau
+index 86a92d1d867a097b8fa5eed2c201558ba0696fbc..7dff214e8c162dca3b50d2cb9e639dba7cba3707 100644
+--- a/apps/zgx/ui/tests/bots_panel.test.luau
++++ b/apps/zgx/ui/tests/bots_panel.test.luau
+@@ -125,6 +125,18 @@ test("bot panel: Coding lists the bot's workers with their state, and a row open
+ 	expect(app:has('#shell-files >> role:tab "Fix token refresh order"')).to_be(true)
+ end)
+ 
++test("bot panel: a Coding row says its pull request's state and number in place of Done, as it changes", function()
++	local app = open_scout("fixture.bot_details")
++	local row = '#bot-coding >> role:button "Retry the nightly sync"'
++	for _, case in { { "fixture.bot_details_pr_open", "Ready for review · #64" }, { "fixture.bot_details_pr_merged", "Merged · #64" }, { "fixture.bot_details_pr_closed", "Closed · #64" } } do
++		app:command(case[1])
++		app:frames(30)
++		expect(app:tree(row)).to_contain(case[2])
++		expect(app:tree(row)).never.to_contain("Done")
++	end
++	expect(app:tree('#bot-coding >> role:button "Fix token refresh order"')).to_contain("Running · scout/refresh-order")
++end)
++
+ test("bot panel: a bot with no workers and no routines has no Coding, and Routines asks to set one in chat", function()
+ 	local app = open_scout()
+ 	expect(app:has("#bot-coding")).to_be(false)
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index 1fbfe67af889e731fc2212a45c72ce52dc0a0d4b..f480507768b850e902d8c94738db7ee2711da195 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -42,6 +42,7 @@ mod bot_memory;
+ mod bot_library;
+ mod bot_memory_tab;
+ mod bot_messages;
++pub mod pull_requests;
+ mod bot_secrets;
+ mod bots;
+ mod memory_tidy;
+@@ -461,6 +462,7 @@ impl EngineCore {
+             workspace: workspace.clone(),
+         }
+         .spawn();
++        doc_host.spawn_worker(pull_requests::watch(sessions.clone(), workspace.clone()));
+         let commands = commands::Commands::default();
+         // An agent's background commands end with its chat.
+         commands.follow_chats(workspace.watch_chats());
+diff --git a/crates/engine/src/pull_requests.rs b/crates/engine/src/pull_requests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..63e8908f66e34397de7bd940de67f0b2184675c8
+--- /dev/null
++++ b/crates/engine/src/pull_requests.rs
+@@ -0,0 +1,168 @@
++use std::collections::HashMap;
++use std::process::Stdio;
++use std::sync::Arc;
++use std::time::Duration;
++
++use serde_json::Value;
++use tokio::sync::watch;
++use tokio::time::Instant;
++use zeron_doc::BotMessage;
++use zeron_proto::{OpenedPr, PrReview, PrState, Session};
++
++use crate::sessions::SessionsEngine;
++use crate::workspace_host::WorkspaceHost;
++
++const EVERY: Duration = Duration::from_secs(180);
++const GH_TIMEOUT: Duration = Duration::from_secs(30);
++
++#[derive(Clone)]
++pub struct PullRequests {
++    every: Arc<watch::Sender<Duration>>,
++    one_at_a_time: Arc<tokio::sync::Mutex<()>>,
++}
++
++impl Default for PullRequests {
++    fn default() -> Self {
++        Self { every: Arc::new(watch::channel(EVERY).0), one_at_a_time: Arc::default() }
++    }
++}
++
++impl PullRequests {
++    pub fn set_every(&self, every: Duration) {
++        self.every.send_replace(every);
++    }
++}
++
++fn open_pr(row: &Session) -> Option<&OpenedPr> {
++    row.work.as_ref()?.pr.as_ref().filter(|pr| !pr.state.is_some_and(PrState::settled))
++}
++
++pub(crate) async fn watch(sessions: SessionsEngine, workspace: WorkspaceHost) {
++    let mut rows = workspace.watch_session_rows();
++    let mut every = sessions.pull_requests().every.subscribe();
++    let mut checked: HashMap<String, (String, Instant)> = HashMap::new();
++    loop {
++        let gap = *every.borrow_and_update();
++        let open: Vec<(String, String)> = rows
++            .borrow_and_update()
++            .iter()
++            .filter(|row| row.device_id == workspace.device_id())
++            .filter_map(|row| Some((row.chat_id.clone(), open_pr(row)?.url.clone())))
++            .collect();
++        let mut next: Option<Instant> = None;
++        for (chat, url) in open {
++            let now = Instant::now();
++            let due = match checked.get(&chat) {
++                Some((seen, at)) if *seen == url => *at + gap,
++                _ => now,
++            };
++            if due <= now {
++                checked.insert(chat.clone(), (url, now));
++                check(&sessions, &workspace, &chat).await;
++                next = Some(next.map_or(now + gap, |n| n.min(now + gap)));
++            } else {
++                next = Some(next.map_or(due, |n| n.min(due)));
++            }
++        }
++        let wait = async {
++            match next {
++                Some(at) => tokio::time::sleep_until(at).await,
++                None => std::future::pending().await,
++            }
++        };
++        tokio::select! {
++            changed = rows.changed() => if changed.is_err() { break },
++            changed = every.changed() => if changed.is_err() { break },
++            () = wait => {}
++        }
++    }
++}
++
++pub(crate) async fn check(sessions: &SessionsEngine, workspace: &WorkspaceHost, chat_id: &str) -> Option<OpenedPr> {
++    let _turn = sessions.pull_requests().one_at_a_time.clone().lock_owned().await;
++    let pr = sessions.known_pr(chat_id)?;
++    if pr.state.is_some_and(PrState::settled) {
++        return Some(pr);
++    }
++    let cwd = workspace.chat(chat_id).ok().flatten().and_then(|chat| chat.cwd);
++    let Some((state, review)) = gh_pr_view(&pr.url, cwd).await else {
++        return Some(pr);
++    };
++    let now = sessions.set_pr_status(chat_id, &pr.url, state, review)?;
++    if state.settled() {
++        tell_bots(workspace, chat_id, &now, state);
++    }
++    Some(now)
++}
++
++async fn gh_pr_view(url: &str, cwd: Option<String>) -> Option<(PrState, Option<PrReview>)> {
++    let mut command = tokio::process::Command::new("gh");
++    zeron_harness::compose_login_shell_path(&mut command);
++    #[cfg(windows)]
++    {
++        use std::os::windows::process::CommandExt;
++        command.as_std_mut().creation_flags(0x08000000);
++    }
++    command
++        .args(["pr", "view", url, "--json", "state,isDraft,reviewDecision"])
++        .env("GH_PROMPT_DISABLED", "1")
++        .stdin(Stdio::null())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::null())
++        .kill_on_drop(true);
++    if let Some(cwd) = cwd.filter(|cwd| std::path::Path::new(cwd).is_dir()) {
++        command.current_dir(cwd);
++    }
++    let child = tokio::task::spawn_blocking(move || command.spawn()).await.ok()?.ok()?;
++    let output = tokio::time::timeout(GH_TIMEOUT, child.wait_with_output()).await.ok()?.ok()?;
++    if !output.status.success() {
++        return None;
++    }
++    status_of(&serde_json::from_slice(&output.stdout).ok()?)
++}
++
++fn status_of(view: &Value) -> Option<(PrState, Option<PrReview>)> {
++    let state = match view["state"].as_str()? {
++        "MERGED" => PrState::Merged,
++        "CLOSED" => PrState::Closed,
++        "OPEN" if view["isDraft"] == true => PrState::Draft,
++        "OPEN" => PrState::Open,
++        _ => return None,
++    };
++    let review = match view["reviewDecision"].as_str() {
++        Some("APPROVED") => Some(PrReview::Approved),
++        Some("CHANGES_REQUESTED") => Some(PrReview::ChangesRequested),
++        _ => None,
++    };
++    Some((state, review))
++}
++
++fn tell_bots(workspace: &WorkspaceHost, chat_id: &str, pr: &OpenedPr, state: PrState) {
++    let chat = workspace.chat(chat_id).ok().flatten();
++    let parent = chat.as_ref().and_then(|chat| chat.parent_chat_id.clone());
++    let from_name = workspace
++        .bot(chat_id)
++        .map(|bot| bot.name)
++        .or_else(|| chat.and_then(|chat| chat.title))
++        .unwrap_or_else(|| "A worker".into());
++    let word = if state == PrState::Merged { "merged" } else { "closed without merging" };
++    let text = format!("Pull request #{} ({}) was {word}.", pr.number, pr.url);
++    for bot in [Some(chat_id.to_owned()), parent].into_iter().flatten() {
++        if workspace.bot(&bot).is_none() {
++            continue;
++        }
++        let message = BotMessage {
++            id: crate::new_id(),
++            from_chat_id: chat_id.to_owned(),
++            from_name: from_name.clone(),
++            to_chat_id: bot,
++            text: text.clone(),
++            wake: false,
++            sent_at: crate::now_ms(),
++            delivered: false,
++        };
++        if let Err(err) = workspace.send_bot_message(&message) {
++            tracing::warn!(chat = %chat_id, error = %err, "couldn't tell the bot its pull request settled");
++        }
++    }
++}
+diff --git a/crates/engine/src/rpc.rs b/crates/engine/src/rpc.rs
+index 567b8ded58a450a69ce8c2cdfe04573f4322b5fd..def1301f50946b7892dcd70a4e72594272e7ed6c 100644
+--- a/crates/engine/src/rpc.rs
++++ b/crates/engine/src/rpc.rs
+@@ -3165,6 +3165,7 @@ fn forwardable(method: &str) -> bool {
+             | methods::READ_BOT_MEMORY_FILE
+             | methods::EDIT_BOT_MEMORY_FILE
+             | methods::BOT_LIBRARY
++            | methods::CHECK_PULL_REQUEST
+     )
+ }
+ 
+@@ -4022,6 +4023,11 @@ impl RpcService for EngineRpc {
+                 .map_err(RpcError::Failed)?;
+             return Ok(RpcReply::Value(reply));
+         }
++        if method == methods::CHECK_PULL_REQUEST {
++            let chat_id = params["chatId"].as_str().ok_or_else(|| RpcError::Failed("chatId is missing".into()))?;
++            let pr = crate::pull_requests::check(&self.sessions, &self.workspace, chat_id).await;
++            return Ok(RpcReply::Value(serde_json::json!({ "pr": pr })));
++        }
+         if crate::bot_memory_tab::handles(method) {
+             let root = self.repos.data_dir().join(crate::bot_memory::CHECKOUTS);
+             let reply = crate::bot_memory_tab::call(&self.workspace, &root, method, params)
+diff --git a/crates/engine/src/sessions.rs b/crates/engine/src/sessions.rs
+index 5c3ed4b99a53922d7f154ee9fec1ac05aa6ce551..6b7af9baef4ffda2591f266a289a90016c88e6ce 100644
+--- a/crates/engine/src/sessions.rs
++++ b/crates/engine/src/sessions.rs
+@@ -339,6 +339,7 @@ struct Inner {
+     /// chat_id → broadcast hub (retained across runs so subscribers survive turns).
+     hubs: Mutex<HashMap<String, broadcast::Sender<JournaledEvent>>>,
+     statuses: Mutex<HashMap<String, Session>>,
++    pull_requests: crate::pull_requests::PullRequests,
+     problems: Mutex<HashMap<String, ReportedProblem>>,
+     sessions_tx: watch::Sender<Vec<Session>>,
+     /// View-only projection. Native control and completion receipts continue
+@@ -613,6 +614,7 @@ impl SessionsEngine {
+                 runs: Mutex::new(HashMap::new()),
+                 hubs: Mutex::new(HashMap::new()),
+                 statuses: Mutex::new(HashMap::new()),
++                pull_requests: Default::default(),
+                 problems: Mutex::default(),
+                 sessions_tx,
+                 activity_tx: OnceLock::new(),
+@@ -965,6 +967,50 @@ impl SessionsEngine {
+         lock(&self.inner.statuses).get(chat_id).cloned()
+     }
+ 
++    pub fn pull_requests(&self) -> &crate::pull_requests::PullRequests {
++        &self.inner.pull_requests
++    }
++
++    pub(crate) fn known_pr(&self, chat_id: &str) -> Option<zeron_proto::OpenedPr> {
++        let local = lock(&self.inner.statuses).get(chat_id).and_then(|s| s.work.as_ref()?.pr.clone());
++        local.or_else(|| self.inner.synced_pr(chat_id))
++    }
++
++    pub(crate) fn set_pr_status(
++        &self,
++        chat_id: &str,
++        url: &str,
++        state: zeron_proto::PrState,
++        review: Option<zeron_proto::PrReview>,
++    ) -> Option<zeron_proto::OpenedPr> {
++        let settle = |pr: &mut zeron_proto::OpenedPr| {
++            let changed = pr.state != Some(state) || pr.review != review;
++            pr.state = Some(state);
++            pr.review = review;
++            (changed, pr.clone())
++        };
++        if lock(&self.inner.statuses).get(chat_id).and_then(|s| s.work.as_ref()?.pr.as_ref()).is_some() {
++            let mut written = None;
++            self.inner.change_session(chat_id, |entry| {
++                let Some(pr) = entry.work.as_mut().and_then(|w| w.pr.as_mut()).filter(|pr| pr.url == url) else {
++                    return false;
++                };
++                let (changed, seen) = settle(pr);
++                written = Some(seen);
++                changed
++            });
++            return written;
++        }
++        let workspace = self.inner.workspace()?;
++        let mut row = workspace.read_sessions().ok()?.into_iter().find(|s| s.chat_id == chat_id)?;
++        let pr = row.work.as_mut()?.pr.as_mut().filter(|pr| pr.url == url)?;
++        let (changed, seen) = settle(pr);
++        if changed {
++            workspace.record_session(&row);
++        }
++        Some(seen)
++    }
++
+     pub fn predictions(&self) -> Arc<crate::predictions::Predictions> {
+         self.inner.predictions.clone()
+     }
+@@ -3472,8 +3518,25 @@ impl Inner {
+         });
+     }
+ 
+-    fn set_work(&self, chat_id: &str, work: Option<zeron_proto::ChatWork>) {
++    fn synced_pr(&self, chat_id: &str) -> Option<zeron_proto::OpenedPr> {
++        let row = self.workspace()?.read_sessions().ok()?.into_iter().find(|s| s.chat_id == chat_id)?;
++        row.work?.pr
++    }
++
++    fn set_work(&self, chat_id: &str, mut work: Option<zeron_proto::ChatWork>) {
++        let opened = work.as_ref().and_then(|w| w.pr.as_ref()).map(|pr| pr.url.clone());
++        let known_here = lock(&self.statuses)
++            .get(chat_id)
++            .is_some_and(|s| s.work.as_ref().and_then(|w| w.pr.as_ref()).map(|pr| &pr.url) == opened.as_ref());
++        let synced = opened.filter(|_| !known_here).and_then(|_| self.synced_pr(chat_id));
+         self.change_session(chat_id, |entry| {
++            let known = entry.work.as_ref().and_then(|w| w.pr.clone()).or(synced);
++            if let Some(pr) = work.as_mut().and_then(|w| w.pr.as_mut())
++                && let Some(known) = known.filter(|known| known.url == pr.url)
++            {
++                pr.state = known.state;
++                pr.review = known.review;
++            }
+             entry.work != work && {
+                 entry.work = work;
+                 true
+@@ -5514,6 +5577,8 @@ fn opened_pr(output: &str) -> Option<zeron_proto::OpenedPr> {
+     Some(zeron_proto::OpenedPr {
+         number,
+         url: url.to_owned(),
++        state: None,
++        review: None,
+     })
+ }
+ 
+diff --git a/crates/engine/tests/chat_work.rs b/crates/engine/tests/chat_work.rs
+index e11fa3510676a7c9768b7e0d5a6e734d0155fe0a..d9c5949a97857e9d46e81a47b70de345938c7312 100644
+--- a/crates/engine/tests/chat_work.rs
++++ b/crates/engine/tests/chat_work.rs
+@@ -276,7 +276,9 @@ async fn a_chat_s_synced_row_says_the_files_it_changed_and_the_pr_it_opened_acro
+             removed: 2,
+             pr: Some(OpenedPr {
+                 number: 64,
+-                url: "https://github.com/acme/app/pull/64".into()
++                url: "https://github.com/acme/app/pull/64".into(),
++                state: None,
++                review: None,
+             })
+         }),
+         "both turns' edits summed per file, and the pull request it opened"
+diff --git a/crates/engine/tests/pr_status.rs b/crates/engine/tests/pr_status.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..32434a5035b07e2f572657f83a3c5d57f776e7f4
+--- /dev/null
++++ b/crates/engine/tests/pr_status.rs
+@@ -0,0 +1,349 @@
++use std::path::{Path, PathBuf};
++use std::sync::{Arc, Mutex, OnceLock};
++use std::time::Duration;
++
++use async_trait::async_trait;
++use futures::StreamExt;
++use futures::stream::BoxStream;
++use serde_json::{Value, json};
++
++use zeron_doc::SessionCommandPayload;
++use zeron_engine::{EngineCore, HarnessRegistry};
++use zeron_harness::{Harness, HarnessError, RunControls};
++use zeron_proto::{
++    AccessMode, AgentEvent, ChatConfig, ChildKind, DoneStatus, HarnessId, Model, OpenedPr, PrReview, PrState,
++    ReasoningLevel, RunRequest, SandboxLevel, SessionStatus, SteeringMode, ToolCall,
++};
++use zeron_rpc::methods;
++
++const WORKER: &str = "worker-pr";
++const PR_URL: &str = "https://github.com/acme/app/pull/64";
++const OPEN_A_PR: &str = "open a pull request";
++
++const FAKE_GH: &str = r#"#!/bin/sh
++echo "$*" >> gh.log
++if [ ! -f pr.json ]; then
++  echo "To get started with GitHub CLI, please run:  gh auth login" >&2
++  exit 4
++fi
++cat pr.json
++"#;
++
++fn fake_gh_on_path() {
++    static DIR: OnceLock<PathBuf> = OnceLock::new();
++    DIR.get_or_init(|| {
++        let dir = std::env::temp_dir().join(format!("zeron-fake-gh-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let gh = dir.join("gh");
++        std::fs::write(&gh, FAKE_GH).unwrap();
++        use std::os::unix::fs::PermissionsExt;
++        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
++        let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default());
++        unsafe { std::env::set_var("PATH", path) };
++        dir
++    });
++}
++
++struct Scripted {
++    prompts: Arc<Mutex<Vec<String>>>,
++}
++
++#[async_trait]
++impl Harness for Scripted {
++    fn id(&self) -> HarnessId {
++        HarnessId::Mock
++    }
++    fn display_name(&self) -> &str {
++        "Scripted"
++    }
++    fn supports_steering(&self) -> bool {
++        false
++    }
++    fn steering_mode(&self) -> SteeringMode {
++        SteeringMode::TurnBoundary
++    }
++    fn reasoning_levels(&self) -> &[ReasoningLevel] {
++        &[]
++    }
++    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
++        Ok(vec![])
++    }
++    async fn run(
++        &self,
++        request: RunRequest,
++        _controls: RunControls,
++    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
++        self.prompts.lock().unwrap().push(request.prompt.clone());
++        let mut events = vec![AgentEvent::SessionStarted {
++            harness: HarnessId::Mock,
++            model: "mock".into(),
++            tools: vec![],
++            cwd: request.cwd.clone(),
++            session_id: "hs-pr".into(),
++            assistant_message_id: uuid::Uuid::new_v4().to_string(),
++        }];
++        if request.prompt.ends_with(OPEN_A_PR) {
++            events.push(AgentEvent::ToolCall {
++                id: "c1".into(),
++                call: ToolCall::Exec { command: "gh pr create --title \"Fix token refresh order\" --body x".into() },
++            });
++            events.push(AgentEvent::ToolResult {
++                id: "c1".into(),
++                is_error: false,
++                output: Some(format!("Creating pull request\n{PR_URL}\n")),
++                diff: None,
++                preview_paths: vec![],
++                image_payloads: vec![],
++                exit_code: Some(0),
++            });
++        }
++        events.push(AgentEvent::TextDelta { text: "ok".into() });
++        events.push(AgentEvent::Done {
++            status: DoneStatus::Completed,
++            result: None,
++            error: None,
++            session_id: Some("hs-pr".into()),
++        });
++        Ok(futures::stream::iter(events.into_iter().map(Ok)).boxed())
++    }
++}
++
++fn run_request(cwd: &Path, prompt: &str) -> RunRequest {
++    RunRequest {
++        system_instructions: None,
++        prompt: prompt.into(),
++        harness: Some(HarnessId::Mock),
++        model: None,
++        reasoning: None,
++        model_options: Default::default(),
++        cwd: cwd.display().to_string(),
++        sandbox: SandboxLevel::WorkspaceWrite,
++        auto_approve: false,
++        access: AccessMode::FullAccess,
++        plan: false,
++        code_mode: false,
++        zeron_mcp_only: false,
++        resume: None,
++        attachments: Vec::new(),
++        worktree: None,
++        mcp: None,
++        env: Default::default(),
++        extra_mcp: Vec::new(),
++    }
++}
++
++struct Rig {
++    core: EngineCore,
++    prompts: Arc<Mutex<Vec<String>>>,
++    bot: String,
++    folder: PathBuf,
++    _tmp: tempfile::TempDir,
++}
++
++impl Rig {
++    async fn new(every: Duration) -> Self {
++        fake_gh_on_path();
++        let tmp = tempfile::tempdir().unwrap();
++        let folder = tmp.path().join("checkout");
++        std::fs::create_dir_all(&folder).unwrap();
++        let prompts = Arc::new(Mutex::new(Vec::new()));
++        let registry = HarnessRegistry::new();
++        registry.register(Arc::new(Scripted { prompts: prompts.clone() }));
++        let core = EngineCore::assemble(&tmp.path().join("data"), Arc::new(registry), HarnessId::Mock, None).unwrap();
++        core.sessions.set_no_ipc_port();
++        core.sessions.pull_requests().set_every(every);
++        let mut rig = Self { core, prompts, bot: String::new(), folder, _tmp: tmp };
++        let created = rig.rpc(methods::CREATE_BOT, json!({ "name": "Atlas", "role": "Ship fixes." })).await.unwrap();
++        rig.bot = created["bot"]["chatId"].as_str().unwrap().to_owned();
++        rig.core
++            .workspace
++            .create_chat_hosted(
++                WORKER,
++                None,
++                Some(&rig.core.device_id),
++                None,
++                Some(ChatConfig {
++                    harness: HarnessId::Mock,
++                    model: None,
++                    reasoning: None,
++                    model_options: Default::default(),
++                    sandbox: SandboxLevel::WorkspaceWrite,
++                    access: AccessMode::FullAccess,
++                    plan: false,
++                }),
++                Some(rig.folder.display().to_string()),
++                Some(rig.bot.clone()),
++                Some(ChildKind::Side),
++            )
++            .unwrap();
++        rig
++    }
++
++    async fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
++        zeron_rpc::memory_client(self.core.rpc_service()).call(method, params).await.map_err(|e| e.to_string())
++    }
++
++    fn send(&self, chat: &str, prompt: &str) {
++        let payload = SessionCommandPayload::Run {
++            request: run_request(&self.folder, prompt),
++            message_id: uuid::Uuid::new_v4().to_string(),
++        };
++        self.core.doc_host.queue_command(chat, payload).unwrap();
++    }
++
++    fn github_says(&self, view: Option<Value>) {
++        let file = self.folder.join("pr.json");
++        match view {
++            Some(view) => std::fs::write(file, view.to_string()).unwrap(),
++            None => drop(std::fs::remove_file(file)),
++        }
++    }
++
++    fn gh_calls(&self) -> usize {
++        std::fs::read_to_string(self.folder.join("gh.log")).map_or(0, |log| log.lines().count())
++    }
++
++    fn synced_pr(&self) -> Option<OpenedPr> {
++        let row = self.core.workspace.read_sessions().ok()?.into_iter().find(|s| s.chat_id == WORKER)?;
++        row.work?.pr
++    }
++
++    async fn until(&self, what: &str, done: impl Fn(&Self) -> bool) {
++        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
++        while !done(self) {
++            assert!(
++                tokio::time::Instant::now() < deadline,
++                "never: {what}; the worker's pull request is {:?} after {} gh calls",
++                self.synced_pr(),
++                self.gh_calls()
++            );
++            tokio::time::sleep(Duration::from_millis(20)).await;
++        }
++    }
++
++    async fn worker_opens_the_pr(&self) {
++        self.send(WORKER, OPEN_A_PR);
++        self.until("the worker's row has its pull request", |r| r.synced_pr().is_some()).await;
++        self.until("the worker's turn ends", |r| {
++            r.core.sessions.session_status(WORKER).is_some_and(|s| s.status == SessionStatus::Idle)
++        })
++        .await;
++    }
++
++    async fn check_now(&self) -> Value {
++        self.rpc(methods::CHECK_PULL_REQUEST, json!({ "chatId": WORKER })).await.unwrap()
++    }
++
++    fn state(&self) -> (Option<PrState>, Option<PrReview>) {
++        self.synced_pr().map_or((None, None), |pr| (pr.state, pr.review))
++    }
++
++    fn prompts_besides_opening_the_pr(&self) -> Vec<String> {
++        self.prompts.lock().unwrap().iter().filter(|p| !p.ends_with(OPEN_A_PR)).cloned().collect()
++    }
++}
++
++fn view(state: &str, draft: bool, review: &str) -> Option<Value> {
++    Some(json!({ "state": state, "isDraft": draft, "reviewDecision": review }))
++}
++
++const NEVER_BY_ITSELF: Duration = Duration::from_secs(3600);
++
++#[tokio::test]
++async fn a_worker_s_pull_request_shows_draft_open_approved_then_merged_as_github_says() {
++    let rig = Rig::new(NEVER_BY_ITSELF).await;
++    rig.github_says(view("OPEN", true, ""));
++    rig.worker_opens_the_pr().await;
++    rig.until("the new pull request is checked", |r| r.state() == (Some(PrState::Draft), None)).await;
++    let pr = rig.synced_pr().unwrap();
++    assert_eq!((pr.number, pr.url.as_str()), (64, PR_URL));
++
++    rig.github_says(view("OPEN", false, "CHANGES_REQUESTED"));
++    let reply = rig.check_now().await;
++    assert_eq!(reply["pr"]["state"], "open");
++    assert_eq!(rig.state(), (Some(PrState::Open), Some(PrReview::ChangesRequested)));
++
++    rig.github_says(view("OPEN", false, "APPROVED"));
++    rig.check_now().await;
++    assert_eq!(rig.state(), (Some(PrState::Open), Some(PrReview::Approved)));
++
++    rig.github_says(view("MERGED", false, "APPROVED"));
++    rig.check_now().await;
++    assert_eq!(rig.state().0, Some(PrState::Merged));
++
++    rig.send(WORKER, "tidy the changelog");
++    rig.until("the worker's next turn ends", |r| r.prompts_besides_opening_the_pr().len() == 1).await;
++    rig.until("the worker is idle again", |r| {
++        r.core.sessions.session_status(WORKER).is_some_and(|s| s.status == SessionStatus::Idle)
++    })
++    .await;
++    assert_eq!(rig.state().0, Some(PrState::Merged), "a later turn keeps what GitHub said");
++    rig.core.shutdown().await;
++}
++
++#[tokio::test]
++async fn an_open_pull_request_is_checked_every_so_often_and_never_again_once_closed() {
++    let rig = Rig::new(Duration::from_millis(150)).await;
++    rig.github_says(view("OPEN", false, "REVIEW_REQUIRED"));
++    rig.worker_opens_the_pr().await;
++    rig.until("the pull request is open", |r| r.state() == (Some(PrState::Open), None)).await;
++
++    rig.github_says(view("OPEN", false, "APPROVED"));
++    rig.until("a later check sees the approval", |r| r.state().1 == Some(PrReview::Approved)).await;
++
++    rig.github_says(view("CLOSED", false, ""));
++    rig.until("a later check sees it closed", |r| r.state().0 == Some(PrState::Closed)).await;
++    let calls = rig.gh_calls();
++    tokio::time::sleep(Duration::from_millis(1500)).await;
++    rig.check_now().await;
++    assert_eq!(rig.gh_calls(), calls, "a closed pull request is never checked again");
++    assert_eq!(rig.state().0, Some(PrState::Closed));
++    rig.core.shutdown().await;
++}
++
++#[tokio::test]
++async fn without_gh_signed_in_the_last_known_state_stays() {
++    let rig = Rig::new(Duration::from_millis(150)).await;
++    rig.github_says(view("OPEN", false, "APPROVED"));
++    rig.worker_opens_the_pr().await;
++    rig.until("the pull request is open", |r| r.state() == (Some(PrState::Open), Some(PrReview::Approved))).await;
++
++    rig.github_says(None);
++    let calls = rig.gh_calls();
++    rig.until("gh is asked again", |r| r.gh_calls() >= calls + 3).await;
++    let reply = rig.check_now().await;
++    assert_eq!(reply["pr"]["state"], "open");
++    assert_eq!(rig.state(), (Some(PrState::Open), Some(PrReview::Approved)));
++    rig.core.shutdown().await;
++}
++
++#[tokio::test]
++async fn the_bot_hears_once_on_its_next_turn_that_its_worker_s_pull_request_was_merged() {
++    let rig = Rig::new(NEVER_BY_ITSELF).await;
++    rig.github_says(view("OPEN", false, ""));
++    rig.worker_opens_the_pr().await;
++    rig.until("the pull request is open", |r| r.state().0 == Some(PrState::Open)).await;
++    rig.check_now().await;
++    assert!(rig.prompts_besides_opening_the_pr().is_empty(), "an open pull request wakes nobody: {:?}", rig.prompts_besides_opening_the_pr());
++
++    rig.github_says(view("MERGED", false, ""));
++    rig.check_now().await;
++    rig.check_now().await;
++    tokio::time::sleep(Duration::from_millis(300)).await;
++    assert!(rig.prompts_besides_opening_the_pr().is_empty(), "the note waits for the bot's next turn");
++
++    rig.send(&rig.bot, "what's next?");
++    rig.until("the bot's turn starts", |r| r.prompts_besides_opening_the_pr().len() == 1).await;
++    rig.until("the bot's turn ends", |r| {
++        r.core.sessions.session_status(&r.bot).is_some_and(|s| s.status == SessionStatus::Idle)
++    })
++    .await;
++    rig.send(&rig.bot, "and now?");
++    rig.until("the bot's second turn starts", |r| r.prompts_besides_opening_the_pr().len() == 2).await;
++
++    let prompts = rig.prompts_besides_opening_the_pr();
++    assert!(prompts[0].contains("#64") && prompts[0].contains("merged"), "{}", prompts[0]);
++    assert!(prompts[0].contains("what's next?"), "{}", prompts[0]);
++    assert!(!prompts[1].contains("#64"), "told once: {}", prompts[1]);
++    rig.core.shutdown().await;
++}
+diff --git a/crates/proto/src/entities.rs b/crates/proto/src/entities.rs
+index 8482c241828dddacb8c429974c2f8e07332e37a9..449cfd6ac316a26557c8224a7ea645c0e6384086 100644
+--- a/crates/proto/src/entities.rs
++++ b/crates/proto/src/entities.rs
+@@ -697,6 +697,32 @@ pub struct ChatWork {
+ pub struct OpenedPr {
+     pub number: u64,
+     pub url: String,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub state: Option<PrState>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub review: Option<PrReview>,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub enum PrState {
++    Open,
++    Draft,
++    Merged,
++    Closed,
++}
++
++impl PrState {
++    pub fn settled(self) -> bool {
++        matches!(self, Self::Merged | Self::Closed)
++    }
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub enum PrReview {
++    Approved,
++    ChangesRequested,
+ }
+ 
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+diff --git a/crates/rpc/src/lib.rs b/crates/rpc/src/lib.rs
+index 9a9d033ed8f206f2cfb59940e8ec759f268389ec..90b794f26ceb7a1a325d6d5c410e0237d16e8aed 100644
+--- a/crates/rpc/src/lib.rs
++++ b/crates/rpc/src/lib.rs
+@@ -349,6 +349,7 @@ pub mod methods {
+     pub const READ_BOT_MEMORY_FILE: &str = "ReadBotMemoryFile";
+     pub const EDIT_BOT_MEMORY_FILE: &str = "EditBotMemoryFile";
+     pub const BOT_LIBRARY: &str = "BotLibrary";
++    pub const CHECK_PULL_REQUEST: &str = "CheckPullRequest";
+     pub const RAISE_CARD: &str = "RaiseCard";
+     pub const LIST_CARDS: &str = "ListCards";
+     pub const RESOLVE_CARD: &str = "ResolveCard";
+-- 
+2.50.1
+
