@@ -1,0 +1,1935 @@
+From abd516d2eb2afaadf719a0959a9407699b9c6399 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Mon, 14 Dec 2026 05:39:08 +0000
+Subject: [PATCH] Bots: Grok-style bot chat
+
+---
+ apps/zgx/ui/chat_fixture.luau                 |  70 +++++++-
+ apps/zgx/ui/ds/bot_chat.luau                  | 123 +++++++++-----
+ apps/zgx/ui/ds/character.luau                 |  59 ++++++-
+ apps/zgx/ui/ds/character_view.luau            |  33 ++++
+ apps/zgx/ui/ds/composer.luau                  |  53 +++++--
+ apps/zgx/ui/ds/forward.luau                   |   2 +-
+ apps/zgx/ui/ds/locale_en.luau                 |   6 +-
+ apps/zgx/ui/ds/transcript.luau                | 150 +++++++++++-------
+ apps/zgx/ui/ds/user_message.luau              |   3 +-
+ apps/zgx/ui/locales/en.json                   |   8 +-
+ apps/zgx/ui/locales/zh-Hans.json              |   8 +-
+ apps/zgx/ui/screens/bots/panel.luau           |  81 ++++++----
+ apps/zgx/ui/screens/chat/composer.luau        |  73 +++++----
+ apps/zgx/ui/screens/chat/session.luau         |   9 ++
+ apps/zgx/ui/screens/chat/shared.luau          |  12 ++
+ apps/zgx/ui/screens/shell/session_tabs.luau   |  97 ++++++++++-
+ apps/zgx/ui/shell_fixture.luau                |   9 ++
+ apps/zgx/ui/templates/zeron-v2/.base.json     |   2 +-
+ .../zeron-v2/screens/chat/composer.luau       |  73 +++++----
+ apps/zgx/ui/tests/bot_chat.test.luau          |  88 +++++++++-
+ apps/zgx/ui/tests/bots.test.luau              |   4 +-
+ apps/zgx/ui/tests/bots_panel.test.luau        |  23 ++-
+ apps/zgx/ui/tests/character.test.luau         |  61 +++++++
+ apps/zgx/ui/tests/chat_header.test.luau       |  46 ++++++
+ apps/zgx/ui/tests/forward.test.luau           |  31 ++++
+ apps/zgx/ui/tests/talk.test.luau              |  40 ++++-
+ crates/engine/src/bots.rs                     |   5 +-
+ crates/engine/tests/bots.rs                   |  12 ++
+ 28 files changed, 959 insertions(+), 222 deletions(-)
+ create mode 100644 apps/zgx/ui/tests/chat_header.test.luau
+
+diff --git a/apps/zgx/ui/chat_fixture.luau b/apps/zgx/ui/chat_fixture.luau
+index 35b3d241353830682448b1098aaaa5a943067d94..402a3498771ab74caeb565b287bc0b857d290ea8 100644
+--- a/apps/zgx/ui/chat_fixture.luau
++++ b/apps/zgx/ui/chat_fixture.luau
+@@ -3017,6 +3017,18 @@ ui.command {
+ }
+ 
+ local TEST_RUN = { id = "bc-x2", kind = "exec", verb = "Ran", target = "npm test", tests = true, started_at_ms = 1 }
++local function publish_row(id: string, status: string?, step: any)
++	local now = table.clone(sessions.now:peek() :: any)
++	local chats = {}
++	for _, c in now.chats or {} do
++		if c.id ~= id then
++			table.insert(chats, c)
++		end
++	end
++	table.insert(chats, { id = id, title = "Atlas", device = "mac", status = status, step = step, updated = os.time(), created = 1 })
++	now.chats = chats
++	sessions.now:set(now)
++end
+ local function bot_turn(bot: boolean)
+ 	if bot then
+ 		local bots = require("@account/bots") :: any
+@@ -3026,10 +3038,11 @@ local function bot_turn(bot: boolean)
+ 		})
+ 	end
+ 	publish("s1", { running = true })
++	publish_row("s1", "working", { tool = TEST_RUN, since = os.time() - 42 })
+ 	local now = ui.now() / 1000
+ 	local thought = { id = "bc-r", kind = "thought", verb = "Thought for 2s", call = "Saving happens after the read.", prose = true, started_at_ms = 1, ended_at_ms = 2 }
+ 	local edit = { id = "bc-x1", kind = "edit", verb = "Edited", target = "refresh.ts", added = 12, removed = 4, started_at_ms = 1, ended_at_ms = 2 }
+-	store.messages:push { id = "bc-q", role = "user", text = "Login fails after the token refresh. Fix it and run the tests.", copy = "Login fails after the token refresh. Fix it and run the tests." }
++	store.messages:push { id = "bc-q", role = "user", text = "Login fails after the token refresh. Fix it and run the tests.", copy = "Login fails after the token refresh. Fix it and run the tests.", sent = os.time() - 120 }
+ 	store.messages:push {
+ 		id = "bc-a",
+ 		role = "assistant",
+@@ -3057,6 +3070,59 @@ ui.command {
+ }
+ ui.command { id = "bot_turn", title = "A bot runs the tests", run = function() bot_turn(true) end }
+ ui.command { id = "bot_turn_not_a_bot", title = "A normal chat runs the tests", run = function() bot_turn(false) end }
++ui.command {
++	id = "bot_reply_starts",
++	title = "Atlas starts on a question, with no words yet",
++	run = function()
++		local bots = require("@account/bots") :: any
++		bots.now:set({ { chatId = "s1", name = "Atlas", role = "", createdAt = 1, color = "violet" } })
++		publish("s1", { running = true })
++		publish_row("s1", "working", { tool = TEST_RUN, since = os.time() })
++		store.messages:set({
++			{ id = "bs-q", role = "user", text = "Is logout broken too?", copy = "Is logout broken too?", sent = os.time() },
++			{ id = "bs-a", role = "assistant", model = "Opus", streaming = true, started = ui.now() / 1000, text = "" },
++		})
++	end,
++}
++ui.command {
++	id = "bot_reply_words",
++	title = "Atlas's reply gets its first words",
++	run = function()
++		store.messages:set_key({ store.messages:len(), "text" }, "Checking logout now.")
++	end,
++}
++ui.command {
++	id = "bot_days",
++	title = "Atlas's chat over nine days",
++	run = function()
++		local bots = require("@account/bots") :: any
++		bots.now:set({ { chatId = "s1", name = "Atlas", role = "", createdAt = 1, color = "violet" } })
++		local d = os.date("*t") :: any
++		local function at(days_ago: number, hour: number, min: number): number
++			return os.time({ year = d.year, month = d.month, day = d.day - days_ago, hour = hour, min = min })
++		end
++		local rows = {}
++		for i, t in { at(9, 9, 5), at(3, 11, 24), at(1, 9, 36), at(1, 9, 50), at(0, 0, 1) } do
++			table.insert(rows, { id = `day-q{i}`, role = "user", text = `Question {i}`, sent = t })
++			table.insert(rows, { id = `day-a{i}`, role = "assistant", text = `Answer {i}`, model = "Opus", started = t + 5 })
++		end
++		store.messages:set(rows)
++	end,
++}
++ui.command {
++	id = "bot_step_read",
++	title = "The bot's session moves on to reading a file",
++	run = function()
++		publish_row("s1", "working", { tool = { id = "bc-x3", kind = "read", verb = "Read", target = "session.ts", started_at_ms = 3 }, since = os.time() })
++	end,
++}
++ui.command {
++	id = "bot_between_steps",
++	title = "The bot's session is between steps",
++	run = function()
++		publish_row("s1", "working", nil)
++	end,
++}
+ ui.command {
+ 	id = "bot_handover",
+ 	title = "Atlas, in /work/atlas, hands over the nightly log and a report",
+@@ -3098,6 +3164,7 @@ ui.command {
+ 		store.messages:set_key({ n, "streaming" }, false)
+ 		store.messages:set_key({ n, "copy" }, blocks[1].text)
+ 		publish("s1", { running = false, settled_turn = "t-bot" })
++		publish_row("s1", nil, nil)
+ 		store.messages:push { id = "bc-from", role = "user", text = "Approved, one naming nit.", sender = { chat = "lint1", title = "Lint" } }
+ 		store.messages:push {
+ 			id = "bc-b",
+@@ -3121,6 +3188,7 @@ ui.command {
+ 			text = "Does logout have the same bug?",
+ 			copy = "Does logout have the same bug?",
+ 			reply = { who = "Atlas", text = "The refresh token is read before the new one is saved. I'll fix the order and run the tests." },
++			sent = os.time(),
+ 		}
+ 		store.messages:push {
+ 			id = "bc-r2",
+diff --git a/apps/zgx/ui/ds/bot_chat.luau b/apps/zgx/ui/ds/bot_chat.luau
+index 27f46b575584fbaa82ddfba395d8d841953ecb4f..b438ed5b8428b2f08f842f7f7a36c4216ab9100c 100644
+--- a/apps/zgx/ui/ds/bot_chat.luau
++++ b/apps/zgx/ui/ds/bot_chat.luau
+@@ -76,59 +76,106 @@ local function face(look: () -> Character.Look, seed: string, size: number, stat
+ 	}
+ end
+ 
+-export type LiveLineProps = { bot: () -> Bot?, seed: string, step: () -> string, since: () -> number }
++local FACE, BAND, SWEEP = 42, 48, 1.6
+ 
+-M.LiveLine = ui.component(function(props: LiveLineProps): Node
+-	local now = ui.use_state(ui.now() / 1000)
+-	ui.every(1000, function()
+-		now:set(ui.now() / 1000)
++local function shimmer(text: () -> string): Node
++	local words = ui.ref()
++	local at = ui.use_state(0)
++	local began = ui.now()
++	ui.every(33, function()
++		local w = words.width or 0
++		local u = ((ui.now() - began) / 1000 % SWEEP) / SWEEP
++		at:set(-BAND + u * (w + 2 * BAND))
+ 	end)
+-	local function name(): string
+-		local b = props.bot()
+-		return if b then b.name else ""
+-	end
+-	local function time(): string
+-		return M.clock(now:get() - props.since())
++	local style = { text, literal = true, truncate = true, min_w = 0, text_size = "$font.size.md" }
++	local base = table.clone(style)
++	base.ref = words
++	base.color = "$text.tertiary"
++	local lit = table.clone(style)
++	lit.absolute = true
++	lit.top = 0
++	lit.left = function(): number
++		return -at:get()
+ 	end
++	lit.color = "$text.primary"
++	return ui.div {
++		class = "bot-working-step",
++		relative = true,
++		min_w = 0,
++		ui.text(base),
++		ui.div {
++			absolute = true,
++			top = 0,
++			bottom = 0,
++			left = function(): number
++				return at:get()
++			end,
++			w = BAND,
++			overflow = "hidden",
++			aria_hidden = true,
++			ui.text(lit),
++		},
++	}
++end
++
++export type WorkingFaceProps = { bot: () -> Bot?, seed: string, step: () -> string, busy: () -> boolean }
++
++M.WorkingFace = ui.component(function(props: WorkingFaceProps): Node
++	local hovered = ui.use_state(false)
+ 	return ui.row {
+-		class = "bot-live-line",
+-		h = 26,
+-		gap = "$space.2",
++		class = "bot-working-face",
++		h = FACE,
++		gap = "$space.1",
+ 		items = "center",
+ 		min_w = 0,
+ 		role = "status",
+ 		selectable = false,
+ 		label = function(): string
+-			return locale.s("ds.bot_chat.live", { bot = name(), step = props.step(), time = time() })
+-		end,
+-		face(function(): Character.Look
+ 			local b = props.bot()
+-			return if b then b.look else Character.look(props.seed, nil, nil)
+-		end, props.seed, 14, "working"),
+-		ui.text { name, literal = true, shrink = 0, text_size = "$font.size.sm", color = "$text.primary" },
+-		ui.text {
+-			function(): string
+-				return `· {props.step()}`
+-			end,
+-			literal = true,
+-			truncate = true,
+-			min_w = 0,
+-			text_size = "$font.size.sm",
+-			color = "$text.secondary",
+-		},
+-		ui.text {
+-			function(): string
+-				return `· {time()}`
++			return locale.s("ds.bot_chat.working_face", { bot = if b then b.name else "" })
++		end,
++		ui.div {
++			class = "bot-face",
++			ml = ui.raw(-(FACE - 28) / 2, "the face's body, not its box, lines up with the bubbles"),
++			on_hover = function(inside: boolean)
++				hovered:set(inside)
+ 			end,
+-			literal = true,
+-			tabular = true,
+-			shrink = 0,
+-			text_size = "$font.size.sm",
+-			color = "$text.secondary",
++			CharacterView.Working {
++				look = function(): Character.Look
++					local b = props.bot()
++					return if b then b.look else Character.look(props.seed, nil, nil)
++				end,
++				busy = props.busy,
++				size = FACE,
++				seed = Character.seed_of(props.seed),
++			},
+ 		},
++		ui.show(hovered, function(): Node
++			return shimmer(props.step)
++		end),
+ 	}
+ end)
+ 
++function M.day_line(at: number, now: number): string
++	local function day(t: number): number
++		local d = os.date("*t", math.floor(t)) :: any
++		return os.time({ year = d.year, month = d.month, day = d.day, hour = 12 }) // 86400
++	end
++	local days = day(now) - day(at)
++	local time = locale.clock(at)
++	if days == 0 then
++		return locale.s("ds.bot_chat.today", { time = time })
++	elseif days == 1 then
++		return locale.s("ds.bot_chat.yesterday", { time = time })
++	elseif days > 1 and days < 7 then
++		return locale.s("ds.bot_chat.on_weekday", { day = locale.weekday(at), time = time })
++	end
++	return locale.s("ds.bot_chat.on_date", { date = locale.month_day(at), time = time })
++end
++
++M.DAY_GAP = 3600
++M.FACE = FACE
++
+ export type Who = { name: string, look: Character.Look?, mark: Mark.Name?, id: string }
+ export type NoteProps = { lead: string, who: () -> Who, on_click: (() -> ())?, class: string? }
+ 
+diff --git a/apps/zgx/ui/ds/character.luau b/apps/zgx/ui/ds/character.luau
+index 50223b2fd57a68d05793b4e9266ac75aa631e27a..964762c80dafbe84c8a28f8306db7c139740ba55 100644
+--- a/apps/zgx/ui/ds/character.luau
++++ b/apps/zgx/ui/ds/character.luau
+@@ -742,7 +742,44 @@ function M.still(state: State, seed: number, t: number, since: number?): Frame
+ 	return { pose = pose, face = face, lid = lid, u = t, hide_body = false, k = 1, speed = speed }
+ end
+ 
+-M.SEATS = { "speaking", "listening", "passed" } :: { Seat }
++local DOT, SHRINK, STREAK_EVERY, STREAK_LEN, STREAK_SHIFT_PER_SEED = 0.28, 0.3, 6, 1.1, 1.7
++local STREAK_ARC, STREAK_SEGMENTS = 1.7, 8
++local STREAK_OF: { [string]: string } = {
++	violet = "pink",
++	rose = "amber",
++	orange = "rose",
++	amber = "orange",
++	green = "teal",
++	teal = "sky",
++	sky = "blue",
++	blue = "violet",
++	pink = "violet",
++}
++
++-- The face under a bot's last message while it works, at `t` seconds: its
++-- working pose while a step runs (`busy`), a dot between steps, a streak
++-- sweeping round it now and then. `since`: when `busy` last changed.
++function M.working(seed: number, t: number, busy: boolean, since: number?): Frame
++	local pose, face = rest_of("working")
++	local v = if since then max(0, t - since) else math.huge
++	local k = EASE.io(min(1, v / SHRINK))
++	local grown = if busy then k else 1 - k
++	pose.scale = DOT + (1 - DOT) * grown
++	local phase = (t + seed * STREAK_SHIFT_PER_SEED) % STREAK_EVERY
++	local whole = busy and grown >= 1
++	return {
++		pose = pose,
++		face = face,
++		lid = lid_open(blink_phase(seed, t)),
++		u = phase / STREAK_LEN,
++		overlay = if whole and phase < STREAK_LEN then "streak" else nil,
++		hide_body = false,
++		k = 1,
++		speed = whole,
++	}
++end
++
++M.SEATS ={ "speaking", "listening", "passed" } :: { Seat }
+ 
+ local NOD_EVERY, NOD, TURN_TO = 5, 0.5, 0.4
+ 
+@@ -833,7 +870,22 @@ local function convex_hull(pts: { { number } }): { { number } }
+ end
+ 
+ local function overlay_marks(out: { Mark }, kind: string, layer: "back" | "front", u: number, cx: number, cy: number, r: number, color: string, k: number)
+-	if kind == "orbit" then
++	if kind == "streak" then
++		if layer == "front" then
++			local head = -pi / 2 + u * 2 * pi
++			local fade = sin(pi * min(1, u))
++			for j = 0, STREAK_SEGMENTS - 1 do
++				local a0 = head - STREAK_ARC * (j + 1) / STREAK_SEGMENTS
++				local a1 = head - STREAK_ARC * j / STREAK_SEGMENTS
++				local rr = 1.4 * r
++				table.insert(out, {
++					kind = "fill",
++					pts = stroked({ { cx + rr * cos(a0), cy + rr * sin(a0) }, { cx + rr * cos(a1), cy + rr * sin(a1) } }, max(1, 0.13 * r)),
++					color = with_alpha(color, fade * (1 - j / STREAK_SEGMENTS)),
++				})
++			end
++		end
++	elseif kind == "orbit" then
+ 		for j = 0, 4 do
+ 			local a = u * 2 * pi / 3.6 + j * 2 * pi / 5
+ 			local front = sin(a) > 0
+@@ -968,7 +1020,8 @@ function M.marks(look: Look, f: Frame, size: number, mode: Mode): { Mark }
+ 		end
+ 	end
+ 	if f.overlay then
+-		overlay_marks(out, f.overlay, "front", f.u, mx, my, Rs, color, f.k)
++		local over = if f.overlay == "streak" then M.paint(STREAK_OF[look.color] or "pink") else color
++		overlay_marks(out, f.overlay, "front", f.u, mx, my, Rs, over, f.k)
+ 	end
+ 	return out
+ end
+diff --git a/apps/zgx/ui/ds/character_view.luau b/apps/zgx/ui/ds/character_view.luau
+index 9ebba0242e246728939331b8beaf7fe70ad24d94..37fb170945fa7e63f7ce5afb931bcde179c2c530 100644
+--- a/apps/zgx/ui/ds/character_view.luau
++++ b/apps/zgx/ui/ds/character_view.luau
+@@ -10,6 +10,9 @@
+ --                                               at its seat in a group chat:
+ --                                               speaking, listening turned
+ --                                               toward the speaker, or passed
++--   CharacterView.Working { look, busy, size }  under a bot's last message as
++--                                               it works: its working pose, a
++--                                               dot between steps, a streak
+ --
+ -- `look` and `state` are functions, followed. `size` is the face's box in
+ -- points; a live face draws in a larger box centred on it (Character.box),
+@@ -176,6 +179,36 @@ M.Still = ui.component(function(props: Props): Node
+ 	}
+ end)
+ 
++export type WorkingProps = { look: () -> Look, busy: () -> boolean, size: number, seed: number? }
++
++M.Working = ui.component(function(props: WorkingProps): Node
++	local size = props.size
++	local seed = props.seed or 1
++	local tick = frame_clock(function(): boolean
++		return not reduced_motion()
++	end)
++	local since: number? = nil
++	local last: boolean? = nil
++	return ui.canvas {
++		w = size,
++		h = size,
++		shrink = 0,
++		draw = function(c: any)
++			tick:get()
++			local t = seconds()
++			local busy = props.busy()
++			if last ~= nil and busy ~= last then
++				since = t
++			end
++			last = busy
++			local f = if reduced_motion()
++				then Character.working(seed, Character.eyes_open_at(seed), busy, nil)
++				else Character.working(seed, t, busy, since)
++			Character.paint_into(c, Character.marks(props.look(), f, size, "still"))
++		end,
++	}
++end)
++
+ export type SeatProps = {
+ 	look: () -> Look,
+ 	seat: () -> Seat,
+diff --git a/apps/zgx/ui/ds/composer.luau b/apps/zgx/ui/ds/composer.luau
+index 2787ce5f73f33b7cd77cc0758562d1328bdad370..6383d402ecf87f26a1a019d848b5327099b8ccb3 100644
+--- a/apps/zgx/ui/ds/composer.luau
++++ b/apps/zgx/ui/ds/composer.luau
+@@ -181,6 +181,8 @@ export type Props = {
+ 	-- continues under it as a tray, the chips on it rather than on the art,
+ 	-- easing in and out as the art comes and goes. Without, it stays bare.
+ 	over_art: (() -> boolean)?,
++	-- Whether the footer of chips shows (by default it does).
++	footer: (() -> boolean)?,
+ 	-- Where it works: the device, the checkout ("local" or "worktree") and
+ 	-- the branch, one chip; its panel lists the branches under rows
+ 	-- choosing the device and the checkout.
+@@ -863,6 +865,25 @@ local function fixed_work_in(corridor: Menu.Corridor, fixed: () -> Fixed?, on_re
+ 	return ui.column { w_full = true, gap = "$zeron.list.gap", table.unpack(rows) }
+ end
+ 
++export type FixedPlaceProps = { fixed: () -> Fixed?, on_reach: ((reach: string) -> ())?, trigger: (menu: Dropdown.Menu) -> Node }
++
++local function FixedPlace(props: FixedPlaceProps): Node
++	local corridor = Menu.corridor()
++	return Dropdown {
++		value = ui.use_state(nil :: string?),
++		label = locale.t("ds.composer.branch.label") :: any,
++		items = {},
++		search = false,
++		list_when = function(): boolean
++			return false
++		end,
++		width = 280,
++		corridor = corridor,
++		head = fixed_work_in(corridor, props.fixed, props.on_reach),
++		trigger = props.trigger,
++	}
++end
++
+ -- The ring, in a chip-high box of its own, washed under the pointer as the
+ -- chips beside it are. Given what the context holds, it opens the card
+ -- above (below, with the menus below) as the pointer rests on it or the
+@@ -1093,7 +1114,7 @@ fn fill(input: FillInput) -> vec4<f32> {
+ -- Composers' lightbox groups, each its own.
+ local lightboxes = 0
+ 
+-return ui.component(function(props: Props): Node
++local Composer = ui.component(function(props: Props): Node
+ 	-- On the tray, the step under the pill and above the tray's foot (one
+ 	-- token: the footer's margins and the tray's height both read it), and
+ 	-- how far the tray tucks up behind the pill, its top hidden there.
+@@ -2570,19 +2591,10 @@ return ui.component(function(props: Props): Node
+ 			-- (nothing there to change, as a chat can't move), but for what a
+ 			-- Cloud chat's machine reaches.
+ 			local fixed = props.branch_fixed
+-			local static_corridor = if fixed then Menu.corridor() else nil
+-			local static: Node? = if fixed and static_corridor
+-				then Dropdown {
+-					value = ui.use_state(nil :: string?),
+-					label = locale.t("ds.composer.branch.label") :: any,
+-					items = {},
+-					search = false,
+-					list_when = function(): boolean
+-						return false
+-					end,
+-					width = 280,
+-					corridor = static_corridor,
+-					head = fixed_work_in(static_corridor, fixed, props.on_reach),
++			local static: Node? = if fixed
++				then FixedPlace {
++					fixed = fixed,
++					on_reach = props.on_reach,
+ 					trigger = function(menu: Dropdown.Menu): Node
+ 						return chip(menu, function(): string
+ 							local f = fixed()
+@@ -2863,7 +2875,12 @@ return ui.component(function(props: Props): Node
+ 			ui.column { ref = deck_size, w_full = true, shrink = 0, trays },
+ 			ui.popover(m.popover(surface)),
+ 		},
+-		ui.column { ref = footer_size, w_full = true, shrink = 0, footer },
++		ui.column {
++			ref = footer_size,
++			w_full = true,
++			shrink = 0,
++			if props.footer and footer then ui.show(props.footer, footer) else footer,
++		},
+ 		-- Folded, what waits on the agent: a pill floating just over the
+ 		-- composer's middle, out of the layout (the conversation shows under
+ 		-- it, as under "Scroll to end", which it moves aside for).
+@@ -2930,3 +2947,9 @@ return ui.component(function(props: Props): Node
+ 		if cargo_lightbox then Lightbox.Host() else nil,
+ 	}
+ end)
++
++return setmetatable({ FixedPlace = FixedPlace }, {
++	__call = function(_, props: Props): Node
++		return Composer(props)
++	end,
++})
+diff --git a/apps/zgx/ui/ds/forward.luau b/apps/zgx/ui/ds/forward.luau
+index 56e3a7f94192312949dc929b1fafd3f58c42f8b4..8edbe8769329872d167b3a4844fc45c3e58ea953 100644
+--- a/apps/zgx/ui/ds/forward.luau
++++ b/apps/zgx/ui/ds/forward.luau
+@@ -58,7 +58,7 @@ function M.Card(forward: { who: string, text: string }, look: Character.Look?, b
+ 		},
+ 		Markdown { text = forward.text, breaks = true },
+ 	}
+-	return ui.row { w_full = true, justify = "end", items = "end", gap = "$space.2", beside, card }
++	return ui.row { w_full = true, justify = "end", items = "center", gap = "$space.2", beside, card }
+ end
+ 
+ local function matches(t: Target, query: string): boolean
+diff --git a/apps/zgx/ui/ds/locale_en.luau b/apps/zgx/ui/ds/locale_en.luau
+index baddd44b45ecb9405a59eebc1fc79ea5082442f3..c778a01c5c2337021364257c6fbded80dc4bb617 100644
+--- a/apps/zgx/ui/ds/locale_en.luau
++++ b/apps/zgx/ui/ds/locale_en.luau
+@@ -613,7 +613,11 @@ return {
+ 	["ds.transcript.group_round_stopped"] = "You stopped the round",
+ 	["ds.transcript.group_wrap_up"] = "Wrap-up",
+ 	["ds.transcript.group_lead"] = "Lead",
+-	["ds.bot_chat.live"] = "{bot} is working: {step}, {time}",
++	["ds.bot_chat.working_face"] = "{bot} is working",
++	["ds.bot_chat.today"] = "Today {time}",
++	["ds.bot_chat.yesterday"] = "Yesterday {time}",
++	["ds.bot_chat.on_weekday"] = "{day} {time}",
++	["ds.bot_chat.on_date"] = "{date}, {time}",
+ 	["ds.bot_chat.working"] = "Working",
+ 	["ds.bot_chat.thinking"] = "Thinking",
+ 	["ds.bot_chat.running_tests"] = "Running the tests",
+diff --git a/apps/zgx/ui/ds/transcript.luau b/apps/zgx/ui/ds/transcript.luau
+index 52d5d6c3efbc6175a481cf7c3a0c73cd89cd99ae..e7857002303986b291d26b764565418b06c53bad 100644
+--- a/apps/zgx/ui/ds/transcript.luau
++++ b/apps/zgx/ui/ds/transcript.luau
+@@ -262,6 +262,8 @@ export type Props = {
+ 	workers: ((chats: { string }) -> { WorkerRows.Worker }?)?,
+ 	speaker: ((bot: string) -> { name: string, look: Character.Look }?)?,
+ 	bot: (() -> BotChat.Bot?)?,
++	-- The step the bot's session publishes (nil between steps).
++	bot_step: (() -> BotStep?)?,
+ 	group_room: (() -> GroupRoom.Room?)?,
+ 	talk: (() -> boolean)?,
+ 	on_reply: ((r: Reply.Reply, label: string) -> ())?,
+@@ -283,6 +285,7 @@ export type Props = {
+ 	on_open_subagent: ((sub: { ref: string, title: string?, status: string? }) -> ())?,
+ }
+ export type Anchor = { id: string, dy: number }
++export type BotStep = { tool: Tool, since: number }
+ export type TranscriptFind = {
+ 	query: () -> string,
+ 	current: () -> { key: string, block: number, k: number, row: number }?,
+@@ -785,7 +788,7 @@ end
+ local function bubble(body: Node, beside: Node?): Node
+ 	return ui.row {
+ 		w_full = true,
+-		items = "end",
++		items = "center",
+ 		gap = "$space.2",
+ 		ui.column {
+ 			class = "bot-bubble",
+@@ -869,18 +872,24 @@ local function group_turn(m: Message, speaker: ((bot: string) -> { name: string,
+ 					}
+ 					else nil,
+ 			},
+-			ui.column {
+-				px = "$space.4",
+-				py = "$space.3",
++			ui.row {
+ 				gap = "$space.2",
+-				rounded = "$radius.xl",
+-				bg = "$zeron.prose.bubble.bg",
++				items = "center",
+ 				min_w = 0,
+-				if wrap_up then ui.text { ui.t("ds.transcript.group_wrap_up"), text_size = "$font.size.sm", color = "$text.tertiary" } else nil,
+-				Markdown { text = m.text, key = m.id },
++				ui.column {
++					class = "group-bubble",
++					px = "$space.4",
++					py = "$space.3",
++					gap = "$space.2",
++					rounded = "$radius.xl",
++					bg = "$zeron.prose.bubble.bg",
++					min_w = 0,
++					if wrap_up then ui.text { ui.t("ds.transcript.group_wrap_up"), text_size = "$font.size.sm", color = "$text.tertiary" } else nil,
++					Markdown { text = m.text, key = m.id },
++				},
++				beside,
+ 			},
+ 		},
+-		beside,
+ 	}
+ end
+ 
+@@ -1006,6 +1015,23 @@ local function seed_of(id: string): number
+ 	return n
+ end
+ 
++local function working_face(bot: () -> BotChat.Bot?, seed: string, bot_step: (() -> BotStep?)?): Node
++	local function step(): BotStep?
++		return if bot_step then bot_step() else nil
++	end
++	return BotChat.WorkingFace {
++		bot = bot,
++		seed = seed,
++		step = function(): string
++			local s = step()
++			return BotChat.step_of(if s then { s.tool } else nil)
++		end,
++		busy = function(): boolean
++			return step() ~= nil
++		end,
++	}
++end
++
+ -- Under a person's newest prompt while its reply hasn't begun, in that
+ -- reply's place: "Sending…" while it is on its way, then the turn's working
+ -- word and clock, as Zeron's working trailer (transcript.rs); not
+@@ -1016,7 +1042,8 @@ local function waiting_line(
+ 	on_retry: ((id: string) -> ())?,
+ 	on_discard: ((id: string) -> ())?,
+ 	turn_state: ((m: Message, sending: boolean) -> TurnLine?)?,
+-	bot: (() -> BotChat.Bot?)?
++	bot: (() -> BotChat.Bot?)?,
++	bot_step: (() -> BotStep?)?
+ ): Node
+ 	local function said(): TurnLine?
+ 		local m = row:get()
+@@ -1038,21 +1065,7 @@ local function waiting_line(
+ 		return if w then "waiting" else nil
+ 	end, function(kind: string): Node
+ 		if kind == "bot" then
+-			local id = row:peek().id
+-			return ui.row {
+-				w_full = true,
+-				mt = "$space.4",
+-				BotChat.LiveLine {
+-					bot = bot :: () -> BotChat.Bot?,
+-					seed = id,
+-					step = function(): string
+-						return BotChat.step_of(nil)
+-					end,
+-					since = function(): number
+-						return row:get().since or ui.now() / 1000
+-					end,
+-				},
+-			}
++			return ui.row { w_full = true, mt = "$space.2", working_face(bot :: () -> BotChat.Bot?, row:peek().id, bot_step) }
+ 		end
+ 		if kind == "said" then
+ 			return ui.row { w_full = true, mt = "$space.4", turn_line(said) }
+@@ -1228,6 +1241,7 @@ type View = {
+ 	workers: ((chats: { string }) -> { WorkerRows.Worker }?)?,
+ 	speaker: ((bot: string) -> { name: string, look: Character.Look }?)?,
+ 	bot: (() -> BotChat.Bot?)?,
++	bot_step: (() -> BotStep?)?,
+ 	bot_card: ((card: string) -> Node)?,
+ 	-- A message text's find (its key: `<id>:u`, `<id>:<block>`, `<id>:r`).
+ 	find: ((key: string) -> any)?,
+@@ -1892,9 +1906,6 @@ local function reply(
+ 	if bot then
+ 		compact = nil
+ 	end
+-	local function framed(said: Node): Node
+-		return if bot then bubble(said, if view and view.actions then view.actions() else nil) else said
+-	end
+ 	-- Its text: the draft's while it's being written, then its own.
+ 	local function text(): string
+ 		local n = now()
+@@ -1912,7 +1923,7 @@ local function reply(
+ 	local function lane(top: number): Node
+ 		return ui.overlay {
+ 			w_full = true,
+-			h = LANE,
++			h = if bot then BotChat.FACE else LANE,
+ 			mt = ui.raw(top, "the lane sits under the text, not a block gap below it"),
+ 			ui.presence(function()
+ 				if not now().streaming then
+@@ -1937,22 +1948,31 @@ local function reply(
+ 				return ui.column {
+ 					-- (Where it stood as a slot of its own: the block gap less
+ 					-- the 4 its own line height already gives.)
+-					mt = ui.raw(8, "the block gap less the indicator's own line spacing"),
++					mt = if bot then 0 else ui.raw(8, "the block gap less the indicator's own line spacing"),
+ 					if bot
+-						then BotChat.LiveLine {
+-							bot = bot,
+-							seed = m.id,
+-							step = function(): string
+-								return BotChat.step_of(now().tools)
+-							end,
+-							since = since,
+-						}
++						then working_face(bot, m.id, view and view.bot_step)
+ 						else Working { since = since, seed = seed_of(m.id) },
+ 				}
+ 			end, { exit = { opacity = 0, duration = 160 } }),
+ 			if bot then nil else strip(m, row, hovered),
+ 		}
+ 	end
++	local function said(): Node
++		return Markdown {
++			text = text,
++			-- Parsed incrementally only while it can grow.
++			key = if row:peek().streaming == true then `reply:{m.id}` else nil,
++			veil = row:peek().streaming == true,
++			veil_seed = ui.now() - opened_at < 300,
++			pictures = if view then view.pictures else nil,
++			open = if view then view.open else nil,
++			link_menu = if view then view.link_menu else nil,
++			link_chip = if view then view.link_chip else nil,
++			find = if view and view.find then view.find(`{m.id}:r`) else nil,
++			group = `reply:{m.id}`,
++			track = track(m.id),
++		}
++	end
+ 	return ui.column {
+ 		role = "article",
+ 		label = locale.t("ds.transcript.reply"),
+@@ -2011,20 +2031,13 @@ local function reply(
+ 				end,
+ 			}
+ 		),
+-		if m.blocks ~= nil or m.runs ~= nil then nil else framed(Markdown {
+-			text = text,
+-			-- Parsed incrementally only while it can grow.
+-			key = if row:peek().streaming == true then `reply:{m.id}` else nil,
+-			veil = row:peek().streaming == true,
+-			veil_seed = ui.now() - opened_at < 300,
+-			pictures = if view then view.pictures else nil,
+-			open = if view then view.open else nil,
+-			link_menu = if view then view.link_menu else nil,
+-			link_chip = if view then view.link_chip else nil,
+-			find = if view and view.find then view.find(`{m.id}:r`) else nil,
+-			group = `reply:{m.id}`,
+-			track = track(m.id),
+-		}),
++		if m.blocks ~= nil or m.runs ~= nil then nil
++			elseif bot then ui.show(function(): boolean
++				return text() ~= ""
++			end, function(): Node
++				return bubble(said(), if view and view.actions then view.actions() else nil)
++			end)
++			else said(),
+ 		if bot
+ 			then ui.column {
+ 				w_full = true,
+@@ -3282,6 +3295,22 @@ local function Transcript(props: Props): Node
+ 		}
+ 	end
+ 
++	local function day_line(index: number, m: Message): string?
++		if not m.sent or not bot_now() then
++			return nil
++		end
++		local sent = m.sent :: number
++		for i = index - 1, 1, -1 do
++			local p = messages:at(i)
++			local at = p and (p.sent or p.started)
++			if at then
++				local same_day = os.date("%Y-%m-%d", math.floor(at)) == os.date("%Y-%m-%d", math.floor(sent))
++				return if same_day and sent - at < BotChat.DAY_GAP then nil else BotChat.day_line(sent, os.time())
++			end
++		end
++		return BotChat.day_line(sent, os.time())
++	end
++
+ 	local function row(m: Message, index: State<number>, state: State<Message>): Node
+ 		local mine = m.role == "user"
+ 		-- The runway: the room under the newest prompt (and any provider-switch
+@@ -3380,6 +3409,17 @@ local function Transcript(props: Props): Node
+ 					class = "message message-user",
+ 					provide = { message = m.id },
+ 					w_full = true,
++					ui.presence(function(): string?
++						return day_line(index:get(), state:get())
++					end, function(line: string): Node
++						return ui.row {
++							class = "bot-date",
++							w_full = true,
++							justify = "center",
++							pb = "$space.4",
++							ui.text { line, literal = true, text_size = "$font.size.sm", color = "$text.secondary" },
++						}
++					end, { w_full = true }),
+ 					if m.bots then bot_lines(m.bots, props.chat_of, props.open_bot_thread) else nil,
+ 					if m.sender then sender_line(m, props) else nil,
+ 					if talk and m.reply then Reply.QuoteLine(m.reply.text, true) else nil,
+@@ -3398,7 +3438,7 @@ local function Transcript(props: Props): Node
+ 						beside = note_beside,
+ 					},
+ 					if talk then nil else strip(m, state, hovered),
+-					waiting_line(state, props.on_retry, props.on_discard, props.turn_state, bot_now),
++					waiting_line(state, props.on_retry, props.on_discard, props.turn_state, bot_now, props.bot_step),
+ 				}
+ 			end, { w_full = true })
+ 		end
+@@ -3499,7 +3539,7 @@ local function Transcript(props: Props): Node
+ 								provide = { message = m.id },
+ 								w_full = true,
+ 								message_from_note(m, props),
+-								waiting_line(state, props.on_retry, props.on_discard, props.turn_state, bot_now),
++								waiting_line(state, props.on_retry, props.on_discard, props.turn_state, bot_now, props.bot_step),
+ 							}
+ 						end
+ 						return prompt()
+@@ -3508,7 +3548,7 @@ local function Transcript(props: Props): Node
+ 					else ui.presence(function(): string
+ 						return if bot_now() then "bot" else "plain"
+ 					end, function(kind: string): Node
+-						return reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = props.open_link, link_menu = props.link_menu, link_chip = props.link_chip, open_subagent = props.on_open_subagent, chat_of = props.chat_of, open_chat = props.open_sender, open_bot_thread = props.open_bot_thread, scheduled_line = props.scheduled_line, edit_scheduled = props.edit_scheduled, routine = props.routine, workers = props.workers, speaker = props.speaker, bot = if kind == "bot" then bot_now else nil, bot_card = props.bot_card, find = find_for, actions = if kind == "bot"
++						return reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = props.open_link, link_menu = props.link_menu, link_chip = props.link_chip, open_subagent = props.on_open_subagent, chat_of = props.chat_of, open_chat = props.open_sender, open_bot_thread = props.open_bot_thread, scheduled_line = props.scheduled_line, edit_scheduled = props.edit_scheduled, routine = props.routine, workers = props.workers, speaker = props.speaker, bot = if kind == "bot" then bot_now else nil, bot_step = props.bot_step, bot_card = props.bot_card, find = find_for, actions = if kind == "bot"
+ 							then function(): Node
+ 								return talk_actions(state, hovered, function(): (string, string)
+ 									local b = bot_now()
+diff --git a/apps/zgx/ui/ds/user_message.luau b/apps/zgx/ui/ds/user_message.luau
+index 8fbacd318a089d71dfa57b6acd07c13de3048677..f7cdb7ea8f83a7731d6180f7d14e5311eb52f51c 100644
+--- a/apps/zgx/ui/ds/user_message.luau
++++ b/apps/zgx/ui/ds/user_message.luau
+@@ -325,6 +325,7 @@ return ui.component(function(props: Props): Node
+ 		end
+ 	end
+ 	local words = if props.text == "" then nil else ui.column {
++		class = "user-bubble",
+ 		min_w = 0,
+ 		max_w = "80%",
+ 		px = "$space.4",
+@@ -403,7 +404,7 @@ return ui.component(function(props: Props): Node
+ 			then ui.row { selectable = false, max_w = "80%", flex_wrap = true, justify = "end", gap = "$space.2", attachments }
+ 			else nil,
+ 		if words and props.beside
+-			then ui.row { w_full = true, justify = "end", items = "end", gap = "$space.2", props.beside, words }
++			then ui.row { w_full = true, justify = "end", items = "center", gap = "$space.2", props.beside, words }
+ 			else words,
+ 	}
+ end)
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 83d0c05fe82c2463b350da926e7ecbfcb892bf02..36e3e3219aeb2d3061ed9d71b5fe7b8aa3fd5594 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -832,7 +832,11 @@
+       "group_seat_passed": "{name}, passed"
+     },
+     "bot_chat": {
+-      "live": "{bot} is working: {step}, {time}",
++      "working_face": "{bot} is working",
++      "today": "Today {time}",
++      "yesterday": "Yesterday {time}",
++      "on_weekday": "{day} {time}",
++      "on_date": "{date}, {time}",
+       "working": "Working",
+       "thinking": "Thinking",
+       "running_tests": "Running the tests",
+@@ -3380,6 +3384,7 @@
+       "account_not_switched": "Couldn't switch accounts",
+       "placeholder": "Ask anything, @ to mention…",
+       "group_placeholder": "Message the group, @ to ask one bot",
++      "bot_placeholder": "Message {bot}",
+       "comments": "{n, plural, one {# comment} other {# comments}}",
+       "edit_conflict": "The queued message changed meanwhile: your edit wasn't saved",
+       "edit_not_saved": "Your edit wasn't saved",
+@@ -4603,6 +4608,7 @@
+     "details": "Details",
+     "save": "Save",
+     "home_device": "Home device",
++    "folder": "Folder",
+     "model": "Model",
+     "notifications": "Notifications",
+     "couldnt_save": "Couldn't save the bot",
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index 6deef204068d0b043861f6325d0560459fb6a321..283adc330f8942ddedfdb7dd2ca93cb8e7fac1bd 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -832,7 +832,11 @@
+       "group_seat_passed": "{name}，已跳过"
+     },
+     "bot_chat": {
+-      "live": "{bot} 正在工作：{step}，{time}",
++      "working_face": "{bot} 正在工作",
++      "today": "今天 {time}",
++      "yesterday": "昨天 {time}",
++      "on_weekday": "{day} {time}",
++      "on_date": "{date} {time}",
+       "working": "工作中",
+       "thinking": "思考中",
+       "running_tests": "正在运行测试",
+@@ -3380,6 +3384,7 @@
+       "account_not_switched": "无法切换账号",
+       "placeholder": "随便问，用 @ 提及…",
+       "group_placeholder": "发给群组，用 @ 只问一个机器人",
++      "bot_placeholder": "给 {bot} 发消息",
+       "comments": "{n, plural, other {# 条评论}}",
+       "edit_conflict": "队列中的消息已更改：你的编辑未保存",
+       "edit_not_saved": "你的编辑未保存",
+@@ -4603,6 +4608,7 @@
+     "details": "详情",
+     "save": "保存",
+     "home_device": "所在设备",
++    "folder": "文件夹",
+     "model": "模型",
+     "notifications": "通知",
+     "couldnt_save": "无法保存机器人",
+diff --git a/apps/zgx/ui/screens/bots/panel.luau b/apps/zgx/ui/screens/bots/panel.luau
+index 7b9ec8333c6254c1fbfb7b52dc20c35fd3627427..a8779b8614ce9fd1add766cd14589e1913218789 100644
+--- a/apps/zgx/ui/screens/bots/panel.luau
++++ b/apps/zgx/ui/screens/bots/panel.luau
+@@ -56,24 +56,6 @@ function M.Face(chat_id: string, size: number): Node
+ 	}
+ end
+ 
+-local function harness_label(chat: any): string
+-	local id = chat.harness or chat.agent
+-	for _, harness in (store.catalog:get() or {}).harnesses or {} do
+-		if harness.id == id or harness.mark == id then
+-			return harness.label
+-		end
+-	end
+-	return if id then string.upper(string.sub(id, 1, 1)) .. string.sub(id, 2) else ""
+-end
+-
+-local function model_label(chat: any): string
+-	local harness = harness_label(chat)
+-	if chat.model and chat.model ~= "" then
+-		return `{harness} · {chat.model}`
+-	end
+-	return harness
+-end
+-
+ local function failed(err: any)
+ 	ds.toast.show {
+ 		title = locale.s("bots.couldnt_save"),
+@@ -91,6 +73,56 @@ local function field(label_key: string, child: Node): Node
+ 	}
+ end
+ 
++local function ModelRow(chat_id: string): Node
++	local accounts = shared.model_accounts(function(): string?
++		return (chat_of(chat_id) or {}).device
++	end)
++	local choices = shared.choices :: shared.Choices
++	return ds.ModelPicker {
++		model = choices.model,
++		effort = choices.effort,
++		fast = choices.fast,
++		options = choices.options,
++		model_label = choices.host_model_name,
++		default_model = choices.agent_default_model,
++		harnesses = function(): { any }
++			return store.catalog:get().harnesses
++		end,
++		models = function(): { any }
++			return store.catalog:get().models
++		end,
++		loading = function(): boolean
++			return store.catalog:get().complete ~= true
++		end,
++		accounts = accounts.accounts,
++		account_group = accounts.account_group,
++		on_account = accounts.on_account,
++		on_accounts_open = accounts.on_accounts_open,
++		placement = { side = "bottom", align = "end", offset = 6 },
++	}
++end
++
++local function FolderRow(): Node
++	local place = shared.place :: shared.Place
++	local fixed = place.fixed
++	return ds.Composer.FixedPlace {
++		fixed = fixed,
++		on_reach = place.reach,
++		trigger = function(menu: any): Node
++			return ds.Button {
++				function(): string
++					local f = fixed()
++					return if f and f.project then f.project else locale.s("ds.composer.project.none")
++				end,
++				label = ui.t("bots.folder"),
++				size = "sm",
++				tone = "ghost",
++				on_click = menu.toggle,
++			}
++		end,
++	}
++end
++
+ local function Header(chat_id: string): Node
+ 	return ui.column {
+ 		w_full = true,
+@@ -223,17 +255,8 @@ local Details = ui.component(function(props: { chat: string }): Node
+ 					end,
+ 				},
+ 			},
+-			ds.Settings.Row {
+-				icon = "magic-stick",
+-				label = ui.t("bots.model"),
+-				value = function(): string
+-					local chat = chat_of(chat_id)
+-					return if chat then model_label(chat) else ""
+-				end,
+-				on_click = function()
+-					shared.open_model_picker()
+-				end,
+-			},
++			ds.Settings.Row { icon = "magic-stick", label = ui.t("bots.model"), control = ModelRow(chat_id) },
++			ds.Settings.Row { icon = "folder", label = ui.t("bots.folder"), control = FolderRow() },
+ 			ds.Settings.Row {
+ 				icon = "bell",
+ 				label = ui.t("bots.notifications"),
+diff --git a/apps/zgx/ui/screens/chat/composer.luau b/apps/zgx/ui/screens/chat/composer.luau
+index fc0f82242654d2d4e6e47312c3527ebc98aa8e0b..0550cac63ccd8665692302086df0d697e79b2f66 100644
+--- a/apps/zgx/ui/screens/chat/composer.luau
++++ b/apps/zgx/ui/screens/chat/composer.luau
+@@ -30,6 +30,7 @@ local art = require("@app/screens/shell/art")
+ local shared = require("@app/screens/chat/shared")
+ local sessions = require("@account/sessions")
+ local groups = require("@account/groups")
++local group_speaker = require("@app/screens/groups/speaker")
+ local locale = require("@ds/locale")
+ local cloud = require("@account/cloud")
+ local LinkNotice = require("@app/screens/chat/link_notice")
+@@ -1358,6 +1359,38 @@ local function Composer(): Node
+ 		}
+ 	end
+ 
++	local function reach_to(r: string)
++		local s = open()
++		local machine = if s then cloud.session_for(s.id, (s :: any).device) else nil
++		if machine then
++			cloud.set_session_reach(machine.chat, r)
++		end
++	end
++	local function host_model_name(): string?
++		local s = open()
++		if s and s.model == model:get() then
++			return s.model_label
++		end
++		return nil
++	end
++	local function agent_default_model(): string?
++		local s = open()
++		if not s or s.model ~= nil or s.harness == nil then
++			return nil
++		end
++		local m = default_of(store.catalog:get().models, s.harness)
++		return m and m.value
++	end
++	shared.choices = {
++		model = model,
++		effort = effort,
++		fast = fast,
++		options = options,
++		host_model_name = host_model_name,
++		agent_default_model = agent_default_model,
++	}
++	shared.place = { fixed = branch_fixed, reach = reach_to }
++
+ 	local dictation = Dictation.bind(shared.text, function(): string
+ 		return `{session_id:get() or ""}|{if editing:get() then editing:get().item else ""}|{route.current:get().name}`
+ 	end, function(): boolean
+@@ -1398,9 +1431,17 @@ local function Composer(): Node
+ 			atoms = shared.atoms,
+ 			placeholder = ui.computed(function(): string
+ 				local id = session_id:get()
++				local bot = if id then group_speaker.of(id) else nil
++				if bot then
++					return locale.s("chat.composer.bot_placeholder", { bot = bot.name })
++				end
+ 				local group = id ~= nil and groups.of(id) ~= nil
+ 				return locale.s(if group then "chat.composer.group_placeholder" else "chat.composer.placeholder")
+ 			end) :: any,
++			footer = function(): boolean
++				local id = session_id:get()
++				return shown_new() or id == nil or group_speaker.of(id) == nil
++			end,
+ 			expanded = shown_new,
+ 			snap = snap,
+ 			menus_below = shown_new,
+@@ -1422,28 +1463,8 @@ local function Composer(): Node
+ 			models_loading = function(): boolean
+ 				return store.catalog:get().complete ~= true
+ 			end,
+-			-- The session's model named by the host (its catalog's name, else
+-			-- its id), for the chip while the catalog shown doesn't list it.
+-			-- (Not a pick of another: that one's in the catalog. A session
+-			-- naming none: its agent's own default, by name.)
+-			model_label = function(): string?
+-				local s = open()
+-				if s and s.model == model:get() then
+-					return s.model_label
+-				end
+-				return nil
+-			end,
+-			-- A session naming no model runs its agent's own: the catalog's
+-			-- first of that agent (the host's `model_label` names it too),
+-			-- shown with its mark and reasoning, never sent as a pick.
+-			default_model = function(): string?
+-				local s = open()
+-				if not s or s.model ~= nil or s.harness == nil then
+-					return nil
+-				end
+-				local m = default_of(store.catalog:get().models, s.harness)
+-				return m and m.value
+-			end,
++			model_label = host_model_name,
++			default_model = agent_default_model,
+ 			models = function(): { ds.Model }
+ 				return store.catalog:get().models
+ 			end,
+@@ -1482,13 +1503,7 @@ local function Composer(): Node
+ 			branches_empty = where.branches_empty,
+ 			branch_fixed = branch_fixed,
+ 			-- (Only ever the person's: the engine takes it from this app alone.)
+-			on_reach = function(r: string)
+-				local s = open()
+-				local machine = if s then cloud.session_for(s.id, (s :: any).device) else nil
+-				if machine then
+-					cloud.set_session_reach(machine.chat, r)
+-				end
+-			end,
++			on_reach = reach_to,
+ 			reach = reach,
+ 			reach_default = cloud.reach,
+ 			cargo = shared.cargo,
+diff --git a/apps/zgx/ui/screens/chat/session.luau b/apps/zgx/ui/screens/chat/session.luau
+index 00bd8ea9d72fe4d78ab00ce36a4afc934fc21c0c..db59843c42d732c4b00de7660f48c7c0c3d464c9 100644
+--- a/apps/zgx/ui/screens/chat/session.luau
++++ b/apps/zgx/ui/screens/chat/session.luau
+@@ -332,6 +332,15 @@ local function Session(id: Id?): Node
+ 							local s = which()
+ 							return if s then group_speaker.of(s) else nil
+ 						end,
++						bot_step = function(): any
++							local s = which()
++							for _, c in sessions.now:get().chats or {} do
++								if c.id == s then
++									return c.step
++								end
++							end
++							return nil
++						end,
+ 						group_room = function(): any
+ 							return group_room.of(which(), store.messages:get())
+ 						end,
+diff --git a/apps/zgx/ui/screens/chat/shared.luau b/apps/zgx/ui/screens/chat/shared.luau
+index 2bb247fb115eaff0201e64f8fd40b71f00b64111..535094cc128dd19e165d5d3ca3b8caaca1594184 100644
+--- a/apps/zgx/ui/screens/chat/shared.luau
++++ b/apps/zgx/ui/screens/chat/shared.luau
+@@ -21,6 +21,7 @@ local route = require("@app/screens/shell/route")
+ 
+ local Draft = require("@ds/draft_text")
+ local ComposerAtoms = require("@ds/composer_atoms")
++local Composer = require("@ds/composer")
+ local AttachmentMentions = require("@ds/attachment_mentions")
+ local Carried = require("@app/screens/chat/carried")
+ local M = {}
+@@ -684,6 +685,17 @@ end
+ -- `false` on cleanup clears the count whole: a limit of mixing the two,
+ -- only while such a composer and a counted one swap).
+ M.open_model = ui.shared("chat.composer.open_model", 0)
++export type Choices = {
++	model: State<string?>,
++	effort: State<string?>,
++	fast: State<boolean>,
++	options: State<{ [string]: string }>,
++	host_model_name: () -> string?,
++	agent_default_model: () -> string?,
++}
++export type Place = { fixed: () -> Composer.Fixed?, reach: (reach: string) -> () }
++M.choices = nil :: Choices?
++M.place = nil :: Place?
+ M.composer_shown = ui.shared("chat.composer.shown", 0)
+ local function composers(): number
+ 	local n: any = M.composer_shown:peek()
+diff --git a/apps/zgx/ui/screens/shell/session_tabs.luau b/apps/zgx/ui/screens/shell/session_tabs.luau
+index 755c7ab37f04372fe60be7f756c0a6a44a9a380b..8323deb224b6ae98f851c7b1a7ab0be966f57c43 100644
+--- a/apps/zgx/ui/screens/shell/session_tabs.luau
++++ b/apps/zgx/ui/screens/shell/session_tabs.luau
+@@ -19,6 +19,10 @@ local sessions = require("@account/sessions")
+ local bots = require("@account/bots")
+ local locale = require("@ds/locale")
+ local splits = require("@app/screens/shell/split")
++local boundary = require("@app/screens/shell/boundary")
++local group_speaker = require("@app/screens/groups/speaker")
++local Character = require("@ds/character")
++local CharacterView = require("@ds/character_view")
+ 
+ local M = {}
+ 
+@@ -544,6 +548,90 @@ end)
+ -- `window_x`: how far the page's room stands from the window's left, followed
+ -- as the sidebar moves. `width`: the window's. `start`: where the tabs start
+ -- in the window. `right`: how far they keep from its right edge.
++local HEADER_FACE = 22
++
++local function bots_side(): boolean
++	local sidebar: any = boundary.load("@app/screens/shell/sidebar")
++	return sidebar ~= nil and sidebar.options.tab:get() == "bots"
++end
++
++local function header(start: any): Node
++	local function open(): string?
++		local c = route.chat:get()
++		return if c.name == "session" then c.session else nil
++	end
++	return ui.row {
++		id = "chat-header",
++		h_full = true,
++		grow = 1,
++		min_w = 0,
++		ml = start,
++		gap = "$space.2",
++		items = "center",
++		window_drag = true,
++		ui.presence(function(): string?
++			local id = open()
++			return if id and group_speaker.of(id) then "bot" elseif id then "chat" else nil
++		end, function(kind: string): Node
++			local function name(): string
++				local id = open()
++				local bot = if id then group_speaker.of(id) else nil
++				if bot then
++					return bot.name
++				end
++				local c = if id then chat_of(id) else nil
++				return if c then c.title or "" else ""
++			end
++			return ui.row {
++				gap = "$space.2",
++				items = "center",
++				min_w = 0,
++				if kind == "bot"
++					then ui.div {
++						class = "chat-header-face",
++						aria_hidden = true,
++						CharacterView.Still {
++							look = function(): Character.Look
++								local id = open() or ""
++								local bot = group_speaker.of(id)
++								return if bot then bot.look else Character.look(id, nil, nil)
++							end,
++							state = function(): Character.State
++								local c = chat_of(open() or "")
++								return Character.state_of(if c then c.status else nil)
++							end,
++							size = HEADER_FACE,
++							seed = Character.seed_of(open() or ""),
++						},
++					}
++					else nil,
++				ui.text {
++					name,
++					literal = true,
++					truncate = true,
++					min_w = 0,
++					text_size = "$font.size.md",
++					weight = "$font.weight.semibold",
++					color = "$text.primary",
++				},
++				ui.show(function(): boolean
++					local primary = bots.primary()
++					return primary ~= nil and primary.chatId == open()
++				end, function(): Node
++					return ui.div {
++						id = "chat-header-primary",
++						role = "img",
++						label = locale.s("bots.primary"),
++						shrink = 0,
++						color = "$warning",
++						ds.Icon { name = "star-bold", size = 12 },
++					}
++				end),
++			}
++		end),
++	}
++end
++
+ function M.Strip(props: { window_x: () -> number, width: () -> number, start: () -> number, right: () -> number }): Node
+ 	-- Each edge fades in full as soon as tabs run a little past it: a band only
+ 	-- as wide as the overflow (`fade_overflow`) is a hard edge while that's a
+@@ -661,7 +749,12 @@ function M.Strip(props: { window_x: () -> number, width: () -> number, start: ()
+ 		end,
+ 		h = 34,
+ 		pointer_events = "none",
+-		ui.row(strip.zone {
++		ui.show(bots_side, function(): Node
++			return header(start)
++		end),
++		ui.show(function(): boolean
++			return not bots_side()
++		end, ui.row(strip.zone {
+ 			id = "session-tabs",
+ 			role = "tablist",
+ 			label = "Open chats",
+@@ -701,7 +794,7 @@ function M.Strip(props: { window_x: () -> number, width: () -> number, start: ()
+ 					}),
+ 				},
+ 			}),
+-		}),
++		})),
+ 	}
+ end
+ 
+diff --git a/apps/zgx/ui/shell_fixture.luau b/apps/zgx/ui/shell_fixture.luau
+index d0d842dd8e4cfe96e9cf8ea590e1ede3e227e861..8b90f69b65ce2e4842259eb74d0dd2a89c1dfefc 100644
+--- a/apps/zgx/ui/shell_fixture.luau
++++ b/apps/zgx/ui/shell_fixture.luau
+@@ -245,6 +245,15 @@ store.catalog:set({
+ 	models = { { value = "opus", label = "Opus", harness = "claude-code" } },
+ } :: any)
+ 
++ui.command { id = "fixture.two_models", title = "Fixture: Claude has Opus and Sonnet", menu = "Fixture", run = function()
++	store.catalog:set({
++		state = "ready",
++		complete = true,
++		harnesses = { { id = "claude-code", label = "Claude", mark = "claude" } },
++		models = { { value = "opus", label = "Opus", harness = "claude-code" }, { value = "sonnet", label = "Sonnet", harness = "claude-code" } },
++	} :: any)
++end }
++
+ local HOUR = 3600
+ local DAY = 24 * HOUR
+ local NOW = os.time()
+diff --git a/apps/zgx/ui/templates/zeron-v2/.base.json b/apps/zgx/ui/templates/zeron-v2/.base.json
+index c29d8730e21011733937545ee5249586fa8ec117..6772c40d20b883953d82e1a7227435d755ca74a6 100644
+--- a/apps/zgx/ui/templates/zeron-v2/.base.json
++++ b/apps/zgx/ui/templates/zeron-v2/.base.json
+@@ -1,7 +1,7 @@
+ {
+   "ds/sidebar.luau": "a24972f902411ead",
+   "ds/tokens.luau": "0575770327f5e5f2",
+-  "screens/chat/composer.luau": "85e2b50558e50e43",
++  "screens/chat/composer.luau": "3ec71ca6b7d05d0b",
+   "screens/chat/lane_tab.luau": "a9de653312018e30",
+   "screens/panel/init.luau": "eb4c75ea42c85fd5",
+   "screens/shell/init.luau": "a537b2952cca2cfb",
+diff --git a/apps/zgx/ui/templates/zeron-v2/screens/chat/composer.luau b/apps/zgx/ui/templates/zeron-v2/screens/chat/composer.luau
+index 14ca39f14511f3b11a9f9bfd028294e0a31aedc3..cc5d12a35bff3d6108b643e3b6f084bb4728fe42 100644
+--- a/apps/zgx/ui/templates/zeron-v2/screens/chat/composer.luau
++++ b/apps/zgx/ui/templates/zeron-v2/screens/chat/composer.luau
+@@ -30,6 +30,7 @@ local art = require("@app/screens/shell/art")
+ local shared = require("@app/screens/chat/shared")
+ local sessions = require("@account/sessions")
+ local groups = require("@account/groups")
++local group_speaker = require("@app/screens/groups/speaker")
+ local locale = require("@ds/locale")
+ local cloud = require("@account/cloud")
+ local LinkNotice = require("@app/screens/chat/link_notice")
+@@ -1304,6 +1305,38 @@ local function Composer(): Node
+ 		}
+ 	end
+ 
++	local function reach_to(r: string)
++		local s = open()
++		local machine = if s then cloud.session_for(s.id, (s :: any).device) else nil
++		if machine then
++			cloud.set_session_reach(machine.chat, r)
++		end
++	end
++	local function host_model_name(): string?
++		local s = open()
++		if s and s.model == model:get() then
++			return s.model_label
++		end
++		return nil
++	end
++	local function agent_default_model(): string?
++		local s = open()
++		if not s or s.model ~= nil or s.harness == nil then
++			return nil
++		end
++		local m = default_of(store.catalog:get().models, s.harness)
++		return m and m.value
++	end
++	shared.choices = {
++		model = model,
++		effort = effort,
++		fast = fast,
++		options = options,
++		host_model_name = host_model_name,
++		agent_default_model = agent_default_model,
++	}
++	shared.place = { fixed = branch_fixed, reach = reach_to }
++
+ 	local dictation = Dictation.bind(shared.text, function(): string
+ 		return `{session_id:get() or ""}|{if editing:get() then editing:get().item else ""}|{route.current:get().name}`
+ 	end, function(): boolean
+@@ -1346,9 +1379,17 @@ local function Composer(): Node
+ 			atoms = shared.atoms,
+ 			placeholder = ui.computed(function(): string
+ 				local id = session_id:get()
++				local bot = if id then group_speaker.of(id) else nil
++				if bot then
++					return locale.s("chat.composer.bot_placeholder", { bot = bot.name })
++				end
+ 				local group = id ~= nil and groups.of(id) ~= nil
+ 				return locale.s(if group then "chat.composer.group_placeholder" else "chat.composer.placeholder")
+ 			end) :: any,
++			footer = function(): boolean
++				local id = session_id:get()
++				return shown_new() or id == nil or group_speaker.of(id) == nil
++			end,
+ 			expanded = shown_new,
+ 			snap = snap,
+ 			menus_below = shown_new,
+@@ -1369,28 +1410,8 @@ local function Composer(): Node
+ 			models_loading = function(): boolean
+ 				return store.catalog:get().complete ~= true
+ 			end,
+-			-- The session's model named by the host (its catalog's name, else
+-			-- its id), for the chip while the catalog shown doesn't list it.
+-			-- (Not a pick of another: that one's in the catalog. A session
+-			-- naming none: its agent's own default, by name.)
+-			model_label = function(): string?
+-				local s = open()
+-				if s and s.model == model:get() then
+-					return s.model_label
+-				end
+-				return nil
+-			end,
+-			-- A session naming no model runs its agent's own: the catalog's
+-			-- first of that agent (the host's `model_label` names it too),
+-			-- shown with its mark and reasoning, never sent as a pick.
+-			default_model = function(): string?
+-				local s = open()
+-				if not s or s.model ~= nil or s.harness == nil then
+-					return nil
+-				end
+-				local m = default_of(store.catalog:get().models, s.harness)
+-				return m and m.value
+-			end,
++			model_label = host_model_name,
++			default_model = agent_default_model,
+ 			models = function(): { ds.Model }
+ 				return store.catalog:get().models
+ 			end,
+@@ -1429,13 +1450,7 @@ local function Composer(): Node
+ 			branches_empty = where.branches_empty,
+ 			branch_fixed = branch_fixed,
+ 			-- (Only ever the person's: the engine takes it from this app alone.)
+-			on_reach = function(r: string)
+-				local s = open()
+-				local machine = if s then cloud.session_for(s.id, (s :: any).device) else nil
+-				if machine then
+-					cloud.set_session_reach(machine.chat, r)
+-				end
+-			end,
++			on_reach = reach_to,
+ 			reach = reach,
+ 			reach_default = cloud.reach,
+ 			cargo = shared.cargo,
+diff --git a/apps/zgx/ui/tests/bot_chat.test.luau b/apps/zgx/ui/tests/bot_chat.test.luau
+index 63d40ac4df7462b8a3404d2cebbb9a8b9f7eb49e..566af3fcc3517c6feef5a50285912ce30b5f4c15 100644
+--- a/apps/zgx/ui/tests/bot_chat.test.luau
++++ b/apps/zgx/ui/tests/bot_chat.test.luau
+@@ -7,24 +7,93 @@ local function chat(command: string): any
+ 	return app
+ end
+ 
+-test("a bot's turn shows only what it said, and a live line naming its step and time", function()
++test("a bot's turn shows only what it said, and its face alone under the last message", function()
+ 	local app = chat("bot_turn")
+ 	local transcript = app:tree("#transcript")
+ 	expect(transcript).to_contain("The refresh token is read before the new one is saved")
+ 	expect(transcript).never.to_contain("npm test")
+ 	expect(transcript).never.to_contain("refresh.ts")
+ 	expect(transcript).never.to_contain("Thought process")
+-	local live = app:tree(".bot-live-line")
+-	expect(live).to_contain("Atlas")
+-	expect(live).to_contain("· Running the tests")
+-	expect(live).to_contain("· 0:4")
++	expect(app:count(".bot-working-face")).to_be(1)
++	local face = app:tree(".bot-working-face")
++	expect(face).to_contain("Atlas is working")
++	expect(face).never.to_contain("Running the tests")
++	expect(face).never.to_contain("0:4")
++	expect(transcript).never.to_contain("· Running the tests")
+ end)
+ 
+-test("a finished bot turn drops the live line, notes its messages with Lint and ends on its changes card", function()
++test("hovering the bot's face shows the step its session publishes, as that step changes", function()
++	local app = chat("bot_turn")
++	app:hover(".bot-face")
++	app:frames(20)
++	expect(app:tree(".bot-working-step")).to_contain("Running the tests")
++	app:command("bot_step_read")
++	app:frames(20)
++	expect(app:tree(".bot-working-step")).to_contain("Reading session.ts")
++	app:command("bot_between_steps")
++	app:frames(20)
++	expect(app:tree(".bot-working-step")).to_contain("Working")
++	app:hover("#transcript")
++	app:frames(20)
++	expect(app:has(".bot-working-step")).to_be(false)
++end)
++
++test("a bot's composer says Message Atlas, has no line under it, and its stop button stops the turn", function()
++	local app = chat("bot_turn")
++	expect(app:tree()).to_contain("Message Atlas")
++	expect(app:tree()).never.to_contain("Ask anything")
++	expect(app:has("#composer-toolbar")).to_be(false)
++	app:click('role:button "Stop"')
++	app:frames(30)
++	expect(app:state("calls")).to_contain("interrupt:s1")
++end)
++
++test("a bot chat's messages are grouped under a centred date line", function()
++	local app = chat("bot_turn")
++	expect(app:count(".bot-date")).to_be(1)
++	expect(app:tree(".bot-date")).to_contain("Today ")
++	local transcript = app:tree("#transcript")
++	local line, asked = string.find(transcript, "Today ", 1, true), string.find(transcript, "Login fails after the token refresh", 1, true)
++	expect(line ~= nil and asked ~= nil and (line :: number) < (asked :: number)).to_be(true)
++	app:command("bot_turn_done")
++	app:command("bot_reply_answered")
++	app:frames(60)
++	expect(app:count(".bot-date")).to_be(1)
++end)
++
++test("a date line says today, yesterday, the weekday within a week, else the date, and a message within the hour gets none", function()
++	local app = chat("bot_days")
++	local d = os.date("*t") :: any
++	local three = os.time({ year = d.year, month = d.month, day = d.day - 3, hour = 11, min = 24 })
++	local nine = os.time({ year = d.year, month = d.month, day = d.day - 9, hour = 9, min = 5 })
++	expect(app:count(".bot-date")).to_be(4)
++	local transcript = app:tree("#transcript")
++	local function before(line: string, question: string)
++		local a, b = string.find(transcript, line, 1, true), string.find(transcript, question, 1, true)
++		expect(if a and b and a < b then nil else `{line} before {question}`).to_be_nil()
++	end
++	before(`{os.date("%b", nine)} {tonumber(os.date("%d", nine))}, 9:05 AM`, "Question 1")
++	before(`{os.date("%a", three)} 11:24 AM`, "Question 2")
++	before("Yesterday 9:36 AM", "Question 3")
++	before("Today 12:01 AM", "Question 5")
++	expect(transcript).never.to_contain("9:50 AM")
++end)
++
++test("a bot's reply shows no bubble until it has words, only its face", function()
++	local app = chat("bot_reply_starts")
++	expect(app:has(".bot-working-face")).to_be(true)
++	expect(app:count(".bot-bubble")).to_be(0)
++	app:command("bot_reply_words")
++	app:frames(30)
++	expect(app:count(".bot-bubble")).to_be(1)
++	expect(app:tree(".bot-bubble")).to_contain("Checking logout now.")
++end)
++
++test("a finished bot turn drops its working face, notes its messages with Lint and ends on its changes card", function()
+ 	local app = chat("bot_turn")
+ 	app:command("bot_turn_done")
+ 	app:frames(60)
+-	expect(app:has(".bot-live-line")).to_be(false)
++	expect(app:has(".bot-working-face")).to_be(false)
+ 	expect(app:tree(".bot-note-messaged")).to_contain("Messaged")
+ 	expect(app:tree(".bot-note-messaged")).to_contain("Lint")
+ 	expect(app:tree(".bot-note-from")).to_contain("Message from")
+@@ -46,7 +115,10 @@ test("a normal chat's turn keeps its steps and working line", function()
+ 	local app = chat("bot_turn_not_a_bot")
+ 	local transcript = app:tree("#transcript")
+ 	expect(transcript).to_contain("npm test")
+-	expect(app:has(".bot-live-line")).to_be(false)
++	expect(app:has(".bot-working-face")).to_be(false)
++	expect(app:has(".bot-date")).to_be(false)
++	expect(app:tree()).to_contain("Ask anything")
++	expect(app:has("#composer-toolbar")).to_be(true)
+ 	app:command("bot_turn_done")
+ 	app:frames(60)
+ 	expect(app:has(".bot-changes")).to_be(false)
+diff --git a/apps/zgx/ui/tests/bots.test.luau b/apps/zgx/ui/tests/bots.test.luau
+index 9de7a5dbee6418a7d984a7fade1b07da6d276c64..9eb58815ccb65ad8cdeb13abd95e7fa6fdde2e9d 100644
+--- a/apps/zgx/ui/tests/bots.test.luau
++++ b/apps/zgx/ui/tests/bots.test.luau
+@@ -285,7 +285,7 @@ local function starred(tree: string, name: string): boolean
+ 	return stars(tree) == 1 and row ~= nil and star ~= nil and (row :: number) < (star :: number)
+ end
+ 
+-test("with no bots, New bot introduces the primary bot, and the bot it makes is the primary, starred on its row and its tab", function()
++test("with no bots, New bot introduces the primary bot, and the bot it makes is the primary, starred on its row and its header", function()
+ 	local app = open()
+ 	bots_tab(app)
+ 	app:click(`#sidebar-actions >> role:button "New bot"`)
+@@ -304,7 +304,7 @@ test("with no bots, New bot introduces the primary bot, and the bot it makes is
+ 	expect(string.match(calls, "^create:([^|]*)|")).to_be("Nova")
+ 	expect(string.sub(calls, -8)).to_be("|primary")
+ 	expect(starred(app:tree(SIDE), "Nova")).to_be(true)
+-	expect(app:has("#session-tab-a3-primary")).to_be(true)
++	expect(app:has("#chat-header-primary")).to_be(true)
+ end)
+ 
+ test("Not now leaves the introduction without making a bot", function()
+diff --git a/apps/zgx/ui/tests/bots_panel.test.luau b/apps/zgx/ui/tests/bots_panel.test.luau
+index 0903d467600a1eee2155673a7e959dd4acf7b53d..e366e53f2a4ef1edd0d670361f886141e4a0448c 100644
+--- a/apps/zgx/ui/tests/bots_panel.test.luau
++++ b/apps/zgx/ui/tests/bots_panel.test.luau
+@@ -28,7 +28,7 @@ test("bot panel: a bot chat's panel opens on Activity, and its Details tab shows
+ 	expect(app:has('#shell-files >> role:tab "Scout"')).to_be(true)
+ 	expect(shows(app, "Review pull requests.")).to_be(true)
+ 	expect(app:tree(`{PANEL} >> role:button "Home device"`)).to_contain("devbox")
+-	expect(app:tree(`{PANEL} >> role:button "Model"`)).to_contain("Cursor")
++	expect(app:has(`{PANEL} >> role:button "Model"`)).to_be(true)
+ 	expect(app:tree(`{PANEL} >> role:switch "Notifications"`)).never.to_contain("unchecked")
+ 	expect(app:has(`{PANEL} >> role:button "Save"`)).to_be(false)
+ 	expect(app:error()).to_be(nil)
+@@ -74,3 +74,24 @@ test("bot panel: the notifications switch saves at once", function()
+ 	expect(app:state("bots_calls")).to_be("edit:b2:notifications=false")
+ 	expect(app:tree(`{PANEL} >> role:switch "Notifications"`)).to_contain("unchecked")
+ end)
++
++test("bot panel: the Model row opens the composer's model picker, and a model chosen there is the composer's choice for the bot's chat", function()
++	local app = open_scout()
++	app:command("fixture.two_models")
++	app:frames(20)
++	app:click(`{PANEL} >> role:button "Model"`)
++	app:frames(30)
++	app:click(".folded")
++	app:frames(30)
++	app:click('role:option "Sonnet"')
++	app:frames(120)
++	expect(app:state("chat_model")).to_be("sonnet")
++	expect(app:tree(`{PANEL} >> role:button "Model"`)).to_contain("Sonnet")
++end)
++
++test("bot panel: the Folder row opens the composer's Work in panel for where the bot works", function()
++	local app = open_scout()
++	app:click(`{PANEL} >> role:button "Folder"`)
++	app:frames(30)
++	expect(app:tree()).to_contain("Work in")
++end)
+diff --git a/apps/zgx/ui/tests/character.test.luau b/apps/zgx/ui/tests/character.test.luau
+index a3dd45e6da3a272c5c1f95325198206c769582f6..d77b23845cbbde8ed4f6dcdfdbb7f201a197a680 100644
+--- a/apps/zgx/ui/tests/character.test.luau
++++ b/apps/zgx/ui/tests/character.test.luau
+@@ -237,3 +237,64 @@ test("Character: a new bot enters from nothing with a half turn, never clipping,
+ 		expect(picture(Character.marks(look, entering, PROFILE, "live"))).to_be(picture(Character.marks(look, Character.frame("idle", 4, after), PROFILE, "live")))
+ 	end
+ end)
++
++local WORKING = 42
++
++local function extent(marks: { any }): number
++	local x0, x1 = math.huge, -math.huge
++	each_point(marks, function(x: number, _, reach: number)
++		x0, x1 = math.min(x0, x - reach), math.max(x1, x + reach)
++	end)
++	return x1 - x0
++end
++
++local function has_colour(marks: { any }, hex: string): boolean
++	for _, m in marks do
++		if string.sub(tostring(m.color), 1, #hex) == hex then
++			return true
++		end
++	end
++	return false
++end
++
++test("Character: the working face holds its pose, shrinks to a dot in its colour between steps, and a streak sweeps round it now and then", function()
++	local look = Character.look("seed", "ball", "violet")
++	local function at(t: number, busy: boolean, since: number?): { any }
++		return Character.marks(look, Character.working(5, t, busy, since), WORKING, "still")
++	end
++	local held = picture(at(103, true, nil))
++	local same, streaked, frames = 0, 0, 0
++	for step = 0, 400 do
++		local marks = at(100 + step * 0.05, true, nil)
++		frames += 1
++		if picture(marks) == held then
++			same += 1
++		end
++		if has_colour(marks, palette.pink["500"]) then
++			streaked += 1
++		end
++	end
++	expect(same > frames / 2).to_be(true)
++	expect(streaked > 0 and streaked < frames / 3).to_be(true)
++
++	local dot = at(51, false, 50)
++	expect(extent(dot) < WORKING * 0.25).to_be(true)
++	expect(has_colour(dot, "#ffffff")).to_be(false)
++	expect(body_colours(dot)[palette.violet["500"]]).to_be(true)
++	expect(extent(at(51, true, 50)) > WORKING * 0.6).to_be(true)
++	local growing = extent(at(50.1, true, 50))
++	expect(growing > extent(dot) and growing < extent(at(51, true, 50))).to_be(true)
++end)
++
++test("Character: the working face never clips its box, for any shape, at work, between steps or streaking", function()
++	for _, shape in Character.SHAPES do
++		local look = Character.look("seed", shape, "teal")
++		for step = 0, 280 do
++			local t = 20 + step * 0.05
++			for _, busy in { true, false } do
++				local bad = outside(Character.marks(look, Character.working(2, t, busy, 20), WORKING, "still"), WORKING)
++				expect(if bad then `{shape} busy={busy} at {t}: {bad}` else nil).to_be_nil()
++			end
++		end
++	end
++end)
+diff --git a/apps/zgx/ui/tests/chat_header.test.luau b/apps/zgx/ui/tests/chat_header.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..b6a200d73aec60911fff626bda57812691fd5898
+--- /dev/null
++++ b/apps/zgx/ui/tests/chat_header.test.luau
+@@ -0,0 +1,46 @@
++local function box(app: any, target: string): { x: number, y: number, w: number, h: number }
++	local line = app:tree(target):match("[^\n]+") :: string
++	local x, y, w, h = line:match(" (%-?[%d%.]+),(%-?[%d%.]+) ([%d%.]+)x([%d%.]+)")
++	return { x = tonumber(x) :: number, y = tonumber(y) :: number, w = tonumber(w) :: number, h = tonumber(h) :: number }
++end
++
++local function side(name: string): any
++	local app = mount("shell_fixture.luau")
++	app:resize(1400, 900)
++	app:frames(30)
++	app:command("fixture.bots")
++	app:frames(10)
++	app:click(`#sidebar-tabs >> role:radio "{name}"`)
++	app:frames(30)
++	return app
++end
++
++test("on the Bots side the top bar is the bot's header, its face and name beside the panel button, and no session tabs", function()
++	local app = side("Bots")
++	app:click('#shell-sidebar >> role:button "Scout"')
++	app:frames(30)
++	expect(app:has("#session-tabs")).to_be(false)
++	expect(app:tree("#chat-header")).to_contain("Scout")
++	expect(app:has("#chat-header >> .chat-header-face")).to_be(true)
++	local name = box(app, '#chat-header >> "Scout"')
++	local panel = box(app, '#titlebar >> role:button "Panel"')
++	expect(math.abs((name.y + name.h / 2) - (panel.y + panel.h / 2)) < 4).to_be(true)
++	expect(name.x < panel.x).to_be(true)
++	expect(app:error()).to_be_nil()
++end)
++
++test("on the Chats side the top bar keeps its session tabs and no bot header", function()
++	local app = side("Chats")
++	app:click('#shell-sidebar >> role:button "Fix the build"')
++	app:frames(30)
++	expect(app:has("#session-tabs")).to_be(true)
++	expect(app:tree("#session-tabs")).to_contain("Fix the build")
++	expect(app:has("#chat-header")).to_be(false)
++	app:click('#sidebar-tabs >> role:radio "Bots"')
++	app:frames(30)
++	expect(app:has("#session-tabs")).to_be(false)
++	app:click('#sidebar-tabs >> role:radio "Chats"')
++	app:frames(30)
++	expect(app:has("#session-tabs")).to_be(true)
++	expect(app:error()).to_be_nil()
++end)
+diff --git a/apps/zgx/ui/tests/forward.test.luau b/apps/zgx/ui/tests/forward.test.luau
+index 90e0b7450704bd6ebac608d76148598406a6aa4c..7b58d2ffc785a9099e6ceba0fbc58e77fdc188fc 100644
+--- a/apps/zgx/ui/tests/forward.test.luau
++++ b/apps/zgx/ui/tests/forward.test.luau
+@@ -22,6 +22,36 @@ end
+ local BOT_SAID = "The refresh token is read before the new one is saved. I'll fix the order and run the tests."
+ local PICKER = ".forward-picker"
+ 
++type Box = { x: number, y: number, w: number, h: number }
++
++local function box_of(line: string): Box
++	local x, y, w, h = line:match(" (%-?[%d%.]+),(%-?[%d%.]+) ([%d%.]+)x([%d%.]+)")
++	return { x = tonumber(x) :: number, y = tonumber(y) :: number, w = tonumber(w) :: number, h = tonumber(h) :: number }
++end
++
++local function beside(app: any, said: string, side: "left" | "right")
++	local words: Box? = nil
++	for line in app:tree("#transcript"):gmatch("[^\n]+") do
++		if words == nil and line:find(`text "{said}`, 1, true) then
++			words = box_of(line)
++		end
++	end
++	local x0, x1, mid = math.huge, -math.huge, 0
++	for line in app:tree(".talk-actions"):gmatch("[^\n]+") do
++		if line:find("button", 1, true) then
++			local b = box_of(line)
++			x0, x1, mid = math.min(x0, b.x), math.max(x1, b.x + b.w), b.y + b.h / 2
++		end
++	end
++	local w = words :: Box
++	expect(math.abs(mid - (w.y + w.h / 2)) < 3).to_be(true)
++	if side == "right" then
++		expect(x0 >= w.x + w.w).to_be(true)
++	else
++		expect(x1 <= w.x).to_be(true)
++	end
++end
++
+ local function open_picker(app: any, hover: string)
+ 	app:hover(hover)
+ 	app:frames(20)
+@@ -37,6 +67,7 @@ test("in a bot chat, Forward is the third icon on hover, after Reply and Copy; a
+ 	local reply, copy, forward = (at(tree, 'button "Reply"')), (at(tree, 'button "Copy message"')), (at(tree, 'button "Forward"'))
+ 	expect(reply ~= nil and copy ~= nil and forward ~= nil).to_be(true)
+ 	expect((reply :: number) < (copy :: number) and (copy :: number) < (forward :: number)).to_be(true)
++	beside(app, "The refresh token is read before", "right")
+ 
+ 	local plain = chat("bot_turn_not_a_bot", "bot_turn_done", "forward_targets")
+ 	plain:hover('~"Fixed: refresh.ts now saves first"')
+diff --git a/apps/zgx/ui/tests/talk.test.luau b/apps/zgx/ui/tests/talk.test.luau
+index e217ff0327a5fe8e4c710461f31960a3546df993..110d3c1f19a7dcfdbed9c668a138b56934d2d473 100644
+--- a/apps/zgx/ui/tests/talk.test.luau
++++ b/apps/zgx/ui/tests/talk.test.luau
+@@ -20,6 +20,36 @@ end
+ 
+ local BOT_SAID = "The refresh token is read before the new one is saved"
+ 
++type Box = { x: number, y: number, w: number, h: number }
++
++local function box_of(line: string): Box
++	local x, y, w, h = line:match(" (%-?[%d%.]+),(%-?[%d%.]+) ([%d%.]+)x([%d%.]+)")
++	return { x = tonumber(x) :: number, y = tonumber(y) :: number, w = tonumber(w) :: number, h = tonumber(h) :: number }
++end
++
++local function beside(app: any, said: string, side: "left" | "right")
++	local words: Box? = nil
++	for line in app:tree("#transcript"):gmatch("[^\n]+") do
++		if words == nil and line:find(`text "{said}`, 1, true) then
++			words = box_of(line)
++		end
++	end
++	local x0, x1, mid = math.huge, -math.huge, 0
++	for line in app:tree(".talk-actions"):gmatch("[^\n]+") do
++		if line:find("button", 1, true) then
++			local b = box_of(line)
++			x0, x1, mid = math.min(x0, b.x), math.max(x1, b.x + b.w), b.y + b.h / 2
++		end
++	end
++	local w = words :: Box
++	expect(math.abs(mid - (w.y + w.h / 2)) < 3).to_be(true)
++	if side == "right" then
++		expect(x0 >= w.x + w.w).to_be(true)
++	else
++		expect(x1 <= w.x).to_be(true)
++	end
++end
++
+ test("in a bot chat, the bot's and the owner's messages offer Reply and Copy beside them on hover", function()
+ 	local app = chat("bot_turn", "bot_turn_done")
+ 	expect(app:has('role:button "Reply"')).to_be(false)
+@@ -30,12 +60,13 @@ test("in a bot chat, the bot's and the owner's messages offer Reply and Copy bes
+ 	app:click('role:button "Copy message"')
+ 	app:frames(5)
+ 	expect(app:clipboard()).to_be("The refresh token is read before the new one is saved. I'll fix the order and run the tests.")
++	app:hover(`~"{BOT_SAID}"`)
++	app:frames(20)
++	beside(app, BOT_SAID, "right")
+ 	app:hover('~"Login fails after the token refresh"')
+ 	app:frames(20)
+ 	expect(app:count('role:button "Reply"')).to_be(1)
+-	local tree = app:tree("#transcript")
+-	local bubble, reply = y_in(tree, 'text "Login fails after the token refresh'), y_in(tree, 'button "Reply"')
+-	expect(bubble ~= nil and reply ~= nil and math.abs((reply :: number) - (bubble :: number)) < 40).to_be(true)
++	beside(app, "Login fails after the token refresh", "left")
+ end)
+ 
+ test("a normal chat's messages offer no Reply", function()
+@@ -114,6 +145,9 @@ test("in a group chat, a bot's turn offers Reply, which names that bot", functio
+ 	app:frames(30)
+ 	app:command("group_round")
+ 	app:frames(60)
++	app:hover('~"The updater moves."')
++	app:frames(20)
++	beside(app, "The updater moves.", "right")
+ 	app:hover('~"Ship Monday"')
+ 	app:frames(20)
+ 	expect(app:count('role:button "Reply"')).to_be(1)
+diff --git a/crates/engine/src/bots.rs b/crates/engine/src/bots.rs
+index 6e238d1805db61b1f4c1e71f22f15c283beb4f3c..d7e025adc70c0d072868ec93e552f0eee5f03c1f 100644
+--- a/crates/engine/src/bots.rs
++++ b/crates/engine/src/bots.rs
+@@ -259,7 +259,10 @@ fn of_bot(bot: &Bot) -> String {
+          telling the person, answer with only {NOTHING_TO_REPORT} and the run ends quietly; otherwise say \
+          what you found, and the person is notified. A routine can also run when other chats finish a turn, fail \
+          one or wait for the person (schedule type chatEvent, on chosen chats or projects): its run message names \
+-         the chat.",
++         the chat.\n\n\
++         Progress: while you work, post short progress messages in this chat at the points that matter, a \
++         sentence or two each, such as \"Fix is in. Running the tests, then I'll ask Lint to review.\" \
++         Don't narrate each tool call, file read or command.",
+         bot.name
+     );
+     if !bot.role.is_empty() {
+diff --git a/crates/engine/tests/bots.rs b/crates/engine/tests/bots.rs
+index c1c5fd740263e92f2fc4be3bcb4191874b909f62..d30f153476e13c0b85768dfa4e6970763c76e489 100644
+--- a/crates/engine/tests/bots.rs
++++ b/crates/engine/tests/bots.rs
+@@ -219,6 +219,18 @@ async fn a_bot_chats_every_turn_carries_its_role_and_a_normal_chats_carries_none
+     rig.core.sessions.shutdown().await;
+ }
+ 
++#[tokio::test]
++async fn a_bots_turn_asks_it_to_post_short_progress_messages_without_narrating_each_tool_call() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.create_bot("Atlas", "Fix what breaks.").await;
++    let instructions = rig.turn(&atlas, "login fails after the token refresh").await.unwrap();
++    assert!(instructions.contains("short progress messages"), "{instructions}");
++    assert!(instructions.contains("Fix is in. Running the tests, then I'll ask Lint to review."), "{instructions}");
++    assert!(instructions.contains("Don't narrate each tool call"), "{instructions}");
++    rig.core.sessions.shutdown().await;
++}
++
+ #[tokio::test]
+ async fn an_edited_role_reaches_the_next_turn_of_a_live_agent() {
+     let dir = tempfile::tempdir().unwrap();
+-- 
+2.50.1
+
