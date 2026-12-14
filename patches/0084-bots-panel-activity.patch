@@ -1,0 +1,2399 @@
+From fa9f070c5d6fa1bbcb0d40a433a4488676b53041 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Sun, 13 Dec 2026 23:41:09 +0000
+Subject: [PATCH] nightly: a bot's panel opens on Activity: what it does now
+ with a timer and its plan, its recent steps under the message that started
+ them, the chats it started or messaged, and what it made; the engine
+ publishes each chat's current step once, for the panel and the bot's sidebar
+ row (0084)
+
+---
+ apps/zgx/src/chat.rs                          | 129 +++-
+ apps/zgx/src/sessions.rs                      |  55 ++
+ apps/zgx/src/turn_changes.rs                  |  21 +-
+ apps/zgx/ui/account/sessions.luau             |   3 +
+ apps/zgx/ui/ds/sidebar.luau                   |  20 +-
+ apps/zgx/ui/ds/transcript.luau                |   8 +
+ apps/zgx/ui/locales/en.json                   |  30 +-
+ apps/zgx/ui/locales/zh-Hans.json              |  30 +-
+ apps/zgx/ui/screens/bots/activity.luau        | 701 ++++++++++++++++++
+ apps/zgx/ui/screens/bots/panel.luau           |  28 +-
+ apps/zgx/ui/screens/chat/session.luau         |   7 +
+ apps/zgx/ui/screens/shell/sidebar.luau        |   3 +
+ apps/zgx/ui/shell_fixture.luau                |  64 ++
+ apps/zgx/ui/templates/zeron-v2/.base.json     |   2 +-
+ .../zgx/ui/templates/zeron-v2/ds/sidebar.luau |  20 +-
+ apps/zgx/ui/tests/bot_activity.test.luau      | 122 +++
+ apps/zgx/ui/tests/bots_panel.test.luau        |   5 +-
+ crates/client/src/demo/fixtures.rs            |   1 +
+ crates/client/src/demo/mod.rs                 |   1 +
+ crates/client/src/workspace/view.rs           |   1 +
+ crates/doc/src/registry.rs                    |   1 +
+ crates/doc/src/registry/tests.rs              |   1 +
+ crates/doc/src/workspace.rs                   |   9 +-
+ crates/engine/src/delegation.rs               |   1 +
+ crates/engine/src/plugins/agents_tests.rs     |   1 +
+ crates/engine/src/session_activity.rs         |   2 +
+ crates/engine/src/sessions.rs                 |  50 +-
+ crates/engine/src/workspace_host.rs           |   2 +
+ crates/engine/tests/delegation.rs             |   1 +
+ crates/engine/tests/session_step.rs           | 308 ++++++++
+ crates/engine/tests/workspace_sync.rs         |   1 +
+ crates/mcp/src/tools.rs                       |   1 +
+ crates/proto/src/entities.rs                  |  55 ++
+ crates/proto/src/view.rs                      |   1 +
+ crates/sync/tests/registry_client.rs          |   2 +
+ crates/sync/tests/registry_edge.rs            |   2 +
+ 36 files changed, 1662 insertions(+), 27 deletions(-)
+ create mode 100644 apps/zgx/ui/screens/bots/activity.luau
+ create mode 100644 apps/zgx/ui/tests/bot_activity.test.luau
+ create mode 100644 crates/engine/tests/session_step.rs
+
+diff --git a/apps/zgx/src/chat.rs b/apps/zgx/src/chat.rs
+index 3e57cd7421b0d1899e614f8de3de8cd802049286..98bf5d025bdbc8fa1454361f5dff5a5d89e77e08 100644
+--- a/apps/zgx/src/chat.rs
++++ b/apps/zgx/src/chat.rs
+@@ -446,8 +446,29 @@ fn block_sum(block: &Value) -> u64 {
+     h.finish()
+ }
+ 
+-/// `row` (an entry's, built whole) with its blocks and tools set aside, if
+-/// it's a settled reply of more than LONG_REPLY blocks; else as it is.
++const STEP_FIELDS: [&str; 15] = [
++    "id", "kind", "verb", "target", "tests", "failed", "added", "removed", "started_at_ms", "ended_at_ms", "subagent", "live",
++    "handed", "outcome", "pr",
++];
++
++const STEPS_KEPT: usize = 30;
++
++fn steps_of(tools: &Value) -> Value {
++    let Value::List(tools) = tools else { return tools.clone() };
++    Value::List(
++        tools
++            .iter()
++            .skip(tools.len().saturating_sub(STEPS_KEPT))
++            .map(|tool| match tool {
++                Value::Map(fields) => Value::record(
++                    fields.iter().filter(|(k, _)| STEP_FIELDS.contains(&&**k)).map(|(k, v)| (k.clone(), v.clone())),
++                ),
++                other => other.clone(),
++            })
++            .collect(),
++    )
++}
++
+ fn set_aside(row: Value) -> (Value, Option<Rc<Aside>>) {
+     let Value::Map(fields) = &row else { return (row, None) };
+     let field = |key: &str| fields.iter().find(|(k, _)| &**k == key).map(|(_, v)| v);
+@@ -490,8 +511,11 @@ fn set_aside(row: Value) -> (Value, Option<Rc<Aside>>) {
+         runs.push((key, slice));
+     }
+     let aside = Rc::new(Aside { runs, blocks: blocks.clone() });
+-    let mut kept: Vec<(&str, Value)> =
+-        fields.iter().filter(|(k, _)| !matches!(&**k, "blocks" | "tools")).map(|(k, v)| (&**k, v.clone())).collect();
++    let mut kept: Vec<(&str, Value)> = fields
++        .iter()
++        .filter(|(k, _)| &**k != "blocks")
++        .map(|(k, v)| (&**k, if &**k == "tools" { steps_of(v) } else { v.clone() }))
++        .collect();
+     kept.push(("runs", Value::List(listed.into())));
+     ASIDE.with_borrow_mut(|held| {
+         if held.len() >= 64 {
+@@ -5914,6 +5938,7 @@ pub(crate) fn message(entry: &Json, model: Option<&str>) -> Option<Value> {
+                 ("text", Value::from(words.as_str())),
+                 ("attachments", crate::appshots::tag_attachments(carried_value(&paths, &quotes, &picks, &comments, &chats), &shots)),
+                 ("at", stamp(created as i64).map_or(Value::Nil, |at| Value::from(at.as_str()))),
++                ("sent", Value::Num(created)),
+                 ("copy", copy_value(&words)),
+                 ("sender", sender),
+             ]))
+@@ -6067,6 +6092,26 @@ fn delegating_part(part: &Json) -> Option<(zeron_proto::delegation::DelegatingKi
+     zeron_proto::delegation::delegating(&zeron_proto::ToolCall::deserialize(call).ok()?)
+ }
+ 
++fn handed_value(part: &Json) -> Option<Value> {
++    use zeron_proto::delegation::DelegatingKind;
++    let (kind, started) = delegating_part(part)?;
++    let opt = |v: Option<&str>| v.map_or(Value::Nil, Value::from);
++    let to = started
++        .into_iter()
++        .enumerate()
++        .map(|(i, one)| {
++            let chat = part["chats"][i].as_str().filter(|c| !c.is_empty()).map(str::to_owned).or(one.chat);
++            Value::record([("chat", opt(chat.as_deref())), ("title", opt(one.title.as_deref()))])
++        })
++        .collect::<Vec<_>>();
++    let what = match kind {
++        DelegatingKind::Subagents => "subagents",
++        DelegatingKind::Chats => "chats",
++        DelegatingKind::Message => "message",
++    };
++    Some(Value::record([("what", Value::from(what)), ("to", Value::List(to.into()))]))
++}
++
+ /// Consecutive calls handing work over the same way, as one block: whom to,
+ /// each with its chat once it's known (what it's doing now is the sidebar's
+ /// to say, by that id).
+@@ -6884,7 +6929,7 @@ fn push_step_times(fields: &mut Vec<(&'static str, Value)>, part: &Json) {
+     fields.extend(ended.map(|ms| ("ended_at_ms", Value::Num(ms))));
+ }
+ 
+-fn tool_row(part: &Json, live: bool) -> Option<Value> {
++pub(crate) fn tool_row(part: &Json, live: bool) -> Option<Value> {
+     let id = part["id"].as_str()?;
+     let (kind, verb, target): (&str, String, Option<String>) = match part["kind"].as_str()? {
+         "reasoning" => {
+@@ -6969,6 +7014,15 @@ fn tool_row(part: &Json, live: bool) -> Option<Value> {
+     }
+     if part["call"]["kind"].as_str() == Some("exec") && part["call"]["command"].as_str().is_some_and(crate::turn_changes::runs_tests) {
+         fields.push(("tests", Value::Bool(true)));
++        if part["resolved"].as_bool() == Some(true) {
++            fields.push(("outcome", crate::turn_changes::tests_value(part)));
++        }
++    }
++    if let Some(pr) = crate::turn_changes::opened_pr(part) {
++        fields.push(("pr", pr));
++    }
++    if let Some(handed) = handed_value(part) {
++        fields.push(("handed", handed));
+     }
+     push_step_times(&mut fields, part);
+     // Auto's reviewer on it: reviewing, approved, denied or timed-out, its
+@@ -8305,6 +8359,71 @@ mod tests {
+         assert_eq!((num(&untimed, "started_at_ms"), num(&untimed, "ended_at_ms")), (None, None));
+     }
+ 
++    #[test]
++    fn a_long_settled_reply_set_aside_still_lists_its_last_steps() {
++        let parts: Vec<Json> = (0..60)
++            .flat_map(|i| {
++                [
++                    json!({ "id": format!("t{i}"), "kind": "text", "text": format!("Step {i}.") }),
++                    json!({ "id": format!("e{i}"), "kind": "tool", "resolved": true, "startedAt": 1_000 + i,
++                        "endedAt": 2_000 + i, "call": { "kind": "editFile", "path": format!("src/f{i}.ts") },
++                        "diffStats": [{ "path": format!("src/f{i}.ts"), "additions": 3, "deletions": 1 }] }),
++                ]
++            })
++            .collect();
++        let entry = json!({ "id": "a", "role": "assistant", "status": "complete", "parts": parts });
++        let (row, aside) = super::set_aside(super::message(&entry, None).unwrap());
++        assert!(aside.is_some(), "a reply this long is set aside");
++        assert!(row.field("blocks").is_none());
++        let Some(Value::List(steps)) = row.field("tools") else { panic!("no steps") };
++        assert_eq!(steps.len(), 30, "its newest 30");
++        assert!(matches!(steps[0].field("target"), Some(Value::Str(s)) if s.as_ref() == "f30.ts"));
++        let last = &steps[29];
++        assert!(matches!(last.field("verb"), Some(Value::Str(s)) if s.as_ref() == "Edited"));
++        assert!(matches!(last.field("target"), Some(Value::Str(s)) if s.as_ref() == "f59.ts"));
++        assert_eq!(last.field("added"), Some(&Value::Num(3.)));
++        assert_eq!(last.field("started_at_ms"), Some(&Value::Num(1_059.)));
++    }
++
++    #[test]
++    fn a_finished_test_run_s_step_says_how_it_ended_and_an_opened_pr_says_which() {
++        let failed = super::tool(&run("t", "npm test", 1, "Tests: 2 failed, 46 passed, 48 total")).unwrap();
++        let outcome = failed.field("outcome").expect("a finished run says how it ended");
++        assert_eq!(outcome.field("ok"), Some(&Value::Bool(false)));
++        assert_eq!(outcome.field("failed"), Some(&Value::Num(2.)));
++        let running = super::tool(&json!({ "id": "r", "kind": "tool", "call": { "kind": "exec", "command": "npm test" } })).unwrap();
++        assert!(running.field("outcome").is_none());
++
++        let opened = super::tool(&run(
++            "p",
++            "gh pr create --title \"Pin v0.4.2\" --body x",
++            0,
++            "https://github.com/acme/app/pull/64",
++        ))
++        .unwrap();
++        let pr = opened.field("pr").expect("it opened a pull request");
++        assert_eq!(pr.field("number"), Some(&Value::Num(64.)));
++        assert!(matches!(pr.field("title"), Some(Value::Str(s)) if s.as_ref() == "Pin v0.4.2"));
++        assert!(matches!(pr.field("url"), Some(Value::Str(s)) if s.as_ref() == "https://github.com/acme/app/pull/64"));
++        assert!(super::tool(&run("v", "gh pr view 64", 0, "https://github.com/acme/app/pull/64")).unwrap().field("pr").is_none());
++    }
++
++    #[test]
++    fn a_step_that_messages_another_chat_says_which() {
++        let part = json!({ "id": "m", "kind": "tool", "resolved": true, "chats": ["lint-chat"],
++            "call": { "kind": "mcp", "server": "zeron", "tool": "send_message",
++                "input": { "chat": "Lint", "text": "Review the token refresh fix" } } });
++        let row = super::tool(&part).unwrap();
++        let handed = row.field("handed").expect("it hands work over");
++        assert!(matches!(handed.field("what"), Some(Value::Str(s)) if s.as_ref() == "message"));
++        let to = handed.field("to").unwrap().list();
++        assert_eq!(to.len(), 1);
++        assert!(matches!(to[0].field("chat"), Some(Value::Str(s)) if s.as_ref() == "lint-chat"));
++
++        let plain = super::tool(&json!({ "id": "c", "kind": "tool", "call": { "kind": "exec", "command": "ls" } })).unwrap();
++        assert!(plain.field("handed").is_none());
++    }
++
+     fn changes_of(parts: Vec<Json>, status: &str) -> Option<Value> {
+         let entry = json!({ "id": "a", "role": "assistant", "status": status, "parts": parts });
+         super::message(&entry, None).unwrap().field("changes").filter(|v| !matches!(v, Value::Nil)).cloned()
+diff --git a/apps/zgx/src/sessions.rs b/apps/zgx/src/sessions.rs
+index 513a7d4692032075bb34f7d4ab993c84452e4691..c1106b89049faef3d0f9c1c7c2c09e77864508a4 100644
+--- a/apps/zgx/src/sessions.rs
++++ b/apps/zgx/src/sessions.rs
+@@ -199,6 +199,7 @@ struct RowWith {
+     /// The last turn its agent finished, as its session row marks it
+     /// (`lastCompletedTurn`): what a "finished" chime rings on moving.
+     turn: Option<String>,
++    step: Option<(zeron_proto::SessionStep, i64)>,
+ }
+ 
+ /// A session row's finished turn, and whether the row is fresh: written in
+@@ -646,6 +647,7 @@ fn child_row(rows: &mut HashMap<String, Row>, c: &Json, id: &str, parent: &str,
+         known_project: false,
+         agent_icon: harness.and_then(crate::agents::registry_icon),
+         turn: None,
++        step: None,
+     };
+     if rows.get(id).is_some_and(|row| row.with == with) {
+         return;
+@@ -717,6 +719,9 @@ fn top_row(
+         known_project: project.is_some(),
+         agent_icon: harness.and_then(crate::agents::registry_icon),
+         turn: finished_turn(session, at).0,
++        step: (status == Some("working"))
++            .then(|| session.and_then(|s| Some((s.step.clone()?, s.started_at?.timestamp()))))
++            .flatten(),
+     };
+     if let Some(row) = rows.get(id).filter(|row| row.with == with) {
+         return row.value.clone();
+@@ -755,6 +760,7 @@ fn top_row(
+         // chat's with `{ chat, device, harness_name, since }`; and since when.
+         ("waiting", with.waiting.as_deref().map_or(Value::Nil, waiting_value)),
+         ("waiting_since", with.since.map_or(Value::Nil, |at| Value::from(at as f64))),
++        ("step", with.step.as_ref().map_or(Value::Nil, |(step, since)| step_value(step, *since))),
+         // Put to sleep: until when; or, woken and not looked at since, when
+         // it woke (Unix seconds).
+         ("sleep_until", with.sleep.filter(|s| s.0).map_or(Value::Nil, |s| Value::from(s.1 as f64))),
+@@ -1996,6 +2002,21 @@ fn waiting_value(on: &[zeron_proto::WaitingOn]) -> Value {
+     }).collect())
+ }
+ 
++fn step_value(step: &zeron_proto::SessionStep, since: i64) -> Value {
++    let tool = match &step.doing {
++        zeron_proto::StepDoing::Thinking => Value::record([
++            ("id", Value::from("step")),
++            ("kind", Value::from("thought")),
++            ("verb", Value::from("Thought process")),
++            ("live", Value::Bool(true)),
++        ]),
++        zeron_proto::StepDoing::Tool { call } => {
++            crate::chat::tool_row(&json!({ "kind": "tool", "id": "step", "call": call }), true).unwrap_or(Value::Nil)
++        }
++    };
++    Value::record([("tool", tool), ("since", Value::from(since as f64))])
++}
++
+ fn places_of_json(value: &Json) -> Places {
+     let ids = |v: &Json| -> Vec<String> {
+         v.as_array().into_iter().flatten().filter_map(|i| i.as_str().map(Into::into)).collect()
+@@ -2559,6 +2580,40 @@ mod tests {
+         assert!(on[1].field("step").is_none_or(|step| matches!(step, zgx_script::Value::Nil)));
+     }
+ 
++    #[test]
++    fn a_working_chat_s_row_says_its_step_as_a_tool_row_and_when_its_turn_began() {
++        let s = with_children("2099-01-01T00:00:00Z");
++        let live = |step: serde_json::Value| {
++            serde_json::json!([{ "chatId": "p", "deviceId": "d", "status": "working", "updatedAt": "2099-01-01T00:00:00Z",
++                "startedAt": "2099-01-01T00:00:00Z", "step": step }])
++        };
++        let started = chrono::DateTime::parse_from_rfc3339("2099-01-01T00:00:00Z").unwrap().timestamp() as f64;
++        s.heard(
++            super::Slot::Live,
++            live(serde_json::json!({ "startedAt": "2099-01-01T00:00:30Z", "doing": { "kind": "tool", "call": { "kind": "exec", "command": "npm test" } } })),
++        );
++        let v = s.value();
++        let step = chat(&v, "p").field("step").expect("a working chat says its step");
++        assert_eq!(step.field("since").and_then(|n| n.as_f64()), Some(started));
++        let tool = step.field("tool").unwrap();
++        assert_eq!(tool.field("kind").map(crate::auth::text).as_deref(), Some("exec"));
++        assert_eq!(tool.field("target").map(crate::auth::text).as_deref(), Some("npm test"));
++        assert_eq!(tool.field("tests"), Some(&zgx_script::Value::Bool(true)));
++
++        s.heard(super::Slot::Live, live(serde_json::json!({ "startedAt": "2099-01-01T00:00:31Z", "doing": { "kind": "thinking" } })));
++        let v = s.value();
++        let tool = chat(&v, "p").field("step").unwrap().field("tool").unwrap().clone();
++        assert_eq!(tool.field("kind").map(crate::auth::text).as_deref(), Some("thought"));
++        assert_eq!(tool.field("live"), Some(&zgx_script::Value::Bool(true)));
++
++        s.heard(
++            super::Slot::Live,
++            serde_json::json!([{ "chatId": "p", "deviceId": "d", "status": "idle", "updatedAt": "2099-01-01T00:00:00Z",
++                "step": { "startedAt": "2099-01-01T00:00:31Z", "doing": { "kind": "thinking" } } }]),
++        );
++        assert!(chat(&s.value(), "p").field("step").is_none_or(|step| matches!(step, zgx_script::Value::Nil)));
++    }
++
+     #[test]
+     fn side_chats_are_their_parent_s_and_counted_on_its_row() {
+         let v = with_children("2099-01-01T00:00:00Z").value();
+diff --git a/apps/zgx/src/turn_changes.rs b/apps/zgx/src/turn_changes.rs
+index 4ad7b4a24821b56e55e6ed283e6acf489bf4d1c0..fc724869899e9e47e6f92f16200c70c62c090531 100644
+--- a/apps/zgx/src/turn_changes.rs
++++ b/apps/zgx/src/turn_changes.rs
+@@ -43,13 +43,32 @@ fn test_counts(output: &str) -> (Option<u64>, Option<u64>) {
+     (passed, failed.or(passed.map(|_| 0)))
+ }
+ 
+-fn tests_value(run: &Json) -> Value {
++pub fn tests_value(run: &Json) -> Value {
+     let ok = run["exitCode"].as_i64().map_or(run["isError"].as_bool() != Some(true), |code| code == 0);
+     let (passed, failed) = test_counts(run["output"].as_str().unwrap_or_default());
+     let num = |n: Option<u64>| n.map_or(Value::Nil, |n| Value::Num(n as f64));
+     Value::record([("ok", Value::Bool(ok)), ("passed", num(passed)), ("failed", num(failed))])
+ }
+ 
++fn quoted_after<'a>(command: &'a str, flags: &[&str]) -> Option<&'a str> {
++    flags.iter().find_map(|flag| {
++        let rest = command.split_once(&format!("{flag} "))?.1.trim_start();
++        let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
++        rest[1..].split_once(quote).map(|(title, _)| title)
++    })
++}
++
++pub fn opened_pr(part: &Json) -> Option<Value> {
++    let command = part["call"]["command"].as_str()?;
++    if part["call"]["kind"].as_str() != Some("exec") || !command.contains("gh pr create") {
++        return None;
++    }
++    let url = part["output"].as_str()?.split_whitespace().find(|w| w.starts_with("https://") && w.contains("/pull/"))?;
++    let number: u64 = url.rsplit_once("/pull/")?.1.trim_end_matches('/').parse().ok()?;
++    let title = quoted_after(command, &["--title", "-t"]).map_or(Value::Nil, Value::from);
++    Some(Value::record([("number", Value::Num(number as f64)), ("url", Value::from(url)), ("title", title)]))
++}
++
+ pub fn changes(parts: &[Json]) -> Option<Value> {
+     let mut files: Vec<(String, u64, u64)> = Vec::new();
+     let mut last_run: Option<&Json> = None;
+diff --git a/apps/zgx/ui/account/sessions.luau b/apps/zgx/ui/account/sessions.luau
+index 61d605bd1e47bde7aab717d1a035345ea46b9366..57559d64e2865d4be9056523ca5ebe4200e607d8 100644
+--- a/apps/zgx/ui/account/sessions.luau
++++ b/apps/zgx/ui/account/sessions.luau
+@@ -84,6 +84,9 @@ export type Chat = {
+ 	-- the "finished" chime rings on moving (screens/settings/chimes).
+ 	turn: string?,
+ 	turn_fresh: boolean?,
++	-- What its running turn does now (a transcript tool row, ds/activity's
++	-- Tool) and since when that turn runs (Unix seconds).
++	step: { tool: any, since: number }?,
+ }
+ -- ("agent" and "process": its own runtime's; "chat": a child chat it
+ -- delegated to, with which, where, on what agent, and since when.)
+diff --git a/apps/zgx/ui/ds/sidebar.luau b/apps/zgx/ui/ds/sidebar.luau
+index 4b8614700f5909269b4fe993c29b9c97ea8e78d1..fcbb0b17e66731c628be003b31eb308558d1a70e 100644
+--- a/apps/zgx/ui/ds/sidebar.luau
++++ b/apps/zgx/ui/ds/sidebar.luau
+@@ -55,6 +55,7 @@ local locale = require("@self/locale")
+ -- A session's row, its corner, its group's header and pager: shared with
+ -- every other list of sessions (the panel home's).
+ local SessionRow = require("@self/session_row")
++local BotChat = require("@self/bot_chat")
+ local People = require("@self/people")
+ local EditorMenu = require("@self/editor_menu")
+ 
+@@ -94,6 +95,10 @@ export type Session = {
+ 	project: string?,
+ 	-- A star after its title, named this.
+ 	star: string?,
++	-- What it's doing now, and since when (`os.time()` seconds): its second
++	-- line, with a clock that runs, in place of where it runs.
++	step: string?,
++	step_since: number?,
+ }
+ export type PullRequest = { number: number, state: ("open" | "merged" | "closed" | "draft")?, title: string? }
+ -- (`src`: its own artwork, a picture chosen for it or its favicon, in place
+@@ -769,7 +774,10 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 	-- Regular's second line: where it runs (what its group doesn't say),
+ 	-- then its branch, as the view shows them (ds/session_row's rule, the
+ 	-- panel home's lists' too).
+-	local function detail(s: Session, by: Organize): string
++	local function detail(s: Session, by: Organize, now: number?): string
++		if s.step and s.step_since then
++			return `{s.step} · {BotChat.clock((now or os.time()) - s.step_since)}`
++		end
+ 		local p = project_of(s.id)
+ 		return SessionRow.detail(if p then p.name else nil, s.device, s.branch, by, details.location:get(), details.branch:get())
+ 	end
+@@ -1340,13 +1348,21 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 		end
+ 		-- The session as it stands: what the row shows of it follows it.
+ 		local cur = now_of(s)
++		local tick = ui.use_state(os.time())
++		ui.effect(function()
++			if cur().step then
++				ui.every(1000, function()
++					tick:set(os.time())
++				end)
++			end
++		end)
+ 		local function second_line(): boolean
+ 			return not compact:get() and detail(cur(), by_here:get()) ~= ""
+ 		end
+ 		-- Regular's second line: where it runs, and on what (its branch's
+ 		-- glyph leading while the branch shows).
+ 		local second = SessionRow.second_line(function(): string
+-			return detail(cur(), by_here:get())
++			return detail(cur(), by_here:get(), tick:get())
+ 		end, function(): boolean
+ 			return details.branch:get() and cur().branch ~= nil
+ 		end, second_line, fades)
+diff --git a/apps/zgx/ui/ds/transcript.luau b/apps/zgx/ui/ds/transcript.luau
+index edbc4eff0697601b578623378b0d35ff52e649e3..312d98806a8e6ef5d997f8e66627e32a419e94f7 100644
+--- a/apps/zgx/ui/ds/transcript.luau
++++ b/apps/zgx/ui/ds/transcript.luau
+@@ -84,6 +84,7 @@ export type Message = {
+ 	bot: string?,
+ 	speech: ("said" | "passed" | "ended" | "wrapup" | "cancelled" | "stopped")?,
+ 	title: string?,
++	-- When a person's message or a scheduled run was sent, in seconds.
+ 	sent: number?,
+ 	text: string,
+ 	-- A person's: what came with it.
+@@ -230,6 +231,8 @@ export type Props = {
+ 	chat_of: ((id: string) -> { title: string, mark: Mark.Name?, status: string?, detail: string? }?)?,
+ 	-- What pressing `Message from Chat` does: opens that chat beside this one.
+ 	open_sender: ((chat: string, title: string) -> ())?,
++	-- A message of a bot's chat clicked: its id.
++	on_pick: ((id: string) -> ())?,
+ 	-- An agent's scheduled task (a `scheduled_task` block): its schedule and
+ 	-- where it sends, in a few words as it is now, and its Edit….
+ 	scheduled_line: ((device: string?, task: string) -> string?)?,
+@@ -3218,6 +3221,11 @@ local function Transcript(props: Props): Node
+ 				w_full = true,
+ 				max_w = measure,
+ 				min_w = 0,
++				on_click = if props.on_pick and bot_now()
++					then function()
++						(props.on_pick :: (string) -> ())(m.id)
++					end
++					else nil,
+ 				-- Anywhere on a message shows its lane (Zeron's entry hover).
+ 				on_hover = if m.role == "switch" or m.role == "compaction"
+ 					then nil
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 8d38fa1ad7eecc5d71a4f35b0977b2a422cdcccc..937a5a4f7b164a397810f4e1b9bf6c9a47a12483 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -4576,7 +4576,35 @@
+     "home_device": "Home device",
+     "model": "Model",
+     "notifications": "Notifications",
+-    "couldnt_save": "Couldn't save the bot"
++    "couldnt_save": "Couldn't save the bot",
++    "activity": {
++      "tab": "Activity",
++      "now": "Now",
++      "recent": "Recent activity",
++      "chats": "Chats",
++      "outputs": "Outputs",
++      "nothing_yet": "Nothing yet",
++      "no_chats": "No chats yet",
++      "show_more": "Show more",
++      "working": "Working",
++      "done": "Done",
++      "error": "Error",
++      "stopped": "Stopped",
++      "waiting_for_you": "Waiting for you",
++      "waiting_on_workers": "Waiting on its chats",
++      "idle": "Idle",
++      "idle_said": "Idle · {said}",
++      "on_its_own": "On its own",
++      "messaged": "Messaged {names}",
++      "started": "Started {names}",
++      "delegated": "{n, plural, one {Handed to # subagent} other {Handed to # subagents}}",
++      "opened_pr": "Opened PR #{n}",
++      "passed": "passed",
++      "failed": "failed",
++      "n_failed": "{n} failed",
++      "pr": "PR #{n}",
++      "pr_titled": "PR #{n} · {title}"
++    }
+   },
+   "groups": {
+     "new_title": "New group chat",
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index bd2a89df481d341348dfde45ea09794a88a3bd2c..59ff60ddd668ea2bb6d29f114ec2fb9007698370 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -4576,7 +4576,35 @@
+     "home_device": "所在设备",
+     "model": "模型",
+     "notifications": "通知",
+-    "couldnt_save": "无法保存机器人"
++    "couldnt_save": "无法保存机器人",
++    "activity": {
++      "tab": "动态",
++      "now": "当前",
++      "recent": "最近动态",
++      "chats": "对话",
++      "outputs": "产出",
++      "nothing_yet": "暂无内容",
++      "no_chats": "还没有对话",
++      "show_more": "显示更多",
++      "working": "进行中",
++      "done": "已完成",
++      "error": "出错",
++      "stopped": "已停止",
++      "waiting_for_you": "等你处理",
++      "waiting_on_workers": "等待它的对话",
++      "idle": "空闲",
++      "idle_said": "空闲 · {said}",
++      "on_its_own": "自行运行",
++      "messaged": "已发消息给 {names}",
++      "started": "已开始 {names}",
++      "delegated": "{n, plural, other {已交给 # 个子代理}}",
++      "opened_pr": "已创建 PR #{n}",
++      "passed": "通过",
++      "failed": "失败",
++      "n_failed": "{n} 个失败",
++      "pr": "PR #{n}",
++      "pr_titled": "PR #{n} · {title}"
++    }
+   },
+   "groups": {
+     "new_title": "新建群聊",
+diff --git a/apps/zgx/ui/screens/bots/activity.luau b/apps/zgx/ui/screens/bots/activity.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..54b694a3d0d651c174ac7be5dc8e55dae52cc4b9
+--- /dev/null
++++ b/apps/zgx/ui/screens/bots/activity.luau
+@@ -0,0 +1,701 @@
++--   Activity.Tab { chat }       a bot's Activity: Now, Recent activity, Chats
++--                               and Outputs
++--   Activity.pick(chat, id)     a message of bot `chat` picked: its turn's
++--                               rows lit, and the bot's panel open on them
++--   Activity.groups(messages)   a transcript's steps, a group per message
++--                               that started them, newest first
++
++local ds = require("@ds")
++local locale = require("@ds/locale")
++local BotChat = require("@ds/bot_chat")
++local Character = require("@ds/character")
++local CharacterView = require("@ds/character_view")
++local Icon = require("@ds/icon")
++local Mark = require("@ds/mark")
++local status = require("@ds/status")
++local sessions = require("@account/sessions")
++local store = require("@app/screens/chat/store")
++local shared = require("@app/screens/chat/shared")
++local lanes = require("@app/screens/chat/lanes")
++local speaker = require("@app/screens/groups/speaker")
++local bot_workers = require("@app/screens/bots/workers")
++
++local M = {}
++
++M.tab = ui.state("bot_panel_tab", "activity")
++M.picked = ui.state("bot_activity_picked", nil :: { chat: string, id: string }?)
++
++local SHOWN = 8
++local MORE = 20
++
++export type Row = {
++	id: string,
++	icon: string,
++	text: string,
++	detail: string?,
++	tone: ("success" | "danger")?,
++	added: number?,
++	removed: number?,
++	at_ms: number?,
++	running: boolean,
++}
++export type Group = {
++	id: string,
++	members: { [string]: boolean },
++	quote: string?,
++	sent: number?,
++	rows: { Row },
++}
++
++function M.pick(chat: string, id: string)
++	M.picked:set { chat = chat, id = id }
++	M.tab:set("activity")
++	lanes.open(chat, { kind = "bot", id = chat, title = "" })
++end
++
++local ICON: { [string]: string } = {
++	exec = "terminal",
++	read = "document",
++	edit = "file-diff",
++	write = "document-add",
++	search = "search",
++	glob = "search",
++	web = "global",
++	agent = "bot",
++	git = "git-branch",
++	cloud = "cloud",
++}
++
++local function first_line(text: string?, most: number): string
++	local line = string.match(text or "", "^%s*([^\n]*)") or ""
++	local n = utf8.len(line)
++	if n and n > most then
++		return string.sub(line, 1, (utf8.offset(line, most + 1) :: number) - 1) .. "…"
++	end
++	return line
++end
++
++local function names_of(to: { any }): string
++	local names = {}
++	for _, one in to do
++		local bot = if one.chat then speaker.of(one.chat) else nil
++		local live = if one.chat then shared.chat_of(one.chat) else nil
++		table.insert(names, (bot and bot.name) or (live and live.title) or one.title or "")
++	end
++	return table.concat(names, ", ")
++end
++
++local function handed_text(handed: any): string
++	local to = handed.to or {}
++	if handed.what == "message" then
++		return locale.s("bots.activity.messaged", { names = names_of(to) })
++	elseif handed.what == "chats" then
++		return locale.s("bots.activity.started", { names = names_of(to) })
++	end
++	return locale.s("bots.activity.delegated", { n = #to })
++end
++
++local function row_of(t: any): Row?
++	if t.kind == "thought" or t.kind == "todo" then
++		return nil
++	end
++	local running = t.ended_at_ms == nil and t.started_at_ms ~= nil
++	local row: Row = {
++		id = t.id,
++		icon = ICON[t.kind] or "terminal",
++		text = if t.target then `{t.verb} {t.target}` else t.verb,
++		added = t.added,
++		removed = t.removed,
++		at_ms = t.started_at_ms,
++		running = running,
++	}
++	if t.handed then
++		row.icon = "chat-round-line"
++		row.text = handed_text(t.handed)
++	elseif t.pr then
++		row.icon = "pull-request"
++		row.text = locale.s("bots.activity.opened_pr", { n = t.pr.number })
++	elseif running then
++		row.text = BotChat.step_of({ t })
++	end
++	if t.outcome then
++		if t.outcome.ok then
++			row.detail, row.tone = locale.s("bots.activity.passed"), "success"
++		elseif t.outcome.failed then
++			row.detail, row.tone = locale.s("bots.activity.n_failed", { n = t.outcome.failed }), "danger"
++		else
++			row.detail, row.tone = locale.s("bots.activity.failed"), "danger"
++		end
++	end
++	return row
++end
++
++function M.groups(messages: { any }): { Group }
++	local out: { Group } = {}
++	local current: Group? = nil
++	for _, m in messages do
++		if m.role == "user" or m.role == "scheduled" then
++			local g: Group = {
++				id = m.id,
++				members = { [m.id] = true },
++				quote = if m.role == "scheduled" then m.title elseif m.sender then nil else first_line(m.text, 48),
++				sent = m.sent,
++				rows = {},
++			}
++			current = g
++			table.insert(out, g)
++		elseif m.role == "assistant" or m.role == "wake" then
++			local g = current
++			if not g then
++				g = { id = m.id, members = {}, rows = {} }
++				current = g
++				table.insert(out, g :: Group)
++			end
++			local into = g :: Group
++			into.members[m.id] = true
++			for _, t in m.tools or {} do
++				local row = row_of(t)
++				if row then
++					table.insert(into.rows, 1, row)
++				end
++			end
++		end
++	end
++	local newest_first: { Group } = {}
++	for i = #out, 1, -1 do
++		if #out[i].rows > 0 then
++			table.insert(newest_first, out[i])
++		end
++	end
++	return newest_first
++end
++
++local function chat_row(id: string): sessions.Chat?
++	for _, c in sessions.now:get().chats or {} do
++		if c.id == id then
++			return c
++		end
++	end
++	return nil
++end
++
++local function shown_messages(chat: string): { any }
++	local s = store.session:get()
++	return if s and s.id == chat then store.messages:get() else {}
++end
++
++local function look_of(chat: string): Character.Look
++	local bot = speaker.of(chat)
++	return if bot then bot.look else Character.look(chat, nil, nil)
++end
++
++local function face(chat: string, size: number, state: () -> Character.State): Node
++	return ui.div {
++		w = size,
++		h = size,
++		shrink = 0,
++		aria_hidden = true,
++		CharacterView.Still {
++			look = function(): Character.Look
++				return look_of(chat)
++			end,
++			state = state,
++			size = size,
++			seed = Character.seed_of(chat),
++		},
++	}
++end
++
++local function heading(key: string): Node
++	return ui.text {
++		ui.t(key),
++		text_size = "$font.size.sm",
++		color = "$text.tertiary",
++		pt = "$space.2",
++	}
++end
++
++local function todo_mark(state: string): Node
++	if state == "done" then
++		return ui.div { color = "$success", Icon { name = "check-circle", size = 14 } }
++	elseif state == "doing" then
++		return status.Spinner { size = 14 }
++	end
++	return ui.div { w = 14, h = 14, rounded = "$radius.full", border = 1, border_color = "$text.tertiary" }
++end
++
++local function Now(chat: string, clock: () -> number): Node
++	local function row(): sessions.Chat?
++		return chat_row(chat)
++	end
++	local function working(): boolean
++		local r = row()
++		return r ~= nil and r.status == "working"
++	end
++	local function line(): string
++		local r = row()
++		if r and r.status == "working" then
++			return BotChat.step_of(if r.step then { r.step.tool } else nil)
++		elseif r and r.status == "input" then
++			return locale.s("bots.activity.waiting_for_you")
++		elseif r and r.status == "waiting" then
++			return locale.s("bots.activity.waiting_on_workers")
++		end
++		local last = ""
++		for _, m in shown_messages(chat) do
++			if m.role == "assistant" and m.text ~= "" then
++				last = m.text
++			end
++		end
++		local said = first_line(last, 40)
++		return if said ~= "" then locale.s("bots.activity.idle_said", { said = said }) else locale.s("bots.activity.idle")
++	end
++	local function time(): string
++		local r = row()
++		if r and r.status == "working" and r.step then
++			return BotChat.clock(clock() - r.step.since)
++		end
++		return if r then locale.ago(clock() - r.updated) else ""
++	end
++	local function todos(): { any }
++		local s = store.session:get()
++		return if s and s.id == chat then s.todos or {} else {}
++	end
++	return ui.column {
++		id = "activity-now",
++		w_full = true,
++		gap = "$space.1",
++		heading("bots.activity.now"),
++		ui.row {
++			w_full = true,
++			gap = "$space.2",
++			items = "center",
++			min_h = 26,
++			role = "status",
++			label = function(): string
++				return `{line()} · {time()}`
++			end,
++			face(chat, 16, function(): Character.State
++				return if working() then "working" else "idle"
++			end),
++			ui.text { line, literal = true, grow = 1, min_w = 0, truncate = true, text_size = "$font.size.md", color = "$text.primary" },
++			ui.text { time, literal = true, tabular = true, shrink = 0, text_size = "$font.size.sm", color = "$text.secondary" },
++		},
++		ui.each(ui.computed(todos), function(t: any, i: number): Node
++			local function now_t(): any
++				return todos()[i] or t
++			end
++			return ui.row {
++				class = "activity-todo",
++				w_full = true,
++				gap = "$space.2",
++				items = "center",
++				pl = ui.raw(26, "under the line's words, past its face"),
++				h = 24,
++				ui.presence(function(): string
++					return now_t().state
++				end, todo_mark),
++				ui.text {
++					function(): string
++						return now_t().text
++					end,
++					literal = true,
++					truncate = true,
++					min_w = 0,
++					text_size = "$font.size.sm",
++					color = function(): string
++						return if now_t().state == "pending" then "$text.secondary" else "$text.primary"
++					end,
++				},
++			}
++		end, {
++			key = function(t: any): string
++				return t.id or t.text
++			end,
++		}),
++	}
++end
++
++local function step_row(r: Row, clock: () -> number): Node
++	return ui.row {
++		class = "activity-row",
++		w_full = true,
++		gap = "$space.2",
++		items = "center",
++		h = 26,
++		if r.running
++			then status.Spinner { size = 14 }
++			else ui.div { color = "$text.secondary", Icon { name = r.icon :: any, size = 14 } },
++		ui.text { r.text, literal = true, truncate = true, min_w = 0, shrink = 1, text_size = "$font.size.sm", color = "$text.primary" },
++		if r.added or r.removed
++			then ui.row {
++				gap = "$space.1",
++				shrink = 0,
++				ui.text { `+{r.added or 0}`, literal = true, text_size = "$font.size.sm", color = "$success" },
++				ui.text { `−{r.removed or 0}`, literal = true, text_size = "$font.size.sm", color = "$danger" },
++			}
++			else nil,
++		if r.detail
++			then ui.text {
++				`· {r.detail}`,
++				literal = true,
++				shrink = 0,
++				text_size = "$font.size.sm",
++				color = if r.tone == "danger" then "$danger" else "$success",
++			}
++			else nil,
++		ui.div { grow = 1 },
++		ui.text {
++			function(): string
++				if r.running and r.at_ms then
++					return BotChat.clock(clock() - r.at_ms / 1000)
++				end
++				return if r.at_ms then locale.clock(r.at_ms / 1000) else ""
++			end,
++			literal = true,
++			tabular = true,
++			shrink = 0,
++			text_size = "$font.size.sm",
++			color = "$text.secondary",
++		},
++	}
++end
++
++local function group_head(g: Group, clock: () -> number): Node
++	local words = if g.quote then `“{g.quote}”` else locale.s("bots.activity.on_its_own")
++	return ui.row {
++		w_full = true,
++		gap = "$space.2",
++		items = "center",
++		h = 26,
++		ui.div { color = "$text.secondary", Icon { name = "chat-round-line", size = 14 } },
++		ui.text {
++			function(): string
++				return if g.sent then `{words} · {locale.ago_short(clock() - g.sent)}` else words
++			end,
++			literal = true,
++			truncate = true,
++			min_w = 0,
++			text_size = "$font.size.sm",
++			color = "$text.secondary",
++		},
++	}
++end
++
++type Shown = { group: Group, rows: { Row }, lit: boolean }
++
++local function Recent(chat: string, clock: () -> number): Node
++	local limit = ui.use_state(SHOWN)
++	local groups = ui.computed(function(): { Group }
++		return M.groups(shown_messages(chat))
++	end)
++	local function lit_group(): string?
++		local p = M.picked:get()
++		if not p or p.chat ~= chat then
++			return nil
++		end
++		for _, g in groups:get() do
++			if g.members[p.id] then
++				return g.id
++			end
++		end
++		return nil
++	end
++	local shown = ui.computed(function(): { Shown }
++		local left, lit = limit:get(), lit_group()
++		local out: { Shown } = {}
++		for _, g in groups:get() do
++			local take = if g.id == lit then #g.rows else math.min(#g.rows, left)
++			if take > 0 then
++				left -= take
++				table.insert(out, { group = g, rows = table.move(g.rows, 1, take, 1, {}), lit = g.id == lit })
++			end
++		end
++		return out
++	end)
++	local function hidden(): boolean
++		local all, seen = 0, 0
++		for _, g in groups:get() do
++			all += #g.rows
++		end
++		for _, s in shown:get() do
++			seen += #s.rows
++		end
++		return all > seen
++	end
++	return ui.column {
++		id = "activity-recent",
++		w_full = true,
++		gap = "$space.1",
++		heading("bots.activity.recent"),
++		ui.show(function(): boolean
++			return #groups:get() == 0
++		end, ui.text { ui.t("bots.activity.nothing_yet"), text_size = "$font.size.sm", color = "$text.secondary" }),
++		ui.each(shown, function(s: Shown): Node
++			local rows = ui.column {
++				w_full = true,
++				group_head(s.group, clock),
++				table.unpack((function(): { Node }
++					local out = {}
++					for _, r in s.rows do
++						table.insert(out, step_row(r, clock))
++					end
++					return out
++				end)()),
++			}
++			if s.lit then
++				return ui.column {
++					id = "activity-lit",
++					class = "activity-group",
++					w_full = true,
++					px = "$space.2",
++					rounded = "$radius.md",
++					bg = "$zeron.selected.flat.bg",
++					rows,
++				}
++			end
++			return ui.column { class = "activity-group", w_full = true, px = "$space.2", rows }
++		end, {
++			key = function(s: Shown): string
++				local sum = s.group.id
++				for _, r in s.rows do
++					sum ..= `|{r.id}:{r.running}:{r.detail or ""}`
++				end
++				return `{sum}:{s.lit}`
++			end,
++		}),
++		ui.show(
++			hidden,
++			ui.button {
++				label = locale.s("bots.activity.show_more"),
++				h = 26,
++				gap = "$space.2",
++				items = "center",
++				px = "$space.2",
++				bg = "#00000000",
++				cursor = "pointer",
++				selectable = false,
++				color = "$text.secondary",
++				on_click = function()
++					limit:set(limit:peek() + MORE)
++				end,
++				Icon { name = "alt-arrow-down", size = 14 },
++				ui.text { ui.t("bots.activity.show_more"), text_size = "$font.size.sm" },
++			}
++		),
++	}
++end
++
++type ChatEntry = { chat: string, label: string, standing: string }
++
++local STANDING_OF: { [string]: string } = {
++	working = "running",
++	waiting = "running",
++	input = "running",
++	approval = "running",
++	connecting = "running",
++	failed = "error",
++}
++
++local function chats_of(chat: string): { ChatEntry }
++	local order: { string } = {}
++	local label: { [string]: string } = {}
++	local function add(id: string?, words: string?)
++		if not id or id == chat then
++			return
++		end
++		if label[id] == nil then
++			table.insert(order, id)
++			label[id] = ""
++		end
++		if words and words ~= "" and label[id] == "" then
++			label[id] = words
++		end
++	end
++	local messages = shown_messages(chat)
++	for i = #messages, 1, -1 do
++		local tools = messages[i].tools or {}
++		for j = #tools, 1, -1 do
++			local handed = tools[j].handed
++			for _, one in if handed then handed.to else {} do
++				add(one.chat, if handed.what == "message" then nil else one.title)
++			end
++		end
++	end
++	for _, c in sessions.children(chat) do
++		add(c.id, c.title)
++	end
++	local standing: { [string]: string } = {}
++	for _, w in bot_workers.rows(chat, order) or {} do
++		standing[w.chat] = w.standing
++	end
++	local out: { ChatEntry } = {}
++	for _, id in order do
++		local live = shared.chat_of(id)
++		if live or speaker.of(id) then
++			table.insert(out, {
++				chat = id,
++				label = label[id],
++				standing = standing[id] or STANDING_OF[(live and live.status) or ""] or "done",
++			})
++		end
++	end
++	return out
++end
++
++local PILL: { [string]: { key: string, tone: string } } = {
++	running = { key = "bots.activity.working", tone = "info" },
++	done = { key = "bots.activity.done", tone = "success" },
++	error = { key = "bots.activity.error", tone = "danger" },
++	stopped = { key = "bots.activity.stopped", tone = "neutral" },
++}
++
++local function chat_entry(e: ChatEntry, bot_chat: string): Node
++	local bot = speaker.of(e.chat)
++	local live = shared.chat_of(e.chat)
++	local name = (bot and bot.name) or (live and live.title) or ""
++	local pill = PILL[e.standing] or PILL.done
++	return ui.button {
++		id = `activity-chat-{e.chat}`,
++		class = "activity-chat",
++		label = name,
++		w_full = true,
++		h = 30,
++		gap = "$space.2",
++		items = "center",
++		px = "$space.2",
++		bg = "#00000000",
++		rounded = "$radius.md",
++		cursor = "pointer",
++		selectable = false,
++		on_click = function()
++			lanes.open(bot_chat, { kind = "side_chat", id = e.chat, title = name })
++		end,
++		if bot
++			then face(e.chat, 16, function(): Character.State
++				return "idle"
++			end)
++			elseif live and live.mark then Mark { name = live.mark :: any, size = 16 }
++			else ui.div { color = "$text.secondary", Icon { name = "side-chat", size = 16 } },
++		ui.text { name, literal = true, shrink = 0, text_size = "$font.size.md", color = "$text.primary" },
++		if e.label ~= "" and e.label ~= name
++			then ui.text { `· {e.label}`, literal = true, truncate = true, min_w = 0, text_size = "$font.size.sm", color = "$text.secondary" }
++			else nil,
++		ui.div { grow = 1 },
++		ds.Badge { locale.s(pill.key), tone = pill.tone :: any, dot = true, shape = "pill", size = "md" },
++		ui.div { color = "$text.tertiary", Icon { name = "alt-arrow-right", size = 14 } },
++	}
++end
++
++local function Chats(chat: string): Node
++	local entries = ui.computed(function(): { ChatEntry }
++		return chats_of(chat)
++	end)
++	return ui.column {
++		id = "activity-chats",
++		w_full = true,
++		gap = "$space.1",
++		heading("bots.activity.chats"),
++		ui.show(function(): boolean
++			return #entries:get() == 0
++		end, ui.text { ui.t("bots.activity.no_chats"), text_size = "$font.size.sm", color = "$text.secondary" }),
++		ui.each(entries, function(e: ChatEntry): Node
++			return chat_entry(e, chat)
++		end, {
++			key = function(e: ChatEntry): string
++				return `{e.chat}:{e.standing}:{e.label}`
++			end,
++		}),
++	}
++end
++
++type Output = { key: string, icon: string, text: string, added: number?, removed: number? }
++
++local function outputs_of(chat: string): { Output }
++	local out: { Output } = {}
++	local by_path: { [string]: Output } = {}
++	local prs: { Output } = {}
++	for _, m in shown_messages(chat) do
++		for _, f in (m.changes and m.changes.files) or {} do
++			local o = by_path[f.path]
++			if not o then
++				o = { key = `file:{f.path}`, icon = "file-diff", text = f.path, added = 0, removed = 0 }
++				by_path[f.path] = o
++				table.insert(out, o)
++			end
++			o.added = (o.added :: number) + f.added
++			o.removed = (o.removed :: number) + f.removed
++		end
++		for _, t in m.tools or {} do
++			if t.pr then
++				local text = if t.pr.title
++					then locale.s("bots.activity.pr_titled", { n = t.pr.number, title = t.pr.title })
++					else locale.s("bots.activity.pr", { n = t.pr.number })
++				table.insert(prs, { key = `pr:{t.pr.url}`, icon = "pull-request", text = text })
++			end
++		end
++	end
++	table.move(prs, 1, #prs, #out + 1, out)
++	return out
++end
++
++local function Outputs(chat: string): Node
++	local outputs = ui.computed(function(): { Output }
++		return outputs_of(chat)
++	end)
++	return ui.show(
++		function(): boolean
++			return #outputs:get() > 0
++		end,
++		ui.column {
++			id = "activity-outputs",
++			w_full = true,
++			gap = "$space.1",
++			heading("bots.activity.outputs"),
++			ui.each(outputs, function(o: Output): Node
++				return ui.row {
++					class = "activity-output",
++					w_full = true,
++					gap = "$space.2",
++					items = "center",
++					h = 26,
++					ui.div { color = "$text.secondary", Icon { name = o.icon :: any, size = 14 } },
++					ui.text { o.text, literal = true, truncate = true, min_w = 0, text_size = "$font.size.sm", color = "$text.primary" },
++					if o.added
++						then ui.row {
++							gap = "$space.1",
++							shrink = 0,
++							ui.text { `+{o.added}`, literal = true, text_size = "$font.size.sm", color = "$success" },
++							ui.text { `−{o.removed}`, literal = true, text_size = "$font.size.sm", color = "$danger" },
++						}
++						else nil,
++				}
++			end, {
++				key = function(o: Output): string
++					return `{o.key}:{o.added}:{o.removed}`
++				end,
++			}),
++		}
++	)
++end
++
++M.Tab = ui.component(function(props: { chat: string }): Node
++	local now = ui.use_state(ui.now() / 1000)
++	ui.every(1000, function()
++		now:set(ui.now() / 1000)
++	end)
++	local function clock(): number
++		return now:get()
++	end
++	return ui.column {
++		id = "bot-activity",
++		w_full = true,
++		gap = "$space.3",
++		Now(props.chat, clock),
++		Recent(props.chat, clock),
++		Chats(props.chat),
++		Outputs(props.chat),
++	}
++end)
++
++return M
+diff --git a/apps/zgx/ui/screens/bots/panel.luau b/apps/zgx/ui/screens/bots/panel.luau
+index 9f2326430d62b43ec26295c5795c3c1bfc98429f..2a4d8d8805a7e4619b4f977f46e63da50d9a2007 100644
+--- a/apps/zgx/ui/screens/bots/panel.luau
++++ b/apps/zgx/ui/screens/bots/panel.luau
+@@ -10,6 +10,7 @@ local store = require("@app/screens/chat/store")
+ local shared = require("@app/screens/chat/shared")
+ local Character = require("@ds/character")
+ local CharacterView = require("@ds/character_view")
++local Activity = require("@app/screens/bots/activity")
+ 
+ local M = {}
+ 
+@@ -257,18 +258,27 @@ function M.Tab(props: { chat: string }): Node
+ 			w_full = true,
+ 			p = "$space.4",
+ 			gap = "$space.4",
+-			Header(props.chat),
++			ui.presence(function(): boolean
++				return Activity.tab:get() == "details"
++			end, function(details: boolean): Node
++				return if details then Header(props.chat) else ui.div {}
++			end),
+ 			ds.Tabs {
+-				value = ui.state("bot_panel_tab", "details"),
+-				options = { { value = "details", label = ui.t("bots.details") } },
++				value = Activity.tab,
++				options = {
++					{ value = "activity", label = ui.t("bots.activity.tab") },
++					{ value = "details", label = ui.t("bots.details") },
++				},
+ 			},
+-			ui.presence(function(): boolean
+-				return M.is_bot(props.chat)
+-			end, function(known: boolean): Node
+-				if not known then
+-					return ui.div {}
++			ui.presence(function(): string?
++				return if M.is_bot(props.chat) then Activity.tab:get() else nil
++			end, function(tab: string?): Node
++				if tab == "details" then
++					return Details { chat = props.chat }
++				elseif tab == "activity" then
++					return Activity.Tab { chat = props.chat }
+ 				end
+-				return Details { chat = props.chat }
++				return ui.div {}
+ 			end),
+ 		},
+ 	}
+diff --git a/apps/zgx/ui/screens/chat/session.luau b/apps/zgx/ui/screens/chat/session.luau
+index 6e2da752b5e1ebfe693a5442fce5b329b464e1a6..11b15b5fbf0bdc8f438a1950d892d67964534ee5 100644
+--- a/apps/zgx/ui/screens/chat/session.luau
++++ b/apps/zgx/ui/screens/chat/session.luau
+@@ -11,6 +11,7 @@
+ local ds = require("@ds")
+ local scheduled_actions = require("@app/screens/scheduled/actions")
+ local bot_workers = require("@app/screens/bots/workers")
++local bot_activity = require("@app/screens/bots/activity")
+ local group_speaker = require("@app/screens/groups/speaker")
+ local group_room = require("@app/screens/groups/room")
+ local T = require("@ds/transcript")
+@@ -336,6 +337,12 @@ local function Session(id: Id?): Node
+ 								lanes.open(s, { kind = "side_chat", id = chat, title = title })
+ 							end
+ 						end,
++						on_pick = function(id: string)
++							local s = which()
++							if s then
++								bot_activity.pick(s, id)
++							end
++						end,
+ 						-- An unfinished turn whose host is gone says so, not
+ 						-- its working word (screens/chat/turn_state).
+ 						turn_state = TurnGlue.of(function(): any
+diff --git a/apps/zgx/ui/screens/shell/sidebar.luau b/apps/zgx/ui/screens/shell/sidebar.luau
+index 3f70f1ab585eb59f2fee842346f782b76eb19381..44d0117bbfa7fd37eeee85af4529aeba6875b769 100644
+--- a/apps/zgx/ui/screens/shell/sidebar.luau
++++ b/apps/zgx/ui/screens/shell/sidebar.luau
+@@ -41,6 +41,7 @@ local control = require("@ds/control")
+ local Segmented = require("@ds/segmented")
+ local locale = require("@ds/locale")
+ local ds_session_row = require("@ds/session_row")
++local BotChat = require("@ds/bot_chat")
+ local activity = require("@app/screens/shell/activity")
+ local IdleCompact = require("@app/screens/chat/idle_compact")
+ 
+@@ -567,6 +568,8 @@ local function row_of(c: sessions.Chat, title: string?, star: string?, asked: {
+ 		device = names[c.device] or locale.s("shell.sidebar.unknown_device"),
+ 		branch = c.branch,
+ 		subagents = (c.running_subagents or 0) + (c.working_side_chats or 0),
++		step = if character and status == "working" and c.step then BotChat.step_of({ c.step.tool }) else nil,
++		step_since = if character and status == "working" and c.step then c.step.since else nil,
+ 		character = character,
+ 		faces = faces,
+ 	}) :: any
+diff --git a/apps/zgx/ui/shell_fixture.luau b/apps/zgx/ui/shell_fixture.luau
+index 8d0388a6f74e66525b47c24efa862ed0104cb469..0f04ad8b50e8b23166e1a514d0b71bc62c6f6669 100644
+--- a/apps/zgx/ui/shell_fixture.luau
++++ b/apps/zgx/ui/shell_fixture.luau
+@@ -1747,6 +1747,70 @@ ui.effect(function()
+ 		require("@app/screens/plugins")
+ 	end
+ end)
++local function bot_at_work(working: boolean)
++	local now = os.time()
++	local ms = function(ago: number): number
++		return (now - ago) * 1000
++	end
++	local bots = require("@account/bots") :: any
++	local listed = false
++	for _, b in bots.now:peek() do
++		listed = listed or b.chatId == "l1"
++	end
++	if not listed then
++		bots.now:push({ chatId = "l1", name = "Lint", role = "", createdAt = 9, color = "amber" })
++	end
++	if not find("l1") then
++		table.insert(model.chats, { id = "l1", title = "Lint", device = "box", updated = now - 300, created = now - 3 * HOUR, agent = "claude" })
++	end
++	local scout = find("b2")
++	scout.status = if working then "working" else nil
++	scout.updated = if working then now else now - 120
++	scout.step = if working
++		then { tool = { id = "x9", kind = "exec", verb = "Ran", target = "npm test", tests = true, started_at_ms = ms(42) }, since = now - 42 }
++		else nil
++	;(model :: any).children = { b2 = {
++		{ id = "w-lint", parent = "b2", title = "Review the token refresh fix", device = "box", status = if working then "working" else nil, updated = now, created = now - 90, child_kind = "side", agent = "claude" },
++	} }
++	publish()
++	local tools = {
++		{ id = "x1", kind = "read", verb = "Read", target = "refresh.ts", started_at_ms = ms(200), ended_at_ms = ms(199) },
++		{ id = "x2", kind = "read", verb = "Read", target = "config.ts", started_at_ms = ms(198), ended_at_ms = ms(197) },
++		{ id = "x3", kind = "search", verb = "Searched", target = "saveToken", started_at_ms = ms(196), ended_at_ms = ms(195) },
++		{ id = "x4", kind = "edit", verb = "Edited", target = "refresh.ts", added = 12, removed = 4, started_at_ms = ms(190), ended_at_ms = ms(189) },
++		{ id = "x5", kind = "exec", verb = "Ran", target = "npm test", tests = true, outcome = { ok = false, passed = 46, failed = 2 }, started_at_ms = ms(150), ended_at_ms = ms(140) },
++		{ id = "x6", kind = "exec", verb = "Used", target = "zeron.send_message", handed = { what = "message", to = { { chat = "l1" } } }, started_at_ms = ms(100), ended_at_ms = ms(99) },
++		{ id = "x7", kind = "exec", verb = "Used", target = "zeron.create_chat", handed = { what = "chats", to = { { chat = "w-lint", title = "Review the token refresh fix" } } }, started_at_ms = ms(90), ended_at_ms = ms(89) },
++		if working
++			then { id = "x9", kind = "exec", verb = "Ran", target = "npm test", tests = true, started_at_ms = ms(42) }
++			else { id = "x9", kind = "exec", verb = "Ran", target = "npm test", tests = true, outcome = { ok = true, passed = 48, failed = 0 }, started_at_ms = ms(42), ended_at_ms = ms(30) },
++	}
++	fixture_chats:set_key("b2", {
++		session = { id = "b2", state = "ready", running = working, todos = {
++			{ id = "t1", text = "Find the bug", state = "done" },
++			{ id = "t2", text = "Fix the order", state = "done" },
++			{ id = "t3", text = "Run the tests", state = if working then "doing" else "done" },
++			{ id = "t4", text = "Ask Lint to review", state = if working then "pending" else "done" },
++		} },
++		messages = {
++			{ id = "u1", role = "user", text = "Pin patches-v3.toml to upstream v0.4.2 and open a PR.", sent = now - 2 * 86400 },
++			{ id = "r1", role = "assistant", text = "Opened #64.", tools = {
++				{ id = "p1", kind = "exec", verb = "Ran", target = "git fetch upstream --tags", started_at_ms = ms(2 * 86400 - 60), ended_at_ms = ms(2 * 86400 - 61) },
++				{ id = "p2", kind = "exec", verb = "Ran", target = "gh pr create --title \"Pin v0.4.2\"", pr = { number = 64, title = "Pin v0.4.2", url = "https://github.com/acme/app/pull/64" }, started_at_ms = ms(2 * 86400 - 70), ended_at_ms = ms(2 * 86400 - 71) },
++			} },
++			{ id = "u2", role = "user", text = "Login fails after the token refresh. Fix it and run the tests.", sent = now - 210 },
++			{ id = "r2", role = "assistant", text = if working then "" else "Fixed: refresh.ts now saves first, then reads.", streaming = working, tools = tools,
++				changes = if working then nil else { files = { { path = "auth/refresh.ts", added = 12, removed = 4 } }, tests = { ok = true, passed = 48, failed = 0 } } },
++		},
++	})
++end
++ui.command { id = "fixture.bot_activity", title = "Fixture: Scout runs the tests", menu = "Fixture", run = function()
++	bot_at_work(true)
++end }
++ui.command { id = "fixture.bot_activity_done", title = "Fixture: Scout is done", menu = "Fixture", run = function()
++	bot_at_work(false)
++end }
++
+ -- The theme, for captures (as ui/chat_fixture.luau's).
+ ui.command { id = "theme_light", title = "Light theme", run = function() ui.theme.follow_system(false); ui.theme.current:set("zeron-light") end }
+ ui.command { id = "theme_dark", title = "Dark theme", run = function() ui.theme.follow_system(false); ui.theme.current:set("zeron-dark") end }
+diff --git a/apps/zgx/ui/templates/zeron-v2/.base.json b/apps/zgx/ui/templates/zeron-v2/.base.json
+index 4acd9372f4ac3399356f6760f1963fc11b153a18..61d17cb2abd8965a66a9ac2571e01f2d15cfa18f 100644
+--- a/apps/zgx/ui/templates/zeron-v2/.base.json
++++ b/apps/zgx/ui/templates/zeron-v2/.base.json
+@@ -1,5 +1,5 @@
+ {
+-  "ds/sidebar.luau": "455fdeee528b6e2b",
++  "ds/sidebar.luau": "2b525289f22d3734",
+   "ds/tokens.luau": "0575770327f5e5f2",
+   "screens/chat/composer.luau": "85e2b50558e50e43",
+   "screens/chat/lane_tab.luau": "a9de653312018e30",
+diff --git a/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau b/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau
+index 8f5e452db432f348181593cf9fa8d68ec99f6277..51d03ca8f95f90b78ab91ec7cd0eb62a815f9f58 100644
+--- a/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau
++++ b/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau
+@@ -53,6 +53,7 @@ local locale = require("@self/locale")
+ -- A session's row, its corner, its group's header and pager: shared with
+ -- every other list of sessions (the panel home's).
+ local SessionRow = require("@self/session_row")
++local BotChat = require("@self/bot_chat")
+ local People = require("@self/people")
+ local EditorMenu = require("@self/editor_menu")
+ 
+@@ -83,6 +84,10 @@ export type Session = {
+ 	project: string?,
+ 	-- A star after its title, named this.
+ 	star: string?,
++	-- What it's doing now, and since when (`os.time()` seconds): its second
++	-- line, with a clock that runs, in place of where it runs.
++	step: string?,
++	step_since: number?,
+ }
+ export type PullRequest = { number: number, state: ("open" | "merged" | "closed" | "draft")?, title: string? }
+ -- (`src`: its own artwork, a picture chosen for it or its favicon, in place
+@@ -726,7 +731,10 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 	-- Regular's second line: where it runs (what its group doesn't say),
+ 	-- then its branch, as the view shows them (ds/session_row's rule, the
+ 	-- panel home's lists' too).
+-	local function detail(s: Session, by: Organize): string
++	local function detail(s: Session, by: Organize, now: number?): string
++		if s.step and s.step_since then
++			return `{s.step} · {BotChat.clock((now or os.time()) - s.step_since)}`
++		end
+ 		local p = project_of(s.id)
+ 		return SessionRow.detail(if p then p.name else nil, s.device, s.branch, by, details.location:get(), details.branch:get())
+ 	end
+@@ -1301,13 +1309,21 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 		end
+ 		-- The session as it stands: what the row shows of it follows it.
+ 		local cur = now_of(s)
++		local tick = ui.use_state(os.time())
++		ui.effect(function()
++			if cur().step then
++				ui.every(1000, function()
++					tick:set(os.time())
++				end)
++			end
++		end)
+ 		local function second_line(): boolean
+ 			return not compact:get() and detail(cur(), by_here:get()) ~= ""
+ 		end
+ 		-- Regular's second line: where it runs, and on what (its branch's
+ 		-- glyph leading while the branch shows).
+ 		local second = SessionRow.second_line(function(): string
+-			return detail(cur(), by_here:get())
++			return detail(cur(), by_here:get(), tick:get())
+ 		end, function(): boolean
+ 			return details.branch:get() and cur().branch ~= nil
+ 		end, second_line, fades)
+diff --git a/apps/zgx/ui/tests/bot_activity.test.luau b/apps/zgx/ui/tests/bot_activity.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..e844b4cfaecd7cd60518aad8b75a2da789d4f8b2
+--- /dev/null
++++ b/apps/zgx/ui/tests/bot_activity.test.luau
+@@ -0,0 +1,122 @@
++local ACTIVITY = "#bot-activity"
++
++local function scout(fixture: string): any
++	local app = mount("shell_fixture.luau")
++	app:resize(1400, 900)
++	app:frames(30)
++	app:command("fixture.bots")
++	app:command(fixture)
++	app:frames(20)
++	app:click('#sidebar-tabs >> role:radio "Bots"')
++	app:frames(30)
++	return app
++end
++
++local function open_panel(app: any)
++	app:click('#shell-sidebar >> role:button "Scout"')
++	app:frames(20)
++	app:click('#titlebar >> role:button "Panel"')
++	expect(app:wait(ACTIVITY, { timeout_ms = 15000 })).to_be(true)
++	app:frames(30)
++end
++
++local function before(text: string, first: string, second: string): boolean
++	local a, b = string.find(text, first, 1, true), string.find(text, second, 1, true)
++	return a ~= nil and b ~= nil and a < b
++end
++
++test("a working bot's sidebar row says its step and a clock that runs, and nothing once it's done", function()
++	local app = scout("fixture.bot_activity")
++	local function clock(): string?
++		return string.match(app:tree('#shell-sidebar >> role:button "Scout"'), "Running the tests · (%d+:%d%d)")
++	end
++	local first = clock()
++	expect(first ~= nil and string.sub(first :: string, 1, 3) == "0:4").to_be(true)
++	app:wait("#never-shown", { timeout_ms = 1500 })
++	app:frames(5)
++	expect(clock() ~= nil and clock() ~= first).to_be(true)
++	app:command("fixture.bot_activity_done")
++	app:frames(20)
++	expect(app:tree('#shell-sidebar >> role:button "Scout"')).never.to_contain("Running the tests")
++end)
++
++test("Activity: Now says what the bot does with a timer, and its plan ticking off", function()
++	local app = scout("fixture.bot_activity")
++	open_panel(app)
++	local now = app:tree("#activity-now")
++	expect(now).to_contain("Running the tests")
++	expect(now).to_contain("0:4")
++	expect(now).to_contain("Find the bug")
++	expect(now).to_contain("Ask Lint to review")
++	expect(app:count("#activity-now >> .activity-todo")).to_be(4)
++	app:command("fixture.bot_activity_done")
++	app:frames(30)
++	now = app:tree("#activity-now")
++	expect(now).to_contain("Idle · Fixed: refresh.ts now saves first")
++	expect(now).never.to_contain("Running the tests")
++end)
++
++test("Activity: recent steps newest first, under the message that started them, with Show more", function()
++	local app = scout("fixture.bot_activity")
++	open_panel(app)
++	local recent = app:tree("#activity-recent")
++	expect(recent).to_contain("Login fails after the token refresh")
++	expect(recent).to_contain("Running the tests")
++	expect(recent).to_contain("Messaged Lint")
++	expect(recent).to_contain("Started Review the token refresh fix")
++	expect(recent).to_contain("Ran npm test")
++	expect(recent).to_contain("2 failed")
++	expect(recent).to_contain("Edited refresh.ts")
++	expect(recent).to_contain("+12")
++	expect(before(recent, "Running the tests", "Messaged Lint")).to_be(true)
++	expect(before(recent, "Messaged Lint", "Edited refresh.ts")).to_be(true)
++	expect(recent).never.to_contain("Pin patches-v3.toml")
++	app:click('#activity-recent >> role:button "Show more"')
++	app:frames(20)
++	recent = app:tree("#activity-recent")
++	expect(before(recent, "Read refresh.ts", "Pin patches-v3.toml")).to_be(true)
++	expect(before(recent, "Opened PR #64", "Ran git fetch upstream --tags")).to_be(true)
++	expect(app:has('#activity-recent >> role:button "Show more"')).to_be(false)
++end)
++
++test("Activity: Chats lists the bot's workers and the bots it messaged, each Working or Done, opening that chat", function()
++	local app = scout("fixture.bot_activity")
++	open_panel(app)
++	local worker = app:tree("#activity-chat-w-lint")
++	expect(worker).to_contain("Review the token refresh fix")
++	expect(worker).to_contain("Working")
++	expect(app:tree("#activity-chat-l1")).to_contain("Lint")
++	expect(app:tree("#activity-chat-l1")).to_contain("Done")
++	app:command("fixture.bot_activity_done")
++	app:frames(30)
++	expect(app:tree("#activity-chat-w-lint")).to_contain("Done")
++	app:click("#activity-chat-w-lint")
++	app:frames(30)
++	expect(app:has('#shell-files >> role:tab "Review the token refresh fix"')).to_be(true)
++end)
++
++test("Activity: Outputs lists the files changed and the pull requests opened", function()
++	local app = scout("fixture.bot_activity_done")
++	open_panel(app)
++	local outputs = app:tree("#activity-outputs")
++	expect(outputs).to_contain("auth/refresh.ts")
++	expect(outputs).to_contain("+12")
++	expect(outputs).to_contain("PR #64 · Pin v0.4.2")
++end)
++
++test("clicking a message in the bot's chat lights its turn's rows", function()
++	local app = scout("fixture.bot_activity_done")
++	open_panel(app)
++	expect(app:has("#activity-lit")).to_be(false)
++	app:click('#transcript >> "Pin patches-v3.toml to upstream v0.4.2 and open a PR."')
++	app:frames(30)
++	local lit = app:tree("#activity-lit")
++	expect(lit).to_contain("Opened PR #64")
++	expect(lit).to_contain("Ran git fetch upstream --tags")
++	expect(lit).never.to_contain("Edited refresh.ts")
++	app:click('#transcript >> "Fixed: refresh.ts now saves first, then reads."')
++	app:frames(30)
++	lit = app:tree("#activity-lit")
++	expect(lit).to_contain("Edited refresh.ts")
++	expect(lit).never.to_contain("Opened PR #64")
++end)
+diff --git a/apps/zgx/ui/tests/bots_panel.test.luau b/apps/zgx/ui/tests/bots_panel.test.luau
+index cf75cab0b59b6e2960929ef7cc1fddc35191b4a7..0903d467600a1eee2155673a7e959dd4acf7b53d 100644
+--- a/apps/zgx/ui/tests/bots_panel.test.luau
++++ b/apps/zgx/ui/tests/bots_panel.test.luau
+@@ -11,6 +11,9 @@ local function open_scout(): any
+ 	app:click('#shell-sidebar >> role:button "Scout"')
+ 	app:frames(20)
+ 	app:click('#titlebar >> role:button "Panel"')
++	expect(app:wait("#bot-activity", { timeout_ms = 15000 })).to_be(true)
++	app:frames(30)
++	app:click('role:tab "Details"')
+ 	expect(app:wait(PANEL, { timeout_ms = 15000 })).to_be(true)
+ 	app:frames(30)
+ 	return app
+@@ -20,7 +23,7 @@ local function shows(app: any, text: string): boolean
+ 	return string.find(app:tree(PANEL), text, 1, true) ~= nil
+ end
+ 
+-test("bot panel: a bot chat's panel opens on the bot's Details: its name, role, home device, model and notifications", function()
++test("bot panel: a bot chat's panel opens on Activity, and its Details tab shows its name, role, home device, model and notifications", function()
+ 	local app = open_scout()
+ 	expect(app:has('#shell-files >> role:tab "Scout"')).to_be(true)
+ 	expect(shows(app, "Review pull requests.")).to_be(true)
+diff --git a/crates/client/src/demo/fixtures.rs b/crates/client/src/demo/fixtures.rs
+index bd65cd148f0fe846352a3afd103011f9ae58ad3a..24e39b66edf3beb4dcce056a0e889e9dc40d2131 100644
+--- a/crates/client/src/demo/fixtures.rs
++++ b/crates/client/src/demo/fixtures.rs
+@@ -611,6 +611,7 @@ pub(crate) fn seed(
+                     })
+                     .or_else(|| waiting_on_children(demo.id, &all, now)),
+                 blocked_on_wait: false,
++                step: None,
+             })?;
+         }
+         if let Some((until_in, slept_ago)) = demo.sleep {
+diff --git a/crates/client/src/demo/mod.rs b/crates/client/src/demo/mod.rs
+index 1facdb4ef3bf551cb792470bfef91ad0970e5075..0b5d82742aa8f2442999106fa15c9e6dd115fb8c 100644
+--- a/crates/client/src/demo/mod.rs
++++ b/crates/client/src/demo/mod.rs
+@@ -487,6 +487,7 @@ impl DemoHost {
+                 updated_at: now,
+                 waiting: None,
+                 blocked_on_wait: false,
++                step: None,
+             })
+         });
+     }
+diff --git a/crates/client/src/workspace/view.rs b/crates/client/src/workspace/view.rs
+index b3f8776db383ecfe835dc080d02770b872f6f3e5..fed99c85da8b1b1f07a38a6da299624eba437dbc 100644
+--- a/crates/client/src/workspace/view.rs
++++ b/crates/client/src/workspace/view.rs
+@@ -1015,6 +1015,7 @@ mod tests {
+             background_tasks: Vec::new(),
+             waiting,
+             blocked_on_wait: false,
++            step: None,
+         };
+         let device = |id: &str, name: &str| -> zeron_proto::Device {
+             serde_json::from_value(serde_json::json!({ "id": id, "name": name, "platform": "macos" })).unwrap()
+diff --git a/crates/doc/src/registry.rs b/crates/doc/src/registry.rs
+index 5d08b0b7cd72b20eac12321b9cec69c956cde31b..6050bdec6b277e9b373f3e821409fe831513d016 100644
+--- a/crates/doc/src/registry.rs
++++ b/crates/doc/src/registry.rs
+@@ -2033,6 +2033,7 @@ impl RegistryDoc {
+             ),
+             ("waiting", serde_json::to_value(&session.waiting)?),
+             ("blockedOnWait", json!(session.blocked_on_wait)),
++            ("step", serde_json::to_value(&session.step)?),
+         ]);
+         self.write(KIND_SESSIONS, &session.chat_id.clone(), OpKind::Upsert, set);
+         Ok(())
+diff --git a/crates/doc/src/registry/tests.rs b/crates/doc/src/registry/tests.rs
+index b1f9594660ceb4687c31efc379f4cef784d6ffd6..50cb5024f75ce1a5319fdd97e3f014a7fa72bda4 100644
+--- a/crates/doc/src/registry/tests.rs
++++ b/crates/doc/src/registry/tests.rs
+@@ -194,6 +194,7 @@ fn session(chat_id: &str, device_id: &str, status: SessionStatus) -> Session {
+         updated_at: ts(3_500),
+         waiting: None,
+         blocked_on_wait: false,
++        step: None,
+     }
+ }
+ 
+diff --git a/crates/doc/src/workspace.rs b/crates/doc/src/workspace.rs
+index a00bfa03f4c29b2814a507487e4aef799ca5a37a..2dea9dbf22780a94e687ee7e36ed4ed0beafc58e 100644
+--- a/crates/doc/src/workspace.rs
++++ b/crates/doc/src/workspace.rs
+@@ -846,15 +846,18 @@ pub(crate) struct RawSession {
+     background_tasks: Vec<zeron_proto::BackgroundTask>,
+     /// LENIENT, as a chat's `config`: a wait this build can't read (a newer
+     /// peer's) costs the wait, not the row.
+-    #[serde(default, deserialize_with = "lenient_waiting")]
++    #[serde(default, deserialize_with = "lenient")]
+     waiting: Option<zeron_proto::SessionWaiting>,
+     #[serde(default)]
+     blocked_on_wait: bool,
++    #[serde(default, deserialize_with = "lenient")]
++    step: Option<zeron_proto::SessionStep>,
+ }
+ 
+-fn lenient_waiting<'de, D>(deserializer: D) -> Result<Option<zeron_proto::SessionWaiting>, D::Error>
++fn lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+ where
+     D: serde::Deserializer<'de>,
++    T: serde::de::DeserializeOwned,
+ {
+     let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+     Ok(value.and_then(|value| serde_json::from_value(value).ok()))
+@@ -875,6 +878,7 @@ impl From<RawSession> for Session {
+             background_tasks: raw.background_tasks,
+             waiting: raw.waiting,
+             blocked_on_wait: raw.blocked_on_wait,
++            step: raw.step,
+         }
+     }
+ }
+@@ -995,6 +999,7 @@ mod tests {
+             background_tasks: Vec::new(),
+             waiting: None,
+             blocked_on_wait: false,
++            step: None,
+         }
+     }
+ 
+diff --git a/crates/engine/src/delegation.rs b/crates/engine/src/delegation.rs
+index 56e53562cf8a8c60ce84c98bf8033eba11ee03c1..d7ead2c217252dee3b5b2d5440f4754373fff93d 100644
+--- a/crates/engine/src/delegation.rs
++++ b/crates/engine/src/delegation.rs
+@@ -1214,6 +1214,7 @@ mod tests {
+             background_tasks: Vec::new(),
+             waiting: None,
+             blocked_on_wait: false,
++            step: None,
+         }
+     }
+ 
+diff --git a/crates/engine/src/plugins/agents_tests.rs b/crates/engine/src/plugins/agents_tests.rs
+index a33e29a6a4a05833e72058e84a6d04a242aaac61..f46807ca11a9c17c68c9e049933e5a1194704978 100644
+--- a/crates/engine/src/plugins/agents_tests.rs
++++ b/crates/engine/src/plugins/agents_tests.rs
+@@ -84,6 +84,7 @@ pub(crate) fn session(chat: &str, status: SessionStatus, outcome: Option<DoneSta
+         background_tasks: Vec::new(),
+         waiting: None,
+         blocked_on_wait: false,
++        step: None,
+     }
+ }
+ 
+diff --git a/crates/engine/src/session_activity.rs b/crates/engine/src/session_activity.rs
+index b48ef823e7b8f048d465f8350bab7c96916df682..b099e54a3ee7084b08e0f54a9c541dcbed2ae8fb 100644
+--- a/crates/engine/src/session_activity.rs
++++ b/crates/engine/src/session_activity.rs
+@@ -198,6 +198,7 @@ fn project(
+             terminal_activity: None,
+             waiting: None,
+             blocked_on_wait: false,
++            step: None,
+         });
+         row.terminal_activity = Some(activity.clone());
+         // OSC 7501 has no heartbeat requirement. The PTY owner supplies the
+@@ -275,6 +276,7 @@ mod tests {
+             terminal_activity: None,
+             waiting: None,
+             blocked_on_wait: false,
++            step: None,
+         };
+         let activity = TerminalActivity {
+             terminal_id: "pty".into(),
+diff --git a/crates/engine/src/sessions.rs b/crates/engine/src/sessions.rs
+index e6fa6b9b0e3921d7a3de89ab515585a3e755fb0b..34728d7e660fd55d5c304f6482d40c7687f4906f 100644
+--- a/crates/engine/src/sessions.rs
++++ b/crates/engine/src/sessions.rs
+@@ -3418,15 +3418,31 @@ impl Inner {
+     /// nothing to badge yet.
+     fn set_running_subagents(&self, chat_id: &str, running: usize) {
+         let running = u32::try_from(running).unwrap_or(u32::MAX);
++        self.change_session(chat_id, |entry| {
++            std::mem::replace(&mut entry.running_subagents, running) != running
++        });
++    }
++
++    fn set_step(&self, chat_id: &str, step: Option<zeron_proto::SessionStep>) {
++        self.change_session(chat_id, |entry| {
++            let running = matches!(entry.status, SessionStatus::Working | SessionStatus::AwaitingInput);
++            let step = step.filter(|_| running);
++            entry.step != step && {
++                entry.step = step;
++                true
++            }
++        });
++    }
++
++    fn change_session(&self, chat_id: &str, change: impl FnOnce(&mut Session) -> bool) {
+         let session = {
+             let mut statuses = lock(&self.statuses);
+             let Some(entry) = statuses.get_mut(chat_id) else {
+                 return;
+             };
+-            if entry.running_subagents == running {
++            if !change(entry) {
+                 return;
+             }
+-            entry.running_subagents = running;
+             entry.updated_at = Utc::now();
+             let session = entry.clone();
+             let mut list: Vec<Session> = statuses.values().cloned().collect();
+@@ -3557,6 +3573,7 @@ impl Inner {
+                     background_tasks: Vec::new(),
+                     waiting: None,
+                     blocked_on_wait: false,
++                    step: None,
+                 });
+             // `started_at` is the elapsed-timer base and must only ever mean
+             // "this turn". Entering Working from a settled state always
+@@ -3598,10 +3615,12 @@ impl Inner {
+             match status {
+                 SessionStatus::Working if fresh_start || !was_active => {
+                     entry.started_at = Some(now);
++                    entry.step = None;
+                 }
+                 SessionStatus::Working | SessionStatus::AwaitingInput => {}
+                 SessionStatus::Idle | SessionStatus::Errored => {
+                     entry.started_at = None;
++                    entry.step = None;
+                 }
+             }
+             let session = entry.clone();
+@@ -5370,6 +5389,31 @@ fn failed_spawn_done(
+     })
+ }
+ 
++fn open_step(parts: &[MessagePart]) -> Option<zeron_proto::SessionStep> {
++    let (started_at, doing) = match parts
++        .iter()
++        .rev()
++        .find(|p| matches!(p, MessagePart::Tool { .. } | MessagePart::Reasoning { .. }))?
++    {
++        MessagePart::Tool {
++            call,
++            started_at: Some(at),
++            ended_at: None,
++            ..
++        } => (*at, zeron_proto::StepDoing::of_call(call)),
++        MessagePart::Reasoning {
++            started_at: Some(at),
++            ended_at: None,
++            ..
++        } => (*at, zeron_proto::StepDoing::Thinking),
++        _ => return None,
++    };
++    Some(zeron_proto::SessionStep {
++        started_at: chrono::DateTime::from_timestamp_millis(started_at)?,
++        doing,
++    })
++}
++
+ /// The parent-chip refresh a tagged event implies, for the in-place (parked)
+ /// path — LIFECYCLE ONLY, mirroring the fold (live tails were rejected:
+ /// per-delta chip rewrites grew the parent doc for the whole run).
+@@ -7509,6 +7553,7 @@ async fn drive_run(
+             // journal. To reintroduce: `zeron_doc::sidecar_payload(&event)`
+             // → `apply_sidecar_refs` → `doc_host.upload_tool_sidecar`, all
+             // still in place and tested.
++            inner.set_step(&chat_id, open_step(&folded));
+         }
+ 
+         if let AgentEvent::Done { status, .. } = &event {
+@@ -7832,6 +7877,7 @@ mod tests {
+             terminal_activity: None,
+             waiting: None,
+             blocked_on_wait: false,
++            step: None,
+         }
+     }
+ 
+diff --git a/crates/engine/src/workspace_host.rs b/crates/engine/src/workspace_host.rs
+index cba6ac0ba05a83dc366dab32ada653c3dd978961..ad16a4260f4e02cfb8962616710614754bf3d3ba 100644
+--- a/crates/engine/src/workspace_host.rs
++++ b/crates/engine/src/workspace_host.rs
+@@ -2758,6 +2758,7 @@ mod tests {
+             updated_at: Utc::now(),
+             waiting: None,
+             blocked_on_wait: false,
++            step: None,
+         };
+         for i in 0..300 {
+             let id = format!("chat-{i:03}");
+@@ -3092,6 +3093,7 @@ mod tests {
+             background_tasks: Vec::new(),
+             waiting: None,
+             blocked_on_wait: false,
++            step: None,
+         }
+     }
+ 
+diff --git a/crates/engine/tests/delegation.rs b/crates/engine/tests/delegation.rs
+index 3307fcfd9a6b899075f6ed623da4b11d0315c5ce..076e491b50145f6a77f2e7f7ab15f62cd667fa6b 100644
+--- a/crates/engine/tests/delegation.rs
++++ b/crates/engine/tests/delegation.rs
+@@ -651,6 +651,7 @@ fn remote_row(chat: &str, completed: Option<&str>, status: SessionStatus) -> Ses
+         background_tasks: Vec::new(),
+         waiting: None,
+         blocked_on_wait: false,
++        step: None,
+     }
+ }
+ 
+diff --git a/crates/engine/tests/session_step.rs b/crates/engine/tests/session_step.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4e46d11b4058fffbafcdee37afd8e9b9d27f9131
+--- /dev/null
++++ b/crates/engine/tests/session_step.rs
+@@ -0,0 +1,308 @@
++use std::sync::Arc;
++use std::time::Duration;
++
++use async_trait::async_trait;
++use futures::StreamExt;
++use futures::stream::BoxStream;
++use tokio::sync::Semaphore;
++
++use zeron_doc::SessionCommandPayload;
++use zeron_engine::{EngineCore, HarnessRegistry};
++use zeron_harness::{Harness, HarnessError, RunControls};
++use zeron_proto::{
++    AccessMode, AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SandboxLevel,
++    SessionStatus, SessionStep, SteeringMode, StepDoing, ToolCall,
++};
++
++const CHAT: &str = "chat-step";
++
++enum Beat {
++    Emit(AgentEvent),
++    Hold,
++}
++
++struct Held {
++    released: Arc<Semaphore>,
++    ends_mid_step: bool,
++}
++
++#[async_trait]
++impl Harness for Held {
++    fn id(&self) -> HarnessId {
++        HarnessId::Mock
++    }
++    fn display_name(&self) -> &str {
++        "Held"
++    }
++    fn supports_steering(&self) -> bool {
++        false
++    }
++    fn steering_mode(&self) -> SteeringMode {
++        SteeringMode::TurnBoundary
++    }
++    fn reasoning_levels(&self) -> &[ReasoningLevel] {
++        &[]
++    }
++    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
++        Ok(vec![])
++    }
++    async fn run(
++        &self,
++        request: RunRequest,
++        _controls: RunControls,
++    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
++        let result = |id: &str| AgentEvent::ToolResult {
++            id: id.into(),
++            is_error: false,
++            output: Some("ok".into()),
++            diff: None,
++            preview_paths: vec![],
++            image_payloads: vec![],
++            exit_code: Some(0),
++        };
++        let started = Beat::Emit(AgentEvent::SessionStarted {
++            harness: HarnessId::Mock,
++            model: "mock".into(),
++            tools: vec![],
++            cwd: request.cwd.clone(),
++            session_id: "hs-step".into(),
++            assistant_message_id: "a-1".into(),
++        });
++        let done = |status| {
++            Beat::Emit(AgentEvent::Done {
++                status,
++                result: None,
++                error: None,
++                session_id: Some("hs-step".into()),
++            })
++        };
++        let script = if self.ends_mid_step {
++            vec![
++                started,
++                Beat::Emit(AgentEvent::ToolCall {
++                    id: "call-1".into(),
++                    call: ToolCall::Exec {
++                        command: "npm test".into(),
++                    },
++                }),
++                Beat::Hold,
++                done(DoneStatus::Interrupted),
++            ]
++        } else {
++            vec![
++                started,
++                Beat::Emit(AgentEvent::ReasoningDelta {
++                    text: "Where does it break?".into(),
++                }),
++                Beat::Hold,
++                Beat::Emit(AgentEvent::ToolCall {
++                    id: "call-1".into(),
++                    call: ToolCall::WriteFile {
++                        path: "src/auth/refresh.ts".into(),
++                        content: Some("SECRET BODY".into()),
++                    },
++                }),
++                Beat::Hold,
++                Beat::Emit(result("call-1")),
++                Beat::Emit(AgentEvent::ToolCall {
++                    id: "call-2".into(),
++                    call: ToolCall::Exec {
++                        command: "npm test".into(),
++                    },
++                }),
++                Beat::Hold,
++                Beat::Emit(result("call-2")),
++                Beat::Emit(AgentEvent::TextDelta {
++                    text: "All green.".into(),
++                }),
++                Beat::Hold,
++                done(DoneStatus::Completed),
++            ]
++        };
++        let released = self.released.clone();
++        Ok(futures::stream::iter(script)
++            .filter_map(move |beat| {
++                let released = released.clone();
++                async move {
++                    match beat {
++                        Beat::Emit(event) => Some(Ok(event)),
++                        Beat::Hold => {
++                            released.acquire().await.expect("open").forget();
++                            None
++                        }
++                    }
++                }
++            })
++            .boxed())
++    }
++}
++
++fn run_request(prompt: &str) -> RunRequest {
++    RunRequest {
++        system_instructions: None,
++        prompt: prompt.into(),
++        harness: Some(HarnessId::Mock),
++        model: None,
++        reasoning: None,
++        model_options: Default::default(),
++        cwd: std::env::temp_dir().display().to_string(),
++        sandbox: SandboxLevel::WorkspaceWrite,
++        auto_approve: false,
++        access: AccessMode::FullAccess,
++        plan: false,
++        code_mode: false,
++        zeron_mcp_only: false,
++        resume: None,
++        attachments: Vec::new(),
++        worktree: None,
++        mcp: None,
++        env: Default::default(),
++        extra_mcp: Vec::new(),
++    }
++}
++
++struct Row {
++    status: SessionStatus,
++    step: Option<SessionStep>,
++}
++
++fn synced_row(core: &EngineCore) -> Option<Row> {
++    let session = core
++        .workspace
++        .read_sessions()
++        .ok()?
++        .into_iter()
++        .find(|s| s.chat_id == CHAT)?;
++    Some(Row {
++        status: session.status,
++        step: session.step,
++    })
++}
++
++async fn row_where(core: &EngineCore, what: &str, ok: impl Fn(&Row) -> bool) -> Row {
++    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
++    loop {
++        if let Some(row) = synced_row(core).filter(|r| ok(r)) {
++            return row;
++        }
++        assert!(
++            tokio::time::Instant::now() < deadline,
++            "never {what}; the synced row has step {:?}",
++            synced_row(core).and_then(|r| r.step)
++        );
++        tokio::time::sleep(Duration::from_millis(20)).await;
++    }
++}
++
++fn tool_of(row: &Row) -> Option<&ToolCall> {
++    match row.step.as_ref().map(|s| &s.doing) {
++        Some(StepDoing::Tool { call }) => Some(call),
++        _ => None,
++    }
++}
++
++fn started(tmp: &tempfile::TempDir, ends_mid_step: bool) -> (EngineCore, Arc<Semaphore>) {
++    let released = Arc::new(Semaphore::new(0));
++    let registry = HarnessRegistry::new();
++    registry.register(Arc::new(Held {
++        released: released.clone(),
++        ends_mid_step,
++    }));
++    let core = EngineCore::assemble(
++        &tmp.path().join("data"),
++        Arc::new(registry),
++        HarnessId::Mock,
++        None,
++    )
++    .unwrap();
++    core.sessions.set_no_ipc_port();
++    core.workspace
++        .create_chat(CHAT, None, Some(&core.device_id), None, None)
++        .unwrap();
++    core.doc_host
++        .queue_command(
++            CHAT,
++            SessionCommandPayload::Run {
++                request: run_request("fix it"),
++                message_id: "u-1".into(),
++            },
++        )
++        .unwrap();
++    (core, released)
++}
++
++#[tokio::test]
++async fn a_running_turn_s_synced_row_says_what_it_does_now_and_nothing_once_it_ends() {
++    let tmp = tempfile::tempdir().unwrap();
++    let asked_at = chrono::Utc::now();
++    let (core, released) = started(&tmp, false);
++
++    let thinking = row_where(&core, "thinking", |r| {
++        matches!(r.step.as_ref().map(|s| &s.doing), Some(StepDoing::Thinking))
++    })
++    .await;
++    let thought_from = thinking.step.unwrap().started_at;
++    assert!(thought_from >= asked_at - chrono::Duration::seconds(1));
++
++    released.add_permits(1);
++    let writing = row_where(&core, "writing the file", |r| {
++        matches!(tool_of(r), Some(ToolCall::WriteFile { .. }))
++    })
++    .await;
++    assert_eq!(
++        tool_of(&writing),
++        Some(&ToolCall::WriteFile {
++            path: "src/auth/refresh.ts".into(),
++            content: None
++        }),
++        "the step names the file, not what's written to it"
++    );
++
++    released.add_permits(1);
++    let testing = row_where(&core, "running the tests", |r| {
++        matches!(tool_of(r), Some(ToolCall::Exec { .. }))
++    })
++    .await;
++    assert_eq!(
++        tool_of(&testing),
++        Some(&ToolCall::Exec {
++            command: "npm test".into()
++        })
++    );
++    assert!(
++        testing.step.unwrap().started_at > thought_from,
++        "each step has its own start"
++    );
++
++    released.add_permits(1);
++    let between = row_where(&core, "between steps", |r| r.step.is_none()).await;
++    assert_eq!(
++        between.status,
++        SessionStatus::Working,
++        "the turn still runs, between steps"
++    );
++
++    released.add_permits(1);
++    let ended = row_where(&core, "settled", |r| r.status == SessionStatus::Idle).await;
++    assert!(ended.step.is_none(), "a settled chat says no step");
++    core.shutdown().await;
++}
++
++#[tokio::test]
++async fn a_turn_that_ends_in_the_middle_of_a_step_leaves_no_step_behind() {
++    let tmp = tempfile::tempdir().unwrap();
++    let (core, released) = started(&tmp, true);
++    row_where(&core, "running the tests", |r| {
++        matches!(tool_of(r), Some(ToolCall::Exec { .. }))
++    })
++    .await;
++
++    released.add_permits(1);
++    let ended = row_where(&core, "settled", |r| r.status != SessionStatus::Working).await;
++    assert!(
++        ended.step.is_none(),
++        "a turn cut off mid-step says no step once it ends, got {:?}",
++        ended.step
++    );
++    core.shutdown().await;
++}
+diff --git a/crates/engine/tests/workspace_sync.rs b/crates/engine/tests/workspace_sync.rs
+index 0cfd9c6da3a84c6a0283bc24369b008b1b0215b6..3ab5d68366604fde007d3761c9d6f0b33891763d 100644
+--- a/crates/engine/tests/workspace_sync.rs
++++ b/crates/engine/tests/workspace_sync.rs
+@@ -783,6 +783,7 @@ async fn legacy_workspace_doc_migrates_instantly_on_first_boot() {
+                 updated_at: now,
+                 waiting: None,
+                 blocked_on_wait: false,
++                step: None,
+             })
+             .unwrap();
+         store
+diff --git a/crates/mcp/src/tools.rs b/crates/mcp/src/tools.rs
+index 90aee6fce972e86681a17cd31707fc2aa9f73075..75b4437a3c3bd00a996de6cccb0ef1571771a49a 100644
+--- a/crates/mcp/src/tools.rs
++++ b/crates/mcp/src/tools.rs
+@@ -2826,6 +2826,7 @@ mod tests {
+             background_tasks: Vec::new(),
+             waiting: None,
+             blocked_on_wait: false,
++            step: None,
+         };
+         // No mid-turn capability is required for a live mailbox delivery.
+         let sent = tools
+diff --git a/crates/proto/src/entities.rs b/crates/proto/src/entities.rs
+index b77edab59b0a953a5c70e10f00476bc03674ecb4..34713c1485b1fadca1467bba27010449be6faf90 100644
+--- a/crates/proto/src/entities.rs
++++ b/crates/proto/src/entities.rs
+@@ -670,6 +670,61 @@ pub struct Session {
+     /// Waiting, while `status` stays `Working`. Missing on older peers.
+     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+     pub blocked_on_wait: bool,
++    /// What the running turn is doing right now, so a device that hasn't the
++    /// chat open can say so. Only the hosting engine writes it; none between
++    /// steps and once the turn ends. Missing on older peers.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub step: Option<SessionStep>,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct SessionStep {
++    pub started_at: DateTime<Utc>,
++    pub doing: StepDoing,
++}
++
++/// A step's tool call keeps only what names it: no file contents, edits,
++/// inputs or plan items ([`StepDoing::of_call`]).
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++#[serde(tag = "kind", rename_all = "camelCase")]
++pub enum StepDoing {
++    Thinking,
++    Tool { call: crate::ToolCall },
++}
++
++impl StepDoing {
++    const COMMAND_MAX_CHARS: usize = 200;
++
++    pub fn of_call(call: &crate::ToolCall) -> Self {
++        use crate::ToolCall as C;
++        let call = match call {
++            C::Exec { command } => C::Exec {
++                command: command.chars().take(Self::COMMAND_MAX_CHARS).collect(),
++            },
++            C::WriteFile { path, .. } => C::WriteFile {
++                path: path.clone(),
++                content: None,
++            },
++            C::EditFile { path, .. } => C::EditFile {
++                path: path.clone(),
++                old_string: None,
++                new_string: None,
++            },
++            C::Todo { .. } => C::Todo { items: Vec::new() },
++            C::Mcp { server, tool, .. } => C::Mcp {
++                server: server.clone(),
++                tool: tool.clone(),
++                input: None,
++            },
++            C::Unknown { name, .. } => C::Unknown {
++                name: name.clone(),
++                input: None,
++            },
++            other => other.clone(),
++        };
++        Self::Tool { call }
++    }
+ }
+ 
+ /// What a chat's agent waits on after its turn ended.
+diff --git a/crates/proto/src/view.rs b/crates/proto/src/view.rs
+index ad0270d927bc3e03622a6f25fe5a3dc9c4010d89..1dc4d9baea427be72409b0d4f9b568d5c278842c 100644
+--- a/crates/proto/src/view.rs
++++ b/crates/proto/src/view.rs
+@@ -459,6 +459,7 @@ mod gate_tests {
+             background_tasks: Vec::new(),
+             waiting: None,
+             blocked_on_wait: false,
++            step: None,
+         }
+     }
+ 
+diff --git a/crates/sync/tests/registry_client.rs b/crates/sync/tests/registry_client.rs
+index 05327d722cdd194aeed257be8856377e3f2c34f1..cbff271bdb0c0f8050ce04d7a5e44ce22edd0212 100644
+--- a/crates/sync/tests/registry_client.rs
++++ b/crates/sync/tests/registry_client.rs
+@@ -131,6 +131,7 @@ async fn two_clients_converge_and_stream_live_updates() {
+             updated_at: ts(3_500),
+             waiting: None,
+             blocked_on_wait: false,
++            step: None,
+         })
+         .unwrap();
+     }
+@@ -450,6 +451,7 @@ async fn churn_stays_bounded_no_history_growth() {
+                 updated_at: ts(i + 1),
+                 waiting: None,
+                 blocked_on_wait: false,
++                step: None,
+             })
+             .unwrap();
+         }
+diff --git a/crates/sync/tests/registry_edge.rs b/crates/sync/tests/registry_edge.rs
+index a4b40bbda613764a990fbf66a4fd6d3ba1f69eb9..5db4612bb8979dec5ec810e4d0edc81595ebc4af 100644
+--- a/crates/sync/tests/registry_edge.rs
++++ b/crates/sync/tests/registry_edge.rs
+@@ -94,6 +94,7 @@ async fn two_rust_clients_converge_through_a_real_registry_do() {
+             updated_at: ts(3_500),
+             waiting: None,
+             blocked_on_wait: false,
++            step: None,
+         })
+         .unwrap();
+     }
+@@ -221,6 +222,7 @@ async fn cursor_delta_and_churn_stay_bounded_on_a_real_do() {
+                 updated_at: ts(i + 1),
+                 waiting: None,
+                 blocked_on_wait: false,
++                step: None,
+             })
+             .unwrap();
+         }
+-- 
+2.50.1
+
