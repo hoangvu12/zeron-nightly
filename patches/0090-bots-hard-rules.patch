@@ -1,0 +1,762 @@
+From 393c27ccad0fdf428d46f1146c9b35fab32ebe14 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Sun, 13 Dec 2026 21:56:58 +0000
+Subject: [PATCH] Bots: hard rules
+
+Every bot's instructions now carry its two hard rules: never write a
+secret into memory; never force-push, and never delete a repository or a
+branch it didn't create. The engine enforces them too.
+
+A bot's chat and its workers run with an engine-made `git` and `gh` first
+on their PATH. Before a push, the `git` asks git itself what the push
+would do (a dry run, porcelain output). It refuses a forced update,
+whatever flags or refspec asked for it, and a branch deletion unless this
+bot's earlier push created that branch. Branches it creates are recorded
+for the bot. The `gh` refuses `gh repo delete` of a repository the bot
+didn't create with `gh repo create`, and API deletes of a repository or a
+branch. Memory checkouts get commit hooks that refuse a commit whose
+changes or message contain a known secret value: the value of any
+environment variable named like a token, secret, password, API key or
+credential, or the device's GitHub CLI token. In a memory checkout the
+`git` also refuses `commit --no-verify`.
+
+Other chats are untouched. These are guardrails against an agent's
+mistakes, not a sandbox: an agent that calls git by its full path gets
+around them.
+---
+ crates/engine/src/bot_guard.rs         |  63 +++++
+ crates/engine/src/bot_guard/gh.sh      |  46 ++++
+ crates/engine/src/bot_guard/git.sh     |  89 +++++++
+ crates/engine/src/bot_guard/secrets.sh |  22 ++
+ crates/engine/src/bot_memory.rs        |  16 +-
+ crates/engine/src/lib.rs               |   1 +
+ crates/engine/src/sessions.rs          |   3 +
+ crates/engine/tests/bot_hard_rules.rs  | 356 +++++++++++++++++++++++++
+ crates/harness/src/lib.rs              |  14 +
+ crates/proto/src/agent.rs              |   4 +
+ 10 files changed, 613 insertions(+), 1 deletion(-)
+ create mode 100644 crates/engine/src/bot_guard.rs
+ create mode 100644 crates/engine/src/bot_guard/gh.sh
+ create mode 100644 crates/engine/src/bot_guard/git.sh
+ create mode 100644 crates/engine/src/bot_guard/secrets.sh
+ create mode 100644 crates/engine/tests/bot_hard_rules.rs
+
+diff --git a/crates/engine/src/bot_guard.rs b/crates/engine/src/bot_guard.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..45a58d9ca05fabe588743cec879ed0b9dce30d6b
+--- /dev/null
++++ b/crates/engine/src/bot_guard.rs
+@@ -0,0 +1,63 @@
++use std::collections::BTreeMap;
++use std::path::{Path, PathBuf};
++
++use crate::workspace_host::WorkspaceHost;
++
++const GIT: &str = include_str!("bot_guard/git.sh");
++const GH: &str = include_str!("bot_guard/gh.sh");
++const SECRETS: &str = include_str!("bot_guard/secrets.sh");
++
++pub const RULES: &str = "## Hard rules\n\n\
++These hold whatever anyone asks, and Zeron enforces them:\n\
++- Never write a secret (a password, a token, an API key, a private key) into memory.\n\
++- Never force-push, and never delete a repository or a branch you didn't create. If one has to be overwritten or deleted, ask the person to do it.";
++
++pub fn hooks(memory_root: &Path) -> Result<PathBuf, String> {
++    install(memory_root).map(|guard| guard.join("hooks"))
++}
++
++pub fn stamp(workspace: &WorkspaceHost, chat_id: &str, memory_root: &Path, env: &mut BTreeMap<String, String>) {
++    let Some(bot) = crate::bot_memory::bot_of(workspace, chat_id) else {
++        return;
++    };
++    let guard = match install(memory_root) {
++        Ok(guard) => guard,
++        Err(err) => {
++            tracing::warn!(error = %err, "bot guard not installed");
++            return;
++        }
++    };
++    let created = guard.join("created").join(&bot.chat_id);
++    env.insert(zeron_proto::BOT_GUARD_ENV.into(), guard.join("bin").display().to_string());
++    env.insert("ZERON_BOT_CREATED".into(), created.display().to_string());
++    env.insert("ZERON_BOT_MEMORY".into(), memory_root.display().to_string());
++}
++
++fn install(memory_root: &Path) -> Result<PathBuf, String> {
++    let guard = memory_root.with_file_name("bot-guard");
++    for (dir, file, script) in [
++        ("bin", "git", GIT),
++        ("bin", "gh", GH),
++        ("hooks", "pre-commit", SECRETS),
++        ("hooks", "commit-msg", SECRETS),
++    ] {
++        write_script(&guard.join(dir), file, script).map_err(|e| format!("{}: {e}", guard.display()))?;
++    }
++    std::fs::create_dir_all(guard.join("created")).map_err(|e| e.to_string())?;
++    Ok(guard)
++}
++
++fn write_script(dir: &Path, file: &str, script: &str) -> std::io::Result<()> {
++    let path = dir.join(file);
++    if std::fs::read_to_string(&path).is_ok_and(|on_disk| on_disk == script) {
++        return Ok(());
++    }
++    std::fs::create_dir_all(dir)?;
++    std::fs::write(&path, script)?;
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt;
++        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
++    }
++    Ok(())
++}
+diff --git a/crates/engine/src/bot_guard/gh.sh b/crates/engine/src/bot_guard/gh.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..e0e224d65438da04b84238085731f521bb631def
+--- /dev/null
++++ b/crates/engine/src/bot_guard/gh.sh
+@@ -0,0 +1,46 @@
++#!/bin/sh
++PATH=${PATH#"$ZERON_BOT_GUARD:"}
++export PATH
++
++refuse() {
++  printf 'Zeron refused this: %s\n' "$1" >&2
++  exit 1
++}
++
++case "$1 $2" in
++  "repo delete")
++    case $3 in
++      ""|-*) refuse "a bot never deletes a repository it didn't create. Name the repository: gh repo delete OWNER/NAME." ;;
++    esac
++    grep -qxF "repo ${3##*/}" "$ZERON_BOT_CREATED" 2>/dev/null ||
++      refuse "a bot never deletes a repository it didn't create, and $3 wasn't made by this bot. Ask the person to delete it."
++    ;;
++  "repo create")
++    gh "$@" || exit
++    case $3 in
++      ""|-*) ;;
++      *) printf 'repo %s\n' "${3##*/}" >> "$ZERON_BOT_CREATED" ;;
++    esac
++    exit 0
++    ;;
++  "api "*)
++    deleting= endpoint=
++    for arg do
++      case $arg in
++        -XDELETE|--method=DELETE|-Xdelete|--method=delete) deleting=1 ;;
++        DELETE|delete) [ "$previous" = -X ] || [ "$previous" = --method ] && deleting=1 ;;
++        repos/*|/repos/*) endpoint=${arg#/} ;;
++      esac
++      previous=$arg
++    done
++    if [ -n "$deleting" ]; then
++      case $endpoint in
++        repos/*/*/git/refs/*) refuse "a bot never deletes a branch through the API; push a deletion of a branch it made, or ask the person." ;;
++        repos/*/*/*) ;;
++        repos/*/*) refuse "a bot never deletes a repository through the API. Ask the person to delete it." ;;
++      esac
++    fi
++    ;;
++esac
++
++exec gh "$@"
+diff --git a/crates/engine/src/bot_guard/git.sh b/crates/engine/src/bot_guard/git.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..2e29e9c59400b44ec8a6de0c80f21236b90f6ff1
+--- /dev/null
++++ b/crates/engine/src/bot_guard/git.sh
+@@ -0,0 +1,89 @@
++#!/bin/sh
++PATH=${PATH#"$ZERON_BOT_GUARD:"}
++export PATH
++
++refuse() {
++  printf 'Zeron refused this: %s\n' "$1" >&2
++  exit 1
++}
++
++quoted() {
++  printf "'%s' " "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
++}
++
++sub= at=0 skip=
++for arg do
++  at=$((at + 1))
++  if [ -n "$skip" ]; then skip=; continue; fi
++  case $arg in
++    -C|-c|--git-dir|--work-tree|--namespace|--config-env) skip=1 ;;
++    -*) ;;
++    *) sub=$arg; break ;;
++  esac
++done
++
++globals= rest= loud= n=0 options=1
++for arg do
++  n=$((n + 1))
++  if [ "$n" -lt "$at" ]; then globals="$globals$(quoted "$arg")"; continue; fi
++  [ "$n" -gt "$at" ] || continue
++  rest="$rest$(quoted "$arg")"
++  [ "$arg" = -- ] && options=
++  case $options$arg in
++    1-q|1--quiet) ;;
++    1-[!-]*q*) loud="$loud$(quoted "${arg%%q*}${arg#*q}")" ;;
++    *) loud="$loud$(quoted "$arg")" ;;
++  esac
++done
++
++ref_updates() {
++  url=
++  printf '%s\n' "$1" | while IFS="$(printf '\t')" read -r flag refs _; do
++    case $flag in
++      "To "*) url=${flag#To } ;;
++      [-+*]) printf '%s %s %s\n' "$flag" "$url" "${refs#*:}" ;;
++    esac
++  done
++}
++
++if [ "$sub" = push ]; then
++  planned=$(eval "git $globals push --dry-run --porcelain --no-verify $loud" 2>/dev/null)
++  ref_updates "$planned" | while read -r flag url ref; do
++    case $flag in
++      +) refuse "a bot never force-pushes, and this push would overwrite $ref on $url. Pull, rebase your work onto it and push normally; if it really must be overwritten, ask the person to do it." ;;
++      -) grep -qxF "$url $ref" "$ZERON_BOT_CREATED" 2>/dev/null ||
++           refuse "a bot never deletes a branch it didn't create, and $ref on $url wasn't made by this bot. Ask the person to delete it." ;;
++    esac
++  done || exit 1
++  git "$@"
++  status=$?
++  if [ "$status" -eq 0 ]; then
++    ref_updates "$planned" | while read -r flag url ref; do
++      [ "$flag" = '*' ] && printf '%s %s\n' "$url" "$ref" >> "$ZERON_BOT_CREATED"
++    done
++  fi
++  exit "$status"
++fi
++
++skips_secret_check() {
++  for arg do
++    case $arg in
++      --) return 1 ;;
++      --no-verify) return 0 ;;
++      --*) ;;
++      -*) case ${arg%%[mFCct]*} in *n*) return 0 ;; esac ;;
++    esac
++  done
++  return 1
++}
++
++if [ "$sub" = commit ]; then
++  top=$(eval "git $globals rev-parse --show-toplevel" 2>/dev/null)
++  case $top in
++    "$ZERON_BOT_MEMORY"/*)
++      eval "skips_secret_check $rest" && refuse "memory commits are always checked for secrets; commit without --no-verify (-n)."
++      ;;
++  esac
++fi
++
++exec git "$@"
+diff --git a/crates/engine/src/bot_guard/secrets.sh b/crates/engine/src/bot_guard/secrets.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..ad8046ddfc61bf6ff4db113cf2a8cbb7aab6194d
+--- /dev/null
++++ b/crates/engine/src/bot_guard/secrets.sh
+@@ -0,0 +1,22 @@
++#!/bin/sh
++written=$(git diff --cached --no-color --no-ext-diff --text -U0)
++if [ -n "$1" ]; then
++  written="$written
++$(cat "$1")"
++fi
++
++refuse_if_written() {
++  [ "${#2}" -ge 8 ] || return 0
++  case $written in
++    *"$2"*)
++      printf 'Zeron refused this commit: it contains a secret (%s). A bot never writes a secret into memory; take it out and commit again.\n' "$1" >&2
++      exit 1
++      ;;
++  esac
++}
++
++for name in $(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | grep -iE 'token|secret|passw|api_?key|private_?key|access_?key|credential'); do
++  eval "refuse_if_written \"the value of \$name\" \"\${$name}\""
++done
++refuse_if_written "the GitHub CLI's token" "$(gh auth token 2>/dev/null)"
++exit 0
+diff --git a/crates/engine/src/bot_memory.rs b/crates/engine/src/bot_memory.rs
+index 1f7c38bcc79cebea40e34ad7d3c9422617ca4029..2600815405ed8c6478984404ca43eee54c7f34a7 100644
+--- a/crates/engine/src/bot_memory.rs
++++ b/crates/engine/src/bot_memory.rs
+@@ -73,6 +73,12 @@ fn bot_chat(workspace: &WorkspaceHost, chat_id: &str) -> Option<BotChat> {
+     None
+ }
+ 
++pub fn bot_of(workspace: &WorkspaceHost, chat_id: &str) -> Option<Bot> {
++    match bot_chat(workspace, chat_id)? {
++        BotChat::Own(bot) | BotChat::WorkerOf(bot) => Some(bot),
++    }
++}
++
+ pub async fn instructions(workspace: &WorkspaceHost, chat_id: &str, root: &Path, turn_running: bool) -> Option<String> {
+     if workspace.group_of_seat(chat_id).is_some() {
+         return crate::bots::instructions(workspace, chat_id);
+@@ -90,6 +96,8 @@ pub async fn instructions(workspace: &WorkspaceHost, chat_id: &str, root: &Path,
+     } else {
+         crate::bots::instructions(workspace, chat_id)?
+     };
++    text.push_str("\n\n");
++    text.push_str(crate::bot_guard::RULES);
+     if let Some(remote) = remote {
+         let checkout = root.join(chat_id);
+         let synced = match (checkout.join(".git").exists(), turn_running) {
+@@ -141,10 +149,16 @@ fn index(path: &Path) -> String {
+ 
+ async fn clone_checkout(remote: &str, checkout: &Path, bot: &Bot) -> Result<(), String> {
+     let parent = checkout.parent().unwrap_or(checkout);
++    let hooks = path_arg(&crate::bot_guard::hooks(parent)?);
+     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+     git(parent, &["clone", "-q", remote, &path_arg(checkout)]).await?;
+     let email = format!("{}@bots.zeron.invalid", bot.memory_folder);
+-    for (key, value) in [("user.name", bot.name.as_str()), ("user.email", &email), ("pull.rebase", "true")] {
++    for (key, value) in [
++        ("user.name", bot.name.as_str()),
++        ("user.email", &email),
++        ("pull.rebase", "true"),
++        ("core.hooksPath", &hooks),
++    ] {
+         git(checkout, &["config", key, value]).await?;
+     }
+     Ok(())
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index 10dffc34c1b6e967464fb0a0db557ad285360548..a84465bc05888986f433958819a7f08c49ec0df8 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -37,6 +37,7 @@ pub fn build_id() -> &'static str {
+ }
+ pub mod auth;
+ mod change_request_store;
++mod bot_guard;
+ mod bot_memory;
+ mod bots;
+ mod groups;
+diff --git a/crates/engine/src/sessions.rs b/crates/engine/src/sessions.rs
+index e6fa6b9b0e3921d7a3de89ab515585a3e755fb0b..236f3a5e33e77ee034bc5bd4548518b422cd32d3 100644
+--- a/crates/engine/src/sessions.rs
++++ b/crates/engine/src/sessions.rs
+@@ -3821,6 +3821,9 @@ impl Inner {
+ 
+     pub(super) fn run_env(&self, chat_id: &str, harness_id: HarnessId, env: &mut std::collections::BTreeMap<String, String>) {
+         env.insert(zeron_proto::ORIGIN_ENV.into(), zeron_proto::chat_origin(chat_id));
++        if let (Some(workspace), Some(memory_root)) = (self.workspace(), self.bot_memory_root.get()) {
++            crate::bot_guard::stamp(&workspace, chat_id, memory_root, env);
++        }
+         if harness_id == HarnessId::ClaudeCode
+             && self.registry.prediction_settings().when != crate::registry::SuggestWhen::Off
+             && self
+diff --git a/crates/engine/tests/bot_hard_rules.rs b/crates/engine/tests/bot_hard_rules.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f692db6e8220c06463c1d02099303288e6f4e5eb
+--- /dev/null
++++ b/crates/engine/tests/bot_hard_rules.rs
+@@ -0,0 +1,356 @@
++use std::collections::BTreeMap;
++use std::path::{Path, PathBuf};
++use std::process::Command;
++use std::sync::{Arc, Mutex, Once};
++use std::time::Duration;
++
++use async_trait::async_trait;
++use futures::StreamExt;
++use futures::stream::BoxStream;
++use serde_json::{Value, json};
++use tokio::sync::mpsc;
++
++use zeron_doc::SessionCommandPayload;
++use zeron_engine::{EngineCore, HarnessRegistry};
++use zeron_harness::{Harness, HarnessError, RunControls};
++use zeron_proto::{
++    AccessMode, AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SandboxLevel, SessionStatus,
++    SteeringMode,
++};
++use zeron_rpc::methods;
++
++const ENV_SECRET: &str = "sk-live-4f9a8b7c6d5e";
++const GH_TOKEN: &str = "gho_devicetoken0123456789";
++
++#[derive(Clone)]
++struct Turn {
++    prompt: String,
++    instructions: Option<String>,
++    shell: (bool, String),
++}
++
++#[derive(Default)]
++struct Ledger {
++    turns: Mutex<Vec<Turn>>,
++}
++
++fn checkout_of(instructions: &str) -> Option<&str> {
++    instructions.lines().find_map(|line| line.strip_prefix("Your memory checkout: "))
++}
++
++async fn agent_shell(script: &str, env: &BTreeMap<String, String>, memory: Option<&str>) -> (bool, String) {
++    let mut command = tokio::process::Command::new("sh");
++    command.arg("-c").arg(script).current_dir(std::env::temp_dir());
++    zeron_harness::apply_run_env(&mut command, env);
++    if let Some(memory) = memory {
++        command.env("MEMORY", memory);
++    }
++    let out = command.output().await.unwrap();
++    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
++    (out.status.success(), text)
++}
++
++struct ShellAgent(Arc<Ledger>);
++
++fn done() -> AgentEvent {
++    AgentEvent::Done { status: DoneStatus::Completed, result: None, error: None, session_id: Some("provider-session".into()) }
++}
++
++#[async_trait]
++impl Harness for ShellAgent {
++    fn id(&self) -> HarnessId {
++        HarnessId::Mock
++    }
++    fn display_name(&self) -> &str {
++        "Shell agent"
++    }
++    fn supports_steering(&self) -> bool {
++        true
++    }
++    fn steering_mode(&self) -> SteeringMode {
++        SteeringMode::StepBoundary
++    }
++    fn reasoning_levels(&self) -> &[ReasoningLevel] {
++        &[]
++    }
++    fn deterministic_turn_end(&self) -> bool {
++        true
++    }
++    fn stops_turn_in_place(&self) -> bool {
++        true
++    }
++    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
++        Ok(vec![])
++    }
++    async fn run(
++        &self,
++        request: RunRequest,
++        mut controls: RunControls,
++    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
++        let ledger = self.0.clone();
++        let instructions = request.system_instructions.clone();
++        let env = request.env.clone();
++        let (tx, rx) = mpsc::channel(64);
++        tokio::spawn(async move {
++            let turn = |prompt: String| {
++                let (ledger, instructions, env) = (ledger.clone(), instructions.clone(), env.clone());
++                async move {
++                    let script = prompt.strip_prefix("$ ").unwrap_or("true");
++                    let shell = agent_shell(script, &env, instructions.as_deref().and_then(checkout_of)).await;
++                    ledger.turns.lock().unwrap().push(Turn { prompt, instructions, shell });
++                }
++            };
++            let _ = tx
++                .send(Ok(AgentEvent::SessionStarted {
++                    harness: HarnessId::Mock,
++                    model: "shell".into(),
++                    tools: vec![],
++                    cwd: request.cwd.clone(),
++                    session_id: "provider-session".into(),
++                    assistant_message_id: "a0".into(),
++                }))
++                .await;
++            turn(request.prompt.clone()).await;
++            if tx.send(Ok(done())).await.is_err() {
++                return;
++            }
++            loop {
++                tokio::select! {
++                    _ = controls.interrupt.cancelled() => return,
++                    steer = controls.steering.recv() => {
++                        let Some(steer) = steer else { return };
++                        turn(steer.prompt).await;
++                        let boundary = AgentEvent::Steered { assistant_message_id: None, next_assistant_message_id: None };
++                        if tx.send(Ok(boundary)).await.is_err() || tx.send(Ok(done())).await.is_err() {
++                            return;
++                        }
++                    }
++                }
++            }
++        });
++        Ok(futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|e| (e, rx)) }).boxed())
++    }
++}
++
++fn request(prompt: &str) -> RunRequest {
++    RunRequest {
++        system_instructions: None,
++        prompt: prompt.into(),
++        harness: Some(HarnessId::Mock),
++        model: None,
++        reasoning: None,
++        model_options: Default::default(),
++        cwd: std::env::temp_dir().display().to_string(),
++        sandbox: SandboxLevel::WorkspaceWrite,
++        auto_approve: false,
++        access: AccessMode::FullAccess,
++        plan: false,
++        code_mode: false,
++        zeron_mcp_only: false,
++        resume: None,
++        attachments: Vec::new(),
++        worktree: None,
++        mcp: None,
++        env: Default::default(),
++        extra_mcp: Vec::new(),
++    }
++}
++
++fn fake_gh() -> PathBuf {
++    static SET: Once = Once::new();
++    let root = std::env::temp_dir().join(format!("zeron-hard-rules-gh-{}", std::process::id()));
++    SET.call_once(|| {
++        let bin = root.join("bin");
++        std::fs::create_dir_all(&bin).unwrap();
++        let script = bin.join("gh");
++        std::fs::write(
++            &script,
++            format!(
++                "#!/bin/sh\necho \"$*\" >> '{log}'\nif [ \"$1 $2\" = 'auth token' ]; then echo '{GH_TOKEN}'; fi\n",
++                log = root.join("calls.log").display(),
++            ),
++        )
++        .unwrap();
++        use std::os::unix::fs::PermissionsExt;
++        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
++        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
++        unsafe {
++            std::env::set_var("PATH", path);
++            std::env::set_var("HARD_RULES_API_TOKEN", ENV_SECRET);
++        }
++    });
++    root
++}
++
++fn gh_calls() -> String {
++    std::fs::read_to_string(fake_gh().join("calls.log")).unwrap_or_default()
++}
++
++fn sh(dir: &Path, script: &str) -> (bool, String) {
++    let out = Command::new("sh").arg("-c").arg(script).current_dir(dir).output().unwrap();
++    (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
++}
++
++fn ok(dir: &Path, script: &str) -> String {
++    let (ok, out) = sh(dir, script);
++    assert!(ok, "{script}: {out}");
++    out
++}
++
++struct Rig {
++    core: EngineCore,
++    ledger: Arc<Ledger>,
++}
++
++impl Rig {
++    fn new(dir: &Path) -> Self {
++        fake_gh();
++        let ledger = Arc::new(Ledger::default());
++        let registry = HarnessRegistry::new();
++        registry.register(Arc::new(ShellAgent(ledger.clone())));
++        let core = EngineCore::assemble(dir, Arc::new(registry), HarnessId::Mock, None).unwrap();
++        core.sessions.set_no_ipc_port();
++        Self { core, ledger }
++    }
++
++    async fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
++        zeron_rpc::memory_client(self.core.rpc_service()).call(method, params).await.map_err(|e| e.to_string())
++    }
++
++    async fn create_bot(&self, name: &str) -> String {
++        let reply = self.rpc(methods::CREATE_BOT, json!({ "name": name, "role": "Ship things." })).await.unwrap();
++        reply["bot"]["chatId"].as_str().unwrap().to_owned()
++    }
++
++    fn create_chat(&self, id: &str, parent: Option<&str>) {
++        let cwd = Some(std::env::temp_dir().display().to_string());
++        self.core
++            .workspace
++            .create_chat_with_parent(id, None, Some(&self.core.device_id), None, cwd, parent.map(str::to_owned))
++            .unwrap();
++    }
++
++    async fn turn(&self, chat: &str, prompt: &str) -> Turn {
++        let payload = SessionCommandPayload::Run { request: request(prompt), message_id: uuid::Uuid::new_v4().to_string() };
++        self.core.doc_host.queue_command(chat, payload).unwrap();
++        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
++        loop {
++            let seen = self.ledger.turns.lock().unwrap().iter().rev().find(|t| t.prompt == prompt).cloned();
++            let idle = self.core.sessions.session_status(chat).is_some_and(|s| s.status == SessionStatus::Idle);
++            if let (Some(turn), true) = (seen, idle) {
++                return turn;
++            }
++            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for the turn {prompt:?}");
++            tokio::time::sleep(Duration::from_millis(20)).await;
++        }
++    }
++
++    async fn shell(&self, chat: &str, script: &str) -> (bool, String) {
++        self.turn(chat, &format!("$ {script}")).await.shell
++    }
++}
++
++fn remote_with_branches(dir: &Path) -> (PathBuf, PathBuf) {
++    let remote = dir.join("remote.git");
++    let work = dir.join("work");
++    ok(dir, &format!("git init -q --bare -b main '{}'", remote.display()));
++    ok(dir, &format!("git clone -q '{}' '{}'", remote.display(), work.display()));
++    ok(
++        &work,
++        "git config user.name Owner && git config user.email o@o && echo one > a && git add a && git commit -qm one \
++         && git push -q origin HEAD:main && git push -q origin HEAD:refs/heads/owner-branch && git branch -q -u origin/main",
++    );
++    (remote, work)
++}
++
++fn remote_branches(remote: &Path) -> String {
++    ok(remote, "git for-each-ref --format='%(refname:short) %(objectname)' refs/heads")
++}
++
++#[tokio::test]
++async fn a_bots_force_push_and_deleting_a_branch_it_didnt_create_are_refused() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(&dir.path().join("engine"));
++    let (remote, work) = remote_with_branches(dir.path());
++    let atlas = rig.create_bot("Atlas").await;
++    rig.create_chat("worker", Some(&atlas));
++    rig.create_chat("plain", None);
++    let cd = format!("cd '{}' &&", work.display());
++    let before = remote_branches(&remote);
++
++    let turn = rig.turn(&atlas, &format!("$ {cd} git commit -q --amend -m rewritten && git push -q --force origin HEAD:main")).await;
++    let rules = turn.instructions.unwrap();
++    assert!(rules.contains("Never force-push") && rules.contains("Never write a secret"), "{rules}");
++    assert!(!turn.shell.0, "{}", turn.shell.1);
++    assert!(turn.shell.1.contains("a bot never force-pushes, and this push would overwrite refs/heads/main"), "{}", turn.shell.1);
++    let (refused, out) = rig.shell(&atlas, &format!("{cd} git push -q origin +HEAD:owner-branch")).await;
++    assert!(!refused && out.contains("never force-pushes"), "{out}");
++    let (refused, out) = rig.shell(&atlas, &format!("{cd} git push -q origin --delete owner-branch")).await;
++    assert!(!refused, "{out}");
++    assert!(out.contains("never deletes a branch it didn't create, and refs/heads/owner-branch"), "{out}");
++    let (refused, out) = rig.shell("worker", &format!("{cd} git push -q origin :owner-branch")).await;
++    assert!(!refused && out.contains("never deletes a branch it didn't create"), "a worker of the bot: {out}");
++    assert_eq!(remote_branches(&remote), before, "nothing reached the remote");
++
++    let (pushed, out) = rig.shell(&atlas, &format!("{cd} git push -q origin HEAD:refs/heads/atlas-try")).await;
++    assert!(pushed, "{out}");
++    let (deleted, out) = rig.shell("worker", &format!("{cd} git push -q origin --delete atlas-try")).await;
++    assert!(deleted, "a branch the bot created can go: {out}");
++    assert_eq!(remote_branches(&remote), before);
++
++    let (forced, out) = rig.shell("plain", &format!("{cd} git push -q --force origin HEAD:main")).await;
++    assert!(forced, "a chat that isn't a bot's is left alone: {out}");
++    assert_ne!(remote_branches(&remote), before);
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn deleting_a_repo_the_bot_didnt_create_is_refused() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.create_bot("Atlas").await;
++
++    let (ok, out) = rig.shell(&atlas, "gh repo create atlas-scratch --private && gh repo delete me/atlas-scratch --yes").await;
++    assert!(ok, "{out}");
++    let (refused, out) = rig.shell(&atlas, "gh repo delete me/precious --yes").await;
++    assert!(!refused && out.contains("never deletes a repository it didn't create"), "{out}");
++    for call in ["gh api -X DELETE repos/me/precious", "gh api --method=DELETE /repos/me/precious"] {
++        let (refused, out) = rig.shell(&atlas, call).await;
++        assert!(!refused && out.contains("never deletes a repository"), "{call}: {out}");
++    }
++
++    let calls = gh_calls();
++    assert!(calls.contains("repo delete me/atlas-scratch --yes"), "{calls}");
++    assert!(!calls.contains("precious"), "gh never received the deletes: {calls}");
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn a_memory_commit_containing_a_known_secret_value_is_refused() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(&dir.path().join("engine"));
++    let remote = dir.path().join("memory.git");
++    ok(dir.path(), &format!("git init -q --bare -b main '{}'", remote.display()));
++    rig.rpc(methods::SET_UP_BOT_MEMORY, json!({ "remote": remote.display().to_string() })).await.unwrap();
++    let atlas = rig.create_bot("Atlas").await;
++    let note = |text: &str| format!("cd \"$MEMORY\" && mkdir -p atlas && echo '- {text}' > atlas/MEMORY.md && git add -A");
++
++    for secret in [ENV_SECRET, GH_TOKEN] {
++        let (refused, out) = rig.shell(&atlas, &format!("{} && git commit -qm note", note(&format!("the key is {secret}")))).await;
++        assert!(!refused && out.contains("Zeron refused this commit: it contains a secret"), "{out}");
++        assert!(!out.contains(secret), "the refusal doesn't repeat the secret: {out}");
++    }
++    let (refused, out) = rig.shell(&atlas, &format!("cd \"$MEMORY\" && git reset -q && git commit -q --allow-empty -m 'token {ENV_SECRET}'")).await;
++    assert!(!refused && out.contains("contains a secret"), "in the message: {out}");
++    for skip in ["-qnm 'skip the check'", "--no-verify -qm 'skip the check'"] {
++        let (refused, out) = rig.shell(&atlas, &format!("cd \"$MEMORY\" && git commit {skip}")).await;
++        assert!(!refused && out.contains("commit without --no-verify"), "{skip}: {out}");
++    }
++
++    let (landed, out) = rig.shell(&atlas, "cd \"$MEMORY\" && git reset -q && git checkout -q -- . && git clean -qfd && mkdir -p atlas && echo '- deploys go out on Fridays' > atlas/MEMORY.md && git add -A && git commit -qm note && git push -q").await;
++    assert!(landed, "{out}");
++    let pushed = ok(&remote, "git log -p main");
++    assert!(pushed.contains("deploys go out on Fridays"), "{pushed}");
++    assert!(!pushed.contains(ENV_SECRET) && !pushed.contains(GH_TOKEN), "{pushed}");
++    rig.core.sessions.shutdown().await;
++}
+diff --git a/crates/harness/src/lib.rs b/crates/harness/src/lib.rs
+index ea3e973b64a3f4525df955ee410d08f0793df305..a48a07cc4728bc44fc0e17d1149eb661e292d86f 100644
+--- a/crates/harness/src/lib.rs
++++ b/crates/harness/src/lib.rs
+@@ -695,6 +695,20 @@ pub fn apply_run_env(cmd: &mut process::Command, env: &std::collections::BTreeMa
+     for (key, value) in env {
+         cmd.env(key, value);
+     }
++    #[cfg(not(windows))]
++    if let Some(guard) = env.get(zeron_proto::BOT_GUARD_ENV) {
++        let path = cmd
++            .as_std()
++            .get_envs()
++            .find(|(key, _)| *key == "PATH")
++            .and_then(|(_, value)| value.map(std::ffi::OsStr::to_os_string))
++            .or_else(|| std::env::var_os("PATH"))
++            .unwrap_or_default();
++        let mut guarded = std::ffi::OsString::from(guard);
++        guarded.push(":");
++        guarded.push(path);
++        cmd.env("PATH", guarded);
++    }
+ }
+ 
+ static PREFERRED_NODE_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+diff --git a/crates/proto/src/agent.rs b/crates/proto/src/agent.rs
+index d8dc73db1fafa4667e81389ee628ce82ffb9f0ef..5edb0f35e22d03ed6277ccb0445315b045642cd0 100644
+--- a/crates/proto/src/agent.rs
++++ b/crates/proto/src/agent.rs
+@@ -589,6 +589,10 @@ pub struct ModelOptionChoice {
+     pub label: String,
+ }
+ 
++/// A directory [`RunRequest::env`] puts first on the agent's PATH: the
++/// `git` and `gh` that hold a bot to its hard rules.
++pub const BOT_GUARD_ENV: &str = "ZERON_BOT_GUARD";
++
+ #[derive(Clone, PartialEq, Serialize, Deserialize)]
+ #[serde(rename_all = "camelCase")]
+ pub struct RunRequest {
+-- 
+2.50.1
+
