@@ -1,0 +1,397 @@
+From 216a95ec7c70edaf915b0072bb735db8c243c2fe Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Mon, 14 Dec 2026 16:58:37 +0000
+Subject: [PATCH] Bots: a bot's tables as cards of their own, and a round Jump
+ to latest that glides (0132)
+
+---
+ apps/zgx/src/bot_bubble_tests.rs     |  10 ++
+ apps/zgx/ui/chat_fixture.luau        |  19 +++
+ apps/zgx/ui/ds/transcript.luau       | 203 ++++++++++++++++++++-------
+ apps/zgx/ui/tests/bot_chat.test.luau |  39 +++++
+ 4 files changed, 223 insertions(+), 48 deletions(-)
+
+diff --git a/apps/zgx/src/bot_bubble_tests.rs b/apps/zgx/src/bot_bubble_tests.rs
+index c7f93d2fd296f37bccef3efa577d77a0d825b5fa..9f263efb096bdcc8e88c02a34d380cbd5ea8ab82 100644
+--- a/apps/zgx/src/bot_bubble_tests.rs
++++ b/apps/zgx/src/bot_bubble_tests.rs
+@@ -97,6 +97,16 @@ fn a_bot_chat_s_bubbles_sit_close_in_a_group_and_apart_between_groups() {
+     assert_eq!(near(&mut app, format!("{BOT}[4]"), format!("{OWNER}[2]")), 16., "the bot's reply and the owner's prompt after it");
+ }
+ 
++#[test]
++fn a_table_in_a_bot_s_reply_is_a_card_across_the_column_set_apart_from_the_bubbles_around_it() {
++    let mut app = bot_chat(1200., &["bot_table"]);
++    let table = "#transcript >> .bot-table";
++    assert_eq!(gap(&mut app, &format!("{BOT}[1]"), table), 16., "the words before the table");
++    assert_eq!(gap(&mut app, table, &format!("{BOT}[2]")), 16., "the words after it");
++    let column = app.bounds("#transcript >> ~\"Here's the week.\"").width;
++    assert_eq!(app.bounds(table).width, column, "the table card's width");
++}
++
+ #[test]
+ fn a_reply_being_written_keeps_its_bubbles_close() {
+     let mut app = bot_chat(1200., &["bot_narrates"]);
+diff --git a/apps/zgx/ui/chat_fixture.luau b/apps/zgx/ui/chat_fixture.luau
+index 8f221045a6ac8421cdcc5f6a83a3f1689dd3b248..043c97aafaafa693bf24e8ba73b39f5ad3471646 100644
+--- a/apps/zgx/ui/chat_fixture.luau
++++ b/apps/zgx/ui/chat_fixture.luau
+@@ -3260,6 +3260,25 @@ local function works_between_words(bot: boolean)
+ 		},
+ 	})
+ end
++local WEEK = "Here's the week.\n\n"
++	.. "| Night | Patches applied | Patches dropped | Build minutes | Tests passed | Upstream commit | Shipped to beta |\n"
++	.. "| --- | --- | --- | --- | --- | --- | --- |\n"
++	.. "| Monday 7 December | 42 | 0 | 31 | 48 of 48 | 2849e8fe8 | yes |\n"
++	.. "| Tuesday 8 December | 41 | 1 | 33 | 48 of 48 | 6c1d07a2b | yes |\n"
++	.. "| Wednesday 9 December | 40 | 2 | 35 | 47 of 48 | 91be4410f | no |\n"
++	.. "\nTwo dropped, both rebased since."
++ui.command {
++	id = "bot_table",
++	title = "Atlas answers with a wide table between two lines",
++	run = function()
++		local bots = require("@account/bots") :: any
++		bots.now:set({ { chatId = "s1", name = "Atlas", role = "", createdAt = 1, color = "violet" } })
++		store.messages:set({
++			{ id = "tb-q", role = "user", text = "How were the nightlies?", copy = "How were the nightlies?", sent = os.time() - 60 },
++			{ id = "tb-a", role = "assistant", model = "Opus", text = "", started = os.time() - 55, copy = WEEK, blocks = { { id = "tb-t", kind = "text", text = WEEK } } },
++		})
++	end,
++}
+ ui.command { id = "bot_works_between_words", title = "Atlas writes, works, writes, works and writes, then asks", run = function() works_between_words(true) end }
+ ui.command { id = "chat_works_between_words", title = "A normal chat writes, works, writes, works and writes", run = function() works_between_words(false) end }
+ ui.command {
+diff --git a/apps/zgx/ui/ds/transcript.luau b/apps/zgx/ui/ds/transcript.luau
+index 5184d314b7e1eb3c432175eabd76920ff9a22307..903e09df837df89ecb85b36c597c4a5041fa889b 100644
+--- a/apps/zgx/ui/ds/transcript.luau
++++ b/apps/zgx/ui/ds/transcript.luau
+@@ -298,7 +298,7 @@ export type Draft = { id: string, text: string, part: string?, part_text: string
+ -- its own blocks, opened.
+ export type Block = {
+ 	id: string,
+-	kind: "text" | "tools" | "work" | "visual" | "display_failed" | "images" | "delegated" | "compaction" | "scheduled_task" | "bots",
++	kind: "text" | "tools" | "work" | "visual" | "display_failed" | "images" | "delegated" | "compaction" | "scheduled_task" | "bots" | "table",
+ 	-- The bots a reply messaged ("bots"), as centred lines.
+ 	bots: { BotLine }?,
+ 	text: string?,
+@@ -319,6 +319,8 @@ export type Block = {
+ 	-- Work handed to other chats ("delegated"): how, and to which.
+ 	what: ("subagents" | "chats" | "message")?,
+ 	tasks: { Handed }?,
++	cut_from: string?,
++	cut: number?,
+ }
+ -- Messages with one bot, one after another: `n` of them, to it, from it or
+ -- both ways, by its name, and its chat once known.
+@@ -774,10 +776,53 @@ local function messaged_notes(now: () -> Block, view: View): Node
+ 	end, { w_full = true, gap = "$space.1" })
+ end
+ 
++type Piece = { table: boolean, text: string }
++
++local function table_rule(line: string): boolean
++	return line:find("-", 1, true) ~= nil and line:find("|", 1, true) ~= nil and line:match("^%s*|?[%s:|%-]+|?%s*$") ~= nil
++end
++
++local function cut_at_tables(text: string): { Piece }
++	local lines = string.split(text, "\n")
++	local out: { Piece } = {}
++	local run: { string } = {}
++	local in_table, fenced = false, false
++	local function flush(as_table: boolean)
++		local piece = table.concat(run, "\n")
++		if piece:match("%S") then
++			table.insert(out, { table = as_table, text = piece })
++		end
++		run = {}
++	end
++	for i, line in lines do
++		if line:match("^%s*```") or line:match("^%s*~~~") then
++			fenced = not fenced
++		end
++		if not fenced and not in_table and line:find("|", 1, true) and lines[i + 1] and table_rule(lines[i + 1]) then
++			flush(false)
++			in_table = true
++		elseif in_table and not line:find("|", 1, true) then
++			flush(true)
++			in_table = false
++		end
++		table.insert(run, line)
++	end
++	flush(in_table)
++	return out
++end
++
+ local function said_only(blocks: { Block }): { Block }
+ 	local out = {}
+ 	for _, b in blocks do
+-		if b.kind ~= "tools" and b.kind ~= "work" and b.kind ~= "display_failed" then
++		if b.kind == "tools" or b.kind == "work" or b.kind == "display_failed" then
++			continue
++		end
++		local pieces = if b.kind == "text" and (b.text or ""):find("|", 1, true) then cut_at_tables(b.text :: string) else {}
++		if #pieces > 1 or (pieces[1] and pieces[1].table) then
++			for n, piece in pieces do
++				table.insert(out, { id = `{b.id}#{n}`, kind = if piece.table then "table" else "text", text = piece.text, cut_from = b.id, cut = n })
++			end
++		else
+ 			table.insert(out, b)
+ 		end
+ 	end
+@@ -1580,8 +1625,14 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message,
+ 			local n = now()
+ 			if n.streaming and draft then
+ 				local d = draft:get()
+-				if d.id == m.id and d.part == b.id and d.part_text then
+-					return d.part_text
++				if d.id == m.id and d.part == (b.cut_from or b.id) and d.part_text then
++					if not b.cut then
++						return d.part_text
++					end
++					local piece = cut_at_tables(d.part_text)[b.cut]
++					if piece then
++						return piece.text
++					end
+ 				end
+ 			end
+ 			return brow:get().text or ""
+@@ -1614,6 +1665,16 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message,
+ 				group = `reply:{m.id}`,
+ 			}
+ 		end
++		if view and view.bot and b.kind == "table" then
++			return ui.column {
++				class = "bot-table",
++				w_full = true,
++				p = "$space.2",
++				rounded = "$zeron.bot.chat.radius",
++				bg = "$zeron.bot.chat.wash",
++				said(),
++			}
++		end
+ 		if view and view.bot then
+ 			local bubbles = view.bubbles
+ 			local shape: Shape = {
+@@ -2147,6 +2208,7 @@ local GLIDE_MS = 380
+ local GLIDE_CLEAR = 1
+ -- How long a steer's glide waits for the host's copy of its prompt.
+ local LANDING_MS = 2000
++local JUMP_GLIDE_MS = 250
+ local function to_end(list: Ref, offset: State<number>, rows: number)
+ 	local el = list:peek()
+ 	if el and rows > 0 then
+@@ -2360,6 +2422,30 @@ local function Transcript(props: Props): Node
+ 		waiting = nil
+ 		to_end(list, offset, count:peek())
+ 	end
++	local jump_glide: any = nil
++	local function glide_to_end()
++		local last = messages:at(count:peek())
++		local mounted = if last then rows[last.id] else nil
++		local row_el, list_el = if mounted then mounted.outer:peek() else nil, list:peek()
++		if motion.reduced_now() or not row_el or not list_el or not row_el.y or not list_el.y then
++			return show_end()
++		end
++		local from = offset:peek()
++		local target = from + (row_el.y :: number) + (row_el.height :: number) - (list_el.y :: number) - (list_el.height :: number)
++		if target <= from + 0.5 then
++			return show_end()
++		end
++		waiting = nil
++		jump_glide = anime.animate(offset, {
++			value = { from, target },
++			duration = JUMP_GLIDE_MS,
++			ease = "outQuad",
++			onComplete = function()
++				jump_glide = nil
++				offset:set(PAST_END)
++			end,
++		})
++	end
+ 	if props.name then
+ 		named_shown[props.name] = show_end
+ 	else
+@@ -2929,11 +3015,66 @@ local function Transcript(props: Props): Node
+ 			end_held = true
+ 		end
+ 	end)
++	local function jump_button(round: boolean): Node
++		local pill = glass.style({
++			label = locale.t("ds.transcript.jump_to_latest"),
++			h = if round then 32 else 30,
++			w = if round then 32 else nil,
++			px = if round then 0 else "$space.3",
++			gap = "$space.2",
++			items = "center",
++			justify = if round then "center" else nil,
++			rounded = if round then "$radius.full" else "$zeron.prose.bubble.radius",
++			cursor = "pointer",
++			color = "$text.primary",
++			text_size = "$font.size.sm",
++			weight = "$font.weight.medium",
++			hover = { bg = "$zeron.menu.solid" },
++			active = { bg = "$zeron.menu.solid" },
++		}, "menu")
++		pill.shadow = "$shadow.md"
++		local pill_ref = ui.ref()
++		pill.ref = pill_ref
++		pill.on_resize = function(size: { w: number, h: number })
++			jump_w = size.w
++			if props.on_jump_width and away:peek() then
++				props.on_jump_width(size.w)
++			end
++		end
++		pill.on_click = function()
++			if props.on_jump then
++				local el = pill_ref:peek()
++				if el then
++					el:blur()
++				end
++				props.on_jump()
++			end
++			if round then
++				glide_to_end()
++			else
++				show_end()
++			end
++		end
++		if round then
++			pill[1] = Icon { name = "arrow-down", size = 16 }
++			return ui.button(pill)
++		end
++		pill[1] = ui.show(writing, status.StatusDot { kind = "working" })
++		pill[2] = ui.text(function()
++			return if writing:get() then locale.s("ds.transcript.new_reply") else locale.s("ds.transcript.jump_to_latest")
++		end)
++		pill[3] = Icon { name = "arrow-down", size = 14 }
++		return ui.button(pill)
++	end
+ 	-- When a person last scrolled the list (a wheel or trackpad over its
+ 	-- rows, heard before the list takes it): what tells their scroll from
+ 	-- the list moving itself as rows measure.
+ 	local function wheeled(): boolean?
+ 		wheeled_at = ui.now()
++		if jump_glide then
++			jump_glide:pause()
++			jump_glide = nil
++		end
+ 		-- (Taken somewhere of their own: a place still to come back to is
+ 		-- let go.)
+ 		waiting = nil
+@@ -4040,55 +4181,21 @@ local function Transcript(props: Props): Node
+ 				return if other and other > 0 then -(other + 8) / 2 else 0
+ 			end), { stiffness = 380, damping = 30 }),
+ 			ui.presence(function()
+-				return if away:get() then "away" else nil
++				return if away:get() and not bot_now() then "away" else nil
+ 			end, function()
+-				-- The menus' glass (solid when opaque), a closer shadow: a pill
+-				-- over the reply, firming to the solid fill as it is touched.
+-				local pill = glass.style({
+-					label = locale.t("ds.transcript.jump_to_latest"),
+-					h = 30,
+-					px = "$space.3",
+-					gap = "$space.2",
+-					items = "center",
+-					rounded = "$zeron.prose.bubble.radius",
+-					cursor = "pointer",
+-					color = "$text.primary",
+-					text_size = "$font.size.sm",
+-					weight = "$font.weight.medium",
+-					hover = { bg = "$zeron.menu.solid" },
+-					active = { bg = "$zeron.menu.solid" },
+-				}, "menu")
+-				pill.shadow = "$shadow.md"
+-				local pill_ref = ui.ref()
+-				pill.ref = pill_ref
+-				pill.on_resize = function(size: { w: number, h: number })
+-					jump_w = size.w
+-					if props.on_jump_width and away:peek() then
+-						props.on_jump_width(size.w)
+-					end
+-				end
+-				pill.on_click = function()
+-					-- (It leaves as the view arrives: the keys go where it's
+-					-- told, not on to the next control.)
+-					if props.on_jump then
+-						local el = pill_ref:peek()
+-						if el then
+-							el:blur()
+-						end
+-						props.on_jump()
+-					end
+-					show_end()
+-				end
+-				pill[1] = ui.show(writing, status.StatusDot { kind = "working" })
+-				pill[2] = ui.text(function()
+-					return if writing:get() then locale.s("ds.transcript.new_reply") else locale.s("ds.transcript.jump_to_latest")
+-				end)
+-				pill[3] = Icon { name = "arrow-down", size = 14 }
+-				return ui.button(pill)
++				return jump_button(false)
+ 			end, {
+ 				enter = { opacity = { 0, 1 }, y = { 8, 0 }, duration = 180, ease = "outQuad" },
+ 				exit = { opacity = 0, y = 8, duration = 120 },
+ 			}),
++			ui.presence(function()
++				return if away:get() and bot_now() then "away" else nil
++			end, function()
++				return jump_button(true)
++			end, {
++				enter = { opacity = { 0, 1 }, y = { 8, 0 }, duration = 150, ease = "out(3)" },
++				exit = { opacity = 0, y = 8, duration = 120 },
++			}),
+ 		},
+ 	}
+ end
+diff --git a/apps/zgx/ui/tests/bot_chat.test.luau b/apps/zgx/ui/tests/bot_chat.test.luau
+index cc58be08b2f7121dfca8c0b6c4f080925617a649..66500f19a0815f88ac726a5b119a2a17e52e74c6 100644
+--- a/apps/zgx/ui/tests/bot_chat.test.luau
++++ b/apps/zgx/ui/tests/bot_chat.test.luau
+@@ -249,3 +249,42 @@ test("a normal chat that writes and works between its words keeps its step rows"
+ 	expect(transcript).to_contain("Couldn't show this image")
+ 	expect(app:has("#transcript >> .bot-bubble")).to_be(false)
+ end)
++
++test("a table in a bot's reply is a card of its own, not a bubble, and scrolls sideways when it's wider than the column", function()
++	local app = chat("bot_table")
++	expect(app:count("#transcript >> .bot-bubble")).to_be(2)
++	expect(app:count("#transcript >> .bot-table")).to_be(1)
++	expect(app:tree(".bot-table")).to_contain("Patches dropped")
++	expect(app:tree(".bot-table")).never.to_contain("Here's the week.")
++	local view, last, words = box(app, ".md-table"), text_box(app, "Shipped to beta"), text_box(app, "Two dropped")
++	expect(last.x + last.w > view.x + view.w).to_be(true)
++	app:wheel(".md-table", { dx = 40, dy = 0 })
++	app:frames(4)
++	expect(text_box(app, "Shipped to beta").x).to_be(last.x - 40)
++	expect(text_box(app, "Two dropped").x).to_be(words.x)
++	expect(app:has(".bot-time")).to_be(false)
++end)
++
++test("scrolled up in a bot chat, a round button with no words goes back, centred above the composer", function()
++	local app = chat("bot_look")
++	app:command("bot_history")
++	app:frames(60)
++	app:scroll("#transcript", -3000)
++	app:frames(30)
++	local jump = 'role:button "Jump to latest"'
++	expect(app:wait(jump, { timeout_ms = 2000 })).to_be(true)
++	app:frames(30)
++	local round, composer = box(app, jump), box(app, "#chat-composer")
++	expect(math.floor(round.w + 0.5)).to_be(32)
++	expect(math.floor(round.h + 0.5)).to_be(32)
++	local x, y, w, h = app:tree(jump):match("\n%s*@%d+ img (%-?[%d%.]+),(%-?[%d%.]+) ([%d%.]+)x([%d%.]+)")
++	local arrow = { x = tonumber(x) :: number, y = tonumber(y) :: number, w = tonumber(w) :: number, h = tonumber(h) :: number }
++	expect(math.abs((arrow.x + arrow.w / 2) - (round.x + round.w / 2)) <= 1).to_be(true)
++	expect(math.abs((arrow.y + arrow.h / 2) - (round.y + round.h / 2)) <= 1).to_be(true)
++	expect(math.abs((round.x + round.w / 2) - (composer.x + composer.w / 2)) <= 1).to_be(true)
++	expect(round.y + round.h <= composer.y).to_be(true)
++	app:click(jump)
++	expect(app:wait(jump, { gone = true, timeout_ms = 2000 })).to_be(true)
++	local list, thumbs = box(app, "#transcript"), box(app, '#transcript >> "👍"')
++	expect(thumbs.y + thumbs.h <= list.y + list.h).to_be(true)
++end)
+-- 
+2.50.1
+
