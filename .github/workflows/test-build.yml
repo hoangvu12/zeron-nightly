@@ -1,0 +1,96 @@
+name: test-build
+
+# A Windows installer of bots/integration for testing, kept as a run artifact.
+# nightly-v3.yml's assemble and Windows jobs without its publishing: no
+# release, no v3-latest feed or manifest, no branch push. The installer's
+# zeron-update.json names a release that never exists, so the installed copy
+# finds no update instead of following v3-latest. Deleted before
+# bots/integration goes to main.
+
+on:
+  push:
+    branches: [bots/integration]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-build
+  cancel-in-progress: true
+
+env:
+  UPSTREAM: https://github.com/zeronsh/zeron.git
+  INERT_FEED: https://github.com/${{ github.repository }}/releases/download/test-build-no-updates
+
+jobs:
+  assemble:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.assemble.outputs.version }}
+      head: ${{ steps.assemble.outputs.head }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: tools
+      - name: clone upstream
+        run: git clone --quiet --filter=blob:none "$UPSTREAM" src
+      - name: assemble
+        id: assemble
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/scripts/assemble.py --src src --config tools/patches-v3.toml --report report.md
+      - name: bundle the nightly commits
+        run: git -C src bundle create ../nightly.bundle nightly ^refs/nightly/upstream
+      - uses: actions/upload-artifact@v7
+        with:
+          name: source
+          path: |
+            nightly.bundle
+            report.md
+          if-no-files-found: error
+
+  windows:
+    needs: assemble
+    runs-on: windows-2022
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: tools
+      - uses: actions/download-artifact@v8
+        with:
+          name: source
+          path: source
+      - name: check out the assembled nightly
+        run: |
+          git clone --quiet --filter=blob:none $env:UPSTREAM src
+          git -C src fetch --quiet ../source/nightly.bundle nightly:nightly
+          git -C src checkout --quiet nightly
+          if ((git -C src rev-parse HEAD) -ne '${{ needs.assemble.outputs.head }}') { throw 'bundle does not match the assembled head' }
+      - name: rust toolchain (rust-toolchain.toml)
+        working-directory: src
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: locate Windows SDK shader compiler
+        run: |
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/fxc.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $fxc) { throw 'Windows SDK fxc.exe is required for GPUI release shaders' }
+          "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: v3
+          workspaces: |
+            src -> target
+            src/apps/zgx -> target
+      - name: package installer
+        run: ./tools/scripts/package-v3-windows.ps1 -Src src -ReleasesUrl $env:INERT_FEED
+      - uses: actions/upload-artifact@v7
+        with:
+          name: zeron-test-build-windows-${{ needs.assemble.outputs.version }}
+          path: src/target/package-v3/*.exe
+          if-no-files-found: error
