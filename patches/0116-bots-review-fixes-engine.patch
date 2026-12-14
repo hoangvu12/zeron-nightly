@@ -1,0 +1,1402 @@
+From 671b8bc81435dd27ea93d58088f92918ecb20967 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Mon, 14 Dec 2026 12:30:11 +0000
+Subject: [PATCH] Bots: engine review fixes
+
+---
+ apps/zgx/src/chat.rs                     | 91 ++----------------------
+ apps/zgx/ui/account/bots.luau            |  9 +--
+ apps/zgx/ui/bots_stub.luau               |  6 +-
+ apps/zgx/ui/screens/bots/dialog.luau     |  3 +-
+ apps/zgx/ui/screens/bots/setup.luau      |  2 +-
+ apps/zgx/ui/screens/shell/sidebar.luau   |  6 +-
+ apps/zgx/ui/shell_fixture.luau           |  3 +-
+ apps/zgx/ui/tests/bot_setup.test.luau    |  2 +-
+ apps/zgx/ui/tests/bots.test.luau         |  4 +-
+ apps/zgx/ui/tests/bots_sidebar.test.luau |  2 +
+ crates/doc/src/registry/bots.rs          | 27 ++++---
+ crates/engine/src/bot_library.rs         |  7 +-
+ crates/engine/src/bot_memory.rs          | 23 +++---
+ crates/engine/src/bot_memory_tab.rs      |  4 +-
+ crates/engine/src/bot_messages.rs        |  6 +-
+ crates/engine/src/bots.rs                | 12 ++--
+ crates/engine/src/cards.rs               |  7 +-
+ crates/engine/src/rpc.rs                 |  5 +-
+ crates/engine/src/scheduled.rs           |  4 +-
+ crates/engine/src/sessions.rs            | 43 +++++++----
+ crates/engine/src/workspace_host.rs      | 29 +++++++-
+ crates/engine/tests/bot_approvals.rs     | 25 ++++++-
+ crates/engine/tests/bot_messages.rs      | 52 +++++++++++++-
+ crates/engine/tests/bot_setup.rs         | 33 ++++++---
+ crates/engine/tests/pr_status.rs         | 30 +++++---
+ crates/engine/tests/routine_events.rs    | 35 +++++----
+ crates/engine/tests/script_watch.rs      |  3 +-
+ crates/engine/tests/worker_reports.rs    | 31 +++++---
+ crates/mcp/src/tools.rs                  |  2 +-
+ crates/mcp/src/tools/bots.rs             |  9 ++-
+ crates/proto/src/chat_mentions.rs        | 69 ++++++++++++++++++
+ 31 files changed, 371 insertions(+), 213 deletions(-)
+
+diff --git a/apps/zgx/src/chat.rs b/apps/zgx/src/chat.rs
+index 00db1ec118407dac8291cd946bf838828ab2103c..644a12e7132ceb8b94fd5a8f396f510bbb753d63 100644
+--- a/apps/zgx/src/chat.rs
++++ b/apps/zgx/src/chat.rs
+@@ -49,6 +49,7 @@ use std::{
+ };
+ 
+ use serde_json::{Value as Json, json};
++use zeron_proto::chat_mentions::split_chats;
+ use zgx_desktop::WindowContext;
+ use zgx_script::{ScriptHost, Shared, Value};
+ 
+@@ -4666,9 +4667,9 @@ const DIFF_COMMENTS_HEADER: &str = "Comments on the diff (each cites the file an
+ /// and its words): only a whole trailing block, as `extract_badge` takes it,
+ /// under either header.
+ fn split_comments(words: &str) -> (String, Vec<(String, String)>) {
+-    let (mut head, mut bullets) = split_block_raw(words, COMMENTS_HEADER);
++    let (mut head, mut bullets) = zeron_proto::chat_mentions::split_block(words, COMMENTS_HEADER);
+     if bullets.is_empty() {
+-        (head, bullets) = split_block_raw(words, DIFF_COMMENTS_HEADER);
++        (head, bullets) = zeron_proto::chat_mentions::split_block(words, DIFF_COMMENTS_HEADER);
+     }
+     let comments = bullets
+         .into_iter()
+@@ -4710,36 +4711,9 @@ fn comments_chip(comments: &[(String, String)]) -> Value {
+     ])
+ }
+ 
+-/// A trailing block under `header` of `- …` bullets (continued in two):
+-/// the words before it and each bullet's text, joined with its continuation.
+-fn split_block_raw(words: &str, header: &str) -> (String, Vec<String>) {
+-    let marker = format!("\n\n{header}\n");
+-    let start = format!("{header}\n");
+-    let (head, block) = if let Some(at) = words.rfind(&marker) {
+-        (&words[..at], &words[at + marker.len()..])
+-    } else if let Some(rest) = words.strip_prefix(&start) {
+-        ("", rest)
+-    } else {
+-        return (words.to_owned(), Vec::new());
+-    };
+-    if block.is_empty() || !block.lines().all(|l| l.starts_with("- ") || l.starts_with("  ")) {
+-        return (words.to_owned(), Vec::new());
+-    }
+-    let mut out: Vec<String> = Vec::new();
+-    for line in block.lines() {
+-        if let Some(bullet) = line.strip_prefix("- ") {
+-            out.push(bullet.to_owned());
+-        } else if let (Some(more), Some(last)) = (line.strip_prefix("  "), out.last_mut()) {
+-            last.push('\n');
+-            last.push_str(more);
+-        }
+-    }
+-    (head.to_owned(), out)
+-}
+-
+ /// A trailing block of `- place: words` bullets under `header`.
+ fn split_block(words: &str, header: &str) -> (String, Vec<(String, String)>) {
+-    let (head, bullets) = split_block_raw(words, header);
++    let (head, bullets) = zeron_proto::chat_mentions::split_block(words, header);
+     let pairs = bullets
+         .into_iter()
+         .map(|bullet| match bullet.split_once(": ") {
+@@ -4882,31 +4856,6 @@ fn annotation_chip(pick: &Pick) -> Value {
+     ])
+ }
+ 
+-/// The block the composer adds for other chats attached (screens/chat/
+-/// carried.luau `with_chats`): its header, then `- [title](zeron-chat:id)`.
+-/// The links stay in the prompt (the engine reads each out to the agent);
+-/// the sent message shows each as a card, as the composer did.
+-const CHATS_HEADER: &str = "Chats attached:";
+-
+-/// A prompt's words apart from the chats attached to it (each its title and
+-/// id): only a whole trailing block of chat links, as the other blocks.
+-fn split_chats(words: &str) -> (String, Vec<(String, String)>) {
+-    let (head, bullets) = split_block_raw(words, CHATS_HEADER);
+-    if bullets.is_empty() {
+-        return (words.to_owned(), Vec::new());
+-    }
+-    let mut chats = Vec::new();
+-    for bullet in &bullets {
+-        let links = zeron_proto::chat_mentions::chat_mention_links(bullet);
+-        // Each line one canonical link and nothing else, or it's words.
+-        match links.as_slice() {
+-            [link] if link.range == (0..bullet.len()) => chats.push((link.title.clone(), link.chat_id.clone())),
+-            _ => return (words.to_owned(), Vec::new()),
+-        }
+-    }
+-    (head, chats)
+-}
+-
+ /// An attached chat's card on the sent message: its title, its id (a press
+ /// opens it) and its agent's mark, when this window knows the chat.
+ fn chat_chip(title: &str, id: &str) -> Value {
+@@ -6530,10 +6479,7 @@ fn own_card(part: &Json) -> Option<Value> {
+     if matches!(name, "share_file" | "share_page") {
+         return handed_over(part, name);
+     }
+-    if !matches!(
+-        name,
+-        "schedule_task" | "ask_question" | "request_approval" | "request_secret" | "offer_draft" | "hand_over_step"
+-    ) {
++    if !zeron_proto::delegation::CARD_TOOLS.contains(&name) {
+         return None;
+     }
+     let output = &part["output"];
+@@ -9519,33 +9465,8 @@ mod tests {
+         assert!(is(bare.field("copy"), "v0.4.2 renamed feed_url"), "with no note, Copy copies what was forwarded");
+     }
+ 
+-    /// Chats attached travel in a block after the words (carried.luau
+-    /// `with_chats`): the sent message shows each as a card, with its
+-    /// agent's mark when the chat is known, and the words without them. A
+-    /// chat linked in the words themselves (an @ mention) stays there.
+     #[test]
+-    fn attached_chats_are_cards_and_mentioned_ones_stay_in_the_words() {
+-        let block = format!("{CHATS_HEADER}\n- [Fix the build](zeron-chat:c1)\n- [Write \\[docs\\]](zeron-chat:c2)");
+-        let (words, chats) = split_chats(&format!("look at these\n\n{block}"));
+-        assert_eq!(words, "look at these");
+-        assert_eq!(
+-            chats,
+-            vec![("Fix the build".to_owned(), "c1".to_owned()), ("Write [docs]".to_owned(), "c2".to_owned())]
+-        );
+-        // Only the block: no words of its own.
+-        let (words, chats) = split_chats(&block);
+-        assert_eq!((words.as_str(), chats.len()), ("", 2));
+-        // A chat mentioned in the words is left in them.
+-        let mention = "ask [Fix the build](zeron-chat:c1) about it";
+-        assert_eq!(split_chats(mention), (mention.to_owned(), Vec::new()));
+-        // A block line that isn't one chat link alone: the words, untouched.
+-        for odd in [
+-            format!("hi\n\n{CHATS_HEADER}\n- see [Fix](zeron-chat:c1)"),
+-            format!("hi\n\n{CHATS_HEADER}\n- [site](https://example.com)"),
+-        ] {
+-            assert_eq!(split_chats(&odd), (odd.clone(), Vec::new()), "{odd}");
+-        }
+-        // Its card: the title, the id, the agent's mark once the chat is known.
++    fn an_attached_chat_s_card_has_its_title_id_and_known_agent_s_mark() {
+         let card = chat_chip("Fix the build", "c1");
+         assert!(matches!(card.field("kind"), Some(Value::Str(s)) if s.as_ref() == "chat"));
+         assert!(matches!(card.field("chat"), Some(Value::Str(s)) if s.as_ref() == "c1"));
+diff --git a/apps/zgx/ui/account/bots.luau b/apps/zgx/ui/account/bots.luau
+index ab6329606ab964e734a404ffb5866dc99eb37ec8..d75a3dbf33792e85604b53b31a324402e8106807 100644
+--- a/apps/zgx/ui/account/bots.luau
++++ b/apps/zgx/ui/account/bots.luau
+@@ -9,9 +9,10 @@
+ --   bots.watch()                       keep reading them while the app runs
+ --   bots.primary()                     the primary Bot, if one is chosen
+ --   bots.create(profile)               a promise of { bot }; profile: name,
+---                                      title, role, description, shape, color, primary
++--                                      title, role, shape, color, primary
+ --   bots.answer_setup(chatId, answer)  a promise of { bot }: the answer to its
+---                                      setup question becomes its description
++--                                      setup question becomes its role (and its
++--                                      title, when it has none and the answer fits)
+ --   bots.set_primary(chatId)           a promise of { bot }
+ --   bots.edit(chatId, changes)         a promise; changes: any of name, title,
+ --                                      role, notifications, hidden, unread,
+@@ -55,13 +56,13 @@
+ local M = {}
+ 
+ export type Setup = "ask" | "done"
+-export type Bot = { chatId: string, name: string, title: string?, role: string, sectionId: string?, createdAt: number, shape: string?, color: string?, notifications: boolean, memoryFolder: string, primary: boolean?, description: string?, setup: Setup?, setupAnswer: string?, memoryAsk: boolean?, hidden: boolean?, unread: boolean? }
++export type Bot = { chatId: string, name: string, title: string?, role: string, sectionId: string?, createdAt: number, shape: string?, color: string?, notifications: boolean, memoryFolder: string, primary: boolean?, lastPrompt: string?, setup: Setup?, setupAnswer: string?, memoryAsk: boolean?, hidden: boolean?, unread: boolean? }
+ export type Section = { id: string, name: string }
+ export type TaskStatus = "queued" | "running" | "awaitingInput" | "completed" | "failed" | "cancelled"
+ export type Worker = { chat: string, title: string, status: TaskStatus, step: string?, result: string?, started: number, settled: number? }
+ export type MemoryStatus = { state: "off" | "creating" | "problem" | "connected", reason: string?, hint: string? }
+ export type Defaults = { harness: string?, model: string?, reasoning: string?, deviceId: string?, spaceId: string? }
+-export type Profile = { name: string, title: string, role: string, description: string, shape: string, color: string, primary: boolean? }
++export type Profile = { name: string, title: string, role: string, shape: string, color: string, primary: boolean? }
+ 
+ M.now = ui.state("bots", {} :: { Bot })
+ M.sections = ui.state("bots_sections", {} :: { Section })
+diff --git a/apps/zgx/ui/bots_stub.luau b/apps/zgx/ui/bots_stub.luau
+index de3f8968c8bac4f226e9f300169fb82beaeebc30..67afdbd6f3e8d22a01613f276c457bf8ac45e223 100644
+--- a/apps/zgx/ui/bots_stub.luau
++++ b/apps/zgx/ui/bots_stub.luau
+@@ -21,7 +21,7 @@ bots.listed:set(true)
+ 
+ local function add(chat_id: string, name: string, role: string, look: { [string]: any }?)
+ 	local all = table.clone(bots.now:peek())
+-	local bot = { chatId = chat_id, name = name, role = role, createdAt = #all + 1, title = look and look.title or "", notifications = true, memoryFolder = string.lower(name), shape = look and look.shape, color = look and look.color, description = look and look.description or "", setup = look and look.setup }
++	local bot = { chatId = chat_id, name = name, role = role, createdAt = #all + 1, title = look and look.title or "", notifications = true, memoryFolder = string.lower(name), shape = look and look.shape, color = look and look.color, setup = look and look.setup }
+ 	table.insert(all, bot)
+ 	bots.now:set(all)
+ 	return bot
+@@ -108,7 +108,7 @@ bots.check_pr = function(chat: string)
+ 	note(`check_pr:{chat}`)
+ end
+ bots.create = function(p: any): any
+-	note(`create:{p.name}|{p.title}|{p.role}|{p.shape}|{p.color}|{p.description}` .. (if p.primary then "|primary" else ""))
++	note(`create:{p.name}|{p.title}|{p.role}|{p.shape}|{p.color}` .. (if p.primary then "|primary" else ""))
+ 	local made_bot = table.clone(p)
+ 	made_bot.setup = "ask"
+ 	local bot = add("a3", p.name, p.role, made_bot)
+@@ -156,7 +156,7 @@ bots.answer_setup = function(chat_id: string, answer: string): any
+ 			local answered_bot = table.clone(bot)
+ 			answered_bot.setup = "done"
+ 			answered_bot.setupAnswer = answer
+-			answered_bot.description = answer
++			answered_bot.role = answer
+ 			answered_bot.memoryAsk = bots.memory:peek() == nil and not bots.memory_declined:peek()
+ 			all[i] = answered_bot
+ 		end
+diff --git a/apps/zgx/ui/screens/bots/dialog.luau b/apps/zgx/ui/screens/bots/dialog.luau
+index b10f903026e676a0e81e07eef12954bf4b70bc95..ddb10512cc997ecababf38ecba252a4118352ab9 100644
+--- a/apps/zgx/ui/screens/bots/dialog.luau
++++ b/apps/zgx/ui/screens/bots/dialog.luau
+@@ -224,8 +224,7 @@ local function create()
+ 		.create({
+ 			name = trimmed(name:get()),
+ 			title = "",
+-			role = "",
+-			description = description:get(),
++			role = description:get(),
+ 			shape = shape:get(),
+ 			color = color:get(),
+ 			primary = as_primary:get(),
+diff --git a/apps/zgx/ui/screens/bots/setup.luau b/apps/zgx/ui/screens/bots/setup.luau
+index 25ae9e87076b3689c14f8de0e3148fb0dbeb1db0..d25fbf5b7d9ce05bdd1372df81cfc41c23490319 100644
+--- a/apps/zgx/ui/screens/bots/setup.luau
++++ b/apps/zgx/ui/screens/bots/setup.luau
+@@ -1,5 +1,5 @@
+ -- A new bot's first chat, before anything is said in it: the bot greets
+--- you, asks what it should mainly do (your answer becomes its description)
++-- you, asks what it should mainly do
+ -- and, while no memory repo is set up, ends with the memory card.
+ --
+ --   setup.showing(chatId, messages)   whether the chat shows it
+diff --git a/apps/zgx/ui/screens/shell/sidebar.luau b/apps/zgx/ui/screens/shell/sidebar.luau
+index 164d84220ef92e307b9886eb25495d35091174e9..4252928f5b628b68dfb7f1bcd3769eb6a6ec6212 100644
+--- a/apps/zgx/ui/screens/shell/sidebar.luau
++++ b/apps/zgx/ui/screens/shell/sidebar.luau
+@@ -540,7 +540,7 @@ local shelf = ui.computed(function(): { any }
+ 	return out
+ end)
+ 
+-local function row_of(c: sessions.Chat, title: string?, star: string?, asked: { [string]: string }, names: { [string]: string }, character: Character.Look?, waiting: string?, pill: string?): ds.Session?
++local function row_of(c: sessions.Chat, title: string?, star: string?, asked: { [string]: string }, names: { [string]: string }, character: Character.Look?, waiting: string?, pill: string?, last_prompt: string?): ds.Session?
+ 	local status = ASKED[asked[c.id] or ""] or c.status
+ 	local held = held_below(c, asked)
+ 	if outranks(held, status) then
+@@ -572,7 +572,7 @@ local function row_of(c: sessions.Chat, title: string?, star: string?, asked: {
+ 		character = character,
+ 		waiting = waiting,
+ 		pill = pill,
+-		preview = if character then c.preview else nil,
++		preview = if not character then nil elseif status == "working" and last_prompt and last_prompt ~= "" then last_prompt else c.preview,
+ 	}) :: any
+ end
+ 
+@@ -624,7 +624,7 @@ local bot_groups = ui.computed(function(): { ds.SidebarBotGroup }
+ 			c = table.clone(c)
+ 			c.status = "done"
+ 		end
+-		local row = c and row_of(c, bot.name, if bot.primary then locale.s("bots.primary") else nil, asked, names, stable_look_of(bot), waiting[bot.chatId], bot.title)
++		local row = c and row_of(c, bot.name, if bot.primary then locale.s("bots.primary") else nil, asked, names, stable_look_of(bot), waiting[bot.chatId], bot.title, bot.lastPrompt)
+ 		if row then
+ 			table.insert((bot.sectionId and by_section[bot.sectionId] or unassigned).sessions, row)
+ 		end
+diff --git a/apps/zgx/ui/shell_fixture.luau b/apps/zgx/ui/shell_fixture.luau
+index db1b33818c39ebe9328979d4793f75faf22c233c..fb668ed505f8c4e19be88f586f3a4f656894f94d 100644
+--- a/apps/zgx/ui/shell_fixture.luau
++++ b/apps/zgx/ui/shell_fixture.luau
+@@ -1886,6 +1886,7 @@ ui.command { id = "fixture.bot_sidebar", title = "Fixture: the Bots side, tiles
+ 		bot("c7", "Docs", "writer", 7, "work", "green"),
+ 	}
+ 	all[1].primary = true
++	all[6].lastPrompt = "Deploy the staging fix and tell me"
+ 	bots.now:set(all)
+ 	local chats = {
+ 		{ id = "c1", title = "Atlas", preview = "Fix is in. Running the tests.", updated = now - 60 },
+@@ -1893,7 +1894,7 @@ ui.command { id = "fixture.bot_sidebar", title = "Fixture: the Bots side, tiles
+ 		{ id = "c3", title = "Lint", preview = "Approved.", updated = now - 3 * HOUR },
+ 		{ id = "c4", title = "Patchy", preview = "Rebuilt the nightly.", updated = now - 30 },
+ 		{ id = "c5", title = "Ame", preview = "v1.20.3 changelog drafted", updated = now - HOUR, status = "done" },
+-		{ id = "c6", title = "Relay", preview = "Deploy the staging fix and tell me", updated = now - 10, status = "working" },
++		{ id = "c6", title = "Relay", preview = "Running the deploy script", updated = now - 10, status = "working" },
+ 		{ id = "c7", title = "Docs", preview = "Updated the setup guide", updated = now - 2 * DAY },
+ 	}
+ 	for _, c in chats do
+diff --git a/apps/zgx/ui/tests/bot_setup.test.luau b/apps/zgx/ui/tests/bot_setup.test.luau
+index 6234d054f895978168f38592bb516c4ec69e4f8d..14eb86e126e4e3629325896b5664128e36fe5635 100644
+--- a/apps/zgx/ui/tests/bot_setup.test.luau
++++ b/apps/zgx/ui/tests/bot_setup.test.luau
+@@ -39,7 +39,7 @@ test("a new bot's first chat greets you by name and asks what it should mainly d
+ 	expect(app:has(in_setup('role:textbox "Something else…"'))).to_be(true)
+ end)
+ 
+-test("the answer, picked or typed, becomes the bot's description and the question is asked once", function()
++test("the answer, picked or typed, becomes the bot's role and the question is asked once", function()
+ 	local app = new_bot_chat("Nova")
+ 	answer_first_question(app)
+ 	expect(app:state("bots_calls")).to_contain("setup:a3:Code in my projects")
+diff --git a/apps/zgx/ui/tests/bots.test.luau b/apps/zgx/ui/tests/bots.test.luau
+index d16f7a3169e6f107bfb5ad322d77eb0b7b4c3302..f23ed3f6aff2e9f8b4308ba7f73ef12ca3bfac0b 100644
+--- a/apps/zgx/ui/tests/bots.test.luau
++++ b/apps/zgx/ui/tests/bots.test.luau
+@@ -91,7 +91,7 @@ test("New bot opens the page in the main area, in place of the old pop-up", func
+ 	expect(app:has(PAGE)).to_be(false)
+ end)
+ 
+-test("each suggestion fills the face and the name, and gives the bot its description", function()
++test("each suggestion fills the face and the name, and gives the bot its role", function()
+ 	for suggestion, want in
+ 		{
+ 			["Night Shift"] = { "Orange drop", "Works overnight and preps your morning digest" },
+@@ -108,7 +108,7 @@ test("each suggestion fills the face and the name, and gives the bot its descrip
+ 		app:frames(20)
+ 		local call = made(app)
+ 		expect(call[1]).to_be(suggestion)
+-		expect(call[6]).to_be(want[2])
++		expect(call[3]).to_be(want[2])
+ 	end
+ end)
+ 
+diff --git a/apps/zgx/ui/tests/bots_sidebar.test.luau b/apps/zgx/ui/tests/bots_sidebar.test.luau
+index 3f1fc496f9a5c8ce0b33dc2d91df3533f9580ade..b88e16b68e563268f70c1172a6c3abc5ad009139 100644
+--- a/apps/zgx/ui/tests/bots_sidebar.test.luau
++++ b/apps/zgx/ui/tests/bots_sidebar.test.luau
+@@ -127,6 +127,8 @@ test("a working bot has a green dot on its face and reads what you last told it"
+ 	side(app, "Bots")
+ 	expect(app:has(`{row("Relay")} >> .working-dot`)).to_be(true)
+ 	expect(at(shown(app:tree(row("Relay"))), "Deploy the staging fix and tell me") ~= nil).to_be(true)
++	expect(at(shown(app:tree(row("Relay"))), "Running the deploy script")).to_be_nil()
++	expect(at(shown(app:tree(row("Docs"))), "Updated the setup guide") ~= nil).to_be(true)
+ 	expect(app:has(`{row("Docs")} >> .working-dot`)).to_be(false)
+ end)
+ 
+diff --git a/crates/doc/src/registry/bots.rs b/crates/doc/src/registry/bots.rs
+index 5c10db4663eda612e9fb0a413b54db02d3dfe018..1168883ecbbc6992fd649e93c9c6f38a5eba5058 100644
+--- a/crates/doc/src/registry/bots.rs
++++ b/crates/doc/src/registry/bots.rs
+@@ -22,7 +22,7 @@ const ORDER: &str = "order";
+ const PRIMARY_BOT: &str = "primaryBot";
+ const CHAT_ID: &str = "chatId";
+ const MEMORY_FOLDER: &str = "memoryFolder";
+-const DESCRIPTION: &str = "description";
++const LAST_PROMPT: &str = "lastPrompt";
+ const SETUP: &str = "setup";
+ const SETUP_ANSWER: &str = "setupAnswer";
+ const MEMORY_ASK: &str = "memoryAsk";
+@@ -53,7 +53,8 @@ pub struct Bot {
+     pub memory_folder: String,
+     #[serde(default)]
+     pub primary: bool,
+-    pub description: String,
++    #[serde(default)]
++    pub last_prompt: String,
+     pub setup: Option<BotSetup>,
+     pub setup_answer: String,
+     pub memory_ask: bool,
+@@ -81,6 +82,7 @@ pub struct BotEdit<'a> {
+     pub notifications: Option<bool>,
+     pub hidden: Option<bool>,
+     pub unread: Option<bool>,
++    pub last_prompt: Option<&'a str>,
+ }
+ 
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+@@ -121,7 +123,7 @@ impl RegistryDoc {
+             created_at: number(row, CREATED_AT),
+             primary: primary == Some(row.id.as_str()),
+             memory_folder: Some(text(row, MEMORY_FOLDER)).filter(|folder| !folder.is_empty()).unwrap_or_else(|| row.id.clone()),
+-            description: text(row, DESCRIPTION),
++            last_prompt: text(row, LAST_PROMPT),
+             setup: row.fields.get(SETUP).cloned().and_then(|v| serde_json::from_value(v).ok()),
+             setup_answer: text(row, SETUP_ANSWER),
+             memory_ask: row.fields.get(MEMORY_ASK).and_then(Value::as_bool).unwrap_or(false),
+@@ -191,7 +193,6 @@ impl RegistryDoc {
+             (NOTIFICATIONS, json!(bot.notifications)),
+             (CREATED_AT, json!(bot.created_at)),
+             (MEMORY_FOLDER, json!(bot.memory_folder)),
+-            (DESCRIPTION, json!(bot.description)),
+         ]);
+         if let Some(setup) = bot.setup {
+             set.insert(SETUP.to_owned(), json!(setup));
+@@ -235,13 +236,22 @@ impl RegistryDoc {
+         self.enqueue_ops(vec![op]);
+     }
+ 
+-    pub fn finish_bot_setup(&mut self, chat_id: &str, answer: &str, memory_ask: bool) -> Result<(), String> {
+-        let set = fields([
+-            (DESCRIPTION, json!(answer)),
++    pub fn finish_bot_setup(
++        &mut self,
++        chat_id: &str,
++        answer: &str,
++        title: Option<&str>,
++        memory_ask: bool,
++    ) -> Result<(), String> {
++        let mut set = fields([
++            (ROLE, json!(answer)),
+             (SETUP, json!(BotSetup::Done)),
+             (SETUP_ANSWER, json!(answer)),
+             (MEMORY_ASK, json!(memory_ask)),
+         ]);
++        if let Some(title) = title {
++            set.insert(TITLE.to_owned(), json!(title));
++        }
+         self.write_bot(chat_id, OpKind::Update, set)
+     }
+ 
+@@ -259,6 +269,7 @@ impl RegistryDoc {
+             (NOTIFICATIONS, edit.notifications.map(|v| json!(v))),
+             (HIDDEN, edit.hidden.map(|v| json!(v))),
+             (UNREAD, edit.unread.map(|v| json!(v))),
++            (LAST_PROMPT, edit.last_prompt.map(|v| json!(v))),
+         ]
+         .into_iter()
+         .filter_map(|(field, value)| Some((field.to_owned(), value?)))
+@@ -336,7 +347,7 @@ mod tests {
+             created_at: 1,
+             memory_folder: chat_id.into(),
+             primary: false,
+-            description: String::new(),
++            last_prompt: String::new(),
+             setup: None,
+             setup_answer: String::new(),
+             memory_ask: false,
+diff --git a/crates/engine/src/bot_library.rs b/crates/engine/src/bot_library.rs
+index 9d670f4a3a7ff711d6d8d50296b53eb9a4a00ee8..cef2ca4ed23ad95ffa2547c718cb7060bb12d281 100644
+--- a/crates/engine/src/bot_library.rs
++++ b/crates/engine/src/bot_library.rs
+@@ -75,12 +75,7 @@ enum Handover {
+ }
+ 
+ fn handed_over(call: &ToolCall) -> Option<Handover> {
+-    let name = match call {
+-        ToolCall::Mcp { tool, .. } => tool,
+-        ToolCall::Unknown { name, .. } => name,
+-        _ => return None,
+-    };
+-    match name.rsplit("__").next()? {
++    match zeron_proto::delegation::card_tool(call)?.0 {
+         "share_file" => Some(Handover::File),
+         "share_page" => Some(Handover::Page),
+         _ => None,
+diff --git a/crates/engine/src/bot_memory.rs b/crates/engine/src/bot_memory.rs
+index 4f3779852109efb5a5bcb8908d87dbd207d6b870..4689aa6b059af714bca91b29f437bd48eb930a14 100644
+--- a/crates/engine/src/bot_memory.rs
++++ b/crates/engine/src/bot_memory.rs
+@@ -187,10 +187,10 @@ pub async fn instructions(workspace: &WorkspaceHost, chat_id: &str, root: &Path,
+         let checkout = root.join(chat_id);
+         let synced = match (checkout.join(".git").exists(), turn_running) {
+             (true, false) if !cloned_from(&checkout, &remote).await => match std::fs::remove_dir_all(&checkout) {
+-                Ok(()) => clone_checkout(&remote, &checkout, &bot).await,
++                Ok(()) => clone_for(&remote, &checkout, &bot).await,
+                 Err(err) => Err(err.to_string()),
+             },
+-            (false, _) => clone_checkout(&remote, &checkout, &bot).await,
++            (false, _) => clone_for(&remote, &checkout, &bot).await,
+             (true, false) => fast_forward_unless_diverged(&checkout).await,
+             (true, true) => Ok(()),
+         };
+@@ -236,18 +236,19 @@ fn index(path: &Path) -> String {
+     )
+ }
+ 
+-async fn clone_checkout(remote: &str, checkout: &Path, bot: &Bot) -> Result<(), String> {
++async fn clone_for(remote: &str, checkout: &Path, bot: &Bot) -> Result<(), String> {
++    let hooks = path_arg(&crate::bot_guard::hooks(checkout.parent().unwrap_or(checkout))?);
++    let email = format!("{}@bots.zeron.invalid", bot.memory_folder);
++    let config =
++        [("user.name", bot.name.as_str()), ("user.email", &email), ("pull.rebase", "true"), ("core.hooksPath", &hooks)];
++    clone_into(remote, checkout, &config).await
++}
++
++pub(crate) async fn clone_into(remote: &str, checkout: &Path, config: &[(&str, &str)]) -> Result<(), String> {
+     let parent = checkout.parent().unwrap_or(checkout);
+-    let hooks = path_arg(&crate::bot_guard::hooks(parent)?);
+     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+     git(parent, &["clone", "-q", remote, &path_arg(checkout)]).await?;
+-    let email = format!("{}@bots.zeron.invalid", bot.memory_folder);
+-    for (key, value) in [
+-        ("user.name", bot.name.as_str()),
+-        ("user.email", &email),
+-        ("pull.rebase", "true"),
+-        ("core.hooksPath", &hooks),
+-    ] {
++    for (key, value) in config {
+         git(checkout, &["config", key, value]).await?;
+     }
+     Ok(())
+diff --git a/crates/engine/src/bot_memory_tab.rs b/crates/engine/src/bot_memory_tab.rs
+index 2b8e086e63704103ceb7c63fc6443ced26bc9078..b38a86e31ca37fda108f598b9d8451bef69f4773 100644
+--- a/crates/engine/src/bot_memory_tab.rs
++++ b/crates/engine/src/bot_memory_tab.rs
+@@ -82,9 +82,7 @@ async fn up_to_date(remote: &str, checkout: &Path) -> Result<(), String> {
+         std::fs::remove_dir_all(checkout).map_err(|e| e.to_string())?;
+     }
+     if !checkout.join(".git").exists() {
+-        let parent = checkout.parent().unwrap_or(checkout);
+-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+-        git(parent, &["clone", "-q", remote, &checkout.display().to_string()]).await?;
++        crate::bot_memory::clone_into(remote, checkout, &[]).await?;
+         if git(checkout, &["config", "user.name"]).await.is_err() {
+             git(checkout, &["config", "user.name", "Owner"]).await?;
+             git(checkout, &["config", "user.email", "owner@bots.zeron.invalid"]).await?;
+diff --git a/crates/engine/src/bot_messages.rs b/crates/engine/src/bot_messages.rs
+index ceb73a0d734f02da069696ccd650476d5c4b2137..a2a47610f16d0fa9f86629361d68109cebdc8470 100644
+--- a/crates/engine/src/bot_messages.rs
++++ b/crates/engine/src/bot_messages.rs
+@@ -2,7 +2,7 @@ use serde::Deserialize;
+ use serde_json::{Value, json};
+ use zeron_doc::BotMessage;
+ use zeron_proto::bot_messages::{Heard, messages_in, with_messages};
+-use zeron_proto::chat_mentions::{chat_mention_links, chat_mention_prompt};
++use zeron_proto::chat_mentions::{chat_mention_links, chat_mention_prompt, split_chats};
+ use zeron_rpc::methods;
+ 
+ use crate::workspace_host::WorkspaceHost;
+@@ -82,8 +82,8 @@ pub struct Mention {
+ }
+ 
+ pub fn mention(workspace: &WorkspaceHost, chat_id: &str, prompt: &str) -> Option<Mention> {
+-    let words = messages_in(prompt).map_or(prompt, |(_, words)| words);
+-    let links = chat_mention_links(words);
++    let (words, _) = split_chats(messages_in(prompt).map_or(prompt, |(_, words)| words));
++    let links = chat_mention_links(&words);
+     if links.is_empty() {
+         return None;
+     }
+diff --git a/crates/engine/src/bots.rs b/crates/engine/src/bots.rs
+index c00d55a14a18ab64a5b30500148e7dee60e67126..a5468212bec40bc6694c9176bd42551a719b7330 100644
+--- a/crates/engine/src/bots.rs
++++ b/crates/engine/src/bots.rs
+@@ -33,8 +33,6 @@ struct Create {
+     role: String,
+     #[serde(default)]
+     title: String,
+-    #[serde(default)]
+-    description: String,
+     shape: Option<String>,
+     color: Option<String>,
+     device_id: Option<String>,
+@@ -182,7 +180,7 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+                 hidden: false,
+                 unread: false,
+                 memory_folder: crate::bot_memory::folder_for(name, &taken),
+-                description: create.description.trim().to_owned(),
++                last_prompt: String::new(),
+                 setup: Some(BotSetup::Ask),
+                 setup_answer: String::new(),
+                 memory_ask: false,
+@@ -227,7 +225,8 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+                 return Err("Say what the bot should mainly do".into());
+             }
+             let memory_ask = workspace.bot_memory_remote().is_none() && !workspace.bot_memory_declined();
+-            workspace.finish_bot_setup(&answer.chat_id, text, memory_ask)?;
++            let title = (bot.title.is_empty() && text.chars().count() <= MAX_TITLE_CHARS).then_some(text);
++            workspace.finish_bot_setup(&answer.chat_id, text, title, memory_ask)?;
+             Ok(json!({ "bot": workspace.bot(&answer.chat_id) }))
+         }
+         methods::FILE_BOT => {
+@@ -272,6 +271,7 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+                 notifications: edit.notifications,
+                 hidden: edit.hidden,
+                 unread: edit.unread,
++                last_prompt: None,
+             };
+             if let Some(device) = &edit.device_id {
+                 move_to(workspace, &edit.chat_id, device)?;
+@@ -386,10 +386,6 @@ pub fn instructions(workspace: &WorkspaceHost, chat_id: &str) -> Option<String>
+          Don't narrate each tool call, file read or command.",
+         bot.name
+     );
+-    if !bot.description.is_empty() {
+-        text.push_str("\n\nWhat the person mainly wants from you: ");
+-        text.push_str(&bot.description);
+-    }
+     if !bot.role.is_empty() {
+         text.push_str("\n\nYour role, as the person wrote it:\n\n");
+         text.push_str(&bot.role);
+diff --git a/crates/engine/src/cards.rs b/crates/engine/src/cards.rs
+index ccdc6b4af81a8b084d6456cc421a7698708e159f..8db3e2cd27bb49504f3bf006d53d0b75df112a4a 100644
+--- a/crates/engine/src/cards.rs
++++ b/crates/engine/src/cards.rs
+@@ -493,7 +493,12 @@ impl Cards {
+         let mut changed = self.inner.changed.subscribe();
+         loop {
+             let present: HashSet<String> = chats.borrow_and_update().iter().map(|c| c.id.clone()).collect();
+-            if lock(&self.inner.saved).cards.iter().any(|c| !present.contains(&c.chat_id)) {
++            let gone = {
++                let saved = lock(&self.inner.saved);
++                let rules = saved.always_allowed.iter().chain(&saved.denied).map(|r| &r.chat_id);
++                saved.cards.iter().map(|c| &c.chat_id).chain(rules).any(|chat| !present.contains(chat))
++            };
++            if gone {
+                 self.change(|saved| {
+                     saved.cards.retain(|c| present.contains(&c.chat_id));
+                     saved.always_allowed.retain(|a| present.contains(&a.chat_id));
+diff --git a/crates/engine/src/rpc.rs b/crates/engine/src/rpc.rs
+index d2c0e3b0e7c3fc32ad8cabdb8fa10aac4129d836..2f64070b0f932f28eebec2093a038fe95b3c5fcf 100644
+--- a/crates/engine/src/rpc.rs
++++ b/crates/engine/src/rpc.rs
+@@ -1107,8 +1107,6 @@ impl EngineRpc {
+         self
+     }
+ 
+-    /// Share the engine-wide routing state for terminals on other devices.
+-    /// The engine's agents' commands (one service per engine).
+     async fn delete_bot(&self, params: serde_json::Value) -> Result<serde_json::Value, RpcError> {
+         #[derive(serde::Deserialize)]
+         #[serde(rename_all = "camelCase")]
+@@ -1118,9 +1116,10 @@ impl EngineRpc {
+         let Named { chat_id } = parse_params(params)?;
+         crate::bots::refuse_delete(&self.workspace, &chat_id).map_err(RpcError::Failed)?;
+         let bot = self.workspace.bot(&chat_id).ok_or_else(|| RpcError::Failed("No such bot".into()))?;
++        let chats = self.workspace.read_chats().map_err(|e| RpcError::Failed(e.to_string()))?;
+         let root = self.repos.data_dir().join(crate::bot_memory::CHECKOUTS);
+         crate::bot_memory_tab::erase(&self.workspace, &root, &bot).await.map_err(RpcError::Failed)?;
+-        let workers = self.workspace.read_chats().unwrap_or_default().into_iter().filter(|chat| {
++        let workers = chats.into_iter().filter(|chat| {
+             chat.parent_chat_id.as_deref() == Some(chat_id.as_str()) && chat.child_kind == Some(zeron_proto::ChildKind::Subagent)
+         });
+         for worker in workers {
+diff --git a/crates/engine/src/scheduled.rs b/crates/engine/src/scheduled.rs
+index cd9d1e2e0cf9bee3fca69aca62e6b7ceb04dd3d7..cbcbc697af7c4c4beb278c3b6e37c11ae471e52f 100644
+--- a/crates/engine/src/scheduled.rs
++++ b/crates/engine/src/scheduled.rs
+@@ -607,7 +607,9 @@ impl Scheduler {
+                 });
+             }
+             (None, Some(_)) => {
+-                let _ = self.store.delete(memory_tidy::TASK_ID);
++                if let Err(error) = self.store.delete(memory_tidy::TASK_ID) {
++                    tracing::warn!(%error, "the memory tidy routine wasn't removed");
++                }
+             }
+             _ => {}
+         }
+diff --git a/crates/engine/src/sessions.rs b/crates/engine/src/sessions.rs
+index 5294c922db88b531470450748ecd881a1535e5f2..87bd55ad7758f829d14c1d1e97d3e77657336312 100644
+--- a/crates/engine/src/sessions.rs
++++ b/crates/engine/src/sessions.rs
+@@ -1780,7 +1780,7 @@ impl SessionsEngine {
+                     // "completed" flash on every remote send (2026-07-31).
+                     self.set_status(chat_id, SessionStatus::Working, false);
+                     if !quiet {
+-                        self.inner.note_message(chat_id, &request.prompt);
++                        self.inner.note_prompt(chat_id, &request.prompt);
+                     }
+                     return Ok(run_id);
+                 }
+@@ -1795,7 +1795,7 @@ impl SessionsEngine {
+                 };
+                 if !reclaimed {
+                     if !quiet {
+-                        self.inner.note_message(chat_id, &request.prompt);
++                        self.inner.note_prompt(chat_id, &request.prompt);
+                     }
+                     return Ok(run_id);
+                 }
+@@ -2064,7 +2064,7 @@ impl SessionsEngine {
+         // AFTER Working (same causal-order guarantee as the steer path): the
+         // lastMessageAt bump must never be observable ahead of the live run.
+         if !idle && !quiet {
+-            self.inner.note_message(chat_id, &request.prompt);
++            self.inner.note_prompt(chat_id, &request.prompt);
+         }
+         // Its divider shows at once (with the context it compacts), and the
+         // journal says what the turn was: a restart doesn't revive it. The
+@@ -2473,7 +2473,7 @@ impl SessionsEngine {
+             }
+             self.set_status(chat_id, SessionStatus::Working, false);
+             if !at_tool_boundary {
+-                self.inner.note_message(chat_id, prompt);
++                self.inner.note_prompt(chat_id, prompt);
+             }
+             return Ok(SteerOutcome::Accepted);
+         }
+@@ -2491,7 +2491,7 @@ impl SessionsEngine {
+             return Ok(SteerOutcome::NotSteerable);
+         }
+         if !at_tool_boundary {
+-            self.inner.note_message(chat_id, prompt);
++            self.inner.note_prompt(chat_id, prompt);
+         }
+         Ok(SteerOutcome::Accepted)
+     }
+@@ -4189,6 +4189,13 @@ impl Inner {
+         self.doc_host().and_then(|host| host.workspace().cloned())
+     }
+ 
++    fn note_prompt(&self, chat_id: &str, prompt: &str) {
++        self.note_message(chat_id, prompt);
++        if let Some(ws) = self.workspace() {
++            ws.note_bot_prompt(chat_id, prompt);
++        }
++    }
++
+     /// Sidebar freshness: push a message-persist preview into the chat's workspace row.
+     fn note_message(&self, chat_id: &str, text: &str) {
+         // (A wake is Zeron's, not a message anyone reads in a preview.)
+@@ -5541,8 +5548,12 @@ fn open_step(parts: &[MessagePart]) -> Option<zeron_proto::SessionStep> {
+     })
+ }
+ 
+-fn chat_work(doc: &SessionDoc, live_entry: &str, live: &[MessagePart]) -> Option<zeron_proto::ChatWork> {
+-    let entries = doc.read_entries_shared().unwrap_or_default();
++fn chat_work(
++    doc: &SessionDoc,
++    live_entry: &str,
++    live: &[MessagePart],
++) -> Result<Option<zeron_proto::ChatWork>, DocError> {
++    let entries = doc.read_entries_shared()?;
+     let written = entries
+         .iter()
+         .filter(|entry| entry.id != live_entry)
+@@ -5572,14 +5583,14 @@ fn chat_work(doc: &SessionDoc, live_entry: &str, live: &[MessagePart]) -> Option
+         }
+     }
+     if files.is_empty() && pr.is_none() {
+-        return None;
++        return Ok(None);
+     }
+-    Some(zeron_proto::ChatWork {
++    Ok(Some(zeron_proto::ChatWork {
+         files: u32::try_from(files.len()).unwrap_or(u32::MAX),
+         added: files.values().map(|f| f.0).sum(),
+         removed: files.values().map(|f| f.1).sum(),
+         pr,
+-    })
++    }))
+ }
+ 
+ fn opened_pr(output: &str) -> Option<zeron_proto::OpenedPr> {
+@@ -5708,7 +5719,7 @@ fn confirm_oldest_steer(
+         {
+             tracing::warn!(chat = %chat_id, error = %err, "a message the agent read didn't reach the transcript");
+         }
+-        inner.note_message(chat_id, &oldest.prompt);
++        inner.note_prompt(chat_id, &oldest.prompt);
+     }
+     lock(ledger).pop_front()
+ }
+@@ -6109,7 +6120,10 @@ async fn drive_run(
+             }
+         }
+     }
+-    inner.set_work(&chat_id, chat_work(doc_ref, "", &[]));
++    match chat_work(doc_ref, "", &[]) {
++        Ok(work) => inner.set_work(&chat_id, work),
++        Err(error) => tracing::warn!(chat = %chat_id, %error, "the chat's work wasn't read"),
++    }
+     let mut prepared_events = std::collections::VecDeque::new();
+     // The provider lost the conversation this run was meant to resume: carry
+     // the chat's prior transcript into the fresh session and note it.
+@@ -7737,7 +7751,10 @@ async fn drive_run(
+             // still in place and tested.
+             inner.set_step(&chat_id, open_step(&folded));
+             if matches!(event, AgentEvent::ToolResult { .. }) {
+-                inner.set_work(&chat_id, chat_work(doc_ref, &entry_id, &folded));
++                match chat_work(doc_ref, &entry_id, &folded) {
++                    Ok(work) => inner.set_work(&chat_id, work),
++                    Err(error) => tracing::warn!(chat = %chat_id, %error, "the chat's work wasn't read"),
++                }
+             }
+         }
+ 
+diff --git a/crates/engine/src/workspace_host.rs b/crates/engine/src/workspace_host.rs
+index b05f2af7f5e0bb652b92423dab28393bc88b0b36..add44cf52827ecb28b782b60bab1863925d7be78 100644
+--- a/crates/engine/src/workspace_host.rs
++++ b/crates/engine/src/workspace_host.rs
+@@ -1010,8 +1010,14 @@ impl WorkspaceHost {
+         self.mutate(|doc| doc.decline_bot_memory());
+     }
+ 
+-    pub fn finish_bot_setup(&self, chat_id: &str, answer: &str, memory_ask: bool) -> Result<(), String> {
+-        self.mutate(|doc| doc.finish_bot_setup(chat_id, answer, memory_ask))
++    pub fn finish_bot_setup(
++        &self,
++        chat_id: &str,
++        answer: &str,
++        title: Option<&str>,
++        memory_ask: bool,
++    ) -> Result<(), String> {
++        self.mutate(|doc| doc.finish_bot_setup(chat_id, answer, title, memory_ask))
+     }
+ 
+     pub fn change_sidebar_pin(
+@@ -1233,6 +1239,25 @@ impl WorkspaceHost {
+         }
+     }
+ 
++    pub fn note_bot_prompt(&self, chat_id: &str, prompt: &str) {
++        let not_the_person = zeron_proto::delegation::wake_notice(prompt).is_some()
++            || zeron_proto::scheduled::run_notice(prompt).is_some()
++            || zeron_proto::agent_messages::agent_message_sender(prompt).is_some();
++        if not_the_person || self.bot(chat_id).is_none() {
++            return;
++        }
++        let words = zeron_proto::bot_messages::messages_in(prompt).map_or(prompt, |(_, words)| words);
++        let (words, _) = zeron_proto::chat_mentions::split_chats(words);
++        let asked: String = zeron_proto::annotation::annotation_display(words.trim()).chars().take(120).collect();
++        if asked.is_empty() {
++            return;
++        }
++        let edit = zeron_doc::BotEdit { last_prompt: Some(&asked), ..Default::default() };
++        if let Err(err) = self.edit_bot(chat_id, &edit) {
++            tracing::warn!(chat = %chat_id, error = %err, "bot last-prompt write failed");
++        }
++    }
++
+     /// Resume continuity: stamp the chat row with the harness-native session id
+     /// of its latest run and the cwd it was created under. An empty `session_id`
+     /// tombstones the row ("do not resume" after a rejected resume). Best-effort:
+diff --git a/crates/engine/tests/bot_approvals.rs b/crates/engine/tests/bot_approvals.rs
+index c24ed749a670ed4a0a9e8c8fae26261a192cbbd5..eb43337d1af69e28f4c473c44d34ecc5d3aa08df 100644
+--- a/crates/engine/tests/bot_approvals.rs
++++ b/crates/engine/tests/bot_approvals.rs
+@@ -333,7 +333,6 @@ async fn a_card_raised_by_background_work_expires_and_the_bot_is_told_while_one_
+             tokio::time::sleep(Duration::from_millis(50)).await;
+         }
+     }
+-    tokio::time::sleep(Duration::from_millis(1600)).await;
+     assert_eq!(rig.card(&yours).await["state"], "open", "a card from the person's own turn never expires");
+     let told = rig.turn_with("expired").await;
+     assert!(told.contains("git push origin main"), "{told}");
+@@ -359,3 +358,27 @@ async fn a_new_message_closes_the_bots_open_approval_cards_as_skipped_and_tells_
+     assert!(told.ends_with("never mind, what's the status?"), "the person's words come last: {told}");
+     rig.core.sessions.shutdown().await;
+ }
++
++#[tokio::test]
++async fn deleting_a_bot_with_no_cards_removes_its_approval_rules() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path()).await;
++    let card = rig.say("push the fix").await["card_id"].clone();
++    rig.resolve(&card, "alwaysAllow").await;
++    rig.turn_with("every \"git push\" from now on").await;
++
++    let copy = rig.rpc(methods::DUPLICATE_BOT, json!({ "chatId": rig.atlas })).await.unwrap()["bot"]["chatId"].clone();
++    let copy = copy.as_str().unwrap().to_owned();
++    assert_eq!(rig.rules(Some(&copy)).await, [json!({ "chatId": copy, "key": "git push" })]);
++    let cards = rig.rpc(methods::LIST_CARDS, json!({ "chatId": copy })).await.unwrap();
++    assert_eq!(cards["cards"].as_array().map(Vec::len), Some(0), "a fresh copy has no cards");
++
++    rig.rpc(methods::DELETE_BOT, json!({ "chatId": copy })).await.unwrap();
++    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
++    while !rig.rules(Some(&copy)).await.is_empty() {
++        assert!(tokio::time::Instant::now() < deadline, "the deleted copy's rules stayed: {:?}", rig.rules(None).await);
++        tokio::time::sleep(Duration::from_millis(20)).await;
++    }
++    assert_eq!(rig.rules(None).await, [json!({ "chatId": rig.atlas, "key": "git push" })], "Atlas keeps its own");
++    rig.core.sessions.shutdown().await;
++}
+diff --git a/crates/engine/tests/bot_messages.rs b/crates/engine/tests/bot_messages.rs
+index 515e43ffe03ce8c593e5314d6332e76727cfce61..3e0f83383c275129b0a6c5de58a7cf855358305f 100644
+--- a/crates/engine/tests/bot_messages.rs
++++ b/crates/engine/tests/bot_messages.rs
+@@ -12,7 +12,7 @@ use zeron_engine::{EngineCore, HarnessRegistry};
+ use zeron_harness::{Harness, HarnessError, RunControls};
+ use zeron_mcp::{Origin, Tools, Zeron};
+ use zeron_proto::bot_messages::{Heard, messages_in};
+-use zeron_proto::chat_mentions::chat_mention_link;
++use zeron_proto::chat_mentions::{CHATS_HEADER, chat_mention_link};
+ use zeron_proto::{
+     AccessMode, AgentEvent, ChatConfig, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SandboxLevel, SessionStatus,
+     SteeringMode,
+@@ -312,3 +312,53 @@ async fn an_at_mention_from_a_normal_chat_reaches_the_bot_naming_that_chat() {
+     assert_eq!(thread["messages"].as_array().map(Vec::len), Some(1));
+     rig.core.sessions.shutdown().await;
+ }
++
++#[tokio::test]
++async fn attaching_a_bot_chat_messages_nobody_while_an_at_mention_still_does() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    rig.core.sessions.serve_mcp_endpoint(rig.core.rpc_service()).await.unwrap();
++    let atlas = rig.bot("Atlas").await;
++    let scout = rig.bot("Scout").await;
++    let notes = rig.chat("Release notes");
++    let mentioned = chat_mention_link(&atlas, "@Atlas").unwrap();
++    let attached = chat_mention_link(&scout, "Scout").unwrap();
++
++    rig.send(&notes, &format!("{mentioned} compare with this\n\n{CHATS_HEADER}\n- {attached}"));
++    rig.agent_sent(&notes, "compare with this").await;
++
++    let heard = rig.request_to(&atlas).await;
++    let head = heard.find("[Zeron bot messages ").unwrap_or_else(|| panic!("not a bot message: {heard}"));
++    let (messages, _) = messages_in(&heard[head..]).unwrap();
++    assert_eq!(messages.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["@Atlas compare with this"]);
++    assert!(rig.core.sessions.last_request(&scout).is_none(), "an attached bot chat is not messaged");
++    let thread = rig.rpc(methods::BOT_THREAD, json!({ "chatId": scout, "with": notes })).await.unwrap();
++    assert_eq!(thread["messages"].as_array().map(Vec::len), Some(0));
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn a_bot_keeps_what_the_person_last_asked_it_apart_from_what_bots_sent_it() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.bot("Atlas").await;
++    let scout = rig.bot("Scout").await;
++    let last_prompt = || async {
++        let listing = rig.rpc(methods::LIST_BOTS, json!({})).await.unwrap();
++        let bot = listing["bots"].as_array().unwrap().iter().find(|bot| bot["chatId"] == scout).cloned().unwrap();
++        bot["lastPrompt"].as_str().unwrap_or_default().to_owned()
++    };
++
++    rig.prompt_after_sending(&scout, "check the release notes").await;
++    assert_eq!(last_prompt().await, "check the release notes");
++
++    rig.message(&atlas, "Scout", "Anything upstream?", true).await;
++    rig.agent_sent(&scout, "Anything upstream?").await;
++    assert_eq!(last_prompt().await, "check the release notes", "a bot's message isn't the person's");
++
++    rig.message(&atlas, "Scout", "FYI: 0056 is rebased.", false).await;
++    let next = rig.prompt_after_sending(&scout, "what's new?").await;
++    assert!(next.contains("FYI: 0056 is rebased."), "{next}");
++    assert_eq!(last_prompt().await, "what's new?", "only the person's words, without the held messages");
++    rig.core.sessions.shutdown().await;
++}
+diff --git a/crates/engine/tests/bot_setup.rs b/crates/engine/tests/bot_setup.rs
+index 259b9a0a34a34b74d0fca2d815fbd96f29cb7195..00f3444a93a107a1e392c4c244a6d2046044e4d1 100644
+--- a/crates/engine/tests/bot_setup.rs
++++ b/crates/engine/tests/bot_setup.rs
+@@ -233,30 +233,45 @@ impl Rig {
+ }
+ 
+ #[tokio::test]
+-async fn a_new_bot_asks_its_setup_question_once_and_the_answer_becomes_its_description() {
++async fn a_new_bot_asks_its_setup_question_once_and_the_answer_becomes_its_role_and_title() {
+     let dir = tempfile::tempdir().unwrap();
+     let rig = Rig::new(dir.path());
+-    let made = rig
+-        .rpc(methods::CREATE_BOT, json!({ "name": "Nova", "role": "", "description": "Works overnight" }))
+-        .await
+-        .unwrap();
++    let made = rig.rpc(methods::CREATE_BOT, json!({ "name": "Nova", "role": "Works overnight" })).await.unwrap();
+     let nova = made["bot"]["chatId"].as_str().unwrap().to_owned();
+     let bot = rig.listed(&nova).await;
+-    assert_eq!((bot["setup"].as_str(), bot["description"].as_str()), (Some("ask"), Some("Works overnight")));
++    assert_eq!((bot["setup"].as_str(), bot["role"].as_str(), bot["title"].as_str()), (Some("ask"), Some("Works overnight"), Some("")));
+ 
+     assert!(rig.answer(&nova, "  ").await.is_err(), "an empty answer is refused");
+     assert_eq!(rig.answer("not-a-bot", "Code").await.unwrap_err(), "No such bot");
+     rig.answer(&nova, " Code in my projects ").await.unwrap();
+     let bot = rig.listed(&nova).await;
+-    assert_eq!(bot["description"], "Code in my projects");
++    assert_eq!((bot["role"].as_str(), bot["title"].as_str()), (Some("Code in my projects"), Some("Code in my projects")));
+     assert_eq!(bot["setupAnswer"], "Code in my projects");
+     assert_eq!(bot["setup"], "done");
+     let again = rig.answer(&nova, "Review and test").await.unwrap_err();
+     assert!(again.contains("already been set up"), "{again}");
+-    assert_eq!(rig.listed(&nova).await["description"], "Code in my projects");
++    assert_eq!(rig.listed(&nova).await["role"], "Code in my projects");
+ 
+     let instructions = rig.turn(&nova, "hello").await.instructions.unwrap();
+-    assert!(instructions.contains("What the person mainly wants from you: Code in my projects"), "{instructions}");
++    assert!(instructions.contains("Your role, as the person wrote it:\n\nCode in my projects"), "{instructions}");
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn a_setup_answer_keeps_a_title_already_given_and_is_no_title_when_too_long() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let titled = rig.rpc(methods::CREATE_BOT, json!({ "name": "Ada", "role": "", "title": "Releases" })).await.unwrap();
++    let ada = titled["bot"]["chatId"].as_str().unwrap().to_owned();
++    rig.answer(&ada, "Keep things running").await.unwrap();
++    let bot = rig.listed(&ada).await;
++    assert_eq!((bot["role"].as_str(), bot["title"].as_str()), (Some("Keep things running"), Some("Releases")));
++
++    let nova = rig.create_bot("Nova").await;
++    let long = "Sort every new issue by area and ping its owner";
++    rig.answer(&nova, long).await.unwrap();
++    let bot = rig.listed(&nova).await;
++    assert_eq!((bot["role"].as_str(), bot["title"].as_str()), (Some(long), Some("")));
+     rig.core.sessions.shutdown().await;
+ }
+ 
+diff --git a/crates/engine/tests/pr_status.rs b/crates/engine/tests/pr_status.rs
+index 32434a5035b07e2f572657f83a3c5d57f776e7f4..0401b4f1d497225b7fe22e16609857985fe17fa9 100644
+--- a/crates/engine/tests/pr_status.rs
++++ b/crates/engine/tests/pr_status.rs
+@@ -155,12 +155,17 @@ impl Rig {
+         let mut rig = Self { core, prompts, bot: String::new(), folder, _tmp: tmp };
+         let created = rig.rpc(methods::CREATE_BOT, json!({ "name": "Atlas", "role": "Ship fixes." })).await.unwrap();
+         rig.bot = created["bot"]["chatId"].as_str().unwrap().to_owned();
+-        rig.core
++        rig.worker(WORKER, &rig.folder);
++        rig
++    }
++
++    fn worker(&self, id: &str, folder: &Path) {
++        self.core
+             .workspace
+             .create_chat_hosted(
+-                WORKER,
++                id,
+                 None,
+-                Some(&rig.core.device_id),
++                Some(&self.core.device_id),
+                 None,
+                 Some(ChatConfig {
+                     harness: HarnessId::Mock,
+@@ -171,12 +176,11 @@ impl Rig {
+                     access: AccessMode::FullAccess,
+                     plan: false,
+                 }),
+-                Some(rig.folder.display().to_string()),
+-                Some(rig.bot.clone()),
++                Some(folder.display().to_string()),
++                Some(self.bot.clone()),
+                 Some(ChildKind::Side),
+             )
+             .unwrap();
+-        rig
+     }
+ 
+     async fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
+@@ -200,7 +204,7 @@ impl Rig {
+     }
+ 
+     fn gh_calls(&self) -> usize {
+-        std::fs::read_to_string(self.folder.join("gh.log")).map_or(0, |log| log.lines().count())
++        gh_calls_in(&self.folder)
+     }
+ 
+     fn synced_pr(&self) -> Option<OpenedPr> {
+@@ -243,6 +247,10 @@ impl Rig {
+     }
+ }
+ 
++fn gh_calls_in(folder: &Path) -> usize {
++    std::fs::read_to_string(folder.join("gh.log")).map_or(0, |log| log.lines().count())
++}
++
+ fn view(state: &str, draft: bool, review: &str) -> Option<Value> {
+     Some(json!({ "state": state, "isDraft": draft, "reviewDecision": review }))
+ }
+@@ -294,7 +302,12 @@ async fn an_open_pull_request_is_checked_every_so_often_and_never_again_once_clo
+     rig.github_says(view("CLOSED", false, ""));
+     rig.until("a later check sees it closed", |r| r.state().0 == Some(PrState::Closed)).await;
+     let calls = rig.gh_calls();
+-    tokio::time::sleep(Duration::from_millis(1500)).await;
++    let other = rig.folder.with_file_name("other-checkout");
++    std::fs::create_dir_all(&other).unwrap();
++    std::fs::write(other.join("pr.json"), view("OPEN", false, "").unwrap().to_string()).unwrap();
++    rig.worker("worker-other", &other);
++    rig.send("worker-other", OPEN_A_PR);
++    rig.until("another open pull request is checked a few times", |_| gh_calls_in(&other) >= 3).await;
+     rig.check_now().await;
+     assert_eq!(rig.gh_calls(), calls, "a closed pull request is never checked again");
+     assert_eq!(rig.state().0, Some(PrState::Closed));
+@@ -329,7 +342,6 @@ async fn the_bot_hears_once_on_its_next_turn_that_its_worker_s_pull_request_was_
+     rig.github_says(view("MERGED", false, ""));
+     rig.check_now().await;
+     rig.check_now().await;
+-    tokio::time::sleep(Duration::from_millis(300)).await;
+     assert!(rig.prompts_besides_opening_the_pr().is_empty(), "the note waits for the bot's next turn");
+ 
+     rig.send(&rig.bot, "what's next?");
+diff --git a/crates/engine/tests/routine_events.rs b/crates/engine/tests/routine_events.rs
+index 9dd3ba92ba12d369e43ffe8a2b25e627e1234699..355d58714f2a9d6ea5947176fe62bc9d0ca5c35f 100644
+--- a/crates/engine/tests/routine_events.rs
++++ b/crates/engine/tests/routine_events.rs
+@@ -230,8 +230,6 @@ impl Rig {
+     }
+ }
+ 
+-const QUIET_SPELL: Duration = Duration::from_millis(600);
+-
+ #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+ async fn each_chat_event_fires_once_and_wakes_the_bot_with_a_notice_naming_the_chat() {
+     let dir = tempfile::tempdir().unwrap();
+@@ -260,32 +258,35 @@ async fn each_chat_event_fires_once_and_wakes_the_bot_with_a_notice_naming_the_c
+     assert_eq!(routine.next_run_at, None, "an event routine has no clock time");
+ 
+     rig.send("login", "hello");
+-    rig.until("the bot woken", |r| r.run_bodies_in(&atlas).len() == 1 && r.settled(&atlas, &routine.id)).await;
+-    tokio::time::sleep(QUIET_SPELL).await;
++    rig.until("the bot woken", |r| r.run_bodies_in(&atlas).len() >= 1 && r.settled(&atlas, &routine.id)).await;
+     let runs = rig.run_bodies_in(&atlas);
+     assert_eq!(runs.len(), 1, "{runs:#?}");
+     assert!(runs[0].contains("Fix login") && runs[0].contains("finished"), "{}", runs[0]);
+     assert!(runs[0].contains("Look at what happened"), "{}", runs[0]);
+ 
+     rig.send("docs", "fail the build");
+-    rig.until("the bot woken", |r| r.run_bodies_in(&atlas).len() == 2 && r.settled(&atlas, &routine.id)).await;
+-    tokio::time::sleep(QUIET_SPELL).await;
++    rig.until("the bot woken", |r| r.run_bodies_in(&atlas).len() >= 2 && r.settled(&atlas, &routine.id)).await;
+     let runs = rig.run_bodies_in(&atlas);
+     assert_eq!(runs.len(), 2, "{runs:#?}");
+     assert!(runs[1].contains("Write docs") && runs[1].contains("error"), "{}", runs[1]);
+ 
+     rig.send("login", "ask which branch");
+-    rig.until("the bot woken", |r| r.run_bodies_in(&atlas).len() == 3 && r.settled(&atlas, &routine.id)).await;
+-    tokio::time::sleep(QUIET_SPELL).await;
++    rig.until("the bot woken", |r| r.run_bodies_in(&atlas).len() >= 3 && r.settled(&atlas, &routine.id)).await;
+     let runs = rig.run_bodies_in(&atlas);
+     assert_eq!(runs.len(), 3, "{runs:#?}");
+     assert!(runs[2].contains("Fix login") && runs[2].contains("waiting"), "{}", runs[2]);
+ 
+     assert!(rig.ledger.prompts.lock().unwrap().iter().filter(|p| run_notice(p).is_some()).count() >= 3);
+     rig.answer("login").await;
+-    rig.until("the answered turn's event", |r| r.run_bodies_in(&atlas).len() == 4 && r.settled(&atlas, &routine.id)).await;
+-    tokio::time::sleep(QUIET_SPELL).await;
+-    assert_eq!(rig.run_bodies_in(&atlas).len(), 4);
++    rig.until("the answered turn's event", |r| r.run_bodies_in(&atlas).len() >= 4 && r.settled(&atlas, &routine.id)).await;
++    let runs = rig.run_bodies_in(&atlas);
++    assert!(runs[3].contains("Fix login") && runs[3].contains("finished"), "{}", runs[3]);
++
++    rig.send("docs", "hello");
++    rig.until("the next event's run", |r| r.run_bodies_in(&atlas).len() >= 5 && r.settled(&atlas, &routine.id)).await;
++    let runs = rig.run_bodies_in(&atlas);
++    assert_eq!(runs.len(), 5, "{runs:#?}");
++    assert!(runs[4].contains("Write docs") && runs[4].contains("finished"), "{}", runs[4]);
+     let task = rig.core.scheduler.store.tasks().into_iter().find(|t| t.id == routine.id).unwrap();
+     assert!(task.runs.iter().all(|r| r.status == RunStatus::Completed), "{:#?}", task.runs);
+     rig.core.sessions.shutdown().await;
+@@ -318,14 +319,18 @@ async fn events_outside_the_chosen_chats_projects_and_events_do_not_fire() {
+     rig.send("login", "fail now");
+     rig.send(&atlas, "hello from the person");
+     rig.until("the turns over", |r| ["other", "app", "login"].iter().all(|c| r.turn_over(c)) && r.idle(&atlas)).await;
+-    tokio::time::sleep(QUIET_SPELL).await;
+     assert!(rig.run_bodies_in(&atlas).is_empty(), "{:#?}", rig.run_bodies_in(&atlas));
+ 
+     rig.send("docs", "hello");
+-    rig.until("the bot woken", |r| r.run_bodies_in(&atlas).len() == 1 && r.settled(&atlas, &routine.id)).await;
+-    tokio::time::sleep(QUIET_SPELL).await;
++    rig.until("the bot woken", |r| r.run_bodies_in(&atlas).len() >= 1 && r.settled(&atlas, &routine.id)).await;
+     let runs = rig.run_bodies_in(&atlas);
+-    assert_eq!(runs.len(), 1, "the bot's own turn after the run fires nothing: {runs:#?}");
++    assert_eq!(runs.len(), 1, "{runs:#?}");
+     assert!(runs[0].contains("Write docs"), "{}", runs[0]);
++
++    rig.send("docs", "hello again");
++    rig.until("the next event's run", |r| r.run_bodies_in(&atlas).len() >= 2 && r.settled(&atlas, &routine.id)).await;
++    let runs = rig.run_bodies_in(&atlas);
++    assert_eq!(runs.len(), 2, "the bot's own turn after the run fires nothing: {runs:#?}");
++    assert!(runs[1].contains("Write docs"), "{}", runs[1]);
+     rig.core.sessions.shutdown().await;
+ }
+diff --git a/crates/engine/tests/script_watch.rs b/crates/engine/tests/script_watch.rs
+index 055c75a131de09db0303fa054158c61a7e13dc88..08b052da7385583aeec8269bb3cd414514e0cc51 100644
+--- a/crates/engine/tests/script_watch.rs
++++ b/crates/engine/tests/script_watch.rs
+@@ -205,14 +205,13 @@ async fn a_failing_command_is_reported_to_the_bot_once_and_checked_again_only_at
+     assert!(reported[0].contains("check the disk") && reported[0].contains("no such disk"), "{}", reported[0]);
+     assert!(reported[0].contains('3'), "the exit code is told: {}", reported[0]);
+ 
+-    tokio::time::sleep(Duration::from_millis(800)).await;
+     let tries_now = || std::fs::read_to_string(&tries).unwrap().lines().count();
+     assert_eq!(tries_now(), 1, "not retried before its next time");
+     assert!(rig.task(&watch.id).next_run_at.unwrap() > now_ms() + 4 * 60_000);
+ 
+     rig.check_now(&watch.id).await;
+-    tokio::time::sleep(Duration::from_millis(800)).await;
+     assert_eq!(tries_now(), 2, "a failure that stays the same isn't retried before its next time either");
++    assert!(rig.task(&watch.id).next_run_at.unwrap() > now_ms() + 4 * 60_000);
+     assert_eq!(rig.runs_sent(&watch.id).len(), 1, "the same failure isn't reported again");
+     rig.core.sessions.shutdown().await;
+ }
+diff --git a/crates/engine/tests/worker_reports.rs b/crates/engine/tests/worker_reports.rs
+index f40a63fe4cae354fab7177166c1c09addd3ab31e..86f732f65f6e8d553e8bab82bd82adfa802dcefa 100644
+--- a/crates/engine/tests/worker_reports.rs
++++ b/crates/engine/tests/worker_reports.rs
+@@ -224,7 +224,8 @@ impl Rig {
+     }
+ 
+     async fn hand_out_and_wait(&self, workers: &[&str]) {
+-        self.send(&self.bot, HarnessId::Mock, &hold("bot"));
++        let gate = format!("bot handing out {}", workers.join(" "));
++        self.send(&self.bot, HarnessId::Mock, &hold(&gate));
+         self.until("the bot works", |r| r.row().is_some_and(|row| row.status == SessionStatus::Working)).await;
+         for worker in workers {
+             self.core
+@@ -254,7 +255,7 @@ impl Rig {
+             workers.iter().all(|w| r.core.sessions.session_status(w).is_some_and(|s| s.status == SessionStatus::Working))
+         })
+         .await;
+-        self.stage.open("bot");
++        self.stage.open(&gate);
+         self.waits().await;
+     }
+ 
+@@ -307,8 +308,12 @@ impl Rig {
+         }
+     }
+ 
+-    async fn past_every_wake_timer(&self) {
+-        tokio::time::sleep(TIMING.coalesce + 4 * TIMING.tick).await;
++    async fn woken_by_a_later_message(&self, worker: &str) -> Vec<(WakeNotice, String)> {
++        self.report(worker, "message", "Checking in").await.unwrap();
++        self.until("the later message wakes the bot", |r| r.wakes().iter().any(|(_, body)| body.contains("Checking in")))
++            .await;
++        self.until("the bot's wake turn ends", |r| r.row().is_some_and(|row| row.status == SessionStatus::Idle)).await;
++        self.wakes()
+     }
+ }
+ 
+@@ -322,9 +327,11 @@ async fn progress_is_the_workers_current_step_and_never_wakes_the_bot() {
+     rig.until("the step shows", |r| r.step_of("tests").as_deref() == Some("Reading the failing logs")).await;
+     rig.report("tests", "progress", "Running cargo test").await.unwrap();
+     rig.until("the latest step shows", |r| r.step_of("tests").as_deref() == Some("Running cargo test")).await;
+-    rig.past_every_wake_timer().await;
++    let wakes = rig.woken_by_a_later_message("docs").await;
+ 
+-    assert!(rig.wakes().is_empty(), "progress woke the bot: {:?}", rig.wakes());
++    assert_eq!(wakes.len(), 1, "progress woke the bot: {wakes:#?}");
++    assert_eq!(wakes[0].0.tasks.len(), 1, "progress woke the bot: {wakes:#?}");
++    assert_eq!(wakes[0].0.tasks[0].chat_id, "docs");
+     let row = rig.row().unwrap();
+     assert_eq!(row.status, SessionStatus::Idle);
+     assert_eq!(rig.step_of("docs"), None, "only the worker that reported has a step");
+@@ -353,17 +360,19 @@ async fn blocked_message_done_and_failed_each_wake_the_bot_once_with_the_report(
+         ["tests", "docs"].iter().all(|w| r.core.sessions.session_status(w).is_some_and(|s| s.status == SessionStatus::Idle))
+     })
+     .await;
+-    rig.past_every_wake_timer().await;
++    let row = rig.row().unwrap();
++    assert!(row.waiting.is_none(), "done and failed end what the bot waits on: {row:?}");
++    rig.hand_out_and_wait(&["lint"]).await;
++    let wakes = rig.woken_by_a_later_message("lint").await;
+ 
+-    let wakes = rig.wakes();
+-    assert_eq!(wakes.len(), reports.len(), "one wake per report, none after: {wakes:#?}");
++    assert_eq!(wakes.len(), reports.len() + 1, "one wake per report, none after: {wakes:#?}");
++    assert_eq!(wakes[reports.len()].0.tasks.len(), 1, "{wakes:#?}");
++    assert_eq!(wakes[reports.len()].0.tasks[0].chat_id, "lint");
+     for ((notice, body), (worker, kind, text)) in wakes.iter().zip(reports) {
+         assert!(body.contains(text), "the {kind} wake lacks its report: {body}");
+         assert_eq!(notice.tasks.len(), 1, "{kind}");
+         assert_eq!(notice.tasks[0].chat_id, worker, "{kind}");
+     }
+-    let row = rig.row().unwrap();
+-    assert!(row.waiting.is_none(), "done and failed end what the bot waits on: {row:?}");
+     rig.core.shutdown().await;
+ }
+ 
+diff --git a/crates/mcp/src/tools.rs b/crates/mcp/src/tools.rs
+index 79dca431822edea6dd818d06838f051913f82780..7ea2d6d4e0328aaa101988befb188546d2cb391a 100644
+--- a/crates/mcp/src/tools.rs
++++ b/crates/mcp/src/tools.rs
+@@ -971,7 +971,7 @@ impl Tools {
+         let result = Box::pin(self.dispatch(name, args.clone())).await?;
+         let note = json!({ "chatId": chat, "tool": name, "input": args, "result": result });
+         if let Err(error) = self.zeron.call(methods::NOTE_CARD_RESULT, note).await {
+-            tracing::debug!(%error, tool = name, "the engine wasn't told what a card's call returned");
++            tracing::warn!(%error, tool = name, "the engine wasn't told what a card's call returned");
+         }
+         Ok(result)
+     }
+diff --git a/crates/mcp/src/tools/bots.rs b/crates/mcp/src/tools/bots.rs
+index dc2040528874edc85792ad507b6f54e453ba3e64..38c1aefc284adbbd7b359e9bcae8053970df3e52 100644
+--- a/crates/mcp/src/tools/bots.rs
++++ b/crates/mcp/src/tools/bots.rs
+@@ -56,7 +56,10 @@ impl Tools {
+     }
+ 
+     async fn wake_bot(&self, sent: &Value) -> anyhow::Result<()> {
+-        let chat = self.zeron.resolve_chat(sent["to"]["chatId"].as_str().unwrap_or_default()).await?;
++        let field = |path: &str| {
++            sent.pointer(path).and_then(Value::as_str).ok_or_else(|| anyhow::anyhow!("MessageBot reply has no {path}"))
++        };
++        let chat = self.zeron.resolve_chat(field("/to/chatId")?).await?;
+         let (spaces, sessions) = tokio::try_join!(self.zeron.spaces(), self.zeron.sessions())?;
+         let harnesses =
+             if chat.config.is_some() { Vec::new() } else { self.zeron.harnesses_on(Some(&chat.device_id)).await? };
+@@ -66,8 +69,8 @@ impl Tools {
+             Some(SessionStatus::AwaitingInput) => "queue",
+             _ => "auto",
+         };
+-        let prompt = sent["prompt"].as_str().unwrap_or_default().to_owned();
+-        let id = sent["message"]["id"].as_str().unwrap_or_default().to_owned();
++        let prompt = field("/prompt")?.to_owned();
++        let id = field("/message/id")?.to_owned();
+         self.deliver(&chat, space, &harnesses, session.as_ref(), prompt, mode, id).await?;
+         Ok(())
+     }
+diff --git a/crates/proto/src/chat_mentions.rs b/crates/proto/src/chat_mentions.rs
+index 687cf65836b57d7d953b0bb4f1c0311a9b84cb00..14fd0edf301e3e411fa3f911ae4af2117f5ae4c4 100644
+--- a/crates/proto/src/chat_mentions.rs
++++ b/crates/proto/src/chat_mentions.rs
+@@ -92,6 +92,54 @@ pub fn chat_mention_links(text: &str) -> Vec<ChatMentionLink> {
+     links
+ }
+ 
++/// The header of the block a composer adds after the words for the chats
++/// attached to a prompt, each line `- [title](zeron-chat:id)`.
++pub const CHATS_HEADER: &str = "Chats attached:";
++
++/// A trailing block under `header` of `- …` bullets (continued in two):
++/// the words before it and each bullet's text, joined with its continuation.
++pub fn split_block(words: &str, header: &str) -> (String, Vec<String>) {
++    let marker = format!("\n\n{header}\n");
++    let start = format!("{header}\n");
++    let (head, block) = if let Some(at) = words.rfind(&marker) {
++        (&words[..at], &words[at + marker.len()..])
++    } else if let Some(rest) = words.strip_prefix(&start) {
++        ("", rest)
++    } else {
++        return (words.to_owned(), Vec::new());
++    };
++    if block.is_empty() || !block.lines().all(|l| l.starts_with("- ") || l.starts_with("  ")) {
++        return (words.to_owned(), Vec::new());
++    }
++    let mut out: Vec<String> = Vec::new();
++    for line in block.lines() {
++        if let Some(bullet) = line.strip_prefix("- ") {
++            out.push(bullet.to_owned());
++        } else if let (Some(more), Some(last)) = (line.strip_prefix("  "), out.last_mut()) {
++            last.push('\n');
++            last.push_str(more);
++        }
++    }
++    (head.to_owned(), out)
++}
++
++/// A prompt's words apart from the chats attached to it (each its title and
++/// id): only a whole trailing block of chat links, each line one link alone.
++pub fn split_chats(words: &str) -> (String, Vec<(String, String)>) {
++    let (head, bullets) = split_block(words, CHATS_HEADER);
++    if bullets.is_empty() {
++        return (words.to_owned(), Vec::new());
++    }
++    let mut chats = Vec::new();
++    for bullet in &bullets {
++        match chat_mention_links(bullet).as_slice() {
++            [link] if link.range == (0..bullet.len()) => chats.push((link.title.clone(), link.chat_id.clone())),
++            _ => return (words.to_owned(), Vec::new()),
++        }
++    }
++    (head, chats)
++}
++
+ /// Replace each chat chip with text any agent can act on. The durable
+ /// transcript keeps the chip; only outgoing text changes.
+ pub fn chat_mention_prompt(text: &str) -> String {
+@@ -150,4 +198,25 @@ mod tests {
+         }
+         assert_eq!(chat_mention_links("[](zeron-chat:a1)").len(), 0);
+     }
++
++    #[test]
++    fn attached_chats_split_off_and_mentioned_ones_stay_in_the_words() {
++        let block = format!("{CHATS_HEADER}\n- [Fix the build](zeron-chat:c1)\n- [Write \\[docs\\]](zeron-chat:c2)");
++        let (words, chats) = split_chats(&format!("look at these\n\n{block}"));
++        assert_eq!(words, "look at these");
++        assert_eq!(
++            chats,
++            vec![("Fix the build".to_owned(), "c1".to_owned()), ("Write [docs]".to_owned(), "c2".to_owned())]
++        );
++        let (words, chats) = split_chats(&block);
++        assert_eq!((words.as_str(), chats.len()), ("", 2));
++        let mention = "ask [Fix the build](zeron-chat:c1) about it";
++        assert_eq!(split_chats(mention), (mention.to_owned(), Vec::new()));
++        for odd in [
++            format!("hi\n\n{CHATS_HEADER}\n- see [Fix](zeron-chat:c1)"),
++            format!("hi\n\n{CHATS_HEADER}\n- [site](https://example.com)"),
++        ] {
++            assert_eq!(split_chats(&odd), (odd.clone(), Vec::new()), "{odd}");
++        }
++    }
+ }
+-- 
+2.50.1
+
