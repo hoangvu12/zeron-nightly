@@ -1,0 +1,268 @@
+From 1009533b17ede32d5ff8b8ee10adefb9ccc40a67 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Mon, 14 Dec 2026 14:26:56 +0000
+Subject: [PATCH] zgx: New Bot is a route of its own, in place of the chat
+ open, its title on the top bar
+
+---
+ apps/zgx/ui/screens/bots/dialog.luau          | 25 ++-----
+ apps/zgx/ui/screens/shell/page.luau           |  7 +-
+ apps/zgx/ui/screens/shell/route.luau          | 15 +++-
+ apps/zgx/ui/screens/shell/session_tabs.luau   |  7 ++
+ .../ui/tests/bot_pages_over_chat.test.luau    | 68 +++++++++++++++++++
+ 5 files changed, 96 insertions(+), 26 deletions(-)
+ create mode 100644 apps/zgx/ui/tests/bot_pages_over_chat.test.luau
+
+diff --git a/apps/zgx/ui/screens/bots/dialog.luau b/apps/zgx/ui/screens/bots/dialog.luau
+index 6622df7fae4972291a9b1642b24b3dd2224df7eb..89a3f881d477024eadfc8ba294f019d613197c5f 100644
+--- a/apps/zgx/ui/screens/bots/dialog.luau
++++ b/apps/zgx/ui/screens/bots/dialog.luau
+@@ -11,7 +11,6 @@ local M = {}
+ 
+ type Step = "create" | "hello"
+ 
+-local open = ui.state("bot_dialog_open", false)
+ local intro_open = ui.state("bot_intro_open", false)
+ local pick_open = ui.state("bot_pick_open", false)
+ local as_primary = ui.state("bot_dialog_primary", false)
+@@ -35,7 +34,7 @@ local function start_page(primary: boolean)
+ 	step:set("create")
+ 	as_primary:set(primary)
+ 	intro_open:set(false)
+-	open:set(true)
++	route.new_bot()
+ end
+ 
+ function M.open()
+@@ -47,23 +46,12 @@ function M.open()
+ end
+ 
+ function M.showing(): boolean
+-	return open:get() and route.current:get().name ~= "settings"
++	return route.current:get().name == "new_bot"
+ end
+ 
+-local function where(): string
+-	local c = route.current:get()
+-	return `{c.name}/{c.session or ""}/{c.plugin or ""}/{c.page or ""}`
++function M.title(): string
++	return locale.s(if as_primary:get() then "bots.new_primary_title" else "bots.new_title")
+ end
+-local opened_at = where()
+-ui.effect(function()
+-	local now = where()
+-	if now ~= opened_at then
+-		opened_at = now
+-		if route.current:peek().name ~= "settings" then
+-			open:set(false)
+-		end
+-	end
+-end)
+ 
+ local function look(): Character.Look
+ 	return Character.look("new-bot", shape:get(), color:get())
+@@ -234,7 +222,6 @@ local function create()
+ 			step:set("hello")
+ 			ui.after(Character.ENTRANCE * 1000, function()
+ 				route.open_session(reply.bot.chatId)
+-				open:set(false)
+ 			end)
+ 		end, function(err: any)
+ 			busy:set(false)
+@@ -405,9 +392,7 @@ function M.page(): Node
+ 			h = 40,
+ 			CharacterView.Still { look = look, state = idle, size = HEADER_FACE },
+ 			ui.text {
+-				function(): string
+-					return locale.s(if as_primary:get() then "bots.new_primary_title" else "bots.new_title")
+-				end,
++				M.title,
+ 				heading = 1,
+ 				weight = "$font.weight.medium",
+ 				color = "$text.primary",
+diff --git a/apps/zgx/ui/screens/shell/page.luau b/apps/zgx/ui/screens/shell/page.luau
+index 4067f3a60ea0f6a858f2049f48bfdb56e10ae13d..631265df9deea0370f3f6f00a264ea4e302839eb 100644
+--- a/apps/zgx/ui/screens/shell/page.luau
++++ b/apps/zgx/ui/screens/shell/page.luau
+@@ -105,12 +105,9 @@ return function(props: Props): Node
+ 	-- session (a page swap; another session is the same page, showing it,
+ 	-- in place).
+ 	local view = ui.presence(function(): string
+-		if route.chat:get().name == "plugin" then
+-			return "none"
+-		end
+-		return if in_session() then "session" else "home"
++		local name = route.chat:get().name
++		return if name == "session" or name == "home" then name else "none"
+ 	end, function(kind: string): Node
+-		-- (A plugin's page is a route of its own: no chat under it.)
+ 		if kind == "none" then
+ 			return ui.div {}
+ 		end
+diff --git a/apps/zgx/ui/screens/shell/route.luau b/apps/zgx/ui/screens/shell/route.luau
+index a05a3a45e7fc797bc7d127af6fe1eac83c76e655..d7d4c37abbc5f22d641e5c305fd4ffeeb2afff70 100644
+--- a/apps/zgx/ui/screens/shell/route.luau
++++ b/apps/zgx/ui/screens/shell/route.luau
+@@ -7,7 +7,7 @@
+ --
+ --   route.make()            the router made (the shell, as it's built)
+ --   route.can_back()        a step back to take (`can_forward`, ahead)
+---   route.current:get()     { name = "home" | "session" | "settings",
++--   route.current:get()     { name = "home" | "session" | "settings" | "plugin" | "new_bot",
+ --                             project?, session?, page? } (ids)
+ --   route.project:get()     the project worked in: { id, device, path, name },
+ --                           nil for none (a new chat's choice, or the open
+@@ -40,6 +40,7 @@
+ --   route.leave_settings()  back where the chats were
+ --   route.plugin_page(plugin, page)  to a plugin's page (`plugin`, `page`:
+ --                           ids); the chats stay as they were under it
++--   route.new_bot()         to the New Bot page, in place of the chat open
+ --   route.chat:get()        the chat route (as `current`), held while
+ --                           settings shows: `project` and `session` follow it
+ --   route.choose_project(id?) the project a new chat starts in
+@@ -67,6 +68,7 @@ local ROUTES = {
+ 	session = "/session/:id",
+ 	settings = "/settings/:page",
+ 	plugin = "/plugin/:plugin/:page",
++	new_bot = "/bots/new",
+ }
+ -- The router, made by the shell as it's built (`M.make`, from the app's
+ -- script, which runs again on every reload) rather than as this module
+@@ -92,6 +94,9 @@ local function parse(path: string): Route
+ 	if plugin then
+ 		return { name = "plugin", params = { plugin = plugin, page = ppage }, path = path }
+ 	end
++	if path == "/bots/new" then
++		return { name = "new_bot", params = {}, path = path }
++	end
+ 	return { name = "home", params = {}, path = "/" }
+ end
+ -- Where it was left, across a relaunch: the chats' route as a path (a
+@@ -308,6 +313,8 @@ local where = steady(function(): Current
+ 		return { name = "settings", page = r.params.page }
+ 	elseif r.name == "plugin" then
+ 		return { name = "plugin", plugin = r.params.plugin, page = r.params.page }
++	elseif r.name == "new_bot" then
++		return { name = "new_bot" }
+ 	end
+ 	local p = chosen:get()
+ 	-- A chosen project since deleted: none chosen.
+@@ -726,6 +733,12 @@ function M.plugin_page(plugin: string, page: string)
+ 	go("plugin", { plugin = plugin, page = page })
+ end
+ 
++function M.new_bot()
++	if at().name ~= "new_bot" then
++		go("new_bot")
++	end
++end
++
+ -- Out of settings, back where the chats were: a step back (so forward
+ -- opens settings again), or, with none to take (it opened there), to the
+ -- chat route it holds.
+diff --git a/apps/zgx/ui/screens/shell/session_tabs.luau b/apps/zgx/ui/screens/shell/session_tabs.luau
+index 33d9337b4fd1c9fa2848a6b7a98bb4f3c2dd1730..ed102a390e6e0f5a3f248f8ace61030d14ef6468 100644
+--- a/apps/zgx/ui/screens/shell/session_tabs.luau
++++ b/apps/zgx/ui/screens/shell/session_tabs.luau
+@@ -21,6 +21,7 @@ local locale = require("@ds/locale")
+ local splits = require("@app/screens/shell/split")
+ local boundary = require("@app/screens/shell/boundary")
+ local bot_speaker = require("@app/screens/bots/speaker")
++local new_bot = require("@app/screens/bots/dialog")
+ local Character = require("@ds/character")
+ local CharacterView = require("@ds/character_view")
+ 
+@@ -570,10 +571,16 @@ local function header(start: any): Node
+ 		items = "center",
+ 		window_drag = true,
+ 		ui.presence(function(): string?
++			if new_bot.showing() then
++				return "new_bot"
++			end
+ 			local id = open()
+ 			return if id and bot_speaker.of(id) then "bot" elseif id then "chat" else nil
+ 		end, function(kind: string): Node
+ 			local function name(): string
++				if kind == "new_bot" then
++					return new_bot.title()
++				end
+ 				local id = open()
+ 				local bot = if id then bot_speaker.of(id) else nil
+ 				if bot then
+diff --git a/apps/zgx/ui/tests/bot_pages_over_chat.test.luau b/apps/zgx/ui/tests/bot_pages_over_chat.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..72de8de89231fc23c886e09517c283157efe118d
+--- /dev/null
++++ b/apps/zgx/ui/tests/bot_pages_over_chat.test.luau
+@@ -0,0 +1,68 @@
++local SIDE = "#sidebar"
++local CHAT = "#chat-session"
++local HEADER = "#chat-header"
++
++local function on_chat(): any
++	local app = mount("shell_fixture.luau")
++	app:resize(1200, 900)
++	app:frames(30)
++	app:click(`#shell-sidebar >> role:button "Fix the build"`)
++	app:frames(30)
++	expect(app:has(CHAT)).to_be(true)
++	expect(app:tree("#session-tabs")).to_contain("Fix the build")
++	return app
++end
++
++local function bots_tab(app: any)
++	app:click('#sidebar-tabs >> role:radio "Bots"')
++	app:frames(30)
++end
++
++test("New Bot opened over a chat takes the chat's place: no chat page is under it and the title bar says New Bot", function()
++	local app = on_chat()
++	bots_tab(app)
++	expect(app:has("#new-bot-page")).to_be(true)
++	expect(app:has(CHAT)).to_be(false)
++	expect(app:has("#chat-home")).to_be(false)
++	expect(app:state("shell_route_path")).to_be("/bots/new")
++	local header = app:tree(HEADER)
++	expect(header).to_contain('"New Bot"')
++	expect(header).never.to_contain('"Fix the build"')
++end)
++
++test("Back from New Bot opened over a chat goes back to that chat", function()
++	local app = on_chat()
++	bots_tab(app)
++	app:command("router.back")
++	app:frames(30)
++	expect(app:has("#new-bot-page")).to_be(false)
++	expect(app:has(CHAT)).to_be(true)
++	expect(app:tree(HEADER)).to_contain('"Fix the build"')
++end)
++
++test("a bot opened over a chat shows its own chat and Details, with its name on the title bar", function()
++	local app = on_chat()
++	app:command("fixture.primary_bot")
++	app:command("fixture.bots")
++	app:frames(10)
++	bots_tab(app)
++	app:click(`{SIDE} >> "Scout"`)
++	app:frames(30)
++	expect(app:has("#bot-details")).to_be(true)
++	local header = app:tree(HEADER)
++	expect(header).to_contain('"Scout"')
++	expect(header).never.to_contain('"Fix the build"')
++end)
++
++test("Settings > Bots opened over a chat hides the chat under it", function()
++	local app = on_chat()
++	app:command("fixture.primary_bot")
++	app:command("fixture.bots")
++	app:command("settings_stub.sign_in")
++	app:command("shell.settings")
++	app:frames(20)
++	app:click('#settings-nav >> role:tab "Bots"')
++	app:frames(30)
++	expect(app:has("#settings-page")).to_be(true)
++	expect(app:tree(CHAT):match("^[^\n]*")).to_contain(" hidden")
++end)
+-- 
+2.50.1
+
