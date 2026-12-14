@@ -1,0 +1,3259 @@
+From 821ba8fb5af686c565b32f52ea637a17cc76e3b8 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Mon, 14 Dec 2026 05:31:10 +0000
+Subject: [PATCH] nightly: the Bots sidebar as a Bots | Chats switch with dots,
+ tiles for the primary and pinned bots, bot rows with face, title pill, time,
+ last message and status dot, folding sections, + and account menus (0095)
+
+---
+ apps/zgx/src/sessions.rs                      |  17 +
+ apps/zgx/ui/account/cards.luau                |   2 +-
+ apps/zgx/ui/account/sessions.luau             |   2 +
+ apps/zgx/ui/ds/locale_en.luau                 |   5 +-
+ apps/zgx/ui/ds/segmented.luau                 |  45 +-
+ apps/zgx/ui/ds/session_row.luau               |  46 +-
+ apps/zgx/ui/ds/sidebar.luau                   | 630 +++++++++++++-----
+ apps/zgx/ui/locales/en.json                   |  18 +-
+ apps/zgx/ui/locales/zh-Hans.json              |  18 +-
+ apps/zgx/ui/screens/bots/card.luau            |   9 +-
+ apps/zgx/ui/screens/bots/needs_you.luau       | 146 ----
+ apps/zgx/ui/screens/shell/sidebar.luau        | 188 +++++-
+ apps/zgx/ui/shell_fixture.luau                |  56 ++
+ apps/zgx/ui/templates/zeron-v2/.base.json     |   2 +-
+ .../zgx/ui/templates/zeron-v2/ds/sidebar.luau | 613 ++++++++++++-----
+ apps/zgx/ui/tests/bot_activity.test.luau      |  13 +-
+ apps/zgx/ui/tests/bot_cards.test.luau         |  43 +-
+ apps/zgx/ui/tests/bots.test.luau              |  75 +--
+ apps/zgx/ui/tests/bots_sidebar.test.luau      | 209 ++++++
+ apps/zgx/ui/tests/groups.test.luau            |   4 +-
+ apps/zgx/ui/tests/sidebar_tabs.test.luau      |  37 +-
+ 21 files changed, 1499 insertions(+), 679 deletions(-)
+ delete mode 100644 apps/zgx/ui/screens/bots/needs_you.luau
+ create mode 100644 apps/zgx/ui/tests/bots_sidebar.test.luau
+
+diff --git a/apps/zgx/src/sessions.rs b/apps/zgx/src/sessions.rs
+index c1106b89049faef3d0f9c1c7c2c09e77864508a4..704e7027d7db2e331e2d82a00cf1b1f8e506f822 100644
+--- a/apps/zgx/src/sessions.rs
++++ b/apps/zgx/src/sessions.rs
+@@ -732,6 +732,7 @@ fn top_row(
+     let value = Value::record([
+         ("id", Value::from(id)),
+         ("title", Value::from(chat_title(c["title"].as_str()))),
++        ("preview", opt(c["lastMessagePreview"].as_str())),
+         ("project", opt(project)),
+         ("device", Value::from(c["deviceId"].as_str().unwrap_or_default())),
+         ("branch", opt(c["branch"].as_str())),
+@@ -2580,6 +2581,22 @@ mod tests {
+         assert!(on[1].field("step").is_none_or(|step| matches!(step, zgx_script::Value::Nil)));
+     }
+ 
++    #[test]
++    fn a_chat_s_row_says_what_it_last_said_and_follows_the_next_message() {
++        let s = super::Sessions::default();
++        let said = |preview: Option<&str>| {
++            serde_json::json!([{ "id": "p", "title": "Atlas", "deviceId": "d", "createdAt": "2026-11-01T10:00:00Z",
++                "lastMessageAt": "2026-11-01T10:06:00Z", "lastMessagePreview": preview }])
++        };
++        s.heard(super::Slot::Chats, said(Some("Fix it and run the tests.")));
++        let text = |s: &super::Sessions| chat(&s.value(), "p").field("preview").map(crate::auth::text);
++        assert_eq!(text(&s).as_deref(), Some("Fix it and run the tests."));
++        s.heard(super::Slot::Chats, said(Some("Fixed: refresh.ts saves first.")));
++        assert_eq!(text(&s).as_deref(), Some("Fixed: refresh.ts saves first."));
++        s.heard(super::Slot::Chats, said(None));
++        assert!(chat(&s.value(), "p").field("preview").is_none_or(|v| matches!(v, zgx_script::Value::Nil)));
++    }
++
+     #[test]
+     fn a_working_chat_s_row_says_its_step_as_a_tool_row_and_when_its_turn_began() {
+         let s = with_children("2099-01-01T00:00:00Z");
+diff --git a/apps/zgx/ui/account/cards.luau b/apps/zgx/ui/account/cards.luau
+index c260e481450e59f52c683458da9735076df03b91..36a712bc60b8162316948de2c9a98728175382d9 100644
+--- a/apps/zgx/ui/account/cards.luau
++++ b/apps/zgx/ui/account/cards.luau
+@@ -2,7 +2,7 @@
+ -- cards.rs): questions, approvals and secrets, open until you answer them.
+ --
+ --   cards.now:get()                  { Card }, newest first
+---   cards.open()                     the open ones waiting in Needs you (not
++--   cards.open()                     the open ones a bot waits on you for (not
+ --                                    secrets), newest first
+ --   cards.of(id)                     one card, by its id
+ --   cards.refresh()                  read them again
+diff --git a/apps/zgx/ui/account/sessions.luau b/apps/zgx/ui/account/sessions.luau
+index 57559d64e2865d4be9056523ca5ebe4200e607d8..5e068243e86fdfa8266699001d0cf210b21d68b2 100644
+--- a/apps/zgx/ui/account/sessions.luau
++++ b/apps/zgx/ui/account/sessions.luau
+@@ -54,6 +54,8 @@ local M = {}
+ export type Chat = {
+ 	id: string,
+ 	title: string,
++	-- What it last said, or was last told.
++	preview: string?,
+ 	project: string?,
+ 	device: string,
+ 	branch: string?,
+diff --git a/apps/zgx/ui/ds/locale_en.luau b/apps/zgx/ui/ds/locale_en.luau
+index c9df913869d6cb3f02cd24b50e50aab6430d6516..9c40b58cbd4133001e66293644e77854a3e506ac 100644
+--- a/apps/zgx/ui/ds/locale_en.luau
++++ b/apps/zgx/ui/ds/locale_en.luau
+@@ -389,13 +389,14 @@ return {
+ 	["ds.sidebar.activity"] = "Activity",
+ 	["ds.sidebar.working"] = "Working",
+ 	["ds.sidebar.asleep"] = "Asleep",
+-	["ds.sidebar.bots"] = "Bots",
+ 	["ds.sidebar.new_bot"] = "New bot",
+ 	["ds.sidebar.unassigned"] = "Unassigned",
+ 	["ds.sidebar.group_chats"] = "Group chats",
+ 	["ds.sidebar.new_group_chat"] = "New group chat",
+-	["ds.sidebar.needs_you"] = "Needs you",
+ 	["ds.sidebar.waiting_for_you"] = "Waiting for you: {text}",
++	["ds.sidebar.waiting"] = "Waiting for you",
++	["ds.sidebar.unread"] = "Unread",
++	["ds.sidebar.account_menu"] = "Account",
+ 	["ds.git.pull_request"] = "Pull request",
+ 	["ds.git.file"] = "File",
+ 	["ds.git.comment_on_line"] = "Comment on line {n}",
+diff --git a/apps/zgx/ui/ds/segmented.luau b/apps/zgx/ui/ds/segmented.luau
+index 571e9ff1298224f68a35ef8c8f881d7c76447ebd..8feaf673901d681287bf03a545d7a29046837ddc 100644
+--- a/apps/zgx/ui/ds/segmented.luau
++++ b/apps/zgx/ui/ds/segmented.luau
+@@ -6,7 +6,9 @@
+ -- `Segmented { value = state, options = { { value = false, label = "Light" }, { value = true, label = "Dark" } } }`.
+ 
+ -- (A label may be a message, `ui.t`, drawn as it is.)
+-export type Option = { value: any, label: string | Message | () -> string, count: (() -> number)? }
++-- `icon`: drawn in the label's place, the label then its name alone. `dot`:
++-- whether an orange dot sits on its corner.
++export type Option = { value: any, label: string | Message | () -> string, icon: Node?, dot: (() -> boolean)? }
+ export type Props = {
+ 	value: State<any>,
+ 	options: { Option },
+@@ -87,9 +89,10 @@ return function(props: Props): Node
+ 				grow = if props.fill then 1 else nil,
+ 				basis = if props.fill then 0 else nil,
+ 				min_w = if props.fill then 0 else nil,
+-				px = if fixed or props.fill then nil else "$space.3",
++				px = if fixed or props.fill then nil elseif option.icon then "$space.2" else "$space.3",
+ 				shrink = if props.fill then 1 else 0,
+ 				h_full = true,
++				relative = option.dot ~= nil or nil,
+ 				items = "center",
+ 				justify = "center",
+ 				on_click = function()
+@@ -102,28 +105,24 @@ return function(props: Props): Node
+ 					end
+ 					return false
+ 				end,
+-				ui.row {
+-					gap = "$zeron.space.tight",
+-					items = "center",
+-					ui.text {
+-						option.label,
+-						text_size = "$font.size.sm",
+-						weight = "$font.weight.medium",
+-					},
+-					if option.count
+-						then ui.show(function(): boolean
+-							return (option.count :: () -> number)() > 0
+-						end, ui.text {
+-							function(): string
+-								return tostring((option.count :: () -> number)())
+-							end,
+-							tabular = true,
+-							text_size = "$font.size.xs",
+-							weight = "$font.weight.medium",
+-							color = "$warning",
+-						})
+-						else nil,
++				option.icon or ui.text {
++					option.label,
++					text_size = "$font.size.sm",
++					weight = "$font.weight.medium",
+ 				},
++				if option.dot
++					then ui.show(option.dot, ui.div {
++						class = "segment-dot",
++						absolute = true,
++						right = 1,
++						top = 1,
++						w = 6,
++						h = 6,
++						rounded = "$radius.full",
++						bg = "$warning",
++						pointer_events = "none",
++					})
++					else nil,
+ 			}
+ 		)
+ 	end
+diff --git a/apps/zgx/ui/ds/session_row.luau b/apps/zgx/ui/ds/session_row.luau
+index 5360ba7bc99f785012d0c9a6f1a020fba8886538..e736c3ef67c72175c4fe101b676ddbcf957cf586 100644
+--- a/apps/zgx/ui/ds/session_row.luau
++++ b/apps/zgx/ui/ds/session_row.luau
+@@ -231,6 +231,45 @@ function M.mark(cur: () -> Session, strong: () -> boolean): Node
+ 	}
+ end
+ 
++-- A bot's face at `size` (a group chat's faces, stacked), and while it works a
++-- green dot at its bottom right.
++function M.face(cur: () -> Session, size: number): Node
++	return ui.div {
++		relative = true,
++		w = size,
++		h = size,
++		shrink = 0,
++		ui.show(function(): boolean
++			return cur().faces ~= nil
++		end, stacked(cur), CharacterView.Still {
++			look = function(): Character.Look
++				return cur().character or Character.look(cur().id, nil, nil)
++			end,
++			state = function(): Character.State
++				return Character.state_of(cur().status)
++			end,
++			size = size,
++			seed = Character.seed_of(cur().id),
++		}),
++		ui.show(function(): boolean
++			return cur().status == "working"
++		end, ui.div {
++			class = "working-dot",
++			role = "img",
++			label = status.KINDS.working.long,
++			absolute = true,
++			right = -1,
++			bottom = -1,
++			w = 10,
++			h = 10,
++			rounded = "$radius.full",
++			bg = "$success",
++			border = 2,
++			border_color = "$background",
++		}),
++	}
++end
++
+ -- A state, small: its glyph alone, in its hue (a state with no glyph, its
+ -- dot), its name a tooltip.
+ function M.state(kind: status.Kind): Node
+@@ -571,8 +610,7 @@ function M.second_line(
+ 	text: () -> string,
+ 	branch: () -> boolean,
+ 	shown: () -> boolean,
+-	wrap: ((ContainerProps, () -> boolean) -> ContainerProps)?,
+-	ink: (() -> string?)?
++	wrap: ((ContainerProps, () -> boolean) -> ContainerProps)?
+ ): Node
+ 	local props: ContainerProps = {
+ 		w_full = true,
+@@ -585,9 +623,7 @@ function M.second_line(
+ 			text,
+ 			grow = 1,
+ 			text_size = "$font.size.xs",
+-			color = function(): string
+-				return ink and ink() or "$text.tertiary"
+-			end,
++			color = "$text.tertiary",
+ 		},
+ 	}
+ 	if wrap then
+diff --git a/apps/zgx/ui/ds/sidebar.luau b/apps/zgx/ui/ds/sidebar.luau
+index 678f64d3c066f264af6b754975019dfd0d794de4..17675c3fd3fd5e3fbe44c8939c976b2a70b1f9f3 100644
+--- a/apps/zgx/ui/ds/sidebar.luau
++++ b/apps/zgx/ui/ds/sidebar.luau
+@@ -55,8 +55,6 @@ local locale = require("@self/locale")
+ -- A session's row, its corner, its group's header and pager: shared with
+ -- every other list of sessions (the panel home's).
+ local SessionRow = require("@self/session_row")
+-local BotChat = require("@self/bot_chat")
+-local People = require("@self/people")
+ local EditorMenu = require("@self/editor_menu")
+ 
+ -- The page's split chats (screens/shell/split, which keeps these):
+@@ -97,10 +95,12 @@ export type Session = {
+ 	project: string?,
+ 	-- A star after its title, named this.
+ 	star: string?,
+-	-- What it's doing now, and since when (`os.time()` seconds): its second
+-	-- line, with a clock that runs, in place of where it runs.
+-	step: string?,
+-	step_since: number?,
++	-- A bot's face, or a group chat's faces: the row is a bot's, its face
++	-- leading, its title's pill after its name and its `preview` under it.
++	character: any?,
++	faces: { any }?,
++	pill: string?,
++	preview: string?,
+ }
+ export type PullRequest = { number: number, state: ("open" | "merged" | "closed" | "draft")?, title: string? }
+ -- (`src`: its own artwork, a picture chosen for it or its favicon, in place
+@@ -209,18 +209,17 @@ export type Props = {
+ 	selected: State<string?>,
+ 	pinned: Live<{ Session }>?,
+ 	bots: Live<{ BotGroup }>?,
+-	on_new_bot: (() -> ())?,
+ 	on_rename_bot_section: ((id: string, name: string) -> ())?,
+ 	on_delete_bot_section: ((id: string) -> ())?,
+ 	-- The section of yours whose name is being typed: the caller's (one it
+ 	-- has just made), else its own.
+ 	renaming_section: State<string?>?,
+ 	group_chats: Live<{ Session }>?,
+-	on_new_group: (() -> ())?,
+-	-- Whether New bot and New group chat show (always, by default).
+-	bot_actions: (() -> boolean)?,
+-	needs_you: (() -> number)?,
+-	on_needs_you: (() -> ())?,
++	-- The Bots side: no New chat, Search or pages at the top, `tiles` over
++	-- the list, and you at the foot opening a menu of the pages and Settings.
++	bots_view: (() -> boolean)?,
++	-- Bots drawn as big tiles over the list, and listed nowhere else.
++	tiles: Live<{ Session }>?,
+ 	card: boolean?,
+ 	projects: Live<{ Project }>,
+ 	-- (A state or a function for an account that arrives or changes.)
+@@ -291,7 +290,8 @@ export type Props = {
+ 	-- A line between the top and the list (what the filter shows, and the
+ 	-- way back to all of it).
+ 	notice: Node?,
+-	-- Over the top (not on the rail).
++	-- At its top right, on the title bar's line, before its view options (a
++	-- card's: atop its list, the top bar being the card's); not on the rail.
+ 	head: Node?,
+ 	-- What the list says while it has nothing to show ("No sessions yet").
+ 	empty: (() -> string)?,
+@@ -321,6 +321,8 @@ local MIN_W, MAX_W = 242, 400
+ -- A regular session row: two lines (the title's 17, a gap, the detail's 14)
+ -- inside a compact row's top and bottom inset.
+ local TALL = 46
++local BOT_ROW, BOT_SLOT, BOT_FACE = 52, 48, 32
++local TILE_H, TILE_FACE = 116, 44
+ -- A section's title (Pinned, yours, the groups'): a short row over its
+ -- sessions.
+ local TITLE = 24
+@@ -389,6 +391,98 @@ end
+ -- A small icon button in a row's corner (shown under the pointer).
+ local corner = SessionRow.corner_button
+ 
++local function is_bot(s: Session): boolean
++	return s.character ~= nil or s.faces ~= nil
++end
++local function pill(text: () -> string): Node
++	return ui.div {
++		class = "title-pill",
++		shrink = 0,
++		h = 16,
++		px = "$space.1",
++		items = "center",
++		rounded = "$radius.sm",
++		bg = "$zeron.secondary.bg",
++		ui.text { text, text_size = "$font.size.xs", color = "$text.secondary" },
++	}
++end
++local function has_pill(cur: () -> Session): () -> boolean
++	return function(): boolean
++		local p = cur().pill
++		return p ~= nil and p ~= ""
++	end
++end
++local function waits(s: Session): boolean
++	return s.waiting ~= nil or s.status == "input" or s.status == "approval"
++end
++local function bot_words(cur: () -> Session, title: Node): Node
++	local function says(): string
++		local c = cur()
++		if c.waiting then
++			return locale.s("ds.sidebar.waiting_for_you", { text = c.waiting })
++		elseif waits(c) then
++			return locale.s("ds.sidebar.waiting")
++		end
++		return c.preview or ""
++	end
++	local function dot(): string
++		local c = cur()
++		if waits(c) then
++			return "waiting"
++		end
++		return if c.status == "done" then "unread" else ""
++	end
++	return ui.column {
++		w_full = true,
++		h_full = true,
++		justify = "center",
++		gap = "$zeron.space.hair",
++		pr = "$space.2",
++		ui.row {
++			w_full = true,
++			items = "center",
++			gap = "$space.1",
++			ui.row { shrink = 1, min_w = 0, items = "center", title },
++			ui.show(has_pill(cur), pill(function(): string
++				return cur().pill or ""
++			end)),
++			ui.div { grow = 1 },
++			SessionRow.hint(function(): string
++				return SessionRow.when(cur())
++			end),
++		},
++		ui.row {
++			w_full = true,
++			items = "center",
++			gap = "$space.1",
++			FadeText {
++				says,
++				class = "bot-preview",
++				grow = 1,
++				min_w = 0,
++				text_size = "$font.size.sm",
++				color = function(): string
++					return if waits(cur()) then "$warning" else "$text.secondary"
++				end,
++			},
++			ui.presence(dot, function(kind: string): Node
++				if kind == "" then
++					return ui.div {}
++				end
++				return ui.div {
++					role = "img",
++					label = locale.s(`ds.sidebar.{kind}`),
++					shrink = 0,
++					w = 6,
++					h = 6,
++					rounded = "$radius.full",
++					bg = if kind == "waiting" then "$warning" else "$info",
++				}
++			end),
++		},
++	}
++end
++
+ return ui.component(function(props: Props): Node
+ 	local compact = props.compact
+ 	local collapsed = props.collapsed
+@@ -402,6 +496,9 @@ return ui.component(function(props: Props): Node
+ 	local function railed(): boolean
+ 		return is_island
+ 	end
++	local function on_bots(): boolean
++		return props.bots_view ~= nil and props.bots_view()
++	end
+ 	-- Its width open, and the width it shows: open, collapsed (the rail's,
+ 	-- or none), or between (easing as it collapses and opens; at once while
+ 	-- its edge is dragged).
+@@ -618,6 +715,7 @@ return ui.component(function(props: Props): Node
+ 		pinned_ids: { string },
+ 		bot_groups: { Section },
+ 		group_ids: { string },
++		tiled: { [string]: boolean },
+ 		everything: { Session },
+ 		devices: { string },
+ 		here: string?,
+@@ -625,7 +723,7 @@ return ui.component(function(props: Props): Node
+ 	local index = ui.computed(function(): Index
+ 		local projects = follow(props.projects, {} :: { Project })
+ 		local here: string? = follow(props.here, nil :: string?)
+-		local out: Index = { projects = projects, project_of = {}, by_project = {}, by_id = {}, archived = {}, pinned_ids = {}, bot_groups = {}, group_ids = {}, everything = {}, devices = {}, here = here }
++		local out: Index = { projects = projects, project_of = {}, by_project = {}, by_id = {}, archived = {}, pinned_ids = {}, bot_groups = {}, group_ids = {}, tiled = {}, everything = {}, devices = {}, here = here }
+ 		for _, p in follow(props.known, {} :: { Project }) do
+ 			out.by_project[p.id] = p
+ 		end
+@@ -656,6 +754,10 @@ return ui.component(function(props: Props): Node
+ 			out.by_id[s.id] = s
+ 			table.insert(out.group_ids, s.id)
+ 		end
++		for _, s in follow(props.tiles, {} :: { Session }) do
++			out.by_id[s.id] = s
++			out.tiled[s.id] = true
++		end
+ 		local seen: { [string]: boolean } = {}
+ 		if here then
+ 			for _, s in out.everything do
+@@ -778,18 +880,15 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 	-- Regular's second line: where it runs (what its group doesn't say),
+ 	-- then its branch, as the view shows them (ds/session_row's rule, the
+ 	-- panel home's lists' too).
+-	local function detail(s: Session, by: Organize, now: number?): string
+-		if s.step and s.step_since then
+-			return `{s.step} · {BotChat.clock((now or os.time()) - s.step_since)}`
+-		end
++	local function detail(s: Session, by: Organize): string
+ 		local p = project_of(s.id)
+-		if s.waiting then
+-			return locale.s("ds.sidebar.waiting_for_you", { text = s.waiting })
+-		end
+ 		return SessionRow.detail(if p then p.name else nil, s.device, s.branch, by, details.location:get(), details.branch:get())
+ 	end
+ 	-- A session's height: regular, two lines while it has a second to show.
+ 	local function session_h(s: Session, by: Organize): number
++		if is_bot(s) then
++			return BOT_ROW
++		end
+ 		if compact:get() or detail(s, by) == "" then
+ 			return SLOT
+ 		end
+@@ -963,6 +1062,7 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 		name: string | () -> string,
+ 		h: (() -> number)?,
+ 		leads: (() -> boolean)?,
++		slot: (() -> number)?,
+ 		-- How far in its slot and words start (a session under its group,
+ 		-- past the tree's gutter); its wash still runs its full width.
+ 		indent: (() -> number)?,
+@@ -1005,13 +1105,19 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 		end
+ 		local height = if railed() and not r.wide then RAIL_SLOT elseif r.h then eased(r.h, SLIDE) else SLOT
+ 		-- Its slot: the rail's own size there; closed, the words' inset.
+-		local slot = if railed() and not r.wide then RAIL_SLOT else SLOT
++		local own_slot = r.slot
++		local function slot(): number
++			if railed() and not r.wide then
++				return RAIL_SLOT
++			end
++			return if own_slot then own_slot() else SLOT
++		end
+ 		local leads = r.leads
+ 		local function slot_w(): number
+ 			if leads and not leads() then
+ 				return words_inset()
+ 			end
+-			return slot
++			return slot()
+ 		end
+ 		-- Its words. (The rail's: its icon alone; no words to keep,
+ 		-- invisible, over the page.)
+@@ -1355,26 +1461,16 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 		end
+ 		-- The session as it stands: what the row shows of it follows it.
+ 		local cur = now_of(s)
+-		local tick = ui.use_state(os.time())
+-		ui.effect(function()
+-			if cur().step then
+-				ui.every(1000, function()
+-					tick:set(os.time())
+-				end)
+-			end
+-		end)
+ 		local function second_line(): boolean
+ 			return not compact:get() and detail(cur(), by_here:get()) ~= ""
+ 		end
+ 		-- Regular's second line: where it runs, and on what (its branch's
+ 		-- glyph leading while the branch shows).
+ 		local second = SessionRow.second_line(function(): string
+-			return detail(cur(), by_here:get(), tick:get())
++			return detail(cur(), by_here:get())
+ 		end, function(): boolean
+ 			return details.branch:get() and cur().branch ~= nil
+-		end, second_line, fades, function(): string?
+-			return if cur().waiting then "$zeron.status.approval" else nil
+-		end)
++		end, second_line, fades)
+ 		-- Whether it's open, and whether it can be picked out with others (in
+ 		-- the list itself, off the shelf) and is.
+ 		-- (Every chat of the split showing is open too.)
+@@ -1515,46 +1611,10 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 			items = "center",
+ 			title,
+ 		}
+-		local body = row {
+-			class = "session-row",
+-			provide = { session = s.id },
+-			ref = card_ref,
+-			on_press = if in_flyout
+-				then nil
+-				else function(e: PointerEvent)
+-					-- (A press puts its card away, the next waiting its rest.)
+-					card_hide(true)
+-					-- (Once the click is over, as Zeron's starts on the second
+-					-- click: nothing of the press left to take focus back.)
+-					-- (⇧ held, it's picked out, however many clicks.)
+-					if e.clicks == 2 and not e.shift and props.on_rename then
+-						ui.after(0, function()
+-							session_renaming:set(s.id)
+-						end)
+-					end
+-				end,
+-			name = function(): string
+-				return cur().title
+-			end,
+-			h = function(): number
+-				return session_h(cur(), by_here:get())
+-			end,
+-			indent = if place and place.tree_of
+-				then function(): number
+-					local t = (place.tree_of :: () -> Tree?)()
+-					return if t then gutter(t) else 0
+-				end
+-				elseif place and place.tree then function(): number
+-					return gutter(place.tree :: Tree)
+-				end
+-				else nil,
+-			-- (Its slot holds its harness; hidden, the slot closes.)
+-			leads = function(): boolean
+-				return details.harness:get()
+-			end,
+-			wide = in_flyout,
+-			hovered = hovered,
+-			lead = if in_flyout then agent(s, strong, cur) else session_glyph(s, strong, cur),
++		local words: Node
++		if is_bot(s) then
++			words = bot_words(cur, title)
++		else
+ 			words = ui.column {
+ 				w_full = true,
+ 				gap = "$zeron.space.hair",
+@@ -1593,7 +1653,59 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 				),
+ 				-- Pulled up under the title: the line's own inset is the row's.
+ 				ui.div { mt = ui.raw(-8, "up a row's inset, under the title"), second },
+-			},
++			}
++		end
++		local body = row {
++			class = "session-row",
++			provide = { session = s.id },
++			ref = card_ref,
++			on_press = if in_flyout
++				then nil
++				else function(e: PointerEvent)
++					-- (A press puts its card away, the next waiting its rest.)
++					card_hide(true)
++					-- (Once the click is over, as Zeron's starts on the second
++					-- click: nothing of the press left to take focus back.)
++					-- (⇧ held, it's picked out, however many clicks.)
++					if e.clicks == 2 and not e.shift and props.on_rename then
++						ui.after(0, function()
++							session_renaming:set(s.id)
++						end)
++					end
++				end,
++			name = function(): string
++				return cur().title
++			end,
++			h = function(): number
++				return session_h(cur(), by_here:get())
++			end,
++			indent = if place and place.tree_of
++				then function(): number
++					local t = (place.tree_of :: () -> Tree?)()
++					return if t then gutter(t) else 0
++				end
++				elseif place and place.tree then function(): number
++					return gutter(place.tree :: Tree)
++				end
++				else nil,
++			-- (Its slot holds its harness; hidden, the slot closes.)
++			leads = if is_bot(s)
++				then nil
++				else function(): boolean
++					return details.harness:get()
++				end,
++			slot = if is_bot(s)
++				then function(): number
++					return BOT_SLOT
++				end
++				else nil,
++			wide = in_flyout,
++			hovered = hovered,
++			lead = if is_bot(s) and not railed()
++				then SessionRow.face(cur, BOT_FACE)
++				elseif in_flyout then agent(s, strong, cur)
++				else session_glyph(s, strong, cur),
++			words = words,
+ 			-- (Some picked out: they're what's selected, the one open quieter.)
+ 			selected = function(): boolean
+ 				if markable() and any_marked() then
+@@ -2293,59 +2405,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 			end), hint(ui.shortcut_text("cmd+k"))),
+ 			on_click = props.on_search,
+ 		},
+-		ui.show(props.bot_actions or function(): boolean
+-			return true
+-		end, ui.column {
+-			w_full = true,
+-			gap = "$zeron.list.gap",
+-			if props.on_needs_you and props.needs_you
+-				then ui.show(function(): boolean
+-					return (props.needs_you :: () -> number)() > 0
+-				end, row {
+-					name = function(): string
+-						return locale.s("ds.sidebar.needs_you")
+-					end,
+-					lead = Icon { name = "inbox", size = 16 },
+-					words = line(label(function(): string
+-						return locale.s("ds.sidebar.needs_you")
+-					end), ui.text {
+-						function(): string
+-							return tostring((props.needs_you :: () -> number)())
+-						end,
+-						shrink = 0,
+-						tabular = true,
+-						text_size = "$font.size.xs",
+-						weight = "$font.weight.medium",
+-						color = "$warning",
+-					}),
+-					on_click = props.on_needs_you,
+-				})
+-				else nil,
+-			if props.on_new_bot
+-				then row {
+-					name = function(): string
+-						return locale.s("ds.sidebar.new_bot")
+-					end,
+-					lead = Icon { name = "bot", size = 16 },
+-					words = line(label(function(): string
+-						return locale.s("ds.sidebar.new_bot")
+-					end)),
+-					on_click = props.on_new_bot,
+-				}
+-				else nil,
+-			if props.on_new_group
+-				then row {
+-					name = function(): string
+-						return locale.s("ds.sidebar.new_group_chat")
+-					end,
+-					lead = Icon { name = "users-group-rounded", size = 16 },
+-					words = line(label(function(): string
+-						return locale.s("ds.sidebar.new_group_chat")
+-					end)),
+-					on_click = props.on_new_group,
+-				}
+-				else nil,
+-		}),
+ 		if props.pages
+ 			-- (Each page's row follows it: a plugin renaming its page or
+ 			-- changing its icon shows here in place.)
+@@ -2383,7 +2442,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 	-- out from heights it knows, building nothing offscreen). Built again,
+ 	-- the old fading over the new, as the view's grouping or sort changes.
+ 	local pins_open = opened["::pinned"]
+-	local bots_open = opened["::bots"]
+ 	local group_chats_open = opened["::group_chats"]
+ 	local archived_open = opened["::archived"]
+ 	-- The Activity view's list (open until folded) and its shelves (folded
+@@ -2587,11 +2645,30 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 			pins_open:set(on)
+ 		end)
+ 	end
+-	local function bots_fold(): Fold
+-		return fold_of("bots", function(): boolean
+-			return bots_open:peek()
++	-- The Bots side's pieces, kept in one table: the component is near Luau's 200 locals.
++	local bot_side = {}
++	function bot_side.section_open(id: string): State<boolean>
++		local k = `::bots:{id}`
++		return {
++			get = function(_): boolean
++				return folded:get()[k] ~= true
++			end,
++			peek = function(_): boolean
++				return folded:peek()[k] ~= true
++			end,
++			set = function(_, on: boolean)
++				local f = table.clone(folded:peek())
++				f[k] = if on then nil else true
++				folded:set(f)
++			end,
++		} :: any
++	end
++	function bot_side.section_fold(id: string): Fold
++		local st = bot_side.section_open(id)
++		return fold_of(`botsec:{id}`, function(): boolean
++			return st:peek()
+ 		end, function(on: boolean)
+-			bots_open:set(on)
++			st:set(on)
+ 		end)
+ 	end
+ 	local function group_chats_fold(): Fold
+@@ -3025,26 +3102,18 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 			return { items = items, at = at, counts = counts }
+ 		end
+ 
+-		local bot_groups: { { sec: Section, rows: { Session } } } = {}
+-		local bot_count = 0
++		local tiled = index:get().tiled
+ 		for _, sec in index:get().bot_groups do
+ 			local rows: { Session } = {}
+ 			for _, s in sessions_of(sec.sessions) do
+-				if placed[s.id] == nil then
++				if placed[s.id] == nil and not tiled[s.id] then
+ 					table.insert(rows, s)
+ 				end
+ 			end
+-			bot_count += #rows
+-			table.insert(bot_groups, { sec = sec, rows = rows })
+-		end
+-		if bot_count > 0 then
+-			local f = bots_fold()
+-			add({ kind = "title", key = "title:bots", place = "regular", chain = {}, title = "ds.sidebar.bots", n = bot_count, fold = bots_fold, open = bots_open, base = title_h })
+-			for _, g in bot_groups do
+-				if f.present and (g.sec.id ~= "" or #g.rows > 0) then
+-					add({ kind = "botsec", key = `botsec:{g.sec.id}`, place = "regular", chain = { f }, sec = g.sec, n = #g.rows, base = title_h })
+-				end
+-				sessions_rows(`bots:{g.sec.id}`, g.rows, "none", { f }, "regular", nil, folding({}, f))
++			if sec.id ~= "" or #rows > 0 then
++				local f = bot_side.section_fold(sec.id)
++				add({ kind = "botsec", key = `botsec:{sec.id}`, place = "regular", chain = {}, sec = sec, n = #rows, base = title_h })
++				sessions_rows(`bots:{sec.id}`, rows, "none", { f }, "regular", nil, folding({}, f))
+ 			end
+ 		end
+ 		local group_rows: { Session } = {}
+@@ -3060,7 +3129,12 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 		end
+ 		-- Pinned: while it has any, or while a session is dragged (to be
+ 		-- pinned there).
+-		local pins = sessions_of(p.pinned)
++		local pins: { Session } = {}
++		for _, s in sessions_of(p.pinned) do
++			if not tiled[s.id] then
++				table.insert(pins, s)
++			end
++		end
+ 		-- (A place there for the drag alone opens with its zone.)
+ 		local function zoned(chain: { Fold }, for_drag: boolean): { Fold }
+ 			if for_drag and drag_zone then
+@@ -3747,8 +3821,12 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 		}
+ 	end
+ 
+-	local function bot_section_title(sec_now: () -> Section): Node
++	local function bot_section_title(now: () -> (Section, number)): Node
++		local function sec_now(): Section
++			return (now())
++		end
+ 		local id = sec_now().id
++		local open = bot_side.section_open(id)
+ 		local hovered = ui.use_state(false)
+ 		local menu_open = ui.use_state(false)
+ 		local name = ui.use_state(sec_now().name)
+@@ -3812,10 +3890,16 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 			gap = "$space.1",
+ 			items = "center",
+ 			color = "$text.tertiary",
++			cursor = "pointer",
+ 			hover = { color = "$text.secondary" },
+ 			on_hover = function(inside: boolean)
+ 				hovered:set(inside)
+ 			end,
++			on_click = function()
++				if not editing() then
++					fold_set(bot_side.section_fold(id), not open:peek())
++				end
++			end,
+ 			ui.show(
+ 				editing,
+ 				ui.input(EditorMenu.on({
+@@ -3860,6 +3944,16 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 					weight = "$font.weight.medium",
+ 				}
+ 			),
++			ui.show(function(): boolean
++				return not open:get() and not editing() and not hovered:get() and not menu_open:get()
++			end, ui.row {
++				shrink = 0,
++				pr = "$space.1",
++				hint(function(): string
++					local _, n = now()
++					return tostring(n)
++				end),
++			}),
+ 			ui.show(function(): boolean
+ 				return (hovered:get() or menu_open:get()) and not editing()
+ 			end, menu),
+@@ -4508,12 +4602,15 @@ fn layer(input:LayerInput)->vec4<f32> {
+ 					return cur.sec :: Section, cur.n or 0
+ 				end)
+ 			elseif it.kind == "botsec" and (it.sec :: Section).id == "" then
+-				node = section(locale.t("ds.sidebar.unassigned"), nil, function(): number
++				node = section(locale.t("ds.sidebar.unassigned"), fold_switch(function(): Fold
++					return bot_side.section_fold("")
++				end, bot_side.section_open("")), function(): number
+ 					return now().n or 0
+ 				end)
+ 			elseif it.kind == "botsec" then
+-				node = bot_section_title(function(): Section
+-					return now().sec :: Section
++				node = bot_section_title(function(): (Section, number)
++					local cur = now()
++					return cur.sec :: Section, cur.n or 0
+ 				end)
+ 			elseif it.kind == "group" then
+ 				-- (An inner group's header hangs off its outer group's trunk.)
+@@ -4789,6 +4886,176 @@ fn layer(input:LayerInput)->vec4<f32> {
+ 		renaming:set(id)
+ 	end
+ 
++	function bot_side.tiles(): Node
++		local tiles = ui.computed(function(): { Session }
++			return follow(props.tiles, {} :: { Session })
++		end)
++		return ui.show(function(): boolean
++			return on_bots() and #tiles:get() > 0
++		end, ui.each(tiles, function(first: Session): Node
++			local cur = now_of(first)
++			local tile: Node = Surface {
++				depth = "flat",
++				class = "bot-tile",
++				label = function(): string
++					return cur().title
++				end,
++				selected = function(): boolean
++					return selected:get() == first.id
++				end,
++				on_click = function()
++					unmark_all()
++					selected:set(first.id)
++				end,
++				grow = 1,
++				basis = 0,
++				min_w = 0,
++				h = TILE_H,
++				border = 0,
++				ui.column {
++					w_full = true,
++					h_full = true,
++					px = "$space.1",
++					gap = "$space.1",
++					items = "center",
++					justify = "center",
++					SessionRow.face(cur, TILE_FACE),
++					FadeText {
++						function(): string
++							return cur().title
++						end,
++						max_w = "100%",
++						text_size = "$font.size.sm",
++						weight = "$font.weight.medium",
++						color = "$text.primary",
++					},
++					ui.show(has_pill(cur), pill(function(): string
++						return cur().pill or ""
++					end)),
++				},
++			}
++			if props.menu then
++				local menu = props.menu
++				tile = ContextMenu {
++					label = locale.t("ds.sidebar.session_actions"),
++					ring = "$radius.lg",
++					grow = 1,
++					basis = 0,
++					min_w = 0,
++					items = function()
++						return menu(first.id)
++					end,
++					tile,
++				}
++			end
++			return tile
++		end, {
++			key = function(s: Session): string
++				return s.id
++			end,
++			id = "bot-tiles",
++			direction = "row",
++			w_full = true,
++			shrink = 0,
++			gap = "$space.1",
++			pb = "$space.2",
++		}))
++	end
++
++	function bot_side.account(who: () -> User): Node
++		local open = ui.use_state(false)
++		local function name(): string
++			return who().name
++		end
++		local you = row {
++			name = name,
++			class = "account-row",
++			on_click = function()
++				open:set(true)
++			end,
++			selected = function(): boolean
++				return open:get() or (props.settings_open ~= nil and props.settings_open())
++			end,
++			lead = ui.presence(function(): string
++				local u = who()
++				return u.id or u.name
++			end, function(seed: string): Node
++				return Avatar {
++					seed = seed,
++					size = 20,
++					label = who().name,
++					src = function(): string?
++						return who().avatar
++					end,
++				}
++			end),
++			words = line(label(name, nil, "$font.weight.medium")),
++		}
++		local function picked(go: () -> ())
++			open:set(false)
++			go()
++		end
++		local function has_pages(): boolean
++			return props.pages ~= nil and #props.pages:get() > 0
++		end
++		return ui.popover(Glass.style({
++			open = open,
++			anchor = you,
++			label = locale.t("ds.sidebar.account_menu"),
++			placement = { side = "top", align = "start", offset = 4 },
++			w = function(): number
++				return room() - PAD * 2
++			end,
++			p = "$space.1",
++			gap = 0,
++			rounded = "$radius.lg",
++			build = function()
++				return ui.column {
++					w_full = true,
++					gap = 0,
++					if props.pages
++						then ui.each(props.pages, function(_: any, _i: number, now: State<any>): Node
++							return Menu.Row {
++								class = "plugin-page-row",
++								role = "menuitem",
++								icon = function(): Icon.Name
++									return (now:get().icon or "widget") :: any
++								end,
++								label = function(): string
++									return now:get().title or ""
++								end,
++								on_click = function()
++									picked(function()
++										if props.on_page then
++											props.on_page(now:peek())
++										end
++									end)
++								end,
++							}
++						end, {
++							key = function(p: any): string
++								return `{p.plugin}/{p.id}`
++							end,
++							w_full = true,
++							gap = 0,
++						})
++						else nil,
++					ui.show(has_pages, ui.div { w_full = true, h = 1, shrink = 0, my = "$space.1", bg = "$border" }),
++					if props.on_settings
++						then Menu.Row {
++							role = "menuitem",
++							icon = "settings",
++							label = locale.s("ds.sidebar.settings"),
++							on_click = function()
++								picked(props.on_settings :: () -> ())
++							end,
++						}
++						else nil,
++				}
++			end,
++		}, "menu"))
++	end
++
+ 	-- The foot: you (your avatar and your name: your profile), and beside
+ 	-- you settings' own button, a toggle on while they're open.
+ 	local foot: Node? = nil
+@@ -4859,6 +5126,11 @@ fn layer(input:LayerInput)->vec4<f32> {
+ 		else
+ 			foot = you
+ 		end
++		if not is_island then
++			foot = ui.show(function(): boolean
++				return not on_bots()
++			end, foot, bot_side.account(who))
++		end
+ 	end
+ 
+ 	-- The rail: an island of the menus' glass at the window's bottom left
+@@ -5512,10 +5784,12 @@ fn layer(input:LayerInput)->vec4<f32> {
+ 		px = ui.raw(PAD, "its inset, counted in its rows' widths"),
+ 		pt = ui.raw(if props.card then PAD else (props.top or 0) + 4, "the title bar's strip over it, then its own inset"),
+ 		gap = "$space.2",
+-		top,
++		if is_island then top else ui.show(function(): boolean
++			return not on_bots()
++		end, top),
+ 	}
+-	if props.head and not is_island then
+-		table.insert(body, 1, props.head)
++	if props.card and props.head and not is_island then
++		table.insert(body, 1, ui.row { w_full = true, items = "center", props.head })
+ 	end
+ 	if props.notice then
+ 		table.insert(body, props.notice)
+@@ -5548,6 +5822,7 @@ fn layer(input:LayerInput)->vec4<f32> {
+ 			text_size = "$font.size.xs",
+ 			color = "$text.tertiary",
+ 		}),
++		if is_island then nil else bot_side.tiles(),
+ 		middle,
+ 	})
+ 	-- The foot: a tip over you, a row's gap between them as between the
+@@ -5670,35 +5945,42 @@ fn layer(input:LayerInput)->vec4<f32> {
+ 				window_drag = true,
+ 			}
+ 			else ui.div {},
+-		-- Its view options, at its top right: on the title bar's line when one
+-		-- lies over it (`TitleBar.middle`: halfway down it under its top inset,
+-		-- Zeron's 38 and 4, or the window's own buttons' line), else at its
+-		-- own inset. Where it stands
++		-- Its head and view options, at its top right: on the title bar's line
++		-- when one lies over it (`TitleBar.middle`: halfway down it under its top
++		-- inset, Zeron's 38 and 4, or the window's own buttons' line), else at
++		-- its own inset. Where it stands
+ 		-- open, whatever its width as it folds or comes back: its edge clips
+ 		-- it there, as it clips the rest, so it never slides under the title
+ 		-- bar's controls and the window's buttons on the way.
+-		ui.div {
++		ui.row {
+ 			absolute = true,
+-			left = function(): number
+-				-- (A card's: on the top bar, past Back and Forward, the window's
+-				-- gap before the card taken off.)
+-				if props.card then
+-					-- (`controls_end` holds the row's own 10 past its last control.)
+-					return ui.raw(TitleBar.controls_end() - 10 + 8 - 5, "past the title bar's controls, by its group gap")
++			left = if props.card
++				then function(): number
++					return ui.raw(TitleBar.last_control_end() + 8 - 5, "past the title bar's controls, by its group gap")
+ 				end
+-				local button = (ui.theme.get("zeron.icon_button.md") :: number?) or 24
+-				return room() - PAD - button
+-			end,
++				else 0,
++			w = if props.card then nil else room,
++			pr = if props.card then nil else ui.raw(PAD, "as far in as its rows"),
++			justify = "end",
+ 			top = if props.top
+ 				then function(): number
+ 					return TitleBar.middle() - 12
+ 				end
+ 				else PAD,
+ 			opacity = shown_wide,
+-			pointer_events = function()
+-				return if collapsed:get() then "none" else "auto"
+-			end,
+-			view_menu,
++			pointer_events = "none",
++			ui.row {
++				id = "sidebar-head",
++				items = "center",
++				gap = "$space.1",
++				pointer_events = function()
++					return if collapsed:get() then "none" else "auto"
++				end,
++				if is_island or props.card then nil else props.head,
++				ui.show(function(): boolean
++					return not on_bots()
++				end, view_menu),
++			},
+ 		},
+ 		-- A hairline down its right, between it and what it opens, full
+ 		-- height (stronger under the pointer at its edge, and as it's
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index cd50b5430562b7689ffd23d42471efd121dcefe3..571ab7bdd5d1fac56d8da0c2616eb865dc438902 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -504,13 +504,14 @@
+       "activity": "Activity",
+       "working": "Working",
+       "asleep": "Asleep",
+-      "bots": "Bots",
+       "new_bot": "New bot",
+       "unassigned": "Unassigned",
+       "group_chats": "Group chats",
+       "new_group_chat": "New group chat",
+-      "needs_you": "Needs you",
+-      "waiting_for_you": "Waiting for you: {text}"
++      "waiting_for_you": "Waiting for you: {text}",
++      "waiting": "Waiting for you",
++      "unread": "Unread",
++      "account_menu": "Account"
+     },
+     "git": {
+       "pull_request": "Pull request",
+@@ -2908,7 +2909,8 @@
+         "label": "Sidebar list",
+         "bots": "Bots",
+         "chats": "Chats",
+-        "no_bots": "No bots yet"
++        "no_bots": "No bots yet",
++        "new": "New"
+       }
+     },
+     "boundary": {
+@@ -4659,7 +4661,6 @@
+     "card_failed": "Couldn't answer the card",
+     "card_kind_question": "Question",
+     "card_kind_approval": "Approval",
+-    "card_open_chat": "Open chat",
+     "card_secret_add": "Add {name}",
+     "card_secret_kept": "Kept in Zeron's secret store on {device}. Never in chat or memory.",
+     "card_secret_value": "{name} value",
+@@ -4667,12 +4668,7 @@
+     "card_secret_saved": "Saved",
+     "card_secret_stored": "Stored on {device}",
+     "card_secret_stored_for": "Stored on {device} · used by {use}",
+-    "card_secret_this_device": "this device",
+-    "needs_you": "Needs you",
+-    "needs_you_all": "All",
+-    "needs_you_questions": "Questions",
+-    "needs_you_approvals": "Approvals",
+-    "needs_you_none": "Nothing waits for you."
++    "card_secret_this_device": "this device"
+   },
+   "groups": {
+     "new_title": "New group chat",
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index af57ea57a33fbf73f4238d910dee655a580da916..e841d3355f07eded187a738f1ed6fa349fba2916 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -504,13 +504,14 @@
+       "activity": "动态",
+       "working": "进行中",
+       "asleep": "已休眠",
+-      "bots": "机器人",
+       "new_bot": "新建机器人",
+       "unassigned": "未分组",
+       "group_chats": "群聊",
+       "new_group_chat": "新建群聊",
+-      "needs_you": "待你处理",
+-      "waiting_for_you": "等你处理：{text}"
++      "waiting_for_you": "等你处理：{text}",
++      "waiting": "在等你",
++      "unread": "未读",
++      "account_menu": "账户"
+     },
+     "git": {
+       "pull_request": "拉取请求",
+@@ -2908,7 +2909,8 @@
+         "label": "侧边栏列表",
+         "bots": "机器人",
+         "chats": "对话",
+-        "no_bots": "还没有机器人"
++        "no_bots": "还没有机器人",
++        "new": "新建"
+       }
+     },
+     "boundary": {
+@@ -4659,7 +4661,6 @@
+     "card_failed": "无法回答这张卡片",
+     "card_kind_question": "问题",
+     "card_kind_approval": "审批",
+-    "card_open_chat": "打开对话",
+     "card_secret_add": "添加 {name}",
+     "card_secret_kept": "保存在 {device} 上的 Zeron 密钥库中，绝不出现在对话或记忆里。",
+     "card_secret_value": "{name} 的值",
+@@ -4667,12 +4668,7 @@
+     "card_secret_saved": "已保存",
+     "card_secret_stored": "存储在 {device}",
+     "card_secret_stored_for": "存储在 {device} · 用于 {use}",
+-    "card_secret_this_device": "本设备",
+-    "needs_you": "待你处理",
+-    "needs_you_all": "全部",
+-    "needs_you_questions": "问题",
+-    "needs_you_approvals": "审批",
+-    "needs_you_none": "没有等你处理的事。"
++    "card_secret_this_device": "本设备"
+   },
+   "groups": {
+     "new_title": "新建群聊",
+diff --git a/apps/zgx/ui/screens/bots/card.luau b/apps/zgx/ui/screens/bots/card.luau
+index 7a9e9aeb1385ccd09b300f5999ef48f11cd95071..3f51160d066a950cce50cc976065b21e3f961ea2 100644
+--- a/apps/zgx/ui/screens/bots/card.luau
++++ b/apps/zgx/ui/screens/bots/card.luau
+@@ -1,9 +1,7 @@
+ -- A bot's card: a question, an approval or a secret it asked of you, open
+--- until you answer it, then folded to what you said. The same card shows in
+--- its chat and in Needs you; either answers it.
++-- until you answer it, then folded to what you said, in its chat.
+ --
+---   Card { card = card, head = node? }   head: a line above it (Needs you's
+---                                        bot, kind and time)
++--   Card { card = card }
+ --   by_id(id)                            the card with that id, as the
+ --                                        engine has it now (a chat's)
+ 
+@@ -260,7 +258,7 @@ local function body(card: cards.Card): Node
+ 	return question(card)
+ end
+ 
+-M.Card = ui.component(function(props: { card: cards.Card, head: Node? }): Node
++M.Card = ui.component(function(props: { card: cards.Card }): Node
+ 	local card = props.card
+ 	return ui.column {
+ 		class = "bot-card",
+@@ -269,7 +267,6 @@ M.Card = ui.component(function(props: { card: cards.Card, head: Node? }): Node
+ 		p = "$space.4",
+ 		rounded = "$radius.xl",
+ 		bg = "$zeron.secondary.bg",
+-		props.head,
+ 		body(card),
+ 	}
+ end)
+diff --git a/apps/zgx/ui/screens/bots/needs_you.luau b/apps/zgx/ui/screens/bots/needs_you.luau
+deleted file mode 100644
+index 1694a08d7a4b45e9ccb216d0e78181dbb8f607f1..0000000000000000000000000000000000000000
+--- a/apps/zgx/ui/screens/bots/needs_you.luau
++++ /dev/null
+@@ -1,146 +0,0 @@
+--- Needs you: every bot's open questions and approvals, newest first, each
+--- answered in place.
+---
+---   open()   show it
+---   count()  how many wait
+---   view()   the dialog (the sidebar's)
+-
+-local ds = require("@ds")
+-local locale = require("@ds/locale")
+-local cards = require("@account/cards")
+-local bots = require("@account/bots")
+-local route = require("@app/screens/shell/route")
+-local Card = require("@app/screens/bots/card")
+-
+-local M = {}
+-
+-local shown = ui.state("needs_you_open", false)
+-local only = ui.state("needs_you_only", "all")
+-
+-function M.open()
+-	only:set("all")
+-	shown:set(true)
+-end
+-
+-function M.count(): number
+-	return #cards.open()
+-end
+-
+-local function bot_name(chat: string): string
+-	for _, bot in bots.now:get() do
+-		if bot.chatId == chat then
+-			return bot.name
+-		end
+-	end
+-	return ""
+-end
+-
+-local function head(card: cards.Card): Node
+-	local approval = card.kind == "approval"
+-	return ui.row {
+-		w_full = true,
+-		gap = "$space.2",
+-		items = "center",
+-		ui.text { bot_name(card.chatId), literal = true, weight = "$font.weight.medium" },
+-		ui.text {
+-			locale.s(if approval then "bots.card_kind_approval" else "bots.card_kind_question"),
+-			text_size = "$font.size.sm",
+-			color = if approval then "$zeron.status.approval" else "$zeron.status.input",
+-		},
+-		ui.div { grow = 1 },
+-		ui.text { locale.ago_short(os.time() - card.createdAt // 1000), text_size = "$font.size.xs", color = "$text.tertiary", tabular = true },
+-		ds.IconButton {
+-			icon = "arrow-up-right",
+-			label = locale.s("bots.card_open_chat"),
+-			size = "sm",
+-			on_click = function()
+-				shown:set(false)
+-				route.open_session(card.chatId)
+-			end,
+-		},
+-	}
+-end
+-
+-local function chip(key: string, word: string, n: () -> number): Node
+-	return ui.presence(function(): string
+-		return if only:get() == key then "primary" else "secondary"
+-	end, function(tone: string): Node
+-		return ds.Button {
+-			tone = tone :: any,
+-			size = "xs",
+-			shape = "pill",
+-			label = locale.s(word),
+-			on_click = function()
+-				only:set(key)
+-			end,
+-			ui.text { locale.s(word) },
+-			ui.text {
+-				function(): string
+-					return tostring(n())
+-				end,
+-				tabular = true,
+-			},
+-		}
+-	end)
+-end
+-
+-local function of_kind(kind: string): () -> number
+-	return function(): number
+-		local n = 0
+-		for _, card in cards.open() do
+-			if kind == "all" or card.kind == kind then
+-				n += 1
+-			end
+-		end
+-		return n
+-	end
+-end
+-
+-local listed = ui.computed(function(): { cards.Card }
+-	local out = {}
+-	for _, card in cards.open() do
+-		if only:get() == "all" or card.kind == only:get() then
+-			table.insert(out, card)
+-		end
+-	end
+-	return out
+-end)
+-
+-function M.view(): Node
+-	return ds.Dialog {
+-		open = shown,
+-		size = "lg",
+-		dismissable = true,
+-		cancel = false,
+-		title = function(): string
+-			return locale.s("bots.needs_you")
+-		end,
+-		build = function(): Node
+-			return ui.column {
+-				id = "needs-you",
+-				w_full = true,
+-				gap = "$space.3",
+-				ui.row {
+-					gap = "$space.2",
+-					chip("all", "bots.needs_you_all", of_kind("all")),
+-					chip("question", "bots.needs_you_questions", of_kind("question")),
+-					chip("approval", "bots.needs_you_approvals", of_kind("approval")),
+-				},
+-				ui.show(function(): boolean
+-					return #listed:get() == 0
+-				end, ui.text { locale.s("bots.needs_you_none"), color = "$text.secondary" }),
+-				ui.each(listed, function(card: cards.Card): Node
+-					return Card.Card { card = card, head = head(card) }
+-				end, {
+-					key = function(card: cards.Card): string
+-						return `{card.id}:{card.state}`
+-					end,
+-					w_full = true,
+-					gap = "$space.3",
+-				}),
+-			}
+-		end,
+-	}
+-end
+-
+-return M
+diff --git a/apps/zgx/ui/screens/shell/sidebar.luau b/apps/zgx/ui/screens/shell/sidebar.luau
+index 53f3dd71c6ba932a607406e64022c993be5835fb..9bd06dc1167c12bea5a3834f0e481cf49efd3004 100644
+--- a/apps/zgx/ui/screens/shell/sidebar.luau
++++ b/apps/zgx/ui/screens/shell/sidebar.luau
+@@ -19,7 +19,6 @@ local group_dialog = require("@app/screens/groups/dialog")
+ local Character = require("@ds/character")
+ local bot_dialog = require("@app/screens/bots/dialog")
+ local cards = require("@account/cards")
+-local needs_you = require("@app/screens/bots/needs_you")
+ local scheduled_dialog = require("@app/screens/scheduled/dialog")
+ local scheduled_actions = require("@app/screens/scheduled/actions")
+ local scheduled_strip = require("@app/screens/scheduled/strip")
+@@ -43,7 +42,6 @@ local control = require("@ds/control")
+ local Segmented = require("@ds/segmented")
+ local locale = require("@ds/locale")
+ local ds_session_row = require("@ds/session_row")
+-local BotChat = require("@ds/bot_chat")
+ local activity = require("@app/screens/shell/activity")
+ local IdleCompact = require("@app/screens/chat/idle_compact")
+ 
+@@ -541,7 +539,7 @@ local shelf = ui.computed(function(): { any }
+ 	return out
+ end)
+ 
+-local function row_of(c: sessions.Chat, title: string?, star: string?, asked: { [string]: string }, names: { [string]: string }, character: Character.Look?, faces: { Character.Look }?, waiting: string?): ds.Session?
++local function row_of(c: sessions.Chat, title: string?, star: string?, asked: { [string]: string }, names: { [string]: string }, character: Character.Look?, faces: { Character.Look }?, waiting: string?, pill: string?): ds.Session?
+ 	local status = ASKED[asked[c.id] or ""] or c.status
+ 	local held = held_below(c, asked)
+ 	if outranks(held, status) then
+@@ -570,11 +568,11 @@ local function row_of(c: sessions.Chat, title: string?, star: string?, asked: {
+ 		device = names[c.device] or locale.s("shell.sidebar.unknown_device"),
+ 		branch = c.branch,
+ 		subagents = (c.running_subagents or 0) + (c.working_side_chats or 0),
+-		step = if character and status == "working" and c.step then BotChat.step_of({ c.step.tool }) else nil,
+-		step_since = if character and status == "working" and c.step then c.step.since else nil,
+ 		character = character,
+ 		faces = faces,
+ 		waiting = waiting,
++		pill = pill,
++		preview = if character or faces then c.preview else nil,
+ 	}) :: any
+ end
+ 
+@@ -619,7 +617,7 @@ local bot_groups = ui.computed(function(): { ds.SidebarBotGroup }
+ 	table.insert(out, unassigned)
+ 	for _, bot in bots.now:get() do
+ 		local c = chats[bot.chatId]
+-		local row = c and row_of(c, bot.name, if bot.primary then locale.s("bots.primary") else nil, asked, names, stable_look_of(bot), nil, waiting[bot.chatId])
++		local row = c and row_of(c, bot.name, if bot.primary then locale.s("bots.primary") else nil, asked, names, stable_look_of(bot), nil, waiting[bot.chatId], bot.title)
+ 		if row then
+ 			table.insert((bot.sectionId and by_section[bot.sectionId] or unassigned).sessions, row)
+ 		end
+@@ -719,20 +717,162 @@ local activity_on_chats = {
+ 	end,
+ }
+ 
+-local function tabs(): Node
+-	return Segmented {
+-		id = "sidebar-tabs",
+-		value = shared.tab,
+-		fill = true,
+-		label = ui.t("shell.sidebar.tabs.label"),
+-		options = {
+-			{ value = "bots", label = ui.t("shell.sidebar.tabs.bots") :: any, count = function(): number
+-				return waiting:get().bots
+-			end },
+-			{ value = "chats", label = ui.t("shell.sidebar.tabs.chats") :: any, count = function(): number
+-				return waiting:get().chats
+-			end },
++local MAX_TILES = 3
++local MAX_MARKS = 2
++local bot_tiles = ui.computed(function(): { ds.Session }
++	local rows: { [string]: ds.Session } = {}
++	for _, g in bot_groups:get() do
++		for _, s in g.sessions do
++			rows[s.id] = s
++		end
++	end
++	local out: { ds.Session } = {}
++	local primary = bots.primary()
++	local first = if primary then rows[primary.chatId] else nil
++	if first then
++		table.insert(out, first)
++	end
++	for _, id in shared.places:get().pinned do
++		local s = rows[id]
++		if #out < MAX_TILES and s and s ~= first then
++			table.insert(out, s)
++		end
++	end
++	return out
++end)
++
++local recent_marks = ui.computed(function(): { string }
++	local bot_ids = bots.ids()
++	local hidden = group_chats.hidden()
++	local rooms: { [string]: boolean } = {}
++	for _, group in group_chats.now:get() do
++		rooms[group.chatId] = true
++	end
++	local chats = table.clone(sessions.now:get().chats)
++	table.sort(chats, function(a: sessions.Chat, b: sessions.Chat): boolean
++		return a.updated > b.updated
++	end)
++	local out: { string } = {}
++	for _, c in chats do
++		local mark = c.agent
++		if mark and mark ~= "" and not bot_ids[c.id] and not rooms[c.id] and not hidden[c.id] and not table.find(out, mark) then
++			table.insert(out, mark)
++			if #out == MAX_MARKS then
++				break
++			end
++		end
++	end
++	return out
++end)
++
++local function bot_glyph(): Node
++	return ui.row {
++		w = 16,
++		h = 16,
++		rounded = "$radius.full",
++		bg = "$text.tertiary",
++		items = "center",
++		justify = "center",
++		gap = ui.raw(2, "the eyes of a 16px face"),
++		ui.div { w = 2, h = 6, rounded = "$radius.full", bg = "$background" },
++		ui.div { w = 2, h = 6, rounded = "$radius.full", bg = "$background" },
++	}
++end
++
++local function chats_glyph(): Node
++	return ui.presence(function(): string
++		return table.concat(recent_marks:get(), ",")
++	end, function(key: string): Node
++		local marks = if key == "" then {} else string.split(key, ",")
++		if #marks == 0 then
++			return ds.Icon { name = "side-chat", size = 16 }
++		end
++		local discs: { [any]: any } = { h = 16, items = "center", color = "$text.primary" }
++		for i = #marks, 1, -1 do
++			table.insert(discs, ui.row {
++				class = "harness-mark",
++				label = marks[i],
++				w = 16,
++				h = 16,
++				ml = ui.raw(if i < #marks then -5 else 0, "each mark under the next"),
++				shrink = 0,
++				rounded = "$radius.full",
++				bg = "$background",
++				border = 1,
++				border_color = "$border",
++				items = "center",
++				justify = "center",
++				ds.Mark { name = marks[i], size = 10, bare = true },
++			})
++		end
++		return ui.row(discs)
++	end)
++end
++
++local function head(): Node
++	local function dot(tab: string): () -> boolean
++		return function(): boolean
++			return shared.tab:get() ~= tab and (waiting:get() :: any)[tab] > 0
++		end
++	end
++	local adding = ui.use_state(false)
++	local plus = ds.IconButton {
++		id = "sidebar-new",
++		icon = "plus",
++		label = ui.t("shell.sidebar.tabs.new"),
++		tooltip = locale.s("shell.sidebar.tabs.new"),
++		tone = "quiet",
++		lit = adding,
++		on_click = function()
++			adding:set(true)
++		end,
++	}
++	local function picked(go: () -> ())
++		return function()
++			adding:set(false)
++			go()
++		end
++	end
++	return ui.row {
++		grow = 1,
++		items = "center",
++		gap = "$space.1",
++		Segmented {
++			id = "sidebar-tabs",
++			value = shared.tab,
++			label = ui.t("shell.sidebar.tabs.label"),
++			options = {
++				{ value = "bots", label = ui.t("shell.sidebar.tabs.bots") :: any, icon = bot_glyph(), dot = dot("bots") },
++				{ value = "chats", label = ui.t("shell.sidebar.tabs.chats") :: any, icon = chats_glyph(), dot = dot("chats") },
++			},
+ 		},
++		ui.div { grow = 1 },
++		ui.show(on_tab("bots"), ui.row {
++			items = "center",
++			gap = "$space.1",
++			ds.IconButton {
++				icon = "search",
++				label = ui.t("ds.sidebar.search"),
++				tooltip = locale.s("ds.sidebar.search"),
++				tone = "quiet",
++				on_click = function()
++					view.palette:set(true)
++				end,
++			},
++			ui.popover(ds.Menu.panel {
++				open = adding,
++				anchor = plus,
++				label = locale.s("shell.sidebar.tabs.new"),
++				placement = { side = "bottom", align = "end", offset = 6 },
++				w = 200,
++				build = function()
++					return ds.Menu.Group {
++						ds.Menu.Row { icon = "bot", label = locale.s("ds.sidebar.new_bot"), role = "menuitem", on_click = picked(bot_dialog.open) },
++						ds.Menu.Row { icon = "users-group-rounded", label = locale.s("ds.sidebar.new_group_chat"), role = "menuitem", on_click = picked(group_dialog.open) },
++					}
++				end,
++			}),
++		}),
+ 	}
+ end
+ 
+@@ -2090,15 +2230,12 @@ M.Sidebar = ui.component(function(props: Props): Node
+ 		on_archive = M.archive,
+ 		archived = only_on("chats", shelf),
+ 		bots = only_on("bots", bot_groups),
+-		bot_actions = on_tab("bots"),
+-		on_new_bot = bot_dialog.open,
++		bots_view = on_tab("bots"),
++		tiles = only_on("bots", bot_tiles),
+ 		on_rename_bot_section = bots.rename_section,
+ 		on_delete_bot_section = bots.delete_section,
+ 		renaming_section = renaming_bot_section,
+ 		group_chats = only_on("bots", group_rows),
+-		on_new_group = group_dialog.open,
+-		needs_you = needs_you.count,
+-		on_needs_you = needs_you.open,
+ 		known = function(): { ds.SidebarProject }
+ 			return groups:get().list
+ 		end :: any,
+@@ -2127,7 +2264,7 @@ M.Sidebar = ui.component(function(props: Props): Node
+ 		narrowed = function(): boolean
+ 			return shared.tab:get() == "bots" or narrow:get() ~= nil
+ 		end,
+-		head = if props.island then nil else tabs(),
++		head = if props.island then nil else head(),
+ 		empty = function(): string
+ 			return locale.s(if shared.tab:get() == "bots" then "shell.sidebar.tabs.no_bots" else "ds.sidebar.empty")
+ 		end,
+@@ -2188,7 +2325,6 @@ M.Sidebar = ui.component(function(props: Props): Node
+ 	table.insert(holder, scheduled_actions.view())
+ 	table.insert(holder, bot_dialog.view())
+ 	table.insert(holder, group_dialog.view())
+-	table.insert(holder, needs_you.view())
+ 	return ui.div(holder)
+ end)
+ 
+diff --git a/apps/zgx/ui/shell_fixture.luau b/apps/zgx/ui/shell_fixture.luau
+index d0d842dd8e4cfe96e9cf8ea590e1ede3e227e861..068f4f29394c0fc6517d5aed0a0d5e50d0817654 100644
+--- a/apps/zgx/ui/shell_fixture.luau
++++ b/apps/zgx/ui/shell_fixture.luau
+@@ -1812,6 +1812,62 @@ ui.command { id = "fixture.bot_activity_done", title = "Fixture: Scout is done",
+ 	bot_at_work(false)
+ end }
+ 
++ui.command { id = "fixture.bot_sidebar", title = "Fixture: the Bots side, tiles and a section", menu = "Fixture", run = function()
++	local bots = require("@account/bots") :: any
++	local cards = require("@account/cards") :: any
++	local now = os.time()
++	local function bot(id: string, name: string, title: string, created: number, section: string?, color: string): any
++		return { chatId = id, name = name, title = title, role = "", createdAt = created, sectionId = section, color = color, notifications = true, memoryFolder = string.lower(name) }
++	end
++	bots.sections:set({ { id = "work", name = "Work" } })
++	local all = {
++		bot("c1", "Atlas", "chief of staff", 1, nil, "violet"),
++		bot("c2", "Scout", "upstream", 2, nil, "blue"),
++		bot("c3", "Lint", "reviewer", 3, nil, "amber"),
++		bot("c4", "Patchy", "nightly", 4, "work", "orange"),
++		bot("c5", "Ame", "", 5, "work", "pink"),
++		bot("c6", "Relay", "infra", 6, "work", "teal"),
++		bot("c7", "Docs", "writer", 7, "work", "green"),
++	}
++	all[1].primary = true
++	bots.now:set(all)
++	local chats = {
++		{ id = "c1", title = "Atlas", preview = "Fix is in. Running the tests.", updated = now - 60 },
++		{ id = "c2", title = "Scout", preview = "Upstream is quiet.", updated = now - 2 * HOUR },
++		{ id = "c3", title = "Lint", preview = "Approved.", updated = now - 3 * HOUR },
++		{ id = "c4", title = "Patchy", preview = "Rebuilt the nightly.", updated = now - 30 },
++		{ id = "c5", title = "Ame", preview = "v1.20.3 changelog drafted", updated = now - HOUR, status = "done" },
++		{ id = "c6", title = "Relay", preview = "Deploy the staging fix and tell me", updated = now - 10, status = "working" },
++		{ id = "c7", title = "Docs", preview = "Updated the setup guide", updated = now - 2 * DAY },
++	}
++	for _, c in chats do
++		c.device, c.created, c.agent = "box", now - DAY, "claude"
++		table.insert(model.chats, c)
++	end
++	model.places.pinned = { "c2", "c3" }
++	cards.now:set({
++		{ id = "k9", chatId = "c4", createdAt = 1, kind = "approval", action = "Approve the release", state = "open" },
++	})
++	publish()
++end }
++ui.command { id = "fixture.bot_sidebar_answered", title = "Fixture: Patchy's approval answered", menu = "Fixture", run = function()
++	local cards = require("@account/cards") :: any
++	cards.now:set({
++		{ id = "k9", chatId = "c4", createdAt = 1, kind = "approval", action = "Approve the release", state = "allowed" },
++	})
++end }
++ui.command { id = "fixture.bot_untitled", title = "Fixture: Scout without a title", menu = "Fixture", run = function()
++	local bots = require("@account/bots") :: any
++	local all = table.clone(bots.now:peek())
++	for i, b in all do
++		if b.chatId == "c2" then
++			all[i] = table.clone(b)
++			all[i].title = ""
++		end
++	end
++	bots.now:set(all)
++end }
++
+ -- The theme, for captures (as ui/chat_fixture.luau's).
+ ui.command { id = "theme_light", title = "Light theme", run = function() ui.theme.follow_system(false); ui.theme.current:set("zeron-light") end }
+ ui.command { id = "theme_dark", title = "Dark theme", run = function() ui.theme.follow_system(false); ui.theme.current:set("zeron-dark") end }
+diff --git a/apps/zgx/ui/templates/zeron-v2/.base.json b/apps/zgx/ui/templates/zeron-v2/.base.json
+index c29d8730e21011733937545ee5249586fa8ec117..ac073a85dd9e810b05437471b5db312634b858f1 100644
+--- a/apps/zgx/ui/templates/zeron-v2/.base.json
++++ b/apps/zgx/ui/templates/zeron-v2/.base.json
+@@ -1,5 +1,5 @@
+ {
+-  "ds/sidebar.luau": "a24972f902411ead",
++  "ds/sidebar.luau": "3a956bb903579bce",
+   "ds/tokens.luau": "0575770327f5e5f2",
+   "screens/chat/composer.luau": "85e2b50558e50e43",
+   "screens/chat/lane_tab.luau": "a9de653312018e30",
+diff --git a/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau b/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau
+index 68c1403dd7170ba58c40d9174e818515dc99d4a0..66a35ff7158de650ee768e0cad10d4600b047329 100644
+--- a/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau
++++ b/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau
+@@ -53,8 +53,6 @@ local locale = require("@self/locale")
+ -- A session's row, its corner, its group's header and pager: shared with
+ -- every other list of sessions (the panel home's).
+ local SessionRow = require("@self/session_row")
+-local BotChat = require("@self/bot_chat")
+-local People = require("@self/people")
+ local EditorMenu = require("@self/editor_menu")
+ 
+ export type Session = {
+@@ -86,10 +84,12 @@ export type Session = {
+ 	project: string?,
+ 	-- A star after its title, named this.
+ 	star: string?,
+-	-- What it's doing now, and since when (`os.time()` seconds): its second
+-	-- line, with a clock that runs, in place of where it runs.
+-	step: string?,
+-	step_since: number?,
++	-- A bot's face, or a group chat's faces: the row is a bot's, its face
++	-- leading, its title's pill after its name and its `preview` under it.
++	character: any?,
++	faces: { any }?,
++	pill: string?,
++	preview: string?,
+ }
+ export type PullRequest = { number: number, state: ("open" | "merged" | "closed" | "draft")?, title: string? }
+ -- (`src`: its own artwork, a picture chosen for it or its favicon, in place
+@@ -184,18 +184,17 @@ export type Props = {
+ 	selected: State<string?>,
+ 	pinned: Live<{ Session }>?,
+ 	bots: Live<{ BotGroup }>?,
+-	on_new_bot: (() -> ())?,
+ 	on_rename_bot_section: ((id: string, name: string) -> ())?,
+ 	on_delete_bot_section: ((id: string) -> ())?,
+ 	-- The section of yours whose name is being typed: the caller's (one it
+ 	-- has just made), else its own.
+ 	renaming_section: State<string?>?,
+ 	group_chats: Live<{ Session }>?,
+-	on_new_group: (() -> ())?,
+-	-- Whether New bot and New group chat show (always, by default).
+-	bot_actions: (() -> boolean)?,
+-	needs_you: (() -> number)?,
+-	on_needs_you: (() -> ())?,
++	-- The Bots side: no New chat, Search or pages at the top, `tiles` over
++	-- the list, and you at the foot opening a menu of the pages and Settings.
++	bots_view: (() -> boolean)?,
++	-- Bots drawn as big tiles over the list, and listed nowhere else.
++	tiles: Live<{ Session }>?,
+ 	projects: Live<{ Project }>,
+ 	-- (A state or a function for an account that arrives or changes.)
+ 	user: Live<User>?,
+@@ -265,7 +264,8 @@ export type Props = {
+ 	-- A line between the top and the list (what the filter shows, and the
+ 	-- way back to all of it).
+ 	notice: Node?,
+-	-- Over the top (not on the rail).
++	-- At its top right, on the title bar's line, before its view options
++	-- (not on the rail).
+ 	head: Node?,
+ 	-- What the list says while it has nothing to show ("No sessions yet").
+ 	empty: (() -> string)?,
+@@ -295,6 +295,8 @@ local MIN_W, MAX_W = 242, 400
+ -- A regular session row: two lines (the title's 17, a gap, the detail's 14)
+ -- inside a compact row's top and bottom inset.
+ local TALL = 46
++local BOT_ROW, BOT_SLOT, BOT_FACE = 52, 48, 32
++local TILE_H, TILE_FACE = 116, 44
+ -- A section's title (Pinned, yours, the groups'): a short row over its
+ -- sessions.
+ local TITLE = 24
+@@ -363,6 +365,98 @@ end
+ -- A small icon button in a row's corner (shown under the pointer).
+ local corner = SessionRow.corner_button
+ 
++local function is_bot(s: Session): boolean
++	return s.character ~= nil or s.faces ~= nil
++end
++local function pill(text: () -> string): Node
++	return ui.div {
++		class = "title-pill",
++		shrink = 0,
++		h = 16,
++		px = "$space.1",
++		items = "center",
++		rounded = "$radius.sm",
++		bg = "$zeron.secondary.bg",
++		ui.text { text, text_size = "$font.size.xs", color = "$text.secondary" },
++	}
++end
++local function has_pill(cur: () -> Session): () -> boolean
++	return function(): boolean
++		local p = cur().pill
++		return p ~= nil and p ~= ""
++	end
++end
++local function waits(s: Session): boolean
++	return s.waiting ~= nil or s.status == "input" or s.status == "approval"
++end
++local function bot_words(cur: () -> Session, title: Node): Node
++	local function says(): string
++		local c = cur()
++		if c.waiting then
++			return locale.s("ds.sidebar.waiting_for_you", { text = c.waiting })
++		elseif waits(c) then
++			return locale.s("ds.sidebar.waiting")
++		end
++		return c.preview or ""
++	end
++	local function dot(): string
++		local c = cur()
++		if waits(c) then
++			return "waiting"
++		end
++		return if c.status == "done" then "unread" else ""
++	end
++	return ui.column {
++		w_full = true,
++		h_full = true,
++		justify = "center",
++		gap = "$zeron.space.hair",
++		pr = "$space.2",
++		ui.row {
++			w_full = true,
++			items = "center",
++			gap = "$space.1",
++			ui.row { shrink = 1, min_w = 0, items = "center", title },
++			ui.show(has_pill(cur), pill(function(): string
++				return cur().pill or ""
++			end)),
++			ui.div { grow = 1 },
++			SessionRow.hint(function(): string
++				return SessionRow.when(cur())
++			end),
++		},
++		ui.row {
++			w_full = true,
++			items = "center",
++			gap = "$space.1",
++			FadeText {
++				says,
++				class = "bot-preview",
++				grow = 1,
++				min_w = 0,
++				text_size = "$font.size.sm",
++				color = function(): string
++					return if waits(cur()) then "$warning" else "$text.secondary"
++				end,
++			},
++			ui.presence(dot, function(kind: string): Node
++				if kind == "" then
++					return ui.div {}
++				end
++				return ui.div {
++					role = "img",
++					label = locale.s(`ds.sidebar.{kind}`),
++					shrink = 0,
++					w = 6,
++					h = 6,
++					rounded = "$radius.full",
++					bg = if kind == "waiting" then "$warning" else "$info",
++				}
++			end),
++		},
++	}
++end
++
+ return ui.component(function(props: Props): Node
+ 	local compact = props.compact
+ 	local collapsed = props.collapsed
+@@ -376,6 +470,9 @@ return ui.component(function(props: Props): Node
+ 	local function railed(): boolean
+ 		return is_island
+ 	end
++	local function on_bots(): boolean
++		return props.bots_view ~= nil and props.bots_view()
++	end
+ 	-- Its width open, and the width it shows: open, collapsed (the rail's,
+ 	-- or none), or between (easing as it collapses and opens; at once while
+ 	-- its edge is dragged).
+@@ -575,6 +672,7 @@ return ui.component(function(props: Props): Node
+ 		pinned_ids: { string },
+ 		bot_groups: { Section },
+ 		group_ids: { string },
++		tiled: { [string]: boolean },
+ 		everything: { Session },
+ 		devices: { string },
+ 		here: string?,
+@@ -582,7 +680,7 @@ return ui.component(function(props: Props): Node
+ 	local index = ui.computed(function(): Index
+ 		local projects = follow(props.projects, {} :: { Project })
+ 		local here: string? = follow(props.here, nil :: string?)
+-		local out: Index = { projects = projects, project_of = {}, by_project = {}, by_id = {}, archived = {}, pinned_ids = {}, bot_groups = {}, group_ids = {}, everything = {}, devices = {}, here = here }
++		local out: Index = { projects = projects, project_of = {}, by_project = {}, by_id = {}, archived = {}, pinned_ids = {}, bot_groups = {}, group_ids = {}, tiled = {}, everything = {}, devices = {}, here = here }
+ 		for _, p in follow(props.known, {} :: { Project }) do
+ 			out.by_project[p.id] = p
+ 		end
+@@ -613,6 +711,10 @@ return ui.component(function(props: Props): Node
+ 			out.by_id[s.id] = s
+ 			table.insert(out.group_ids, s.id)
+ 		end
++		for _, s in follow(props.tiles, {} :: { Session }) do
++			out.by_id[s.id] = s
++			out.tiled[s.id] = true
++		end
+ 		local seen: { [string]: boolean } = {}
+ 		if here then
+ 			for _, s in out.everything do
+@@ -735,18 +837,15 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 	-- Regular's second line: where it runs (what its group doesn't say),
+ 	-- then its branch, as the view shows them (ds/session_row's rule, the
+ 	-- panel home's lists' too).
+-	local function detail(s: Session, by: Organize, now: number?): string
+-		if s.step and s.step_since then
+-			return `{s.step} · {BotChat.clock((now or os.time()) - s.step_since)}`
+-		end
++	local function detail(s: Session, by: Organize): string
+ 		local p = project_of(s.id)
+-		if s.waiting then
+-			return locale.s("ds.sidebar.waiting_for_you", { text = s.waiting })
+-		end
+ 		return SessionRow.detail(if p then p.name else nil, s.device, s.branch, by, details.location:get(), details.branch:get())
+ 	end
+ 	-- A session's height: regular, two lines while it has a second to show.
+ 	local function session_h(s: Session, by: Organize): number
++		if is_bot(s) then
++			return BOT_ROW
++		end
+ 		if compact:get() or detail(s, by) == "" then
+ 			return SLOT
+ 		end
+@@ -920,6 +1019,7 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 		name: string | () -> string,
+ 		h: (() -> number)?,
+ 		leads: (() -> boolean)?,
++		slot: (() -> number)?,
+ 		-- How far in its slot and words start (a session under its group,
+ 		-- past the tree's gutter); its wash still runs its full width.
+ 		indent: (() -> number)?,
+@@ -962,13 +1062,19 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 		end
+ 		local height = if railed() and not r.wide then RAIL_SLOT elseif r.h then eased(r.h, SLIDE) else SLOT
+ 		-- Its slot: the rail's own size there; closed, the words' inset.
+-		local slot = if railed() and not r.wide then RAIL_SLOT else SLOT
++		local own_slot = r.slot
++		local function slot(): number
++			if railed() and not r.wide then
++				return RAIL_SLOT
++			end
++			return if own_slot then own_slot() else SLOT
++		end
+ 		local leads = r.leads
+ 		local function slot_w(): number
+ 			if leads and not leads() then
+ 				return words_inset()
+ 			end
+-			return slot
++			return slot()
+ 		end
+ 		-- Its words. (The rail's: its icon alone; no words to keep,
+ 		-- invisible, over the page.)
+@@ -1316,26 +1422,16 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 		end
+ 		-- The session as it stands: what the row shows of it follows it.
+ 		local cur = now_of(s)
+-		local tick = ui.use_state(os.time())
+-		ui.effect(function()
+-			if cur().step then
+-				ui.every(1000, function()
+-					tick:set(os.time())
+-				end)
+-			end
+-		end)
+ 		local function second_line(): boolean
+ 			return not compact:get() and detail(cur(), by_here:get()) ~= ""
+ 		end
+ 		-- Regular's second line: where it runs, and on what (its branch's
+ 		-- glyph leading while the branch shows).
+ 		local second = SessionRow.second_line(function(): string
+-			return detail(cur(), by_here:get(), tick:get())
++			return detail(cur(), by_here:get())
+ 		end, function(): boolean
+ 			return details.branch:get() and cur().branch ~= nil
+-		end, second_line, fades, function(): string?
+-			return if cur().waiting then "$zeron.status.approval" else nil
+-		end)
++		end, second_line, fades)
+ 		-- Whether it's open, and whether it can be picked out with others (in
+ 		-- the list itself, off the shelf) and is.
+ 		local function is_open(): boolean
+@@ -1475,46 +1571,10 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 			items = "center",
+ 			title,
+ 		}
+-		local body = row {
+-			class = "session-row",
+-			provide = { session = s.id },
+-			ref = card_ref,
+-			on_press = if in_flyout
+-				then nil
+-				else function(e: PointerEvent)
+-					-- (A press puts its card away, the next waiting its rest.)
+-					card_hide(true)
+-					-- (Once the click is over, as Zeron's starts on the second
+-					-- click: nothing of the press left to take focus back.)
+-					-- (⇧ held, it's picked out, however many clicks.)
+-					if e.clicks == 2 and not e.shift and props.on_rename then
+-						ui.after(0, function()
+-							session_renaming:set(s.id)
+-						end)
+-					end
+-				end,
+-			name = function(): string
+-				return cur().title
+-			end,
+-			h = function(): number
+-				return session_h(cur(), by_here:get())
+-			end,
+-			indent = if place and place.tree_of
+-				then function(): number
+-					local t = (place.tree_of :: () -> Tree?)()
+-					return if t then gutter(t) else 0
+-				end
+-				elseif place and place.tree then function(): number
+-					return gutter(place.tree :: Tree)
+-				end
+-				else nil,
+-			-- (Its slot holds its harness; hidden, the slot closes.)
+-			leads = function(): boolean
+-				return details.harness:get()
+-			end,
+-			wide = in_flyout,
+-			hovered = hovered,
+-			lead = if in_flyout then agent(s, strong, cur) else session_glyph(s, strong, cur),
++		local words: Node
++		if is_bot(s) then
++			words = bot_words(cur, title)
++		else
+ 			words = ui.column {
+ 				w_full = true,
+ 				gap = "$zeron.space.hair",
+@@ -1553,7 +1613,59 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 				),
+ 				-- Pulled up under the title: the line's own inset is the row's.
+ 				ui.div { mt = ui.raw(-8, "up a row's inset, under the title"), second },
+-			},
++			}
++		end
++		local body = row {
++			class = "session-row",
++			provide = { session = s.id },
++			ref = card_ref,
++			on_press = if in_flyout
++				then nil
++				else function(e: PointerEvent)
++					-- (A press puts its card away, the next waiting its rest.)
++					card_hide(true)
++					-- (Once the click is over, as Zeron's starts on the second
++					-- click: nothing of the press left to take focus back.)
++					-- (⇧ held, it's picked out, however many clicks.)
++					if e.clicks == 2 and not e.shift and props.on_rename then
++						ui.after(0, function()
++							session_renaming:set(s.id)
++						end)
++					end
++				end,
++			name = function(): string
++				return cur().title
++			end,
++			h = function(): number
++				return session_h(cur(), by_here:get())
++			end,
++			indent = if place and place.tree_of
++				then function(): number
++					local t = (place.tree_of :: () -> Tree?)()
++					return if t then gutter(t) else 0
++				end
++				elseif place and place.tree then function(): number
++					return gutter(place.tree :: Tree)
++				end
++				else nil,
++			-- (Its slot holds its harness; hidden, the slot closes.)
++			leads = if is_bot(s)
++				then nil
++				else function(): boolean
++					return details.harness:get()
++				end,
++			slot = if is_bot(s)
++				then function(): number
++					return BOT_SLOT
++				end
++				else nil,
++			wide = in_flyout,
++			hovered = hovered,
++			lead = if is_bot(s) and not railed()
++				then SessionRow.face(cur, BOT_FACE)
++				elseif in_flyout then agent(s, strong, cur)
++				else session_glyph(s, strong, cur),
++			words = words,
+ 			-- (Some picked out: they're what's selected, the one open quieter.)
+ 			selected = function(): boolean
+ 				if markable() and any_marked() then
+@@ -2245,59 +2357,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 			end), hint(ui.shortcut_text("cmd+k"))),
+ 			on_click = props.on_search,
+ 		},
+-		ui.show(props.bot_actions or function(): boolean
+-			return true
+-		end, ui.column {
+-			w_full = true,
+-			gap = "$zeron.list.gap",
+-			if props.on_needs_you and props.needs_you
+-				then ui.show(function(): boolean
+-					return (props.needs_you :: () -> number)() > 0
+-				end, row {
+-					name = function(): string
+-						return locale.s("ds.sidebar.needs_you")
+-					end,
+-					lead = Icon { name = "inbox", size = 16 },
+-					words = line(label(function(): string
+-						return locale.s("ds.sidebar.needs_you")
+-					end), ui.text {
+-						function(): string
+-							return tostring((props.needs_you :: () -> number)())
+-						end,
+-						shrink = 0,
+-						tabular = true,
+-						text_size = "$font.size.xs",
+-						weight = "$font.weight.medium",
+-						color = "$warning",
+-					}),
+-					on_click = props.on_needs_you,
+-				})
+-				else nil,
+-			if props.on_new_bot
+-				then row {
+-					name = function(): string
+-						return locale.s("ds.sidebar.new_bot")
+-					end,
+-					lead = Icon { name = "bot", size = 16 },
+-					words = line(label(function(): string
+-						return locale.s("ds.sidebar.new_bot")
+-					end)),
+-					on_click = props.on_new_bot,
+-				}
+-				else nil,
+-			if props.on_new_group
+-				then row {
+-					name = function(): string
+-						return locale.s("ds.sidebar.new_group_chat")
+-					end,
+-					lead = Icon { name = "users-group-rounded", size = 16 },
+-					words = line(label(function(): string
+-						return locale.s("ds.sidebar.new_group_chat")
+-					end)),
+-					on_click = props.on_new_group,
+-				}
+-				else nil,
+-		}),
+ 		if props.pages
+ 			-- (Each page's row follows it: a plugin renaming its page or
+ 			-- changing its icon shows here in place.)
+@@ -2335,7 +2394,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 	-- out from heights it knows, building nothing offscreen). Built again,
+ 	-- the old fading over the new, as the view's grouping or sort changes.
+ 	local pins_open = opened["::pinned"]
+-	local bots_open = opened["::bots"]
+ 	local group_chats_open = opened["::group_chats"]
+ 	local archived_open = opened["::archived"]
+ 	-- The Activity view's list (open until folded) and its shelves (folded
+@@ -2539,11 +2597,30 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 			pins_open:set(on)
+ 		end)
+ 	end
+-	local function bots_fold(): Fold
+-		return fold_of("bots", function(): boolean
+-			return bots_open:peek()
++	-- The Bots side's pieces, kept in one table: the component is near Luau's 200 locals.
++	local bot_side = {}
++	function bot_side.section_open(id: string): State<boolean>
++		local k = `::bots:{id}`
++		return {
++			get = function(_): boolean
++				return folded:get()[k] ~= true
++			end,
++			peek = function(_): boolean
++				return folded:peek()[k] ~= true
++			end,
++			set = function(_, on: boolean)
++				local f = table.clone(folded:peek())
++				f[k] = if on then nil else true
++				folded:set(f)
++			end,
++		} :: any
++	end
++	function bot_side.section_fold(id: string): Fold
++		local st = bot_side.section_open(id)
++		return fold_of(`botsec:{id}`, function(): boolean
++			return st:peek()
+ 		end, function(on: boolean)
+-			bots_open:set(on)
++			st:set(on)
+ 		end)
+ 	end
+ 	local function group_chats_fold(): Fold
+@@ -2977,26 +3054,18 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 			return { items = items, at = at, counts = counts }
+ 		end
+ 
+-		local bot_groups: { { sec: Section, rows: { Session } } } = {}
+-		local bot_count = 0
++		local tiled = index:get().tiled
+ 		for _, sec in index:get().bot_groups do
+ 			local rows: { Session } = {}
+ 			for _, s in sessions_of(sec.sessions) do
+-				if placed[s.id] == nil then
++				if placed[s.id] == nil and not tiled[s.id] then
+ 					table.insert(rows, s)
+ 				end
+ 			end
+-			bot_count += #rows
+-			table.insert(bot_groups, { sec = sec, rows = rows })
+-		end
+-		if bot_count > 0 then
+-			local f = bots_fold()
+-			add({ kind = "title", key = "title:bots", place = "regular", chain = {}, title = "ds.sidebar.bots", n = bot_count, fold = bots_fold, open = bots_open, base = title_h })
+-			for _, g in bot_groups do
+-				if f.present and (g.sec.id ~= "" or #g.rows > 0) then
+-					add({ kind = "botsec", key = `botsec:{g.sec.id}`, place = "regular", chain = { f }, sec = g.sec, n = #g.rows, base = title_h })
+-				end
+-				sessions_rows(`bots:{g.sec.id}`, g.rows, "none", { f }, "regular", nil, folding({}, f))
++			if sec.id ~= "" or #rows > 0 then
++				local f = bot_side.section_fold(sec.id)
++				add({ kind = "botsec", key = `botsec:{sec.id}`, place = "regular", chain = {}, sec = sec, n = #rows, base = title_h })
++				sessions_rows(`bots:{sec.id}`, rows, "none", { f }, "regular", nil, folding({}, f))
+ 			end
+ 		end
+ 		local group_rows: { Session } = {}
+@@ -3012,7 +3081,12 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 		end
+ 		-- Pinned: while it has any, or while a session is dragged (to be
+ 		-- pinned there).
+-		local pins = sessions_of(p.pinned)
++		local pins: { Session } = {}
++		for _, s in sessions_of(p.pinned) do
++			if not tiled[s.id] then
++				table.insert(pins, s)
++			end
++		end
+ 		-- (A place there for the drag alone opens with its zone.)
+ 		local function zoned(chain: { Fold }, for_drag: boolean): { Fold }
+ 			if for_drag and drag_zone then
+@@ -3699,8 +3773,12 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 		}
+ 	end
+ 
+-	local function bot_section_title(sec_now: () -> Section): Node
++	local function bot_section_title(now: () -> (Section, number)): Node
++		local function sec_now(): Section
++			return (now())
++		end
+ 		local id = sec_now().id
++		local open = bot_side.section_open(id)
+ 		local hovered = ui.use_state(false)
+ 		local menu_open = ui.use_state(false)
+ 		local name = ui.use_state(sec_now().name)
+@@ -3764,10 +3842,16 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 			gap = "$space.1",
+ 			items = "center",
+ 			color = "$text.tertiary",
++			cursor = "pointer",
+ 			hover = { color = "$text.secondary" },
+ 			on_hover = function(inside: boolean)
+ 				hovered:set(inside)
+ 			end,
++			on_click = function()
++				if not editing() then
++					fold_set(bot_side.section_fold(id), not open:peek())
++				end
++			end,
+ 			ui.show(
+ 				editing,
+ 				ui.input(EditorMenu.on({
+@@ -3812,6 +3896,16 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 					weight = "$font.weight.medium",
+ 				}
+ 			),
++			ui.show(function(): boolean
++				return not open:get() and not editing() and not hovered:get() and not menu_open:get()
++			end, ui.row {
++				shrink = 0,
++				pr = "$space.1",
++				hint(function(): string
++					local _, n = now()
++					return tostring(n)
++				end),
++			}),
+ 			ui.show(function(): boolean
+ 				return (hovered:get() or menu_open:get()) and not editing()
+ 			end, menu),
+@@ -4460,12 +4554,15 @@ fn layer(input:LayerInput)->vec4<f32> {
+ 					return cur.sec :: Section, cur.n or 0
+ 				end)
+ 			elseif it.kind == "botsec" and (it.sec :: Section).id == "" then
+-				node = section(locale.t("ds.sidebar.unassigned"), nil, function(): number
++				node = section(locale.t("ds.sidebar.unassigned"), fold_switch(function(): Fold
++					return bot_side.section_fold("")
++				end, bot_side.section_open("")), function(): number
+ 					return now().n or 0
+ 				end)
+ 			elseif it.kind == "botsec" then
+-				node = bot_section_title(function(): Section
+-					return now().sec :: Section
++				node = bot_section_title(function(): (Section, number)
++					local cur = now()
++					return cur.sec :: Section, cur.n or 0
+ 				end)
+ 			elseif it.kind == "group" then
+ 				-- (An inner group's header hangs off its outer group's trunk.)
+@@ -4740,6 +4837,176 @@ fn layer(input:LayerInput)->vec4<f32> {
+ 		renaming:set(id)
+ 	end
+ 
++	function bot_side.tiles(): Node
++		local tiles = ui.computed(function(): { Session }
++			return follow(props.tiles, {} :: { Session })
++		end)
++		return ui.show(function(): boolean
++			return on_bots() and #tiles:get() > 0
++		end, ui.each(tiles, function(first: Session): Node
++			local cur = now_of(first)
++			local tile: Node = Surface {
++				depth = "flat",
++				class = "bot-tile",
++				label = function(): string
++					return cur().title
++				end,
++				selected = function(): boolean
++					return selected:get() == first.id
++				end,
++				on_click = function()
++					unmark_all()
++					selected:set(first.id)
++				end,
++				grow = 1,
++				basis = 0,
++				min_w = 0,
++				h = TILE_H,
++				border = 0,
++				ui.column {
++					w_full = true,
++					h_full = true,
++					px = "$space.1",
++					gap = "$space.1",
++					items = "center",
++					justify = "center",
++					SessionRow.face(cur, TILE_FACE),
++					FadeText {
++						function(): string
++							return cur().title
++						end,
++						max_w = "100%",
++						text_size = "$font.size.sm",
++						weight = "$font.weight.medium",
++						color = "$text.primary",
++					},
++					ui.show(has_pill(cur), pill(function(): string
++						return cur().pill or ""
++					end)),
++				},
++			}
++			if props.menu then
++				local menu = props.menu
++				tile = ContextMenu {
++					label = locale.t("ds.sidebar.session_actions"),
++					ring = "$radius.lg",
++					grow = 1,
++					basis = 0,
++					min_w = 0,
++					items = function()
++						return menu(first.id)
++					end,
++					tile,
++				}
++			end
++			return tile
++		end, {
++			key = function(s: Session): string
++				return s.id
++			end,
++			id = "bot-tiles",
++			direction = "row",
++			w_full = true,
++			shrink = 0,
++			gap = "$space.1",
++			pb = "$space.2",
++		}))
++	end
++
++	function bot_side.account(who: () -> User): Node
++		local open = ui.use_state(false)
++		local function name(): string
++			return who().name
++		end
++		local you = row {
++			name = name,
++			class = "account-row",
++			on_click = function()
++				open:set(true)
++			end,
++			selected = function(): boolean
++				return open:get() or (props.settings_open ~= nil and props.settings_open())
++			end,
++			lead = ui.presence(function(): string
++				local u = who()
++				return u.id or u.name
++			end, function(seed: string): Node
++				return Avatar {
++					seed = seed,
++					size = 20,
++					label = who().name,
++					src = function(): string?
++						return who().avatar
++					end,
++				}
++			end),
++			words = line(label(name, nil, "$font.weight.medium")),
++		}
++		local function picked(go: () -> ())
++			open:set(false)
++			go()
++		end
++		local function has_pages(): boolean
++			return props.pages ~= nil and #props.pages:get() > 0
++		end
++		return ui.popover(Glass.style({
++			open = open,
++			anchor = you,
++			label = locale.t("ds.sidebar.account_menu"),
++			placement = { side = "top", align = "start", offset = 4 },
++			w = function(): number
++				return room() - PAD * 2
++			end,
++			p = "$space.1",
++			gap = 0,
++			rounded = "$radius.lg",
++			build = function()
++				return ui.column {
++					w_full = true,
++					gap = 0,
++					if props.pages
++						then ui.each(props.pages, function(_: any, _i: number, now: State<any>): Node
++							return Menu.Row {
++								class = "plugin-page-row",
++								role = "menuitem",
++								icon = function(): Icon.Name
++									return (now:get().icon or "widget") :: any
++								end,
++								label = function(): string
++									return now:get().title or ""
++								end,
++								on_click = function()
++									picked(function()
++										if props.on_page then
++											props.on_page(now:peek())
++										end
++									end)
++								end,
++							}
++						end, {
++							key = function(p: any): string
++								return `{p.plugin}/{p.id}`
++							end,
++							w_full = true,
++							gap = 0,
++						})
++						else nil,
++					ui.show(has_pages, ui.div { w_full = true, h = 1, shrink = 0, my = "$space.1", bg = "$border" }),
++					if props.on_settings
++						then Menu.Row {
++							role = "menuitem",
++							icon = "settings",
++							label = locale.s("ds.sidebar.settings"),
++							on_click = function()
++								picked(props.on_settings :: () -> ())
++							end,
++						}
++						else nil,
++				}
++			end,
++		}, "menu"))
++	end
++
+ 	-- The foot: you (your avatar and your name: your profile), and beside
+ 	-- you settings' own button, a toggle on while they're open.
+ 	local foot: Node? = nil
+@@ -4810,6 +5077,11 @@ fn layer(input:LayerInput)->vec4<f32> {
+ 		else
+ 			foot = you
+ 		end
++		if not is_island then
++			foot = ui.show(function(): boolean
++				return not on_bots()
++			end, foot, bot_side.account(who))
++		end
+ 	end
+ 
+ 	-- The rail: an island of the menus' glass at the window's bottom left
+@@ -5439,11 +5711,10 @@ fn layer(input:LayerInput)->vec4<f32> {
+ 		px = ui.raw(PAD, "its inset, counted in its rows' widths"),
+ 		pt = ui.raw((props.top or 0) + 4, "the title bar's strip over it, then its own inset"),
+ 		gap = "$space.2",
+-		top,
++		if is_island then top else ui.show(function(): boolean
++			return not on_bots()
++		end, top),
+ 	}
+-	if props.head and not is_island then
+-		table.insert(body, 1, props.head)
+-	end
+ 	if props.notice then
+ 		table.insert(body, props.notice)
+ 	end
+@@ -5475,6 +5746,7 @@ fn layer(input:LayerInput)->vec4<f32> {
+ 			text_size = "$font.size.xs",
+ 			color = "$text.tertiary",
+ 		}),
++		if is_island then nil else bot_side.tiles(),
+ 		middle,
+ 	})
+ 	-- The foot: a tip over you, a row's gap between them as between the
+@@ -5535,22 +5807,31 @@ fn layer(input:LayerInput)->vec4<f32> {
+ 		-- open, whatever its width as it folds or comes back: its edge clips
+ 		-- it there, as it clips the rest, so it never slides under the title
+ 		-- bar's controls and the window's buttons on the way.
+-		ui.div {
++		ui.row {
+ 			absolute = true,
+-			left = function(): number
+-				local button = (ui.theme.get("zeron.icon_button.md") :: number?) or 24
+-				return room() - PAD - button
+-			end,
++			left = 0,
++			w = room,
+ 			top = if props.top
+ 				then function(): number
+ 					return TitleBar.middle() - 12
+ 				end
+ 				else PAD,
++			pr = ui.raw(PAD, "as far in as its rows"),
++			justify = "end",
+ 			opacity = shown_wide,
+-			pointer_events = function()
+-				return if collapsed:get() then "none" else "auto"
+-			end,
+-			view_menu,
++			pointer_events = "none",
++			ui.row {
++				id = "sidebar-head",
++				items = "center",
++				gap = "$space.1",
++				pointer_events = function()
++					return if collapsed:get() then "none" else "auto"
++				end,
++				if is_island then nil else props.head,
++				ui.show(function(): boolean
++					return not on_bots()
++				end, view_menu),
++			},
+ 		},
+ 		-- A hairline down its right, between it and what it opens, full
+ 		-- height (stronger under the pointer at its edge, and as it's
+diff --git a/apps/zgx/ui/tests/bot_activity.test.luau b/apps/zgx/ui/tests/bot_activity.test.luau
+index e844b4cfaecd7cd60518aad8b75a2da789d4f8b2..013e5f6f0e5b7d80fc0bc91002124c208c4d43fc 100644
+--- a/apps/zgx/ui/tests/bot_activity.test.luau
++++ b/apps/zgx/ui/tests/bot_activity.test.luau
+@@ -25,19 +25,12 @@ local function before(text: string, first: string, second: string): boolean
+ 	return a ~= nil and b ~= nil and a < b
+ end
+ 
+-test("a working bot's sidebar row says its step and a clock that runs, and nothing once it's done", function()
++test("a working bot's sidebar row has the working dot on its face, and none once it's done", function()
+ 	local app = scout("fixture.bot_activity")
+-	local function clock(): string?
+-		return string.match(app:tree('#shell-sidebar >> role:button "Scout"'), "Running the tests · (%d+:%d%d)")
+-	end
+-	local first = clock()
+-	expect(first ~= nil and string.sub(first :: string, 1, 3) == "0:4").to_be(true)
+-	app:wait("#never-shown", { timeout_ms = 1500 })
+-	app:frames(5)
+-	expect(clock() ~= nil and clock() ~= first).to_be(true)
++	expect(app:has('#shell-sidebar >> role:button "Scout" >> .working-dot')).to_be(true)
+ 	app:command("fixture.bot_activity_done")
+ 	app:frames(20)
+-	expect(app:tree('#shell-sidebar >> role:button "Scout"')).never.to_contain("Running the tests")
++	expect(app:has('#shell-sidebar >> role:button "Scout" >> .working-dot')).to_be(false)
+ end)
+ 
+ test("Activity: Now says what the bot does with a timer, and its plan ticking off", function()
+diff --git a/apps/zgx/ui/tests/bot_cards.test.luau b/apps/zgx/ui/tests/bot_cards.test.luau
+index d848dcab6d4a4ae812c46e43437486d15b147105..6f38a5f4fce22f60e0092d3476466b051b4aff49 100644
+--- a/apps/zgx/ui/tests/bot_cards.test.luau
++++ b/apps/zgx/ui/tests/bot_cards.test.luau
+@@ -1,6 +1,4 @@
+ local SIDE = "#sidebar"
+-local ACTIONS = "#sidebar-actions"
+-local NEEDS = 'role:dialog "Needs you"'
+ 
+ local function open(): any
+ 	local app = mount("shell_fixture.luau")
+@@ -17,49 +15,16 @@ local function at(tree: string, text: string): number?
+ 	return string.find(tree, `"{text}"`, 1, true)
+ end
+ 
+-test("a bot with an open card waits for you in the sidebar, and Needs you, first on the Bots tab, counts its open cards", function()
++test("a bot with an open card waits for you in the sidebar, its newest card's ask on its row", function()
+ 	local app = open()
+ 	expect(at(app:tree(SIDE), "Waiting for you: git push origin main") ~= nil).to_be(true)
+-	local tree = app:tree(ACTIONS)
+-	local needs = at(tree, "Needs you")
+-	expect(needs ~= nil).to_be(true)
+-	expect(string.find(tree, '"2"', needs, true) ~= nil).to_be(true)
+-	expect(needs < (at(tree, "New bot") or 0)).to_be(true)
+ end)
+ 
+-test("a bot waiting on its card counts on the Bots tab's badge", function()
++test("a bot waiting on its card puts the dot on the Bots tab", function()
+ 	local app = open()
+-	local tab = app:tree('#sidebar-tabs >> role:radio "Bots"')
+-	expect(string.match(tab, '"Bots".-"(%d+)"')).to_be("1")
+-end)
+-
+-test("Needs you lists exactly the open cards and an answer there resolves the card", function()
+-	local app = open()
+-	app:click(`{ACTIONS} >> role:button "Needs you"`)
+-	app:frames(30)
+-	local list = app:tree(NEEDS)
+-	expect(at(list, "git push origin main") ~= nil).to_be(true)
+-	expect(at(list, "Rebuild the nightly now?") ~= nil).to_be(true)
+-	expect(at(list, "Which branch?")).to_be_nil()
+-	app:click(`{NEEDS} >> role:button "Allow once"`)
+-	app:frames(30)
+-	app:click(`{NEEDS} >> role:button "Wait for tonight"`)
+-	app:frames(30)
+-	expect(app:state("cards_calls")).to_be("k2:allowOnce,k1:answer:Wait for tonight")
+-	list = app:tree(NEEDS)
+-	expect(at(list, "git push origin main")).to_be_nil()
+-	expect(at(app:tree(SIDE), "Waiting for you: git push origin main")).to_be_nil()
+-end)
+-
+-test("Always allow and Dismiss resolve their cards from Needs you", function()
+-	local app = open()
+-	app:click(`{ACTIONS} >> role:button "Needs you"`)
+-	app:frames(30)
+-	app:click(`{NEEDS} >> role:button "Always allow git push"`)
+-	app:frames(30)
+-	app:click(`{NEEDS} >> role:button "Dismiss"`)
++	app:click('#sidebar-tabs >> role:radio "Chats"')
+ 	app:frames(30)
+-	expect(app:state("cards_calls")).to_be("k2:alwaysAllow,k1:dismiss")
++	expect(app:has('#sidebar-tabs >> role:radio "Bots" >> .segment-dot')).to_be(true)
+ end)
+ 
+ test("a secret card masks what you type, saves it and then shows Saved", function()
+diff --git a/apps/zgx/ui/tests/bots.test.luau b/apps/zgx/ui/tests/bots.test.luau
+index 9de7a5dbee6418a7d984a7fade1b07da6d276c64..0ea88a998bbe4bfa0365655b3c1212ca380e5509 100644
+--- a/apps/zgx/ui/tests/bots.test.luau
++++ b/apps/zgx/ui/tests/bots.test.luau
+@@ -17,20 +17,19 @@ local function bots_tab(app: any)
+ 	app:frames(30)
+ end
+ 
+-test("a bot is listed by its name under Bots, and its chat's title nowhere", function()
++test("a bot is listed by its name on the Bots side, and its chat's title nowhere", function()
+ 	local app = open()
+ 	bots_tab(app)
+-	expect(at(app:tree(SIDE), "Bots")).to_be_nil()
++	expect(at(app:tree(SIDE), "Scout")).to_be_nil()
+ 	app:command("fixture.bots")
+ 	app:frames(30)
+ 	bots_tab(app)
+ 	local tree = app:tree(SIDE)
+-	local bots, scout = at(tree, "Bots"), at(tree, "Scout")
+-	expect(bots ~= nil and scout ~= nil and (bots :: number) < (scout :: number)).to_be(true)
++	expect(at(tree, "Scout") ~= nil).to_be(true)
+ 	expect(at(tree, "Answer the review")).to_be_nil()
+ end)
+ 
+-test("a pinned bot moves from Bots to Pinned, listed once", function()
++test("a pinned bot moves from its section to the tiles, listed once", function()
+ 	local app = open()
+ 	app:command("fixture.bots")
+ 	app:frames(30)
+@@ -39,19 +38,25 @@ test("a pinned bot moves from Bots to Pinned, listed once", function()
+ 	app:frames(20)
+ 	app:click('role:menuitem "Pin"')
+ 	app:frames(60)
++	expect(app:has('#bot-tiles >> "Scout"')).to_be(true)
+ 	local tree = app:tree(SIDE)
+-	local pinned, scout = at(tree, "Pinned"), at(tree, "Scout")
+-	expect(pinned ~= nil and scout ~= nil and (pinned :: number) < (scout :: number)).to_be(true)
++	local scout = at(tree, "Scout")
+ 	expect(string.find(tree, '"Scout"', (scout :: number) + 1, true)).to_be_nil()
+-	expect(at(tree, "Bots")).to_be_nil()
++	expect(at(tree, "Unassigned")).to_be_nil()
+ end)
+ 
++local function new_bot_menu(app: any)
++	app:click("#sidebar-new")
++	app:frames(30)
++	app:click('role:menuitem "New bot"')
++	app:frames(30)
++end
++
+ local function new_bot(app: any)
+ 	app:command("fixture.primary_bot")
+ 	app:frames(10)
+ 	bots_tab(app)
+-	app:click(`#sidebar-actions >> role:button "New bot"`)
+-	app:frames(30)
++	new_bot_menu(app)
+ end
+ 
+ local function in_dialog(what: string): string
+@@ -212,12 +217,12 @@ local function move_scout_to(app: any, place: string)
+ 	app:frames(60)
+ end
+ 
+-test("a new bot is listed under Unassigned, under Bots", function()
++test("a new bot is listed under Unassigned", function()
+ 	local app = open()
+ 	app:command("fixture.bots")
+ 	app:frames(30)
+ 	bots_tab(app)
+-	expect(before(app:tree(SIDE), "Bots", "Unassigned", "Scout")).to_be(true)
++	expect(before(app:tree(SIDE), "Unassigned", "Scout")).to_be(true)
+ end)
+ 
+ test("bots are listed under their sections, then the rest under Unassigned", function()
+@@ -225,7 +230,7 @@ test("bots are listed under their sections, then the rest under Unassigned", fun
+ 	app:command("fixture.bot_sections")
+ 	app:frames(30)
+ 	bots_tab(app)
+-	expect(before(app:tree(SIDE), "Bots", "Ops", "Scout", "Unassigned", "Triage")).to_be(true)
++	expect(before(app:tree(SIDE), "Ops", "Scout", "Unassigned", "Triage")).to_be(true)
+ end)
+ 
+ test("Move to, New section files the bot into a new section, named as it's made", function()
+@@ -240,7 +245,7 @@ test("Move to, New section files the bot into a new section, named as it's made"
+ 	app:frames(30)
+ 	expect(app:state("bots_calls")).to_be("section:New section,file:b2:s1,rename:s1:Review")
+ 	local tree = shown(app:tree(SIDE))
+-	expect(before(tree, "Bots", "Review", "Scout")).to_be(true)
++	expect(before(tree, "Review", "Scout")).to_be(true)
+ 	expect(at(tree, "Unassigned")).to_be_nil()
+ end)
+ 
+@@ -270,26 +275,20 @@ test("deleting a section moves its bots back to Unassigned", function()
+ 	expect(app:state("bots_calls")).to_be("delete:ops")
+ 	local tree = shown(app:tree(SIDE))
+ 	expect(at(tree, "Ops")).to_be_nil()
+-	expect(before(tree, "Bots", "Unassigned", "Scout")).to_be(true)
++	expect(before(tree, "Unassigned", "Scout")).to_be(true)
+ end)
+ 
+-local STAR = '"Primary bot"'
+-
+-local function stars(tree: string): number
+-	local _, n = string.gsub(tree, STAR, "")
+-	return n
+-end
+-
+-local function starred(tree: string, name: string): boolean
+-	local row, star = at(tree, name), string.find(tree, STAR, 1, true)
+-	return stars(tree) == 1 and row ~= nil and star ~= nil and (row :: number) < (star :: number)
++local function primary_tile(app: any): string?
++	if not app:has("#bot-tiles") then
++		return nil
++	end
++	return string.match(app:tree("#bot-tiles >> .bot-tile"), '"([^"]+)"')
+ end
+ 
+-test("with no bots, New bot introduces the primary bot, and the bot it makes is the primary, starred on its row and its tab", function()
++test("with no bots, New bot introduces the primary bot, and the bot it makes is the primary, the first tile and starred on its tab", function()
+ 	local app = open()
+ 	bots_tab(app)
+-	app:click(`#sidebar-actions >> role:button "New bot"`)
+-	app:frames(30)
++	new_bot_menu(app)
+ 	expect(app:has('role:button "Use an existing Bot"')).to_be(false)
+ 	app:click('role:button "Create Primary Bot"')
+ 	app:frames(30)
+@@ -303,15 +302,14 @@ test("with no bots, New bot introduces the primary bot, and the bot it makes is
+ 	local calls = app:state("bots_calls")
+ 	expect(string.match(calls, "^create:([^|]*)|")).to_be("Nova")
+ 	expect(string.sub(calls, -8)).to_be("|primary")
+-	expect(starred(app:tree(SIDE), "Nova")).to_be(true)
++	expect(primary_tile(app)).to_be("Nova")
+ 	expect(app:has("#session-tab-a3-primary")).to_be(true)
+ end)
+ 
+ test("Not now leaves the introduction without making a bot", function()
+ 	local app = open()
+ 	bots_tab(app)
+-	app:click(`#sidebar-actions >> role:button "New bot"`)
+-	app:frames(30)
++	new_bot_menu(app)
+ 	app:click('role:button "Not now"')
+ 	app:frames(30)
+ 	expect(app:state("bots_calls")).to_be("")
+@@ -319,35 +317,34 @@ test("Not now leaves the introduction without making a bot", function()
+ 	expect(app:has('role:button "Create bot"')).to_be(false)
+ end)
+ 
+-test("bots without a primary: Use an existing Bot makes the chosen one primary and stars it", function()
++test("bots without a primary: Use an existing Bot makes the chosen one primary, its first tile", function()
+ 	local app = open()
+ 	app:command("fixture.bots")
+ 	app:frames(30)
+ 	bots_tab(app)
+-	expect(stars(app:tree(SIDE))).to_be(0)
+-	app:click(`#sidebar-actions >> role:button "New bot"`)
+-	app:frames(30)
++	expect(primary_tile(app)).to_be_nil()
++	new_bot_menu(app)
+ 	app:click('role:button "Use an existing Bot"')
+ 	app:frames(30)
+ 	app:click('#bot-pick >> role:button "Scout"')
+ 	app:frames(30)
+ 	expect(app:state("bots_calls")).to_be("primary:b2")
+-	expect(starred(app:tree(SIDE), "Scout")).to_be(true)
++	expect(primary_tile(app)).to_be("Scout")
+ end)
+ 
+-test("Make primary bot moves the star, and the primary bot's Delete is turned off", function()
++test("Make primary bot makes it the first tile, and the primary bot's Delete is turned off", function()
+ 	local app = open()
+ 	app:command("fixture.primary_bot")
+ 	app:command("fixture.bots")
+ 	app:frames(30)
+ 	bots_tab(app)
+-	expect(starred(app:tree(SIDE), "Vega")).to_be(true)
++	expect(primary_tile(app)).to_be("Vega")
+ 	app:right_click(`{SIDE} >> "Scout"`)
+ 	app:frames(20)
+ 	app:click('role:menuitem "Make primary bot"')
+ 	app:frames(30)
+ 	expect(app:state("bots_calls")).to_be("primary:b2")
+-	expect(starred(app:tree(SIDE), "Scout")).to_be(true)
++	expect(primary_tile(app)).to_be("Scout")
+ 	app:right_click(`{SIDE} >> "Scout"`)
+ 	app:frames(20)
+ 	expect(app:has('role:menuitem "Make primary bot"')).to_be(false)
+diff --git a/apps/zgx/ui/tests/bots_sidebar.test.luau b/apps/zgx/ui/tests/bots_sidebar.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..af20e603963ece6f47ef5aabd06ca6c9df055a1b
+--- /dev/null
++++ b/apps/zgx/ui/tests/bots_sidebar.test.luau
+@@ -0,0 +1,209 @@
++local SIDE = "#sidebar"
++local TABS = "#sidebar-tabs"
++local TILES = "#bot-tiles"
++
++local function open(fixture: string?): any
++	local app = mount(fixture or "shell_fixture.luau")
++	app:resize(1200, 900)
++	app:frames(30)
++	app:command("fixture.bot_sidebar")
++	app:frames(30)
++	return app
++end
++
++local function side(app: any, name: string)
++	app:click(`{TABS} >> role:radio "{name}"`)
++	app:frames(30)
++end
++
++local function shown(tree: string): string
++	local out: { string } = {}
++	for line in tree:gmatch("[^\n]+") do
++		if not line:find(" hidden", 1, true) then
++			table.insert(out, line)
++		end
++	end
++	return table.concat(out, "\n")
++end
++
++local function at(tree: string, text: string, from: number?): number?
++	return string.find(tree, `"{text}"`, from or 1, true)
++end
++
++local function before(tree: string, ...: string): boolean
++	local last = 0
++	for _, text in { ... } do
++		local found = at(tree, text, last + 1)
++		if found == nil then
++			return false
++		end
++		last = found
++	end
++	return true
++end
++
++local function row(name: string): string
++	return `{SIDE} >> role:button "{name}"`
++end
++
++local function dotted(app: any, name: string): boolean
++	return app:has(`{TABS} >> role:radio "{name}" >> .segment-dot`)
++end
++
++test("the switch moves between the Bots side and the stock Chats side", function()
++	local app = open()
++	side(app, "Bots")
++	local tree = shown(app:tree(SIDE))
++	expect(at(tree, "Patchy") ~= nil).to_be(true)
++	expect(at(tree, "Fix the build")).to_be_nil()
++	expect(app:has(`{TILES} >> "Atlas"`)).to_be(true)
++	expect(app:has('#sidebar-actions >> "New chat"')).to_be(false)
++	side(app, "Chats")
++	tree = shown(app:tree(SIDE))
++	expect(at(tree, "Fix the build") ~= nil and at(tree, "Borealis") ~= nil).to_be(true)
++	expect(at(tree, "Patchy")).to_be_nil()
++	expect(app:has(TILES)).to_be(false)
++	expect(app:has('#sidebar-actions >> "New chat"') and app:has('#sidebar-actions >> "Search"')).to_be(true)
++end)
++
++test("the switch shows no numbers, only a dot on the side you're not on while something there waits for you", function()
++	local app = open()
++	side(app, "Chats")
++	expect(dotted(app, "Bots")).to_be(true)
++	expect(dotted(app, "Chats")).to_be(false)
++	side(app, "Bots")
++	expect(dotted(app, "Bots")).to_be(false)
++	expect(dotted(app, "Chats")).to_be(true)
++	expect(string.find(shown(app:tree(TABS)), '"%d+"')).to_be_nil()
++	app:command("fixture.bot_sidebar_answered")
++	app:frames(30)
++	side(app, "Chats")
++	expect(dotted(app, "Bots")).to_be(false)
++end)
++
++test("the tiles are the primary bot, then the pinned bots, three at most, and they're listed nowhere else", function()
++	local app = open()
++	side(app, "Bots")
++	expect(app:count(".bot-tile")).to_be(3)
++	expect(before(shown(app:tree(TILES)), "Atlas", "chief of staff", "Scout", "upstream", "Lint", "reviewer")).to_be(true)
++	local tree = shown(app:tree(SIDE))
++	expect(at(tree, "Atlas", (at(tree, "Atlas") :: number) + 1)).to_be_nil()
++	app:right_click(row("Docs"))
++	app:frames(20)
++	app:click('role:menuitem "Pin"')
++	app:frames(60)
++	expect(app:count(".bot-tile")).to_be(3)
++	expect(app:has(`{TILES} >> "Docs"`)).to_be(false)
++	expect(at(shown(app:tree(SIDE)), "Docs") ~= nil).to_be(true)
++end)
++
++test("a tile opens its bot and stands selected", function()
++	local app = open()
++	side(app, "Bots")
++	app:click(`{TILES} >> "Scout"`)
++	app:frames(30)
++	expect(app:state("shell_selected")).to_be("c2")
++end)
++
++test("a bot row shows its title's pill and when it moved over what it last said", function()
++	local app = open()
++	side(app, "Bots")
++	expect(before(shown(app:tree(row("Docs"))), "Docs", "writer", "2d", "Updated the setup guide")).to_be(true)
++end)
++
++test("a bot waiting on you reads Waiting for you in orange with an orange dot; unseen news has a blue dot", function()
++	local app = open()
++	side(app, "Bots")
++	local patchy = shown(app:tree(row("Patchy")))
++	expect(at(patchy, "Waiting for you: Approve the release") ~= nil).to_be(true)
++	expect(app:has(`{row("Patchy")} >> role:img "Waiting for you"`)).to_be(true)
++	expect(app:has(`{row("Ame")} >> role:img "Unread"`)).to_be(true)
++	expect(app:has(`{row("Docs")} >> role:img "Unread"`)).to_be(false)
++	expect(app:has(`{row("Docs")} >> role:img "Waiting for you"`)).to_be(false)
++end)
++
++test("a working bot has a green dot on its face and reads what you last told it", function()
++	local app = open()
++	side(app, "Bots")
++	expect(app:has(`{row("Relay")} >> .working-dot`)).to_be(true)
++	expect(at(shown(app:tree(row("Relay"))), "Deploy the staging fix and tell me") ~= nil).to_be(true)
++	expect(app:has(`{row("Docs")} >> .working-dot`)).to_be(false)
++end)
++
++test("a bot with no title shows its name alone, with no pill, in its row and its tile", function()
++	local app = open()
++	side(app, "Bots")
++	expect(app:has(`{row("Ame")} >> .title-pill`)).to_be(false)
++	expect(app:has(`{row("Patchy")} >> .title-pill`)).to_be(true)
++	expect(app:count(`{TILES} >> .title-pill`)).to_be(3)
++	app:command("fixture.bot_untitled")
++	app:frames(30)
++	expect(app:count(`{TILES} >> .title-pill`)).to_be(2)
++	expect(app:has(`{TILES} >> "upstream"`)).to_be(false)
++end)
++
++test("a folded section shows how many bots it holds", function()
++	local app = open()
++	side(app, "Bots")
++	expect(at(shown(app:tree(SIDE)), "Docs") ~= nil).to_be(true)
++	expect(before(shown(app:tree(SIDE)), "Work", "4")).to_be(false)
++	app:click(`{SIDE} >> "Work"`)
++	app:frames(60)
++	app:hover(`{TILES} >> "Atlas"`)
++	app:frames(20)
++	expect(at(shown(app:tree(SIDE)), "Docs")).to_be_nil()
++	expect(before(shown(app:tree(SIDE)), "Work", "4")).to_be(true)
++end)
++
++test("the Bots side has none of the Chats side's rows over the list (New chat), no Needs you, and no worker chats", function()
++	local app = open()
++	app:command("fixture.bot_activity")
++	app:frames(30)
++	side(app, "Chats")
++	expect(at(shown(app:tree("#shell-sidebar")), "New chat") ~= nil).to_be(true)
++	side(app, "Bots")
++	expect(at(shown(app:tree("#shell-sidebar")), "New chat")).to_be_nil()
++	local tree = shown(app:tree(SIDE))
++	expect(at(tree, "Needs you")).to_be_nil()
++	expect(at(tree, "Review the token refresh fix")).to_be_nil()
++end)
++
++test("+ opens New bot and New group chat", function()
++	local app = open()
++	side(app, "Bots")
++	app:click("#sidebar-new")
++	app:frames(30)
++	app:click('role:menuitem "New bot"')
++	app:frames(30)
++	expect(app:has('role:dialog "New bot"')).to_be(true)
++	app:key("Escape")
++	app:frames(30)
++	app:click("#sidebar-new")
++	app:frames(30)
++	app:click('role:menuitem "New group chat"')
++	app:frames(30)
++	expect(app:has('role:dialog "New group chat"')).to_be(true)
++end)
++
++test("the account row opens every plugin page, then Settings", function()
++	local app = open("plugin_surfaces_fixture.luau")
++	app:set_state("plugins.pages", {
++		{ plugin = "cliproxy", plugin_name = "CLIProxy", id = "main", title = "CLIProxy", icon = "globe" },
++		{ plugin = "prs", plugin_name = "PRs", id = "open", title = "Pull requests", icon = "pull-request" },
++	})
++	app:frames(20)
++	side(app, "Bots")
++	expect(app:has(".plugin-page-row")).to_be(false)
++	app:click(".account-row")
++	app:frames(30)
++	expect(app:count(".plugin-page-row")).to_be(2)
++	expect(before(shown(app:tree()), "CLIProxy", "Pull requests", "Settings")).to_be(true)
++	app:click('.plugin-page-row >> "Pull requests"')
++	app:frames(30)
++	expect(app:has(".plugin-page.plugin-prs")).to_be(true)
++	app:click(".account-row")
++	app:frames(30)
++	app:click('role:menuitem "Settings"')
++	app:frames(30)
++	expect(app:has("#settings-nav")).to_be(true)
++end)
+diff --git a/apps/zgx/ui/tests/groups.test.luau b/apps/zgx/ui/tests/groups.test.luau
+index cad2af96baed9dae6154c047771413c768199363..bd798079ebadab7177d6cbe848aea4ff30bfea9f 100644
+--- a/apps/zgx/ui/tests/groups.test.luau
++++ b/apps/zgx/ui/tests/groups.test.luau
+@@ -43,7 +43,9 @@ test("New group chat makes a group of the bots picked, led by the one chosen, an
+ 	app:command("fixture.groups")
+ 	app:frames(30)
+ 	bots_tab(app)
+-	app:click(`#sidebar-actions >> role:button "New group chat"`)
++	app:click("#sidebar-new")
++	app:frames(30)
++	app:click('role:menuitem "New group chat"')
+ 	app:frames(30)
+ 	app:type(`{DIALOG} >> role:textbox "Name"`, "Release")
+ 	app:click(`{DIALOG} >> role:checkbox "Scout"`)
+diff --git a/apps/zgx/ui/tests/sidebar_tabs.test.luau b/apps/zgx/ui/tests/sidebar_tabs.test.luau
+index a1cdd231a1b3c60d89a231ad8ea08194c3284e84..b0e6758ac60c662a2f8d2c613626d71c1f7dff40 100644
+--- a/apps/zgx/ui/tests/sidebar_tabs.test.luau
++++ b/apps/zgx/ui/tests/sidebar_tabs.test.luau
+@@ -28,8 +28,8 @@ local function tab(app: any, name: string)
+ 	app:frames(30)
+ end
+ 
+-local function badge(app: any, name: string): string?
+-	return string.match(shown(app:tree(`{TABS} >> role:radio "{name}"`)), `"{name}".-"(%d+)"`)
++local function dotted(app: any, name: string): boolean
++	return app:has(`{TABS} >> role:radio "{name}" >> .segment-dot`)
+ end
+ 
+ test("the Chats tab is the stock list: projects and their chats, no bots, no group chats, no bot actions", function()
+@@ -49,8 +49,7 @@ test("the Chats tab is the stock list: projects and their chats, no bots, no gro
+ 	expect(at(tree, "Nightly plan")).to_be_nil()
+ 	local actions = shown(app:tree(ACTIONS))
+ 	expect(at(actions, "New chat") ~= nil and at(actions, "Search") ~= nil).to_be(true)
+-	expect(at(actions, "New bot")).to_be_nil()
+-	expect(at(actions, "New group chat")).to_be_nil()
++	expect(app:has("#sidebar-new")).to_be(false)
+ end)
+ 
+ test("the Bots tab lists the bots and group chats and none of the chats", function()
+@@ -59,14 +58,12 @@ test("the Bots tab lists the bots and group chats and none of the chats", functi
+ 	app:frames(30)
+ 	tab(app, "Bots")
+ 	local tree = shown(app:tree(SIDE))
+-	local bots, scout, groups, plan = at(tree, "Bots"), at(tree, "Scout"), at(tree, "Group chats"), at(tree, "Nightly plan")
+-	expect(bots ~= nil and scout ~= nil and groups ~= nil and plan ~= nil).to_be(true)
+-	expect((bots :: number) < (scout :: number) and (scout :: number) < (groups :: number) and (groups :: number) < (plan :: number)).to_be(true)
++	local scout, groups, plan = at(tree, "Scout"), at(tree, "Group chats"), at(tree, "Nightly plan")
++	expect(scout ~= nil and groups ~= nil and plan ~= nil).to_be(true)
++	expect((scout :: number) < (groups :: number) and (groups :: number) < (plan :: number)).to_be(true)
+ 	expect(at(tree, "Borealis")).to_be_nil()
+ 	expect(at(tree, "Fix the build")).to_be_nil()
+ 	expect(at(tree, "No sessions yet")).to_be_nil()
+-	local actions = shown(app:tree(ACTIONS))
+-	expect(at(actions, "New bot") ~= nil and at(actions, "New group chat") ~= nil).to_be(true)
+ end)
+ 
+ test("a section of your chats is on the Chats tab only", function()
+@@ -87,26 +84,30 @@ test("with no bots, the Bots tab says so", function()
+ 	expect(at(tree, "Fix the build")).to_be_nil()
+ end)
+ 
+-test("each tab's badge counts what waits on you on its side, whichever tab is open", function()
++test("a group chat waiting on you puts the dot on Bots, and nothing waiting on Chats leaves it bare", function()
+ 	local app = open()
+-	expect(badge(app, "Chats")).to_be("1")
+-	expect(badge(app, "Bots")).to_be_nil()
++	tab(app, "Bots")
++	expect(dotted(app, "Chats")).to_be(true)
++	tab(app, "Chats")
++	expect(dotted(app, "Bots")).to_be(false)
+ 	app:command("fixture.groups")
+ 	app:frames(30)
+-	expect(badge(app, "Bots")).to_be("1")
+-	expect(badge(app, "Chats")).to_be_nil()
++	expect(dotted(app, "Bots")).to_be(true)
+ 	tab(app, "Bots")
+-	expect(badge(app, "Bots")).to_be("1")
++	expect(dotted(app, "Chats")).to_be(false)
+ end)
+ 
+-test("a bot asking for approval counts on the Bots tab, not the Chats tab", function()
++test("a bot asking for approval puts the dot on the Bots tab", function()
+ 	local app = open()
+ 	app:command("fixture.bots")
+ 	app:frames(30)
++	tab(app, "Chats")
++	expect(dotted(app, "Bots")).to_be(false)
+ 	app:set_state("chat.asks", { b2 = "approval" })
+ 	app:frames(30)
+-	expect(badge(app, "Bots")).to_be("1")
+-	expect(badge(app, "Chats")).to_be("1")
++	expect(dotted(app, "Bots")).to_be(true)
++	tab(app, "Bots")
++	expect(dotted(app, "Chats")).to_be(true)
+ end)
+ 
+ test("the tab last used is the one open after a relaunch", function()
+-- 
+2.50.1
+
