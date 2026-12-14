@@ -1,0 +1,540 @@
+From 2ddbc788f0088e99158bf2be997627331d9362a9 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Mon, 14 Dec 2026 08:23:30 +0000
+Subject: [PATCH] Bots: every card's data reaches the chat
+
+---
+ crates/doc/src/parts.rs                       |   9 +-
+ crates/engine/src/rpc.rs                      |  14 +--
+ crates/engine/src/rpc/agent_gate.rs           |   2 +-
+ .../{handover_cards.rs => chat_cards.rs}      | 116 +++++++++++++-----
+ crates/mcp/src/tools.rs                       |  14 +++
+ crates/mcp/src/tools/handover.rs              |  37 +++---
+ crates/proto/src/agent.rs                     |  17 ++-
+ crates/proto/src/delegation.rs                |  31 +++--
+ crates/rpc/src/lib.rs                         |  12 +-
+ crates/rpc/src/server.rs                      |   2 +-
+ 10 files changed, 159 insertions(+), 95 deletions(-)
+ rename crates/engine/tests/{handover_cards.rs => chat_cards.rs} (58%)
+
+diff --git a/crates/doc/src/parts.rs b/crates/doc/src/parts.rs
+index f660ece2a06b834db202c4303a6d6b57cd08f8f2..b105340919c2efc7cf3e7aac925a5fc806863313 100644
+--- a/crates/doc/src/parts.rs
++++ b/crates/doc/src/parts.rs
+@@ -655,11 +655,12 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
+                 }
+             }
+         }
+-        AgentEvent::HandedOver { tool, named, result } => {
++        AgentEvent::CardToolResult { tool, input, result } => {
+             for p in out.iter_mut().rev() {
+                 if let MessagePart::Tool { call, output, .. } = p
+                     && output.is_none()
+-                    && zeron_proto::delegation::hand_over(call) == Some((tool.as_str(), named.as_str()))
++                    && zeron_proto::delegation::card_tool(call)
++                        .is_some_and(|(t, i)| t == tool && i.unwrap_or(&serde_json::Value::Null) == input)
+                 {
+                     *output = Some(result.to_string());
+                     break;
+@@ -759,7 +760,7 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
+                             *output_lines = tail.truncated.then_some(tail.lines);
+                         }
+                         None => {
+-                            let result_noted_by_zeron = zeron_proto::delegation::hand_over(call).is_some();
++                            let result_noted_by_zeron = zeron_proto::delegation::card_tool(call).is_some();
+                             if !result_noted_by_zeron {
+                                 *out_slot = None;
+                             }
+@@ -1049,7 +1050,7 @@ pub fn sanitize_tool_call(call: &ToolCall) -> ToolCall {
+ }
+ 
+ fn kept_input(call: &ToolCall) -> Option<serde_json::Value> {
+-    if zeron_proto::delegation::hand_over(call).is_some() {
++    if zeron_proto::delegation::hands_over(call) {
+         return match call {
+             ToolCall::Mcp { input, .. } | ToolCall::Unknown { input, .. } => input.clone(),
+             _ => None,
+diff --git a/crates/engine/src/rpc.rs b/crates/engine/src/rpc.rs
+index e66c7f53ca3a25900f71d293712ee591749d1fb0..f0712d3a2f49f5be9c879f8250b6b44348d2fa01 100644
+--- a/crates/engine/src/rpc.rs
++++ b/crates/engine/src/rpc.rs
+@@ -407,10 +407,10 @@ struct NoteHandedParams {
+ 
+ #[derive(Debug, Deserialize)]
+ #[serde(rename_all = "camelCase")]
+-struct NoteHandedOverParams {
++struct NoteCardResultParams {
+     chat_id: String,
+     tool: String,
+-    named: String,
++    input: serde_json::Value,
+     result: serde_json::Value,
+ }
+ 
+@@ -3868,10 +3868,10 @@ impl EngineRpc {
+                 );
+                 RpcReply::value(&serde_json::json!({ "ok": ok }))
+             }
+-            methods::NOTE_HANDED_OVER => {
+-                let p: NoteHandedOverParams = parse_params(params)?;
+-                let handed_over = zeron_proto::AgentEvent::HandedOver { tool: p.tool, named: p.named, result: p.result };
+-                let ok = self.sessions.inject_into_turn(&p.chat_id, handed_over);
++            methods::NOTE_CARD_RESULT => {
++                let p: NoteCardResultParams = parse_params(params)?;
++                let card = zeron_proto::AgentEvent::CardToolResult { tool: p.tool, input: p.input, result: p.result };
++                let ok = self.sessions.inject_into_turn(&p.chat_id, card);
+                 RpcReply::value(&serde_json::json!({ "ok": ok }))
+             }
+             methods::LIST_DELEGATED_TASKS => {
+@@ -4844,7 +4844,7 @@ impl RpcService for EngineRpc {
+             methods::REGISTER_DELEGATED_TASK
+             | methods::UPDATE_DELEGATED_TASK
+             | methods::NOTE_HANDED
+-            | methods::NOTE_HANDED_OVER
++            | methods::NOTE_CARD_RESULT
+             | methods::LIST_DELEGATED_TASKS
+             | methods::GET_ASYNC_DELEGATION
+             | methods::SET_ASYNC_DELEGATION => self.delegation(method, params),
+diff --git a/crates/engine/src/rpc/agent_gate.rs b/crates/engine/src/rpc/agent_gate.rs
+index 1bf7584f2372c043c67d8023a96c0dd485744580..40963ed6dc9570a5663414cb2130fe69af114841 100644
+--- a/crates/engine/src/rpc/agent_gate.rs
++++ b/crates/engine/src/rpc/agent_gate.rs
+@@ -62,7 +62,7 @@ fn about_the_callers_own_chat(method: &str) -> bool {
+             | methods::REGISTER_DELEGATED_TASK
+             | methods::UPDATE_DELEGATED_TASK
+             | methods::NOTE_HANDED
+-            | methods::NOTE_HANDED_OVER
++            | methods::NOTE_CARD_RESULT
+             | methods::LIST_DELEGATED_TASKS
+             | methods::REPORT_TO_PARENT
+             | methods::RAISE_CARD
+diff --git a/crates/engine/tests/handover_cards.rs b/crates/engine/tests/chat_cards.rs
+similarity index 58%
+rename from crates/engine/tests/handover_cards.rs
+rename to crates/engine/tests/chat_cards.rs
+index 383210fec2a743101cbc91cfaf13ae9df24f7950..a41512c66443c3c691d266fe1d66b3dfd6c680c0 100644
+--- a/crates/engine/tests/handover_cards.rs
++++ b/crates/engine/tests/chat_cards.rs
+@@ -22,6 +22,15 @@ fn report() -> String {
+     format!("## Builds\n\n| patch | state |\n| --- | --- |\n{rows}\nAll green.")
+ }
+ 
++const FILE: usize = 0;
++const PAGE: usize = 1;
++const REFUSED: usize = 2;
++const OTHER: usize = 3;
++const ROUTINE: usize = 4;
++const BOT_CARDS: [(usize, &str); 6] =
++    [(5, "question"), (6, "question"), (7, "action"), (8, "name"), (9, "body"), (10, "step")];
++const MESSAGED: usize = 11;
++
+ fn script() -> Vec<ToolCall> {
+     let zeron = |tool: &str, input: Value| ToolCall::Mcp { server: "zeron".into(), tool: tool.into(), input: Some(input) };
+     let claude = |tool: &str, input: Value| ToolCall::Unknown { name: format!("mcp__zeron__{tool}"), input: Some(input) };
+@@ -30,18 +39,29 @@ fn script() -> Vec<ToolCall> {
+         claude("share_page", json!({ "title": "Nightly health", "markdown": report() })),
+         zeron("share_file", json!({ "path": "/etc/hostname" })),
+         zeron("list_chats", json!({})),
++        claude(
++            "schedule_task",
++            json!({ "title": "Nightly deps", "prompt": "check the deps", "schedule": { "type": "daily", "time": "02:00" } }),
++        ),
++        zeron("ask_question", json!({ "question": "Which branch?", "options": ["main", "next"] })),
++        claude("ask_question", json!({ "question": "Rebuild now?" })),
++        claude("request_approval", json!({ "action": "git push origin main" })),
++        zeron("request_secret", json!({ "name": "CARGO_REGISTRY_TOKEN", "used_by": "cargo publish" })),
++        claude("offer_draft", json!({ "sort": "pull request", "title": "nightly: rebase", "body": "Upstream renamed releases_url." })),
++        zeron("hand_over_step", json!({ "step": "Sign in to GitHub", "title": "Computer · PC" })),
++        claude("message_bot", json!({ "target": "scout", "text": "Rebuild the nightly", "wake": false })),
+     ]
+ }
+ 
+-struct ParallelHandOvers(Arc<OnceLock<Tools>>);
++struct ParallelZeronCalls(Arc<OnceLock<Tools>>);
+ 
+ #[async_trait]
+-impl Harness for ParallelHandOvers {
++impl Harness for ParallelZeronCalls {
+     fn id(&self) -> HarnessId {
+         HarnessId::Mock
+     }
+     fn display_name(&self) -> &str {
+-        "ParallelHandOvers"
++        "ParallelZeronCalls"
+     }
+     fn supports_steering(&self) -> bool {
+         false
+@@ -61,11 +81,11 @@ impl Harness for ParallelHandOvers {
+         _controls: RunControls,
+     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+         let tools = self.0.clone();
+-        let (tx, rx) = mpsc::channel(16);
++        let (tx, rx) = mpsc::channel(32);
+         tokio::spawn(async move {
+             let started = AgentEvent::SessionStarted {
+                 harness: HarnessId::Mock,
+-                model: "handing".into(),
++                model: "calling".into(),
+                 tools: vec![],
+                 cwd: request.cwd.clone(),
+                 session_id: "provider-session".into(),
+@@ -84,7 +104,7 @@ impl Harness for ParallelHandOvers {
+                 calls.push((id, name, input.unwrap()));
+             }
+             tokio::time::sleep(Duration::from_millis(50)).await;
+-            for (id, name, input) in calls.into_iter().rev() {
++            for (id, name, input) in calls {
+                 let result = tools.get().unwrap().call(&name, input).await;
+                 let _ = tx
+                     .send(Ok(AgentEvent::ToolResult {
+@@ -108,7 +128,7 @@ impl Harness for ParallelHandOvers {
+ fn request() -> RunRequest {
+     RunRequest {
+         system_instructions: None,
+-        prompt: "hand over".into(),
++        prompt: "show the person".into(),
+         harness: Some(HarnessId::Mock),
+         model: None,
+         reasoning: None,
+@@ -131,17 +151,18 @@ fn request() -> RunRequest {
+ 
+ fn engine(dir: &std::path::Path, tools: Arc<OnceLock<Tools>>) -> EngineCore {
+     let registry = HarnessRegistry::new();
+-    registry.register(Arc::new(ParallelHandOvers(tools)));
++    registry.register(Arc::new(ParallelZeronCalls(tools)));
+     let core = EngineCore::assemble(dir, Arc::new(registry), HarnessId::Mock, None).unwrap();
+     core.sessions.set_no_ipc_port();
+     core
+ }
+ 
+-async fn create_bot(core: &EngineCore) -> String {
+-    let reply = zeron_rpc::memory_client(core.rpc_service())
+-        .call(methods::CREATE_BOT, json!({ "name": "Atlas", "role": "" }))
+-        .await
+-        .unwrap();
++async fn rpc(core: &EngineCore, method: &str, params: Value) -> Value {
++    zeron_rpc::memory_client(core.rpc_service()).call(method, params).await.unwrap()
++}
++
++async fn create_bot(core: &EngineCore, name: &str) -> String {
++    let reply = rpc(core, methods::CREATE_BOT, json!({ "name": name, "role": "" })).await;
+     reply["bot"]["chatId"].as_str().unwrap().to_owned()
+ }
+ 
+@@ -156,13 +177,14 @@ fn entries(core: &EngineCore, chat: &str) -> Vec<Value> {
+     doc.doc().read_entries_shared().unwrap().iter().map(|e| serde_json::to_value(&**e).unwrap()).collect()
+ }
+ 
+-async fn hand_over(core: &EngineCore, chat: &str) {
++async fn run_turn(core: &EngineCore, chat: &str) {
+     let payload = SessionCommandPayload::Run { request: request(), message_id: uuid::Uuid::new_v4().to_string() };
+     core.doc_host.queue_command(chat, payload).unwrap();
+     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+     loop {
+         let idle = core.sessions.session_status(chat).is_some_and(|s| s.status == SessionStatus::Idle);
+-        if idle && tool_parts(&entries(core, chat)).iter().filter(|p| p["resolved"] == true).count() == 4 {
++        let resolved = tool_parts(&entries(core, chat)).iter().filter(|p| p["resolved"] == true).count();
++        if idle && resolved == script().len() {
+             return;
+         }
+         assert!(tokio::time::Instant::now() < deadline, "timed out waiting for the turn");
+@@ -182,36 +204,62 @@ fn output(part: &Value) -> Value {
+     part["output"].as_str().and_then(|text| serde_json::from_str(text).ok()).unwrap_or(Value::Null)
+ }
+ 
+-fn assert_cards(parts: &[Value]) {
+-    assert_eq!(parts.len(), 4, "{parts:#?}");
+-    let (file, page, refused, other) = (&parts[0], &parts[1], &parts[2], &parts[3]);
++fn input(n: usize) -> Value {
++    match &script()[n] {
++        ToolCall::Mcp { input, .. } | ToolCall::Unknown { input, .. } => input.clone().unwrap(),
++        _ => unreachable!(),
++    }
++}
++
++async fn assert_cards(core: &EngineCore, chat: &str, scout: &str) {
++    let parts = tool_parts(&entries(core, chat));
++    assert_eq!(parts.len(), script().len(), "{parts:#?}");
++
++    let file = output(&parts[FILE]);
++    assert_eq!(file["path"], "Cargo.toml", "a file card's data reaches the chat: {:#}", parts[FILE]);
++    assert_eq!(file["name"], "Cargo.toml");
++    assert_eq!(file["bytes"], std::fs::metadata("Cargo.toml").unwrap().len());
++
++    assert_eq!(output(&parts[PAGE])["page"], "Nightly health", "a page card's title reaches the chat: {:#}", parts[PAGE]);
++    assert_eq!(parts[PAGE]["call"]["input"]["markdown"], report(), "the whole page reaches the chat");
+ 
+-    let file_out = output(file);
+-    assert_eq!(file_out["path"], "Cargo.toml", "a file card's data reaches the chat: {file:#}");
+-    assert_eq!(file_out["name"], "Cargo.toml");
+-    assert_eq!(file_out["bytes"], std::fs::metadata("Cargo.toml").unwrap().len());
++    assert_eq!(parts[REFUSED]["isError"], true, "{:#}", parts[REFUSED]);
++    assert!(parts[REFUSED]["output"].is_null(), "a refused call is a plain tool row: {:#}", parts[REFUSED]);
++    assert!(parts[OTHER]["output"].is_null(), "other Zeron tools keep no output: {:#}", parts[OTHER]);
+ 
+-    assert_eq!(output(page)["page"], "Nightly health", "a page card's title reaches the chat: {page:#}");
+-    assert_eq!(page["call"]["input"]["markdown"], report(), "the whole page reaches the chat");
++    let routine = output(&parts[ROUTINE]);
++    assert_eq!(routine["title"], "Nightly deps", "a routine's card reaches the chat: {:#}", parts[ROUTINE]);
++    let tasks = rpc(core, methods::LIST_SCHEDULED_TASKS, json!({})).await;
++    let made = tasks["tasks"].as_array().unwrap().iter().find(|t| t["title"] == "Nightly deps").unwrap();
++    assert_eq!(routine["scheduled_task_id"], made["id"], "{tasks:#}");
++
++    let cards = rpc(core, methods::LIST_CARDS, json!({ "chatId": chat })).await;
++    for (n, key) in BOT_CARDS {
++        let id = output(&parts[n])["card_id"].clone();
++        let card = cards["cards"].as_array().unwrap().iter().find(|c| c["id"] == id);
++        let card = card.unwrap_or_else(|| panic!("call {n}'s card reaches the chat: {:#} in {cards:#}", parts[n]));
++        assert_eq!(card[key], input(n)[key], "call {n} draws the card it raised: {card:#}");
++    }
+ 
+-    assert_eq!(refused["isError"], true, "{refused:#}");
+-    assert!(refused["output"].is_null(), "a refused hand-over is a plain tool row: {refused:#}");
+-    assert!(other["output"].is_null(), "other Zeron tools keep no output: {other:#}");
++    let messaged = output(&parts[MESSAGED]);
++    assert_eq!(messaged["to"]["chatId"], scout, "the bot messaged opens from the chat: {:#}", parts[MESSAGED]);
++    assert_eq!(messaged["to"]["name"], "Scout");
+ }
+ 
+ #[tokio::test]
+-async fn a_handed_over_file_and_page_reach_the_chat_live_and_after_a_restart() {
++async fn every_card_a_bot_draws_reaches_the_chat_live_and_after_a_restart() {
+     let dir = tempfile::tempdir().unwrap();
+-    let chat = {
++    let (chat, scout) = {
+         let tools = Arc::new(OnceLock::new());
+         let core = engine(dir.path(), tools.clone());
+-        let chat = create_bot(&core).await;
++        let chat = create_bot(&core, "Atlas").await;
++        let scout = create_bot(&core, "Scout").await;
+         let _ = tools.set(tools_in(&core, &chat));
+-        hand_over(&core, &chat).await;
+-        assert_cards(&tool_parts(&entries(&core, &chat)));
++        run_turn(&core, &chat).await;
++        assert_cards(&core, &chat, &scout).await;
+         core.shutdown().await;
+-        chat
++        (chat, scout)
+     };
+     let reopened = engine(dir.path(), Arc::new(OnceLock::new()));
+-    assert_cards(&tool_parts(&entries(&reopened, &chat)));
++    assert_cards(&reopened, &chat, &scout).await;
+ }
+diff --git a/crates/mcp/src/tools.rs b/crates/mcp/src/tools.rs
+index f612c71500e8445b5b067d0dbc7fb7cc4f477973..14c6daad4f95533e2107f1dbe337aaa975a233f7 100644
+--- a/crates/mcp/src/tools.rs
++++ b/crates/mcp/src/tools.rs
+@@ -14,6 +14,8 @@ use anyhow::Context;
+ use serde::{Deserialize, Serialize};
+ use serde_json::{Value, json};
+ use zeron_doc::{SessionCommandPayload, TranscriptWindow};
++use zeron_proto::delegation::CARD_TOOLS;
++use zeron_rpc::methods;
+ use zeron_proto::{
+     AccessMode, Chat, ChatConfig, HarnessId, ReasoningLevel, RunRequest, SandboxLevel, Session, SessionStatus,
+     Space, UserInputAnswer,
+@@ -963,6 +965,18 @@ impl Tools {
+     /// `Ok` is the tool's structured result; `Err` is a message the model
+     /// should read (surfaced as `isError`, never as a protocol error).
+     pub async fn call(&self, name: &str, args: Value) -> Result<Value, String> {
++        let Some(chat) = self.zeron.origin().chat_id.clone().filter(|_| CARD_TOOLS.contains(&name)) else {
++            return Box::pin(self.dispatch(name, args)).await;
++        };
++        let result = Box::pin(self.dispatch(name, args.clone())).await?;
++        let note = json!({ "chatId": chat, "tool": name, "input": args, "result": result });
++        if let Err(error) = self.zeron.call(methods::NOTE_CARD_RESULT, note).await {
++            tracing::debug!(%error, tool = name, "the engine wasn't told what a card's call returned");
++        }
++        Ok(result)
++    }
++
++    async fn dispatch(&self, name: &str, args: Value) -> Result<Value, String> {
+         // (Boxed: one frame held every tool's future, and the largest of them
+         // set how deep a debug build's 2 MB test thread went.)
+         let result = match name {
+diff --git a/crates/mcp/src/tools/handover.rs b/crates/mcp/src/tools/handover.rs
+index c00a5ad5f14a2a294fed9c2b9546888309f2e564..eabed133f592c1720a3f83161764e7d00ab1f739 100644
+--- a/crates/mcp/src/tools/handover.rs
++++ b/crates/mcp/src/tools/handover.rs
+@@ -1,7 +1,6 @@
+ use std::path::{Component, Path};
+ 
+ use serde_json::{Value, json};
+-use zeron_rpc::methods;
+ 
+ use super::{ToolDef, Tools};
+ 
+@@ -48,35 +47,27 @@ pub(super) fn catalog() -> Vec<ToolDef> {
+ 
+ impl Tools {
+     pub(super) async fn handover(&self, tool: &str, args: Value) -> Result<Value, String> {
+-        let Some(chat) = self.zeron.origin().chat_id.clone() else {
++        if self.zeron.origin().chat_id.is_none() {
+             return Err(format!("{tool} only works from an agent Zeron launched in a chat"));
+-        };
++        }
+         let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty());
+-        let (named, result) = if tool == SHARE_PAGE {
++        if tool == SHARE_PAGE {
+             let title = text("title").ok_or("A page needs a title")?;
+             text("markdown").ok_or("A page needs its markdown")?;
+-            let page = json!({
++            return Ok(json!({
+                 "page": title,
+                 "message": "Shown to the person as a page in this chat. Don't repeat it in your reply.",
+-            });
+-            (title, page)
+-        } else {
+-            let path = text("path").ok_or("Say which file")?;
+-            let (relative, bytes) = in_working_folder(path).await?;
+-            let name = Path::new(&relative).file_name().map_or_else(|| relative.clone(), |n| n.to_string_lossy().into_owned());
+-            let file = json!({
+-                "path": relative,
+-                "name": name,
+-                "bytes": bytes,
+-                "message": "Shown to the person as a file card in this chat that opens it.",
+-            });
+-            (path, file)
+-        };
+-        let note = json!({ "chatId": chat, "tool": tool, "named": named, "result": result });
+-        if let Err(error) = self.zeron.call(methods::NOTE_HANDED_OVER, note).await {
+-            tracing::debug!(%error, "the engine wasn't told what a hand-over returned");
++            }));
+         }
+-        Ok(result)
++        let path = text("path").ok_or("Say which file")?;
++        let (relative, bytes) = in_working_folder(path).await?;
++        let name = Path::new(&relative).file_name().map_or_else(|| relative.clone(), |n| n.to_string_lossy().into_owned());
++        Ok(json!({
++            "path": relative,
++            "name": name,
++            "bytes": bytes,
++            "message": "Shown to the person as a file card in this chat that opens it.",
++        }))
+     }
+ }
+ 
+diff --git a/crates/proto/src/agent.rs b/crates/proto/src/agent.rs
+index dc8da1f78401662acfa4823e05211c23471727cd..c22ec5cd46464c16d5a6cf574387ecc777bbf556 100644
+--- a/crates/proto/src/agent.rs
++++ b/crates/proto/src/agent.rs
+@@ -1357,8 +1357,8 @@ pub enum AgentEvent {
+         /// content; the claude/codex adapters send a command's output only,
+         /// its last [`COMMAND_OUTPUT_CAP`] bytes). The doc-side fold keeps a
+         /// short redacted tail of a command's output and drops every other
+-        /// tool's before anything persists ([`AgentEvent::HandedOver`] gives
+-        /// a hand-over's).
++        /// tool's before anything persists ([`AgentEvent::CardToolResult`]
++        /// gives a card's).
+         #[serde(default, skip_serializing_if = "Option::is_none")]
+         output: Option<String>,
+         /// Inline file diff for edit-shaped tools (ACP `Diff` content).
+@@ -1516,14 +1516,13 @@ pub enum AgentEvent {
+         #[serde(default)]
+         message: bool,
+     },
+-    /// The Zeron call now running hands the person a file or a page
+-    /// ([`crate::delegation::hand_over`]): its result, for the call's card.
+-    /// Zeron's own MCP server says so, whatever the harness does with the
+-    /// call's result.
+-    HandedOver {
++    /// What a Zeron call the chat draws as a card
++    /// ([`crate::delegation::CARD_TOOLS`]) returned, for its card. Zeron's own
++    /// MCP server says so, whatever the harness does with the call's result.
++    CardToolResult {
+         tool: String,
+-        /// The file's path or the page's title, as the call asked.
+-        named: String,
++        /// The call's arguments, which name the call it answers.
++        input: serde_json::Value,
+         result: serde_json::Value,
+     },
+ }
+diff --git a/crates/proto/src/delegation.rs b/crates/proto/src/delegation.rs
+index fd6250b2d4583c73da29be13a6b3e4b50a33d3f9..16b0d47a6a67dd56e56818a69fde940b9a1e5cbf 100644
+--- a/crates/proto/src/delegation.rs
++++ b/crates/proto/src/delegation.rs
+@@ -304,16 +304,27 @@ fn zeron_tool(call: &crate::ToolCall) -> Option<(&str, Option<&serde_json::Value
+     }
+ }
+ 
+-/// The file or page `call` hands the person (`share_file`, `share_page`):
+-/// the tool and what it names, the file's path or the page's title as asked.
+-pub fn hand_over(call: &crate::ToolCall) -> Option<(&str, &str)> {
+-    let (tool, input) = zeron_tool(call)?;
+-    let key = match tool {
+-        "share_file" => "path",
+-        "share_page" => "title",
+-        _ => return None,
+-    };
+-    Some((tool, input?.get(key)?.as_str()?.trim()))
++/// The Zeron tools a chat draws as a card made from what they returned.
++pub const CARD_TOOLS: [&str; 9] = [
++    "message_bot",
++    "share_file",
++    "share_page",
++    "schedule_task",
++    "ask_question",
++    "request_approval",
++    "request_secret",
++    "offer_draft",
++    "hand_over_step",
++];
++
++/// The tool and arguments of `call` when it is one of [`CARD_TOOLS`].
++pub fn card_tool(call: &crate::ToolCall) -> Option<(&str, Option<&serde_json::Value>)> {
++    zeron_tool(call).filter(|(tool, _)| CARD_TOOLS.contains(tool))
++}
++
++/// Whether `call` hands the person a file or a page (`share_file`, `share_page`).
++pub fn hands_over(call: &crate::ToolCall) -> bool {
++    matches!(zeron_tool(call), Some(("share_file" | "share_page", _)))
+ }
+ 
+ /// What a `create_chat(s)` or `send_message(s)` call starts. `None` for any
+diff --git a/crates/rpc/src/lib.rs b/crates/rpc/src/lib.rs
+index 70637c9e179f7914c8721a136e9cae13d49ce492..fa466d5a1ff3208f8b4c929484073fc0e1aaaedb 100644
+--- a/crates/rpc/src/lib.rs
++++ b/crates/rpc/src/lib.rs
+@@ -381,11 +381,11 @@ pub mod methods {
+     /// `index` of the Zeron call `chatId`'s agent is making is that chat, for
+     /// its transcript to open. An agent's always names its own chat. Local.
+     pub const NOTE_HANDED: &str = "NoteHanded";
+-    /// `{chatId, tool, named, result}` → `{ok}`: the `share_file` or
+-    /// `share_page` call `chatId`'s agent is making, the file's path or the
+-    /// page's title as asked (`named`), returned `result`, for its card in
+-    /// the transcript. An agent's always names its own chat. Local.
+-    pub const NOTE_HANDED_OVER: &str = "NoteHandedOver";
++    /// `{chatId, tool, input, result}` → `{ok}`: the call of `tool` with
++    /// `input` that `chatId`'s agent is making, one the chat draws as a card
++    /// (`zeron_proto::delegation::CARD_TOOLS`), returned `result`, for its
++    /// card in the transcript. An agent's always names its own chat. Local.
++    pub const NOTE_CARD_RESULT: &str = "NoteCardResult";
+     /// `{chatId, taskId, action, status?}` → `{ok}`: `cancel` (stops the
+     /// child), `acknowledge` (a tool returned its result), `async` (a wait
+     /// gave up), `discard` (its message wasn't sent). Local.
+@@ -1027,7 +1027,7 @@ pub fn agent_allowed(method: &str) -> bool {
+             | methods::REGISTER_DELEGATED_TASK
+             | methods::UPDATE_DELEGATED_TASK
+             | methods::NOTE_HANDED
+-            | methods::NOTE_HANDED_OVER
++            | methods::NOTE_CARD_RESULT
+             | methods::LIST_DELEGATED_TASKS
+             | methods::REPORT_TO_PARENT
+             // Commands on any of the person's devices (Zeron MCP's
+diff --git a/crates/rpc/src/server.rs b/crates/rpc/src/server.rs
+index de6a245a7ce79b8644d3e0c0e4834d0a035bad1f..e183e96426501b3a67d6db7fdda24a60a2c5f989 100644
+--- a/crates/rpc/src/server.rs
++++ b/crates/rpc/src/server.rs
+@@ -311,7 +311,7 @@ const CALLING_CHAT_METHODS: [&str; 10] = [
+     crate::methods::REGISTER_DELEGATED_TASK,
+     crate::methods::UPDATE_DELEGATED_TASK,
+     crate::methods::NOTE_HANDED,
+-    crate::methods::NOTE_HANDED_OVER,
++    crate::methods::NOTE_CARD_RESULT,
+     crate::methods::LIST_DELEGATED_TASKS,
+     crate::methods::REPORT_TO_PARENT,
+ ];
+-- 
+2.50.1
+
