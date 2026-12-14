@@ -1,0 +1,1023 @@
+From eac428f74825eb76b498fb0502b374a09d61d0f7 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Mon, 14 Dec 2026 07:12:13 +0000
+Subject: [PATCH] Bots: right panel Activity tab
+
+---
+ apps/zgx/ui/locales/en.json              |  15 +-
+ apps/zgx/ui/locales/zh-Hans.json         |  15 +-
+ apps/zgx/ui/screens/bots/activity.luau   | 596 +++++++++--------------
+ apps/zgx/ui/screens/chat/session.luau    |   2 +-
+ apps/zgx/ui/tests/bot_activity.test.luau |  73 +--
+ 5 files changed, 281 insertions(+), 420 deletions(-)
+
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index aff1988380fa9ee469db632da953cdc67533f853..d86c310bf96b3b7d0a0774ea80b09084e8ffdb3b 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -4610,28 +4610,25 @@
+       "now": "Now",
+       "recent": "Recent activity",
+       "chats": "Chats",
+-      "outputs": "Outputs",
+       "nothing_yet": "Nothing yet",
+       "no_chats": "No chats yet",
+-      "show_more": "Show more",
+-      "working": "Working",
++      "show_all": "Show all",
++      "running": "Running",
++      "last_turn": "Last turn {when}",
++      "waiting": "Waiting",
+       "done": "Done",
+       "error": "Error",
+       "stopped": "Stopped",
+       "waiting_for_you": "Waiting for you",
+       "waiting_on_workers": "Waiting on its chats",
+       "idle": "Idle",
+-      "idle_said": "Idle · {said}",
+-      "on_its_own": "On its own",
+       "messaged": "Messaged {names}",
+-      "started": "Started {names}",
++      "started": "Started worker {names}",
+       "delegated": "{n, plural, one {Handed to # subagent} other {Handed to # subagents}}",
+       "opened_pr": "Opened PR #{n}",
+       "passed": "passed",
+       "failed": "failed",
+-      "n_failed": "{n} failed",
+-      "pr": "PR #{n}",
+-      "pr_titled": "PR #{n} · {title}"
++      "n_failed": "{n} failed"
+     },
+     "memory": {
+       "tab": "Memory",
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index 6ba49ca6e1051bdccdda7ff063804fef49ff6899..d599ddde97d57a83a87c17c4f394383814fd1dd1 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -4610,28 +4610,25 @@
+       "now": "当前",
+       "recent": "最近动态",
+       "chats": "对话",
+-      "outputs": "产出",
+       "nothing_yet": "暂无内容",
+       "no_chats": "还没有对话",
+-      "show_more": "显示更多",
+-      "working": "进行中",
++      "show_all": "显示全部",
++      "running": "进行中",
++      "last_turn": "上次运行 {when}",
++      "waiting": "等待中",
+       "done": "已完成",
+       "error": "出错",
+       "stopped": "已停止",
+       "waiting_for_you": "等你处理",
+       "waiting_on_workers": "等待它的对话",
+       "idle": "空闲",
+-      "idle_said": "空闲 · {said}",
+-      "on_its_own": "自行运行",
+       "messaged": "已发消息给 {names}",
+-      "started": "已开始 {names}",
++      "started": "已启动工作对话 {names}",
+       "delegated": "{n, plural, other {已交给 # 个子代理}}",
+       "opened_pr": "已创建 PR #{n}",
+       "passed": "通过",
+       "failed": "失败",
+-      "n_failed": "{n} 个失败",
+-      "pr": "PR #{n}",
+-      "pr_titled": "PR #{n} · {title}"
++      "n_failed": "{n} 个失败"
+     },
+     "memory": {
+       "tab": "记忆",
+diff --git a/apps/zgx/ui/screens/bots/activity.luau b/apps/zgx/ui/screens/bots/activity.luau
+index 410c7ab18669f360270ea01f583682cdec4f4cb8..f8831101f8794f96fdf08759b42338a0719d30fe 100644
+--- a/apps/zgx/ui/screens/bots/activity.luau
++++ b/apps/zgx/ui/screens/bots/activity.luau
+@@ -1,10 +1,3 @@
+---   Activity.Tab { chat }       a bot's Activity: Now, Recent activity, Chats
+---                               and Outputs
+---   Activity.pick(chat, id)     a message of bot `chat` picked: its turn's
+---                               rows lit, and the bot's panel open on them
+---   Activity.groups(messages)   a transcript's steps, a group per message
+---                               that started them, newest first
+-
+ local ds = require("@ds")
+ local locale = require("@ds/locale")
+ local BotChat = require("@ds/bot_chat")
+@@ -25,32 +18,27 @@ local M = {}
+ M.tab = ui.state("bot_panel_tab", "details")
+ M.picked = ui.state("bot_activity_picked", nil :: { chat: string, id: string }?)
+ 
+-local SHOWN = 8
+-local MORE = 20
++local RECENT = 3
+ 
+-export type Row = {
++type Row = {
+ 	id: string,
+ 	icon: string,
+ 	text: string,
+ 	detail: string?,
+ 	tone: ("success" | "danger")?,
+-	added: number?,
+-	removed: number?,
+ 	at_ms: number?,
+ 	running: boolean,
+ }
+-export type Group = {
++type Group = {
+ 	id: string,
+ 	members: { [string]: boolean },
+-	quote: string?,
+-	sent: number?,
+ 	rows: { Row },
+ }
+ 
+-function M.pick(chat: string, id: string)
+-	M.picked:set { chat = chat, id = id }
++function M.show_turn(bot: string, message_id: string)
++	M.picked:set { chat = bot, id = message_id }
+ 	M.tab:set("activity")
+-	lanes.open(chat, { kind = "bot", id = chat, title = "" })
++	lanes.open(bot, { kind = "bot", id = bot, title = "" })
+ end
+ 
+ local ICON: { [string]: string } = {
+@@ -104,13 +92,11 @@ local function row_of(t: any): Row?
+ 		id = t.id,
+ 		icon = ICON[t.kind] or "terminal",
+ 		text = if t.target then `{t.verb} {t.target}` else t.verb,
+-		added = t.added,
+-		removed = t.removed,
+ 		at_ms = t.started_at_ms,
+ 		running = running,
+ 	}
+ 	if t.handed then
+-		row.icon = "chat-round-line"
++		row.icon = if t.handed.what == "message" then "forward" else "git-branch"
+ 		row.text = handed_text(t.handed)
+ 	elseif t.pr then
+ 		row.icon = "pull-request"
+@@ -130,18 +116,12 @@ local function row_of(t: any): Row?
+ 	return row
+ end
+ 
+-function M.groups(messages: { any }): { Group }
++local function groups_of(messages: { any }): { Group }
+ 	local out: { Group } = {}
+ 	local current: Group? = nil
+ 	for _, m in messages do
+ 		if m.role == "user" or m.role == "scheduled" then
+-			local g: Group = {
+-				id = m.id,
+-				members = { [m.id] = true },
+-				quote = if m.role == "scheduled" then m.title elseif m.sender then nil else first_line(m.text, 48),
+-				sent = m.sent,
+-				rows = {},
+-			}
++			local g: Group = { id = m.id, members = { [m.id] = true }, rows = {} }
+ 			current = g
+ 			table.insert(out, g)
+ 		elseif m.role == "assistant" or m.role == "wake" then
+@@ -184,135 +164,174 @@ local function shown_messages(chat: string): { any }
+ 	return if s and s.id == chat then store.messages:get() else {}
+ end
+ 
+-local function look_of(chat: string): Character.Look
+-	local bot = speaker.of(chat)
+-	return if bot then bot.look else Character.look(chat, nil, nil)
++local function heading(key: string): Node
++	return ui.text { ui.t(key), text_size = "$font.size.sm", color = "$text.tertiary" }
+ end
+ 
+-local function face(chat: string, size: number, state: () -> Character.State): Node
+-	return ui.div {
+-		w = size,
+-		h = size,
+-		shrink = 0,
+-		aria_hidden = true,
+-		CharacterView.Still {
+-			look = function(): Character.Look
+-				return look_of(chat)
+-			end,
+-			state = state,
+-			size = size,
+-			seed = Character.seed_of(chat),
+-		},
+-	}
++local function card(props: { [any]: any }): Node
++	props.w_full = true
++	props.rounded = "$radius.xl"
++	props.bg = "$zeron.settings.card"
++	props.border = 1
++	props.border_color = "$zeron.settings.edge"
++	return ui.column(props)
+ end
+ 
+-local function heading(key: string): Node
+-	return ui.text {
+-		ui.t(key),
+-		text_size = "$font.size.sm",
+-		color = "$text.tertiary",
+-		pt = "$space.2",
+-	}
+-end
++local TODO_MARK: { [string]: { key: string, icon: string?, color: string } } = {
++	done = { key = "bots.activity.done", icon = "check-circle", color = "$success" },
++	doing = { key = "bots.activity.running", color = "$info" },
++	pending = { key = "bots.activity.waiting", color = "$text.tertiary" },
++}
+ 
+ local function todo_mark(state: string): Node
+-	if state == "done" then
+-		return ui.div { color = "$success", Icon { name = "check-circle", size = 14 } }
+-	elseif state == "doing" then
+-		return status.Spinner { size = 14 }
+-	end
+-	return ui.div { w = 14, h = 14, rounded = "$radius.full", border = 1, border_color = "$text.tertiary" }
++	local look = TODO_MARK[state] or TODO_MARK.pending
++	return ui.div {
++		role = "img",
++		label = locale.s(look.key),
++		w = 16,
++		h = 16,
++		items = "center",
++		justify = "center",
++		color = look.color,
++		if state == "doing"
++			then status.Spinner { size = 14 }
++			elseif look.icon then Icon { name = look.icon :: any, size = 16 }
++			else ui.div { w = 14, h = 14, rounded = "$radius.full", border = 1, border_color = look.color },
++	}
+ end
+ 
++local WORKING: { [string]: boolean } = { working = true, connecting = true }
++local WAITING: { [string]: string } = {
++	waiting = "bots.activity.waiting_on_workers",
++	input = "bots.activity.waiting_for_you",
++	approval = "bots.activity.waiting_for_you",
++}
++
+ local function Now(chat: string, clock: () -> number): Node
+ 	local function row(): sessions.Chat?
+ 		return chat_row(chat)
+ 	end
+-	local function working(): boolean
++	local function state(): string
+ 		local r = row()
+-		return r ~= nil and r.status == "working"
++		return (r and r.status) or ""
+ 	end
+-	local function line(): string
+-		local r = row()
+-		if r and r.status == "working" then
+-			return BotChat.step_of(if r.step then { r.step.tool } else nil)
+-		elseif r and r.status == "input" then
+-			return locale.s("bots.activity.waiting_for_you")
+-		elseif r and r.status == "waiting" then
+-			return locale.s("bots.activity.waiting_on_workers")
++	local function working(): boolean
++		return WORKING[state()] == true
++	end
++	local function busy(): boolean
++		return working() or WAITING[state()] ~= nil
++	end
++	local function title(): string
++		if working() then
++			local r = row()
++			return BotChat.step_of(if r and r.step then { r.step.tool } else nil)
+ 		end
+-		local last = ""
++		local waiting = WAITING[state()]
++		return locale.s(waiting or "bots.activity.idle")
++	end
++	local function subtitle(): string
++		if not busy() then
++			local r = row()
++			return if r then locale.s("bots.activity.last_turn", { when = locale.ago(clock() - r.updated) }) else ""
++		end
++		local asked = ""
+ 		for _, m in shown_messages(chat) do
+-			if m.role == "assistant" and m.text ~= "" then
+-				last = m.text
++			if m.role == "scheduled" then
++				asked = m.title or ""
++			elseif m.role == "user" then
++				asked = first_line(m.text, 48)
+ 			end
+ 		end
+-		local said = first_line(last, 40)
+-		return if said ~= "" then locale.s("bots.activity.idle_said", { said = said }) else locale.s("bots.activity.idle")
++		return asked
+ 	end
+-	local function time(): string
++	local function timer(): string
+ 		local r = row()
+-		if r and r.status == "working" and r.step then
+-			return BotChat.clock(clock() - r.step.since)
+-		end
+-		return if r then locale.ago(clock() - r.updated) else ""
++		return if working() and r and r.step then locale.elapsed(clock() - r.step.since) else ""
+ 	end
+ 	local function todos(): { any }
+ 		local s = store.session:get()
+-		return if s and s.id == chat then s.todos or {} else {}
++		return if busy() and s and s.id == chat then s.todos or {} else {}
++	end
++	local function look(): Character.Look
++		local bot = speaker.of(chat)
++		return if bot then bot.look else Character.look(chat, nil, nil)
+ 	end
+ 	return ui.column {
+ 		id = "activity-now",
+ 		w_full = true,
+-		gap = "$space.1",
++		gap = "$space.2",
+ 		heading("bots.activity.now"),
+-		ui.row {
+-			w_full = true,
++		card {
++			px = "$space.4",
++			py = "$space.3",
+ 			gap = "$space.2",
+-			items = "center",
+-			min_h = 26,
+-			role = "status",
+-			label = function(): string
+-				return `{line()} · {time()}`
+-			end,
+-			face(chat, 16, function(): Character.State
+-				return if working() then "working" else "idle"
+-			end),
+-			ui.text { line, literal = true, grow = 1, min_w = 0, truncate = true, text_size = "$font.size.md", color = "$text.primary" },
+-			ui.text { time, literal = true, tabular = true, shrink = 0, text_size = "$font.size.sm", color = "$text.secondary" },
+-		},
+-		ui.each(ui.computed(todos), function(t: any, i: number): Node
+-			local function now_t(): any
+-				return todos()[i] or t
+-			end
+-			return ui.row {
+-				class = "activity-todo",
++			ui.row {
+ 				w_full = true,
+-				gap = "$space.2",
++				gap = "$space.3",
+ 				items = "center",
+-				pl = ui.raw(26, "under the line's words, past its face"),
+-				h = 24,
+-				ui.presence(function(): string
+-					return now_t().state
+-				end, todo_mark),
+-				ui.text {
+-					function(): string
+-						return now_t().text
+-					end,
+-					literal = true,
+-					truncate = true,
++				role = "status",
++				label = function(): string
++					return `{title()} · {subtitle()} {timer()}`
++				end,
++				ui.div {
++					w = 32,
++					h = 32,
++					shrink = 0,
++					aria_hidden = true,
++					ui.presence(function(): Character.State
++						return if working() then "working" else "idle"
++					end, function(face: Character.State): Node
++						local props = {
++							look = look,
++							state = function(): Character.State
++								return face
++							end,
++							size = 32,
++							seed = Character.seed_of(chat),
++						}
++						return if face == "working" then CharacterView.Live(props) else CharacterView.Still(props)
++					end),
++				},
++				ui.column {
++					grow = 1,
+ 					min_w = 0,
+-					text_size = "$font.size.sm",
+-					color = function(): string
+-						return if now_t().state == "pending" then "$text.secondary" else "$text.primary"
+-					end,
++					ui.text { title, literal = true, truncate = true, text_size = "$font.size.md", weight = "$font.weight.medium", color = "$text.primary" },
++					ui.text { subtitle, literal = true, truncate = true, text_size = "$font.size.sm", color = "$text.secondary" },
+ 				},
+-			}
+-		end, {
+-			key = function(t: any): string
+-				return t.id or t.text
+-			end,
+-		}),
++				ui.text { timer, literal = true, tabular = true, shrink = 0, text_size = "$font.size.sm", color = "$text.secondary" },
++			},
++			ui.each(ui.computed(todos), function(t: any, i: number): Node
++				local function now_t(): any
++					return todos()[i] or t
++				end
++				return ui.row {
++					class = "activity-todo",
++					w_full = true,
++					gap = "$space.2",
++					items = "center",
++					h = 24,
++					ui.presence(function(): string
++						return now_t().state
++					end, todo_mark),
++					ui.text {
++						function(): string
++							return now_t().text
++						end,
++						literal = true,
++						truncate = true,
++						min_w = 0,
++						text_size = "$font.size.md",
++						color = function(): string
++							return if now_t().state == "pending" then "$text.secondary" else "$text.primary"
++						end,
++					},
++				}
++			end, {
++				key = function(t: any): string
++					return t.id or t.text
++				end,
++			}),
++		},
+ 	}
+ end
+ 
+@@ -320,21 +339,13 @@ local function step_row(r: Row, clock: () -> number): Node
+ 	return ui.row {
+ 		class = "activity-row",
+ 		w_full = true,
+-		gap = "$space.2",
++		gap = "$space.3",
+ 		items = "center",
+-		h = 26,
++		h = 32,
+ 		if r.running
+-			then status.Spinner { size = 14 }
+-			else ui.div { color = "$text.secondary", Icon { name = r.icon :: any, size = 14 } },
+-		ui.text { r.text, literal = true, truncate = true, min_w = 0, shrink = 1, text_size = "$font.size.sm", color = "$text.primary" },
+-		if r.added or r.removed
+-			then ui.row {
+-				gap = "$space.1",
+-				shrink = 0,
+-				ui.text { `+{r.added or 0}`, literal = true, text_size = "$font.size.sm", color = "$success" },
+-				ui.text { `−{r.removed or 0}`, literal = true, text_size = "$font.size.sm", color = "$danger" },
+-			}
+-			else nil,
++			then status.Spinner { size = 16 }
++			else ui.div { color = "$text.secondary", Icon { name = r.icon :: any, size = 16 } },
++		ui.text { r.text, literal = true, truncate = true, min_w = 0, shrink = 1, text_size = "$font.size.md", color = "$text.primary" },
+ 		if r.detail
+ 			then ui.text {
+ 				`· {r.detail}`,
+@@ -347,10 +358,7 @@ local function step_row(r: Row, clock: () -> number): Node
+ 		ui.div { grow = 1 },
+ 		ui.text {
+ 			function(): string
+-				if r.running and r.at_ms then
+-					return BotChat.clock(clock() - r.at_ms / 1000)
+-				end
+-				return if r.at_ms then locale.clock(r.at_ms / 1000) else ""
++				return if r.at_ms then locale.ago_short(clock() - r.at_ms / 1000) else ""
+ 			end,
+ 			literal = true,
+ 			tabular = true,
+@@ -361,33 +369,12 @@ local function step_row(r: Row, clock: () -> number): Node
+ 	}
+ end
+ 
+-local function group_head(g: Group, clock: () -> number): Node
+-	local words = if g.quote then `“{g.quote}”` else locale.s("bots.activity.on_its_own")
+-	return ui.row {
+-		w_full = true,
+-		gap = "$space.2",
+-		items = "center",
+-		h = 26,
+-		ui.div { color = "$text.secondary", Icon { name = "chat-round-line", size = 14 } },
+-		ui.text {
+-			function(): string
+-				return if g.sent then `{words} · {locale.ago_short(clock() - g.sent)}` else words
+-			end,
+-			literal = true,
+-			truncate = true,
+-			min_w = 0,
+-			text_size = "$font.size.sm",
+-			color = "$text.secondary",
+-		},
+-	}
+-end
+-
+ type Shown = { group: Group, rows: { Row }, lit: boolean }
+ 
+ local function Recent(chat: string, clock: () -> number): Node
+-	local limit = ui.use_state(SHOWN)
++	local all = ui.use_state(false)
+ 	local groups = ui.computed(function(): { Group }
+-		return M.groups(shown_messages(chat))
++		return groups_of(shown_messages(chat))
+ 	end)
+ 	local function lit_group(): string?
+ 		local p = M.picked:get()
+@@ -402,7 +389,7 @@ local function Recent(chat: string, clock: () -> number): Node
+ 		return nil
+ 	end
+ 	local shown = ui.computed(function(): { Shown }
+-		local left, lit = limit:get(), lit_group()
++		local left, lit = if all:get() then math.huge else RECENT, lit_group()
+ 		local out: { Shown } = {}
+ 		for _, g in groups:get() do
+ 			local take = if g.id == lit then #g.rows else math.min(#g.rows, left)
+@@ -414,47 +401,58 @@ local function Recent(chat: string, clock: () -> number): Node
+ 		return out
+ 	end)
+ 	local function hidden(): boolean
+-		local all, seen = 0, 0
++		local count = 0
+ 		for _, g in groups:get() do
+-			all += #g.rows
++			count += #g.rows
+ 		end
+ 		for _, s in shown:get() do
+-			seen += #s.rows
++			count -= #s.rows
+ 		end
+-		return all > seen
++		return count > 0
+ 	end
+ 	return ui.column {
+ 		id = "activity-recent",
+ 		w_full = true,
+ 		gap = "$space.1",
+-		heading("bots.activity.recent"),
++		ui.row {
++			w_full = true,
++			items = "center",
++			heading("bots.activity.recent"),
++			ui.div { grow = 1 },
++			ui.show(
++				hidden,
++				ui.button {
++					label = locale.s("bots.activity.show_all"),
++					bg = "#00000000",
++					cursor = "pointer",
++					selectable = false,
++					color = "$text.secondary",
++					on_click = function()
++						all:set(true)
++					end,
++					ui.text { ui.t("bots.activity.show_all"), text_size = "$font.size.sm" },
++				}
++			),
++		},
+ 		ui.show(function(): boolean
+ 			return #groups:get() == 0
+ 		end, ui.text { ui.t("bots.activity.nothing_yet"), text_size = "$font.size.sm", color = "$text.secondary" }),
+ 		ui.each(shown, function(s: Shown): Node
+-			local rows = ui.column {
+-				w_full = true,
+-				group_head(s.group, clock),
+-				table.unpack((function(): { Node }
+-					local out = {}
+-					for _, r in s.rows do
+-						table.insert(out, step_row(r, clock))
+-					end
+-					return out
+-				end)()),
+-			}
++			local rows = {}
++			for _, r in s.rows do
++				table.insert(rows, step_row(r, clock))
++			end
+ 			if s.lit then
+ 				return ui.column {
+ 					id = "activity-lit",
+-					class = "activity-group",
+ 					w_full = true,
+ 					px = "$space.2",
+ 					rounded = "$radius.md",
+ 					bg = "$zeron.selected.flat.bg",
+-					rows,
++					table.unpack(rows),
+ 				}
+ 			end
+-			return ui.column { class = "activity-group", w_full = true, px = "$space.2", rows }
++			return ui.column { w_full = true, table.unpack(rows) }
+ 		end, {
+ 			key = function(s: Shown): string
+ 				local sum = s.group.id
+@@ -464,221 +462,88 @@ local function Recent(chat: string, clock: () -> number): Node
+ 				return `{sum}:{s.lit}`
+ 			end,
+ 		}),
+-		ui.show(
+-			hidden,
+-			ui.button {
+-				label = locale.s("bots.activity.show_more"),
+-				h = 26,
+-				gap = "$space.2",
+-				items = "center",
+-				px = "$space.2",
+-				bg = "#00000000",
+-				cursor = "pointer",
+-				selectable = false,
+-				color = "$text.secondary",
+-				on_click = function()
+-					limit:set(limit:peek() + MORE)
+-				end,
+-				Icon { name = "alt-arrow-down", size = 14 },
+-				ui.text { ui.t("bots.activity.show_more"), text_size = "$font.size.sm" },
+-			}
+-		),
+ 	}
+ end
+ 
+-type ChatEntry = { chat: string, label: string, standing: string }
+-
+-local STANDING_OF: { [string]: string } = {
+-	working = "running",
+-	waiting = "running",
+-	input = "running",
+-	approval = "running",
+-	connecting = "running",
+-	failed = "error",
+-}
+-
+-local function chats_of(chat: string): { ChatEntry }
+-	local order: { string } = {}
+-	local label: { [string]: string } = {}
+-	local function add(id: string?, words: string?)
+-		if not id or id == chat then
+-			return
+-		end
+-		if label[id] == nil then
+-			table.insert(order, id)
+-			label[id] = ""
+-		end
+-		if words and words ~= "" and label[id] == "" then
+-			label[id] = words
+-		end
+-	end
+-	local messages = shown_messages(chat)
+-	for i = #messages, 1, -1 do
+-		local tools = messages[i].tools or {}
+-		for j = #tools, 1, -1 do
+-			local handed = tools[j].handed
+-			for _, one in if handed then handed.to else {} do
+-				add(one.chat, if handed.what == "message" then nil else one.title)
+-			end
+-		end
+-	end
++local function worker_ids(chat: string): { string }
++	local ids: { string } = {}
+ 	for _, c in sessions.children(chat) do
+-		add(c.id, c.title)
++		table.insert(ids, c.id)
+ 	end
+-	local standing: { [string]: string } = {}
+-	for _, w in bot_workers.rows(chat, order) or {} do
+-		standing[w.chat] = w.standing
+-	end
+-	local out: { ChatEntry } = {}
+-	for _, id in order do
+-		local live = shared.chat_of(id)
+-		if live or speaker.of(id) then
+-			table.insert(out, {
+-				chat = id,
+-				label = label[id],
+-				standing = standing[id] or STANDING_OF[(live and live.status) or ""] or "done",
+-			})
+-		end
+-	end
+-	return out
++	return ids
+ end
+ 
+-local PILL: { [string]: { key: string, tone: string } } = {
+-	running = { key = "bots.activity.working", tone = "info" },
+-	done = { key = "bots.activity.done", tone = "success" },
+-	error = { key = "bots.activity.error", tone = "danger" },
++local PILL: { [string]: { key: string, tone: string, icon: string? } } = {
++	running = { key = "bots.activity.running", tone = "info" },
++	done = { key = "bots.activity.done", tone = "success", icon = "check" },
++	error = { key = "bots.activity.error", tone = "danger", icon = "close-circle" },
+ 	stopped = { key = "bots.activity.stopped", tone = "neutral" },
+ }
+ 
+-local function chat_entry(e: ChatEntry, bot_chat: string): Node
+-	local bot = speaker.of(e.chat)
+-	local live = shared.chat_of(e.chat)
+-	local name = (bot and bot.name) or (live and live.title) or ""
+-	local pill = PILL[e.standing] or PILL.done
++local function chat_entry(w: any, bot_chat: string): Node
++	local pill = PILL[w.standing] or PILL.done
+ 	return ui.button {
+-		id = `activity-chat-{e.chat}`,
++		id = `activity-chat-{w.chat}`,
+ 		class = "activity-chat",
+-		label = name,
++		label = w.title,
+ 		w_full = true,
+-		h = 30,
+-		gap = "$space.2",
++		h = 40,
++		gap = "$space.3",
+ 		items = "center",
+-		px = "$space.2",
++		px = "$space.4",
+ 		bg = "#00000000",
+-		rounded = "$radius.md",
++		hover = { bg = "$hover" },
+ 		cursor = "pointer",
+ 		selectable = false,
+ 		on_click = function()
+-			lanes.open(bot_chat, { kind = "side_chat", id = e.chat, title = name })
++			lanes.open(bot_chat, { kind = "side_chat", id = w.chat, title = w.title })
+ 		end,
+-		if bot
+-			then face(e.chat, 16, function(): Character.State
+-				return "idle"
+-			end)
+-			elseif live and live.mark then Mark { name = live.mark :: any, size = 16 }
++		if w.agent and w.agent ~= ""
++			then Mark { name = w.agent :: any, size = 16 }
+ 			else ui.div { color = "$text.secondary", Icon { name = "side-chat", size = 16 } },
+-		ui.text { name, literal = true, shrink = 0, text_size = "$font.size.md", color = "$text.primary" },
+-		if e.label ~= "" and e.label ~= name
+-			then ui.text { `· {e.label}`, literal = true, truncate = true, min_w = 0, text_size = "$font.size.sm", color = "$text.secondary" }
+-			else nil,
++		ui.text { w.title, literal = true, truncate = true, min_w = 0, text_size = "$font.size.md", color = "$text.primary" },
+ 		ui.div { grow = 1 },
+-		ds.Badge { locale.s(pill.key), tone = pill.tone :: any, dot = true, shape = "pill", size = "md" },
+-		ui.div { color = "$text.tertiary", Icon { name = "alt-arrow-right", size = 14 } },
++		ds.Badge {
++			locale.s(pill.key),
++			tone = pill.tone :: any,
++			icon = pill.icon :: any,
++			dot = pill.icon == nil,
++			shape = "pill",
++			size = "md",
++		},
+ 	}
+ end
+ 
+ local function Chats(chat: string): Node
+-	local entries = ui.computed(function(): { ChatEntry }
+-		return chats_of(chat)
++	local workers = ui.computed(function(): { any }
++		return bot_workers.rows(chat, worker_ids(chat)) or {}
+ 	end)
+ 	return ui.column {
+ 		id = "activity-chats",
+ 		w_full = true,
+-		gap = "$space.1",
++		gap = "$space.2",
+ 		heading("bots.activity.chats"),
+ 		ui.show(function(): boolean
+-			return #entries:get() == 0
++			return #workers:get() == 0
+ 		end, ui.text { ui.t("bots.activity.no_chats"), text_size = "$font.size.sm", color = "$text.secondary" }),
+-		ui.each(entries, function(e: ChatEntry): Node
+-			return chat_entry(e, chat)
+-		end, {
+-			key = function(e: ChatEntry): string
+-				return `{e.chat}:{e.standing}:{e.label}`
++		ui.show(
++			function(): boolean
++				return #workers:get() > 0
+ 			end,
+-		}),
++			card {
++				py = "$space.1",
++				ui.each(workers, function(w: any): Node
++					return chat_entry(w, chat)
++				end, {
++					key = function(w: any): string
++						return `{w.chat}:{w.standing}:{w.title}`
++					end,
++				}),
++			}
++		),
+ 	}
+ end
+ 
+-type Output = { key: string, icon: string, text: string, added: number?, removed: number? }
+-
+-local function outputs_of(chat: string): { Output }
+-	local out: { Output } = {}
+-	local by_path: { [string]: Output } = {}
+-	local prs: { Output } = {}
+-	for _, m in shown_messages(chat) do
+-		for _, f in (m.changes and m.changes.files) or {} do
+-			local o = by_path[f.path]
+-			if not o then
+-				o = { key = `file:{f.path}`, icon = "file-diff", text = f.path, added = 0, removed = 0 }
+-				by_path[f.path] = o
+-				table.insert(out, o)
+-			end
+-			o.added = (o.added :: number) + f.added
+-			o.removed = (o.removed :: number) + f.removed
+-		end
+-		for _, t in m.tools or {} do
+-			if t.pr then
+-				local text = if t.pr.title
+-					then locale.s("bots.activity.pr_titled", { n = t.pr.number, title = t.pr.title })
+-					else locale.s("bots.activity.pr", { n = t.pr.number })
+-				table.insert(prs, { key = `pr:{t.pr.url}`, icon = "pull-request", text = text })
+-			end
+-		end
+-	end
+-	table.move(prs, 1, #prs, #out + 1, out)
+-	return out
+-end
+-
+-local function Outputs(chat: string): Node
+-	local outputs = ui.computed(function(): { Output }
+-		return outputs_of(chat)
+-	end)
+-	return ui.show(
+-		function(): boolean
+-			return #outputs:get() > 0
+-		end,
+-		ui.column {
+-			id = "activity-outputs",
+-			w_full = true,
+-			gap = "$space.1",
+-			heading("bots.activity.outputs"),
+-			ui.each(outputs, function(o: Output): Node
+-				return ui.row {
+-					class = "activity-output",
+-					w_full = true,
+-					gap = "$space.2",
+-					items = "center",
+-					h = 26,
+-					ui.div { color = "$text.secondary", Icon { name = o.icon :: any, size = 14 } },
+-					ui.text { o.text, literal = true, truncate = true, min_w = 0, text_size = "$font.size.sm", color = "$text.primary" },
+-					if o.added
+-						then ui.row {
+-							gap = "$space.1",
+-							shrink = 0,
+-							ui.text { `+{o.added}`, literal = true, text_size = "$font.size.sm", color = "$success" },
+-							ui.text { `−{o.removed}`, literal = true, text_size = "$font.size.sm", color = "$danger" },
+-						}
+-						else nil,
+-				}
+-			end, {
+-				key = function(o: Output): string
+-					return `{o.key}:{o.added}:{o.removed}`
+-				end,
+-			}),
+-		}
+-	)
+-end
+-
+ M.Tab = ui.component(function(props: { chat: string }): Node
+ 	local now = ui.use_state(ui.now() / 1000)
+ 	ui.every(1000, function()
+@@ -690,11 +555,10 @@ M.Tab = ui.component(function(props: { chat: string }): Node
+ 	return ui.column {
+ 		id = "bot-activity",
+ 		w_full = true,
+-		gap = "$space.3",
++		gap = "$space.5",
+ 		Now(props.chat, clock),
+ 		Recent(props.chat, clock),
+ 		Chats(props.chat),
+-		Outputs(props.chat),
+ 	}
+ end)
+ 
+diff --git a/apps/zgx/ui/screens/chat/session.luau b/apps/zgx/ui/screens/chat/session.luau
+index 6330e71bfd3284c8ba1935f010023df666340e0a..c2b4b7f75c4cd15b6ff989f4491c63c9d8321d02 100644
+--- a/apps/zgx/ui/screens/chat/session.luau
++++ b/apps/zgx/ui/screens/chat/session.luau
+@@ -366,7 +366,7 @@ local function Session(id: Id?): Node
+ 						on_pick = function(id: string)
+ 							local s = which()
+ 							if s then
+-								bot_activity.pick(s, id)
++								bot_activity.show_turn(s, id)
+ 							end
+ 						end,
+ 						-- An unfinished turn whose host is gone says so, not
+diff --git a/apps/zgx/ui/tests/bot_activity.test.luau b/apps/zgx/ui/tests/bot_activity.test.luau
+index b69b1278f58461c4d1bc7438acc9b61b916889fc..386487e0a29abf3ffb07c34024984d9e27edb9a5 100644
+--- a/apps/zgx/ui/tests/bot_activity.test.luau
++++ b/apps/zgx/ui/tests/bot_activity.test.luau
+@@ -43,53 +43,65 @@ test("a working bot's sidebar row says its step and a clock that runs, and nothi
+ 	expect(app:tree('#shell-sidebar >> role:button "Scout"')).never.to_contain("Running the tests")
+ end)
+ 
+-test("Activity: Now says what the bot does with a timer, and its plan ticking off", function()
++test("Activity: the Now card says the bot's step, what it's for and a running timer, over its to-do list", function()
+ 	local app = scout("fixture.bot_activity")
+ 	open_panel(app)
+ 	local now = app:tree("#activity-now")
+ 	expect(now).to_contain("Running the tests")
+-	expect(now).to_contain("0:4")
+-	expect(now).to_contain("Find the bug")
+-	expect(now).to_contain("Ask Lint to review")
++	expect(now).to_contain("Login fails after the token refresh")
++	local function timer(): string?
++		return string.match(app:tree("#activity-now"), "(%d+s)")
++	end
++	local first = timer()
++	expect(first ~= nil and string.sub(first :: string, 1, 1) == "4").to_be(true)
++	app:wait("#never-shown", { timeout_ms = 1500 })
++	app:frames(5)
++	expect(timer() ~= nil and timer() ~= first).to_be(true)
+ 	expect(app:count("#activity-now >> .activity-todo")).to_be(4)
+-	app:command("fixture.bot_activity_done")
+-	app:frames(30)
+-	now = app:tree("#activity-now")
+-	expect(now).to_contain("Idle · Fixed: refresh.ts now saves first")
++	expect(app:count('#activity-now >> role:img "Done"')).to_be(2)
++	expect(app:count('#activity-now >> role:img "Running"')).to_be(1)
++	expect(app:count('#activity-now >> role:img "Waiting"')).to_be(1)
++	expect(now).to_contain("Ask Lint to review")
++end)
++
++test("Activity: an idle bot's Now card says Idle and when its last turn was, with no step or to-dos", function()
++	local app = scout("fixture.bot_activity_done")
++	open_panel(app)
++	local now = app:tree("#activity-now")
++	expect(now).to_contain("Idle")
++	expect(now).to_contain("Last turn 2 minutes ago")
+ 	expect(now).never.to_contain("Running the tests")
++	expect(app:count("#activity-now >> .activity-todo")).to_be(0)
+ end)
+ 
+-test("Activity: recent steps newest first, under the message that started them, with Show more", function()
++test("Activity: recent activity lists the latest steps with how long ago, and Show all opens the rest", function()
+ 	local app = scout("fixture.bot_activity")
+ 	open_panel(app)
+ 	local recent = app:tree("#activity-recent")
+-	expect(recent).to_contain("Login fails after the token refresh")
++	expect(app:count("#activity-recent >> .activity-row")).to_be(3)
+ 	expect(recent).to_contain("Running the tests")
++	expect(recent).to_contain("Started worker Review the token refresh fix")
+ 	expect(recent).to_contain("Messaged Lint")
+-	expect(recent).to_contain("Started Review the token refresh fix")
+-	expect(recent).to_contain("Ran npm test")
+-	expect(recent).to_contain("2 failed")
+-	expect(recent).to_contain("Edited refresh.ts")
+-	expect(recent).to_contain("+12")
+-	expect(before(recent, "Running the tests", "Messaged Lint")).to_be(true)
+-	expect(before(recent, "Messaged Lint", "Edited refresh.ts")).to_be(true)
+-	expect(recent).never.to_contain("Pin patches-v3.toml")
+-	app:click('#activity-recent >> role:button "Show more"')
++	expect(recent).to_contain("1m")
++	expect(before(recent, "Started worker", "Messaged Lint")).to_be(true)
++	expect(recent).never.to_contain("Edited refresh.ts")
++	app:click('#activity-recent >> role:button "Show all"')
+ 	app:frames(20)
+ 	recent = app:tree("#activity-recent")
+-	expect(before(recent, "Read refresh.ts", "Pin patches-v3.toml")).to_be(true)
+-	expect(before(recent, "Opened PR #64", "Ran git fetch upstream --tags")).to_be(true)
+-	expect(app:has('#activity-recent >> role:button "Show more"')).to_be(false)
++	expect(before(recent, "Messaged Lint", "Edited refresh.ts")).to_be(true)
++	expect(recent).to_contain("2 failed")
++	expect(before(recent, "Read refresh.ts", "Opened PR #64")).to_be(true)
++	expect(recent).to_contain("Ran git fetch upstream --tags")
++	expect(app:has('#activity-recent >> role:button "Show all"')).to_be(false)
+ end)
+ 
+-test("Activity: Chats lists the bot's workers and the bots it messaged, each Working or Done, opening that chat", function()
++test("Activity: Chats lists the bot's workers Running then Done, and a click opens one", function()
+ 	local app = scout("fixture.bot_activity")
+ 	open_panel(app)
+ 	local worker = app:tree("#activity-chat-w-lint")
+ 	expect(worker).to_contain("Review the token refresh fix")
+-	expect(worker).to_contain("Working")
+-	expect(app:tree("#activity-chat-l1")).to_contain("Lint")
+-	expect(app:tree("#activity-chat-l1")).to_contain("Done")
++	expect(worker).to_contain("Running")
++	expect(app:has("#activity-chat-l1")).to_be(false)
+ 	app:command("fixture.bot_activity_done")
+ 	app:frames(30)
+ 	expect(app:tree("#activity-chat-w-lint")).to_contain("Done")
+@@ -98,15 +110,6 @@ test("Activity: Chats lists the bot's workers and the bots it messaged, each Wor
+ 	expect(app:has('#shell-files >> role:tab "Review the token refresh fix"')).to_be(true)
+ end)
+ 
+-test("Activity: Outputs lists the files changed and the pull requests opened", function()
+-	local app = scout("fixture.bot_activity_done")
+-	open_panel(app)
+-	local outputs = app:tree("#activity-outputs")
+-	expect(outputs).to_contain("auth/refresh.ts")
+-	expect(outputs).to_contain("+12")
+-	expect(outputs).to_contain("PR #64 · Pin v0.4.2")
+-end)
+-
+ test("clicking a message in the bot's chat lights its turn's rows", function()
+ 	local app = scout("fixture.bot_activity_done")
+ 	open_panel(app)
+-- 
+2.50.1
+
