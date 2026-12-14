@@ -1,0 +1,1304 @@
+From 3826fa80bd824ad55540cc126d8c3b9286524ecb Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Mon, 14 Dec 2026 17:03:45 +0000
+Subject: [PATCH] Bots: a message sent mid-turn steers the bot in place
+
+---
+ apps/zgx/src/chat.rs                          |  69 ++++++---
+ apps/zgx/ui/chat_fixture.luau                 |  61 ++++++++
+ apps/zgx/ui/ds/locale_en.luau                 |   8 +
+ apps/zgx/ui/ds/transcript.luau                |  75 +++++++++-
+ apps/zgx/ui/ds/worker_cards.luau              |  31 +++-
+ apps/zgx/ui/locales/en.json                   |  12 +-
+ apps/zgx/ui/locales/zh-Hans.json              |  12 +-
+ apps/zgx/ui/screens/bots/sends.luau           | 110 ++++++++++++++
+ apps/zgx/ui/screens/chat/composer.luau        |  29 +++-
+ apps/zgx/ui/screens/chat/session.luau         |   9 ++
+ apps/zgx/ui/templates/zeron-v2/.base.json     |   2 +-
+ .../zeron-v2/screens/chat/composer.luau       |  26 +++-
+ apps/zgx/ui/tests/bot_chat.test.luau          |   5 +-
+ apps/zgx/ui/tests/bot_sends.test.luau         | 103 +++++++++++++
+ crates/engine/src/doc_host.rs                 |  27 +++-
+ crates/engine/src/rpc.rs                      |   5 +-
+ crates/engine/tests/bots.rs                   | 140 ++++++++++++++++++
+ 17 files changed, 680 insertions(+), 44 deletions(-)
+ create mode 100644 apps/zgx/ui/screens/bots/sends.luau
+ create mode 100644 apps/zgx/ui/tests/bot_sends.test.luau
+
+diff --git a/apps/zgx/src/chat.rs b/apps/zgx/src/chat.rs
+index 644a12e7132ceb8b94fd5a8f396f510bbb753d63..c7a622189b7563a7827e388b0dde203c8dad9bb6 100644
+--- a/apps/zgx/src/chat.rs
++++ b/apps/zgx/src/chat.rs
+@@ -908,14 +908,20 @@ struct View {
+     snapshot: Cell<bool>,
+ }
+ 
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Waiting {
++    Sending,
++    Queued,
++    Failed,
++}
++
+ /// A prompt sent and not yet in the transcript: shown under it meanwhile,
+ /// sending, or failed with what sends it again.
+ struct Pending {
+     id: String,
+     words: String,
+     paths: Vec<String>,
+-    /// "sending" or "failed".
+-    waiting: &'static str,
++    waiting: Waiting,
+     /// The command that sends it again, once it failed.
+     retry: Option<Json>,
+     /// When it was sent, as its hover strip says.
+@@ -952,7 +958,15 @@ impl Pending {
+             ("forward", Quoting::value(&quoting.forward)),
+             ("text", Value::from(words.as_str())),
+             ("attachments", carried_value(&self.paths, &quotes, &picks, &comments, &chats)),
+-            ("waiting", Value::from(self.waiting)),
++            (
++                "waiting",
++                match self.waiting {
++                    Waiting::Sending => Value::from("sending"),
++                    Waiting::Failed => Value::from("failed"),
++                    Waiting::Queued => Value::Nil,
++                },
++            ),
++            ("queued", Value::Bool(self.waiting == Waiting::Queued)),
+             // (Why it wasn't delivered, when that's known.)
+             ("failure", self.failure.map_or(Value::Nil, Value::from)),
+             // Still in the engine's outbox, its files uploading: nothing has
+@@ -1362,7 +1376,7 @@ pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
+             id: message_id,
+             words: req.field("text").map(text).unwrap_or_default(),
+             paths: local_paths(&req),
+-            waiting: "sending",
++            waiting: Waiting::Sending,
+             retry: None,
+             at: stamp(now_seconds()),
+             held: false,
+@@ -3287,7 +3301,7 @@ impl View {
+             id: message_id.clone(),
+             words: words.clone(),
+             paths: local_paths(&req),
+-            waiting: "sending",
++            waiting: Waiting::Sending,
+             retry: None,
+             at: stamp(now_seconds()),
+             held: false,
+@@ -3419,10 +3433,15 @@ impl View {
+         let prompt = with_attachments(&words, &paths, images);
+         let config = merged_config(&chat["config"], &req);
+         if !fresh && chats.running(&id) {
+-            // Queued: it shows in the queue, not the transcript.
+-            self.forget_pending(&id, &message_id);
+-            self.publish_messages();
++            let in_place = req.field("in_place").is_some_and(Value::truthy);
++            if !in_place {
++                self.forget_pending(&id, &message_id);
++                self.publish_messages();
++            }
+             let mut params = json!({ "chatId": id, "text": words, "holdForTurnEnd": true });
++            if in_place {
++                params["id"] = json!(message_id);
++            }
+             if req.field("steer_at_tool_boundary").is_some_and(Value::truthy) && chats.takes_at_tool_boundary(config["harness"].as_str().unwrap_or_default()) {
+                 params["steerAtToolBoundary"] = json!(true);
+             }
+@@ -3443,11 +3462,18 @@ impl View {
+             {
+                 params["config"] = config;
+             }
+-            return engine::get()
++            let queued = engine::get()
+                 .call("QueueMessage", params)
+                 .await
+                 .map(|_| ())
+                 .map_err(|e| engine::outcome(&e));
++            if in_place {
++                match queued {
++                    Ok(()) => self.mark_queued(&id, &message_id),
++                    Err(why) => self.mark_failed(&id, &message_id, None, Some(why)),
++                }
++            }
++            return queued;
+         }
+         // A chat just made takes the config it was started with. (Never one
+         // without an agent: the engine turns that away as bad params, and
+@@ -3556,7 +3582,7 @@ impl View {
+                     }
+                     changed = true;
+                     p.held = false;
+-                    p.waiting = "sending";
++                    p.waiting = Waiting::Sending;
+                     !p.row
+                 });
+                 !prompts.is_empty()
+@@ -3565,7 +3591,7 @@ impl View {
+                 let (Some(chat), Some(message)) = (send["chatId"].as_str(), message_of(send)) else {
+                     continue;
+                 };
+-                let waiting = if send["failure"].is_string() { "failed" } else { "sending" };
++                let waiting = if send["failure"].is_string() { Waiting::Failed } else { Waiting::Sending };
+                 let row = send["queueRow"].as_bool() == Some(true);
+                 let item = send["id"].as_str().map(str::to_owned);
+                 let prompts = pending.entry(chat.to_owned()).or_default();
+@@ -3614,13 +3640,22 @@ impl View {
+         if let Some(pending) = self.pending.borrow_mut().get_mut(id)
+             && let Some(p) = pending.iter_mut().find(|p| p.id == message_id)
+         {
+-            p.waiting = "failed";
++            p.waiting = Waiting::Failed;
+             p.retry = retry;
+             p.failure = failure;
+         }
+         self.publish_messages();
+     }
+ 
++    fn mark_queued(&self, id: &str, message_id: &str) {
++        if let Some(pending) = self.pending.borrow_mut().get_mut(id)
++            && let Some(p) = pending.iter_mut().find(|p| p.id == message_id)
++        {
++            p.waiting = Waiting::Queued;
++        }
++        self.publish_messages();
++    }
++
+     fn mark_listed_sends(&self) {
+         let open = self.open.borrow();
+         let Some(open) = open.as_ref() else { return };
+@@ -3638,7 +3673,7 @@ impl View {
+         let Some(prompts) = pending.get(&open.id) else { return Vec::new() };
+         prompts
+             .iter()
+-            .filter(|p| !p.held && p.waiting == "sending" && p.seen_in_engine_lists)
++            .filter(|p| !p.held && p.waiting == Waiting::Sending && p.seen_in_engine_lists)
+             .filter(|p| !is_listed(open, &p.id) && !open.entries.iter().any(|e| *e.id == *p.id))
+             .map(|p| p.id.clone())
+             .collect()
+@@ -3700,7 +3735,7 @@ impl View {
+             let mut pending = self.pending.borrow_mut();
+             let prompts = pending.get_mut(&id).ok_or("missing")?;
+             let p = prompts.iter_mut().find(|p| p.id == message_id).ok_or("missing")?;
+-            p.waiting = "sending";
++            p.waiting = Waiting::Sending;
+             p.failure = None;
+             (p.retry.clone(), p.transfers.clone(), p.held, p.request.clone())
+         };
+@@ -3748,7 +3783,7 @@ impl View {
+                 .and_then(|prompts| prompts.iter().find(|p| p.id == message_id))
+                 .ok_or("missing")?;
+             // (Only one that failed: one on its way may still land.)
+-            if p.waiting != "failed" {
++            if p.waiting != Waiting::Failed {
+                 return Err("missing");
+             }
+             if p.held { p.item.clone() } else { None }
+@@ -10584,7 +10619,7 @@ mod tests {
+             id: id.into(),
+             words: "]".into(),
+             paths: Vec::new(),
+-            waiting: "sending",
++            waiting: Waiting::Sending,
+             retry: None,
+             at: None,
+             held: false,
+@@ -10647,7 +10682,7 @@ mod tests {
+                 id: "u1".into(),
+                 words: "go".into(),
+                 paths: Vec::new(),
+-                waiting: "sending",
++                waiting: Waiting::Sending,
+                 retry: None,
+                 at: None,
+                 held: false,
+diff --git a/apps/zgx/ui/chat_fixture.luau b/apps/zgx/ui/chat_fixture.luau
+index c306c2e0cf03006eab4f20fb587db22d881c3b88..db285a14724f1b278ced6b8b232e5d88a123fbf0 100644
+--- a/apps/zgx/ui/chat_fixture.luau
++++ b/apps/zgx/ui/chat_fixture.luau
+@@ -553,11 +553,72 @@ end
+ stub.warm_taken = function(id: string)
+ 	note(`warm_taken:{id}`)
+ end
++local IN_PLACE_HELD = ui.state("fixture_in_place_held", false)
++local in_place_waiting: { () -> () } = {}
++local function in_place_row(id: string, waiting: string?)
++	local i = store.messages:index_of("id", id)
++	if i then
++		local row = table.clone(store.messages:at(i))
++		row.waiting = waiting
++		row.queued = waiting == nil
++		row.here = true
++		store.messages:set_key({ i }, row)
++	end
++end
++ui.command {
++	id = "bot_sends_hold",
++	title = "The host holds its answer to a bot's mid-turn sends",
++	run = function()
++		IN_PLACE_HELD:set(true)
++	end,
++}
++ui.command {
++	id = "bot_sends_land",
++	title = "The host answers the held sends",
++	run = function()
++		IN_PLACE_HELD:set(false)
++		local waiting = in_place_waiting
++		in_place_waiting = {}
++		for _, land in waiting do
++			land()
++		end
++	end,
++}
++ui.command {
++	id = "bot_send_delivered",
++	title = "The running turn takes the newest message sent mid-turn",
++	run = function()
++		local last = store.messages:at(store.messages:len())
++		store.messages:set_key({ store.messages:len() }, { id = last.id, role = "user", text = last.text })
++	end,
++}
+ stub.send = function(req: any)
+ 	note(`send:{req.session or "new"}:{req.text}`)
+ 	if req.steer_at_tool_boundary then
+ 		note(`steer:{req.text}`)
+ 	end
++	if req.in_place then
++		local fails = SEND_FAILS:peek()
++		SEND_FAILS:set(false)
++		return {
++			after = function(_self: any, ok: (any) -> (), err: (any) -> ())
++				local function land()
++					if fails then
++						in_place_row(req.message_id, "failed")
++						err({ message = "failed" })
++					else
++						in_place_row(req.message_id, nil)
++						ok(nil)
++					end
++				end
++				if IN_PLACE_HELD:peek() then
++					table.insert(in_place_waiting, land)
++				else
++					land()
++				end
++			end,
++		}
++	end
+ 	-- A send carries no time of its own: the host starts its clock when it
+ 	-- gets it (a message held back goes with its week starting then).
+ 	if req.at or req.issued_at or req.sent_at or req.expires_at then
+diff --git a/apps/zgx/ui/ds/locale_en.luau b/apps/zgx/ui/ds/locale_en.luau
+index d15ff7c67a9921091891217e5a3025f078681c85..b9d4bebb733c34538377487909110fde0e6b277f 100644
+--- a/apps/zgx/ui/ds/locale_en.luau
++++ b/apps/zgx/ui/ds/locale_en.luau
+@@ -605,6 +605,12 @@ return {
+ 	["ds.transcript.not_delivered"] = "Not delivered — send again",
+ 	["ds.transcript.too_large"] = "A file is over 24 MB",
+ 	["ds.transcript.discard"] = "Discard",
++	["ds.transcript.send.sending"] = "Sending",
++	["ds.transcript.send.queued"] = "Queued",
++	["ds.transcript.send.sent_offline"] = "Sent while offline",
++	["ds.transcript.send.not_sent"] = "Not sent",
++	["ds.transcript.send.resend"] = "Resend",
++	["ds.transcript.send.delete"] = "Delete",
+ 	["ds.transcript.reply"] = "Reply",
+ 	["ds.transcript.you"] = "You",
+ 	["ds.transcript.agent"] = "Agent",
+@@ -700,6 +706,8 @@ return {
+ 	["ds.transcript.worker.view_pr"] = "View PR #{n}",
+ 	["ds.transcript.worker.pr_number"] = "#{n}",
+ 	["ds.transcript.worker.open"] = "Open",
++	["ds.transcript.worker.stop"] = "Stop",
++	["ds.transcript.worker.stopping"] = "Stopping…",
+ 	["ds.user_message.open_named"] = "Open {name}",
+ 	["ds.user_message.appshot_label"] = "{app} Appshot: {title}",
+ 	["ds.user_message.appshot"] = "{app} · Appshot",
+diff --git a/apps/zgx/ui/ds/transcript.luau b/apps/zgx/ui/ds/transcript.luau
+index 51b4077e7eb1b2d8512c96a9289be50abbdba5dc..3c7ea60537dfbc4b634269b7fe059af30b37e73b 100644
+--- a/apps/zgx/ui/ds/transcript.luau
++++ b/apps/zgx/ui/ds/transcript.luau
+@@ -175,6 +175,8 @@ export type Props = {
+ 	-- A prompt that wasn't delivered, let go unsent (by its id). With none,
+ 	-- its line offers only to send it again.
+ 	on_discard: ((id: string) -> ())?,
++	-- In a bot's chat, what the line under the owner's message says of its send.
++	send_state: ((m: Message) -> SendState?)?,
+ 	-- What an unfinished turn's foot says in its working word's place, when
+ 	-- there's no turn to speak of (its host gone, its machine asleep): the
+ 	-- caller's, for a message (nil: the working word). `sending`: a prompt
+@@ -256,6 +258,7 @@ export type Props = {
+ 	routine: ((device: string?, task: string) -> string?)?,
+ 	workers: ((chats: { string }) -> { WorkerCards.Worker }?)?,
+ 	open_worker: ((chat: string, title: string) -> ())?,
++	stop_worker: ((chat: string) -> ())?,
+ 	open_page: ((title: string, markdown: string) -> ())?,
+ 	speaker: ((bot: string) -> { name: string, look: Character.Look }?)?,
+ 	bot: (() -> BotChat.Bot?)?,
+@@ -631,7 +634,7 @@ local function delegated_tree(now: () -> Block, chat_of: ChatOf, open: OpenChat)
+ 		on_open = open,
+ 	}
+ end
+-local function delegated_row(now: () -> Block, chat_of: ChatOf, open: OpenChat, workers: Workers, open_worker: OpenChat): Node
++local function delegated_row(now: () -> Block, chat_of: ChatOf, open: OpenChat, workers: Workers, open_worker: OpenChat, stop_worker: ((chat: string) -> ())?): Node
+ 	if not workers then
+ 		return delegated_tree(now, chat_of, open)
+ 	end
+@@ -650,6 +653,7 @@ local function delegated_row(now: () -> Block, chat_of: ChatOf, open: OpenChat,
+ 				return rows() or {}
+ 			end,
+ 			on_open = open_worker,
++			on_stop = stop_worker,
+ 		}
+ 	end)
+ end
+@@ -941,6 +945,54 @@ local function working_face(bot: () -> BotChat.Bot?, seed: string, bot_step: (()
+ 	}
+ end
+ 
++export type SendState = "sending" | "queued" | "not_sent" | "sent_offline"
++
++local SEND_WORDS: { [string]: string } = {
++	sending = "ds.transcript.send.sending",
++	queued = "ds.transcript.send.queued",
++	sent_offline = "ds.transcript.send.sent_offline",
++	not_sent = "ds.transcript.send.not_sent",
++}
++
++local function send_line(kind: SendState, row: State<Message>, on_retry: ((id: string) -> ())?, on_discard: ((id: string) -> ())?): Node
++	local function word(key: string, color: string): Node
++		return ui.text { locale.t(key), text_size = "$font.size.sm", line_height = "$font.line.sm", color = color }
++	end
++	local function act(key: string, on: ((id: string) -> ())?): Node
++		return ui.button {
++			label = locale.t(key),
++			p = 0,
++			bg = "#00000000",
++			active = { bg = "#00000000" },
++			hover = { bg = "#00000000", underline = true },
++			cursor = "pointer",
++			selectable = false,
++			text_size = "$font.size.sm",
++			color = "$text.secondary",
++			on_click = function()
++				if on then
++					on(row:peek().id)
++				end
++			end,
++			on_press = function() end,
++			on_release = function() end,
++			locale.t(key),
++		}
++	end
++	local failed = kind == "not_sent"
++	return ui.row {
++		class = "send-state",
++		w_full = true,
++		justify = "end",
++		items = "center",
++		gap = "$space.3",
++		mt = "$space.1",
++		word(SEND_WORDS[kind], if failed then "$danger" else "$text.tertiary"),
++		if failed then act("ds.transcript.send.resend", on_retry) else nil,
++		if failed then act("ds.transcript.send.delete", on_discard) else nil,
++	}
++end
++
+ -- Under a person's newest prompt while its reply hasn't begun, in that
+ -- reply's place: "Sending…" while it is on its way, then the turn's working
+ -- word and clock, as Zeron's working trailer (transcript.rs); not
+@@ -952,7 +1004,8 @@ local function waiting_line(
+ 	on_discard: ((id: string) -> ())?,
+ 	turn_state: ((m: Message, sending: boolean) -> TurnLine?)?,
+ 	bot: (() -> BotChat.Bot?)?,
+-	bot_step: (() -> BotStep?)?
++	bot_step: (() -> BotStep?)?,
++	send_state: ((m: Message) -> SendState?)?
+ ): Node
+ 	local function said(): TurnLine?
+ 		local m = row:get()
+@@ -960,6 +1013,12 @@ local function waiting_line(
+ 	end
+ 	return ui.presence(function(): string?
+ 		local w = row:get().waiting
++		if send_state and bot and bot() then
++			local sent = send_state(row:get())
++			if sent or w == "sending" or w == "failed" then
++				return sent
++			end
++		end
+ 		if w == "failed" then
+ 			return "failed"
+ 		end
+@@ -976,6 +1035,9 @@ local function waiting_line(
+ 		if kind == "bot" then
+ 			return ui.row { w_full = true, mt = "$space.2", working_face(bot :: () -> BotChat.Bot?, row:peek().id, bot_step) }
+ 		end
++		if SEND_WORDS[kind] then
++			return send_line(kind :: SendState, row, on_retry, on_discard)
++		end
+ 		if kind == "said" then
+ 			return ui.row { w_full = true, mt = "$space.4", turn_line(said) }
+ 		end
+@@ -1149,6 +1211,7 @@ type View = {
+ 	routine: ((device: string?, task: string) -> string?)?,
+ 	workers: ((chats: { string }) -> { WorkerCards.Worker }?)?,
+ 	open_worker: OpenChat,
++	stop_worker: ((chat: string) -> ())?,
+ 	open_page: ((title: string, markdown: string) -> ())?,
+ 	speaker: ((bot: string) -> { name: string, look: Character.Look }?)?,
+ 	bot: (() -> BotChat.Bot?)?,
+@@ -1337,7 +1400,7 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message,
+ 		if b.kind == "delegated" then
+ 			return delegated_row(function(): Block
+ 				return brow:get()
+-			end, if view then view.chat_of else nil, if view then view.open_chat else nil, if view then view.workers else nil, if view then view.open_worker else nil)
++			end, if view then view.chat_of else nil, if view then view.open_chat else nil, if view then view.workers else nil, if view then view.open_worker else nil, if view then view.stop_worker else nil)
+ 		end
+ 		-- Its context compacted partway through (the agent's own): the
+ 		-- divider, as between turns.
+@@ -3339,7 +3402,7 @@ local function Transcript(props: Props): Node
+ 						beside = note_beside,
+ 					},
+ 					if talk then nil else strip(m, state, hovered),
+-					waiting_line(state, props.on_retry, props.on_discard, props.turn_state, bot_now, props.bot_step),
++					waiting_line(state, props.on_retry, props.on_discard, props.turn_state, bot_now, props.bot_step, props.send_state),
+ 				}
+ 			end, { w_full = true })
+ 		end
+@@ -3439,7 +3502,7 @@ local function Transcript(props: Props): Node
+ 								provide = { message = m.id },
+ 								w_full = true,
+ 								message_from_note(m, props),
+-								waiting_line(state, props.on_retry, props.on_discard, props.turn_state, bot_now, props.bot_step),
++								waiting_line(state, props.on_retry, props.on_discard, props.turn_state, bot_now, props.bot_step, props.send_state),
+ 							}
+ 						end
+ 						return prompt()
+@@ -3448,7 +3511,7 @@ local function Transcript(props: Props): Node
+ 					else ui.presence(function(): string
+ 						return if bot_now() then "bot" else "plain"
+ 					end, function(kind: string): Node
+-						return reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = props.open_link, link_menu = props.link_menu, link_chip = props.link_chip, open_subagent = props.on_open_subagent, chat_of = props.chat_of, open_chat = props.open_sender, open_bot_thread = props.open_bot_thread, scheduled_line = props.scheduled_line, edit_scheduled = props.edit_scheduled, routine = props.routine, workers = props.workers, open_worker = props.open_worker, open_page = props.open_page, speaker = props.speaker, bot = if kind == "bot" then bot_now else nil, bot_step = props.bot_step, bot_card = props.bot_card, device_name = props.device_name, find = find_for, actions = if kind == "bot"
++						return reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = props.open_link, link_menu = props.link_menu, link_chip = props.link_chip, open_subagent = props.on_open_subagent, chat_of = props.chat_of, open_chat = props.open_sender, open_bot_thread = props.open_bot_thread, scheduled_line = props.scheduled_line, edit_scheduled = props.edit_scheduled, routine = props.routine, workers = props.workers, open_worker = props.open_worker, stop_worker = props.stop_worker, open_page = props.open_page, speaker = props.speaker, bot = if kind == "bot" then bot_now else nil, bot_step = props.bot_step, bot_card = props.bot_card, device_name = props.device_name, find = find_for, actions = if kind == "bot"
+ 							then function(): Node
+ 								return talk_actions(state, hovered, function(): (string, string)
+ 									local b = bot_now()
+diff --git a/apps/zgx/ui/ds/worker_cards.luau b/apps/zgx/ui/ds/worker_cards.luau
+index 17224851c543476e8ff9e613af339266006a9913..a96d4f0e36a42fab13862a8f5b24a0e6b180ef05 100644
+--- a/apps/zgx/ui/ds/worker_cards.luau
++++ b/apps/zgx/ui/ds/worker_cards.luau
+@@ -26,8 +26,11 @@ export type Worker = {
+ export type Props = {
+ 	rows: () -> { Worker },
+ 	on_open: ((chat: string, title: string) -> ())?,
++	on_stop: ((chat: string) -> ())?,
+ }
+ 
++local STOPPING = ui.state("worker_cards_stopping", {} :: { [string]: boolean })
++
+ local PILL: { [Standing]: { key: string, tone: Badge.Tone } } = {
+ 	running = { key = "ds.transcript.worker.running", tone = "info" },
+ 	done = { key = "ds.transcript.worker.done", tone = "success" },
+@@ -119,7 +122,24 @@ local function changes(w: Worker): Node
+ 	}
+ end
+ 
+-local function buttons(w: Worker, on_open: ((chat: string, title: string) -> ())?): Node
++local function stop_button(w: Worker, on_stop: (chat: string) -> ()): Node
++	return ui.presence(function(): string
++		return if STOPPING:get()[w.chat] then "stopping" else "stop"
++	end, function(kind: string): Node
++		return Button {
++			locale.t(if kind == "stopping" then "ds.transcript.worker.stopping" else "ds.transcript.worker.stop"),
++			tone = "secondary",
++			size = "sm",
++			disabled = kind == "stopping",
++			on_click = function()
++				STOPPING:set_key(w.chat, true)
++				on_stop(w.chat)
++			end,
++		}
++	end)
++end
++
++local function buttons(w: Worker, on_open: ((chat: string, title: string) -> ())?, on_stop: ((chat: string) -> ())?): Node
+ 	local row: { [any]: any } = { gap = "$space.2", pt = "$space.1" }
+ 	local pr = w.pr
+ 	if pr and not M.settled_pr(w) then
+@@ -144,10 +164,13 @@ local function buttons(w: Worker, on_open: ((chat: string, title: string) -> ())
+ 			end,
+ 		})
+ 	end
++	if on_stop and w.standing == "running" then
++		table.insert(row, stop_button(w, on_stop))
++	end
+ 	return ui.row(row)
+ end
+ 
+-local function card(w: Worker, on_open: ((chat: string, title: string) -> ())?): Node
++local function card(w: Worker, on_open: ((chat: string, title: string) -> ())?, on_stop: ((chat: string) -> ())?): Node
+ 	local error_line = if w.standing == "error" then first_line(w.result) else ""
+ 	local body: { [any]: any } = {
+ 		id = `worker-{w.chat}`,
+@@ -204,7 +227,7 @@ local function card(w: Worker, on_open: ((chat: string, title: string) -> ())?):
+ 	if (w.files or 0) > 0 then
+ 		table.insert(body, changes(w))
+ 	end
+-	table.insert(body, buttons(w, on_open))
++	table.insert(body, buttons(w, on_open, on_stop))
+ 	return ui.column(body)
+ end
+ 
+@@ -216,7 +239,7 @@ M.WorkerCards = ui.component(function(props: Props): Node
+ 		w_full = true,
+ 		gap = "$space.2",
+ 		ui.each(rows, function(w: Worker): Node
+-			return card(w, props.on_open)
++			return card(w, props.on_open, props.on_stop)
+ 		end, {
+ 			key = function(w: Worker): string
+ 				return w.chat
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 99391c88b786631314d8dacfbca67faf1cc37a0b..4bce02bb516019acd9f3d3d099ac8b4a71315b1a 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -820,7 +820,17 @@
+         "files_changed": "{n, plural, one {± # file changed} other {± # files changed}}",
+         "view_pr": "View PR #{n}",
+         "pr_number": "#{n}",
+-        "open": "Open"
++        "open": "Open",
++        "stop": "Stop",
++        "stopping": "Stopping…"
++      },
++      "send": {
++        "sending": "Sending",
++        "queued": "Queued",
++        "sent_offline": "Sent while offline",
++        "not_sent": "Not sent",
++        "resend": "Resend",
++        "delete": "Delete"
+       }
+     },
+     "bot_chat": {
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index cb75ecb587a72210af0ce74099e879c517bbdf36..bb2e7566e4ddad22c9982c20407dde07ceeed7e5 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -820,7 +820,17 @@
+         "files_changed": "± 改动了 {n} 个文件",
+         "view_pr": "查看 PR #{n}",
+         "pr_number": "#{n}",
+-        "open": "打开"
++        "open": "打开",
++        "stop": "Stop",
++        "stopping": "Stopping…"
++      },
++      "send": {
++        "sending": "Sending",
++        "queued": "Queued",
++        "sent_offline": "Sent while offline",
++        "not_sent": "Not sent",
++        "resend": "Resend",
++        "delete": "Delete"
+       }
+     },
+     "bot_chat": {
+diff --git a/apps/zgx/ui/screens/bots/sends.luau b/apps/zgx/ui/screens/bots/sends.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..99e0be02d898b8b023b190146ab75811cd99704c
+--- /dev/null
++++ b/apps/zgx/ui/screens/bots/sends.luau
+@@ -0,0 +1,110 @@
++--   sends.state(messages, session)(m)   "sending" | "queued" | "not_sent" |
++--                                       "sent_offline" | nil: what the line
++--                                       under the owner's message in a bot's
++--                                       chat says
++--   sends.follow(messages, session)     remembers the messages that showed
++--                                       Queued, while the effect it's called
++--                                       in stands
++
++local sessions = require("@account/sessions")
++local T = require("@ds/transcript")
++
++local M = {}
++
++local WENT_QUEUED = ui.state("bot_sends_went_queued", {} :: { [string]: boolean })
++
++local function offline(session: any): boolean
++	local link = sessions.connection:get()
++	if link == "offline" or link == "reconnecting" then
++		return true
++	end
++	if session and session.device and session.device ~= sessions.here:get() then
++		for _, d in sessions.devices:get() or {} do
++			if d.id == session.device then
++				return d.online == false
++			end
++		end
++	end
++	return false
++end
++
++local function unsent(m: any, running: boolean): boolean
++	if m.waiting == "failed" then
++		return true
++	end
++	if m.here then
++		return m.waiting == "sending" or m.queued == true
++	end
++	return m.waiting == "sending" and not running
++end
++
++local function waits(m: any, i: number, messages: any, session: any): boolean
++	local running = session ~= nil and session.running == true
++	if not unsent(m, running) or m.waiting == "failed" then
++		return false
++	end
++	if offline(session) then
++		return true
++	end
++	for j = i - 1, 1, -1 do
++		local before = messages:at(j)
++		if before.role ~= "user" then
++			break
++		end
++		if unsent(before, running) then
++			return true
++		end
++	end
++	return false
++end
++
++local function index_of(messages: any, id: string): number?
++	for i = messages:len(), 1, -1 do
++		if messages:at(i).id == id then
++			return i
++		end
++	end
++	return nil
++end
++
++function M.state(messages: any, session: () -> any): (m: any) -> T.SendState?
++	return function(m: any): T.SendState?
++		if m.waiting == "failed" then
++			return "not_sent"
++		end
++		local went = WENT_QUEUED:get()[m.id] == true
++		if m.waiting == nil and not m.queued then
++			return if went then "sent_offline" else nil
++		end
++		local s = session()
++		local i = index_of(messages, m.id)
++		if i and waits(m, i, messages, s) then
++			return "queued"
++		end
++		if went and m.waiting ~= "sending" then
++			return "sent_offline"
++		end
++		if m.waiting == "sending" and unsent(m, s ~= nil and s.running == true) then
++			return "sending"
++		end
++		return nil
++	end
++end
++
++function M.follow(messages: any, session: () -> any)
++	ui.effect(function()
++		local s = session()
++		local went = WENT_QUEUED:peek()
++		for i = messages:len(), 1, -1 do
++			local m = messages:at(i)
++			if m.role ~= "user" then
++				break
++			end
++			if not went[m.id] and waits(m, i, messages, s) then
++				WENT_QUEUED:set_key(m.id, true)
++			end
++		end
++	end)
++end
++
++return M
+diff --git a/apps/zgx/ui/screens/chat/composer.luau b/apps/zgx/ui/screens/chat/composer.luau
+index 86a13e63310d9f8876f1edd2b2c2f0156432e170..5462a2ef443cb77ef11e43a32aa627399c7fc572 100644
+--- a/apps/zgx/ui/screens/chat/composer.luau
++++ b/apps/zgx/ui/screens/chat/composer.luau
+@@ -602,6 +602,13 @@ local function Composer(): Node
+ 		local s = open()
+ 		return s ~= nil and s.running == true
+ 	end)
++	local in_bot = ui.computed(function(): boolean
++		local id = session_id:get()
++		return id ~= nil and bot_speaker.of(id) ~= nil
++	end)
++	local stoppable = ui.computed(function(): boolean
++		return running:get() and not in_bot:get()
++	end)
+ 	-- What the agent asks, and which of a question's options are chosen
+ 	-- (fresh for each question); its queue, todos and tasks. (The same as
+ 	-- a split pane's composer shows them: screens/chat/asks.)
+@@ -639,6 +646,9 @@ local function Composer(): Node
+ 	-- under it, and the processes it left running.
+ 	local tasks = ui.computed(function(): { any }
+ 		local out: { any } = {}
++		if in_bot:get() then
++			return out
++		end
+ 		local shown = store.session:get()
+ 		local id = session_id:get()
+ 		if shown and id and shown.id == id then
+@@ -660,6 +670,9 @@ local function Composer(): Node
+ 	end)
+ 	local background_running = ui.computed(function(): boolean
+ 		local s = open()
++		if in_bot:get() then
++			return false
++		end
+ 		if s ~= nil and s.background_running == true then
+ 			return true
+ 		end
+@@ -764,7 +777,8 @@ local function Composer(): Node
+ 	local shown_queue = ui.computed(function(): { any }
+ 		local out: { any } = {}
+ 		local now = machine.now()
+-		for _, q in queue:get() do
++		local bot = in_bot:get()
++		for _, q in if bot then {} else queue:get() do
+ 			if q.at and now - q.at > CloudMachine.LONG_WAIT then
+ 				local row = table.clone(q)
+ 				row.age = CloudMachine.age_words(now - q.at)
+@@ -782,7 +796,7 @@ local function Composer(): Node
+ 				waiting = if h.refused and not reason then nil else CloudMachine.held_label(reason),
+ 			})
+ 		end
+-		for _, row in CloudMachine.outbox_rows(outbox:get(), can_remove_held()) do
++		for _, row in if bot then {} else CloudMachine.outbox_rows(outbox:get(), can_remove_held()) do
+ 			table.insert(out, row)
+ 		end
+ 		return out
+@@ -1082,6 +1096,9 @@ local function Composer(): Node
+ 						end
+ 					end
+ 				end, function(e: any)
++					if req.in_place then
++						return
++					end
+ 					own_notice:set { tone = "danger", key = "chat.composer.didnt_send", dismissable = true }
+ 					if shared.text:peek() == "" then
+ 						ComposerAtoms.apply(shared.text, shared.atoms, if #raw_atoms > 0 then raw_draft else text_out, raw_atoms)
+@@ -1095,7 +1112,10 @@ local function Composer(): Node
+ 				Held.add(id, { id = store.new_id(), at = os.time(), text = words, req = req })
+ 				return
+ 			end
+-			if running:peek() then
++			if running:peek() and in_bot:peek() then
++				req.steer_at_tool_boundary = true
++				req.in_place = true
++			elseif running:peek() then
+ 				req.steer_at_tool_boundary = steer or nil
+ 				deliver(nil)
+ 				return
+@@ -1133,6 +1153,7 @@ local function Composer(): Node
+ 							-- On its way from this moment: the line under it
+ 							-- says so at once.
+ 							waiting = "sending",
++							here = req.in_place,
+ 						}
+ 					end
+ 				end
+@@ -1444,7 +1465,7 @@ local function Composer(): Node
+ 			expanded = shown_new,
+ 			snap = snap,
+ 			menus_below = shown_new,
+-			running = running,
++			running = stoppable,
+ 			background_running = background_running,
+ 			access = access,
+ 			access_auto = function(): boolean
+diff --git a/apps/zgx/ui/screens/chat/session.luau b/apps/zgx/ui/screens/chat/session.luau
+index 0e4ca917ccf1cf7960027886f2defc1e71414d5f..6a9e2c31d522c9fde9d1a6d277cdf5ce6f21cb2e 100644
+--- a/apps/zgx/ui/screens/chat/session.luau
++++ b/apps/zgx/ui/screens/chat/session.luau
+@@ -14,6 +14,7 @@ local bot_workers = require("@app/screens/bots/workers")
+ local bot_activity = require("@app/screens/bots/activity")
+ local bot_speaker = require("@app/screens/bots/speaker")
+ local bot_library = require("@app/screens/bots/library")
++local bot_sends = require("@app/screens/bots/sends")
+ local forwarding = require("@app/screens/chat/forward")
+ local BotCard = require("@app/screens/bots/card")
+ local BotSetup = require("@app/screens/bots/setup")
+@@ -131,6 +132,10 @@ local function Session(id: Id?): Node
+ 	ui.effect(function()
+ 		bot_workers.follow(which())
+ 	end)
++	local function shown_session(): any
++		return store.session:get()
++	end
++	bot_sends.follow(store.messages, shown_session)
+ 	-- Let go only once the route has left sessions: a page made again (a
+ 	-- reload, a template saved) keeps watching, mid-reply included.
+ 	ui.on_cleanup(function()
+@@ -328,6 +333,9 @@ local function Session(id: Id?): Node
+ 						workers = function(chats: { string }): { any }?
+ 							return bot_workers.rows(which(), chats)
+ 						end,
++						stop_worker = function(chat: string)
++							sessions.stop(chat)
++						end,
+ 						open_worker = function(chat: string, title: string)
+ 							local s = which()
+ 							if s then
+@@ -411,6 +419,7 @@ local function Session(id: Id?): Node
+ 								store.discard(s, message)
+ 							end
+ 						end,
++						send_state = bot_sends.state(store.messages, shown_session),
+ 						on_attach = shared.attach_quote,
+ 						pictures = pictures,
+ 						sent_pictures = sent_pictures,
+diff --git a/apps/zgx/ui/templates/zeron-v2/.base.json b/apps/zgx/ui/templates/zeron-v2/.base.json
+index 3cf5191d7e8d48b1763c66de14186d535f4d0d04..ea0727578277934423821ac02ce04f725885c789 100644
+--- a/apps/zgx/ui/templates/zeron-v2/.base.json
++++ b/apps/zgx/ui/templates/zeron-v2/.base.json
+@@ -1,7 +1,7 @@
+ {
+   "ds/sidebar.luau": "552d02964f60ead1",
+   "ds/tokens.luau": "ea39bc72cc269655",
+-  "screens/chat/composer.luau": "e05da9cb067defa5",
++  "screens/chat/composer.luau": "79e81f523cabc1a6",
+   "screens/chat/lane_tab.luau": "d742331bf6416672",
+   "screens/panel/init.luau": "3dd1c0b82cacd309",
+   "screens/shell/init.luau": "a537b2952cca2cfb",
+diff --git a/apps/zgx/ui/templates/zeron-v2/screens/chat/composer.luau b/apps/zgx/ui/templates/zeron-v2/screens/chat/composer.luau
+index c75ca0f92a5489e840a28fa61f3e28d1ce8e02d1..3c7cc8a46e7643ccc53e29b04db2681cb71da0bd 100644
+--- a/apps/zgx/ui/templates/zeron-v2/screens/chat/composer.luau
++++ b/apps/zgx/ui/templates/zeron-v2/screens/chat/composer.luau
+@@ -582,6 +582,13 @@ local function Composer(): Node
+ 		local s = open()
+ 		return s ~= nil and s.running == true
+ 	end)
++	local in_bot = ui.computed(function(): boolean
++		local id = session_id:get()
++		return id ~= nil and bot_speaker.of(id) ~= nil
++	end)
++	local stoppable = ui.computed(function(): boolean
++		return running:get() and not in_bot:get()
++	end)
+ 	-- What the agent asks, and which of a question's options are chosen
+ 	-- (fresh for each question); its queue, todos and tasks (screens/chat/asks).
+ 	-- A line above it: one of its own (a send that failed), else the
+@@ -606,6 +613,9 @@ local function Composer(): Node
+ 	-- under it, and the processes it left running.
+ 	local tasks = ui.computed(function(): { any }
+ 		local out: { any } = {}
++		if in_bot:get() then
++			return out
++		end
+ 		local shown = store.session:get()
+ 		local id = session_id:get()
+ 		if shown and id and shown.id == id then
+@@ -719,7 +729,8 @@ local function Composer(): Node
+ 	local shown_queue = ui.computed(function(): { any }
+ 		local out: { any } = {}
+ 		local now = machine.now()
+-		for _, q in queue:get() do
++		local bot = in_bot:get()
++		for _, q in if bot then {} else queue:get() do
+ 			if q.at and now - q.at > CloudMachine.LONG_WAIT then
+ 				local row = table.clone(q)
+ 				row.age = CloudMachine.age_words(now - q.at)
+@@ -737,7 +748,7 @@ local function Composer(): Node
+ 				waiting = if h.refused and not reason then nil else CloudMachine.held_label(reason),
+ 			})
+ 		end
+-		for _, row in CloudMachine.outbox_rows(outbox:get(), can_remove_held()) do
++		for _, row in if bot then {} else CloudMachine.outbox_rows(outbox:get(), can_remove_held()) do
+ 			table.insert(out, row)
+ 		end
+ 		return out
+@@ -1037,6 +1048,9 @@ local function Composer(): Node
+ 						end
+ 					end
+ 				end, function(e: any)
++					if req.in_place then
++						return
++					end
+ 					own_notice:set { tone = "danger", key = "chat.composer.didnt_send", dismissable = true }
+ 					if shared.text:peek() == "" then
+ 						ComposerAtoms.apply(shared.text, shared.atoms, if #raw_atoms > 0 then raw_draft else text_out, raw_atoms)
+@@ -1050,7 +1064,10 @@ local function Composer(): Node
+ 				Held.add(id, { id = store.new_id(), at = os.time(), text = words, req = req })
+ 				return
+ 			end
+-			if running:peek() then
++			if running:peek() and in_bot:peek() then
++				req.steer_at_tool_boundary = true
++				req.in_place = true
++			elseif running:peek() then
+ 				req.steer_at_tool_boundary = steer or nil
+ 				deliver(nil)
+ 				return
+@@ -1080,6 +1097,7 @@ local function Composer(): Node
+ 						-- On its way from this moment: the line under it
+ 						-- says so at once.
+ 						waiting = "sending",
++						here = req.in_place,
+ 					}
+ 				end
+ 				deliver(mid)
+@@ -1392,7 +1410,7 @@ local function Composer(): Node
+ 			expanded = shown_new,
+ 			snap = snap,
+ 			menus_below = shown_new,
+-			running = running,
++			running = stoppable,
+ 			access = access,
+ 			access_auto = function(): boolean
+ 				return store.offers_auto(model:get())
+diff --git a/apps/zgx/ui/tests/bot_chat.test.luau b/apps/zgx/ui/tests/bot_chat.test.luau
+index 566af3fcc3517c6feef5a50285912ce30b5f4c15..54ab26158ea94d2e024cb53bcd16526c9fd816c5 100644
+--- a/apps/zgx/ui/tests/bot_chat.test.luau
++++ b/apps/zgx/ui/tests/bot_chat.test.luau
+@@ -38,14 +38,11 @@ test("hovering the bot's face shows the step its session publishes, as that step
+ 	expect(app:has(".bot-working-step")).to_be(false)
+ end)
+ 
+-test("a bot's composer says Message Atlas, has no line under it, and its stop button stops the turn", function()
++test("a bot's composer says Message Atlas and has no line under it", function()
+ 	local app = chat("bot_turn")
+ 	expect(app:tree()).to_contain("Message Atlas")
+ 	expect(app:tree()).never.to_contain("Ask anything")
+ 	expect(app:has("#composer-toolbar")).to_be(false)
+-	app:click('role:button "Stop"')
+-	app:frames(30)
+-	expect(app:state("calls")).to_contain("interrupt:s1")
+ end)
+ 
+ test("a bot chat's messages are grouped under a centred date line", function()
+diff --git a/apps/zgx/ui/tests/bot_sends.test.luau b/apps/zgx/ui/tests/bot_sends.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..35f6614c5d703be5d772e5664280f67f1b17eeaf
+--- /dev/null
++++ b/apps/zgx/ui/tests/bot_sends.test.luau
+@@ -0,0 +1,103 @@
++local function chat(command: string): any
++	local app = mount("chat_fixture.luau")
++	app:resize(1200, 900)
++	app:frames(30)
++	app:command(command)
++	app:frames(60)
++	return app
++end
++
++local function send(app: any, words: string)
++	app:type('role:textbox "Message"', words)
++	app:key("Enter")
++	app:frames(30)
++end
++
++test("a message sent while the bot works goes at once, steering it, with no queue and no Stop", function()
++	local app = chat("bot_turn")
++	expect(app:has('role:button "Stop"')).to_be(false)
++	send(app, "Check logout too")
++	expect(app:state("calls")).to_contain("send:s1:Check logout too")
++	expect(app:state("calls")).to_contain("steer:Check logout too")
++	expect(app:tree("#transcript")).to_contain("Check logout too")
++	expect(app:tree()).never.to_contain("Queued")
++	expect(app:has('role:button "Stop"')).to_be(false)
++	expect(app:has(".send-state")).to_be(false)
++	app:command("bot_send_delivered")
++	app:frames(30)
++	expect(app:tree("#transcript")).to_contain("Check logout too")
++	expect(app:has(".send-state")).to_be(false)
++	expect(app:has('role:button "Stop"')).to_be(false)
++end)
++
++test("the owner's message says Sending until the host has it, then reads like any other", function()
++	local app = chat("bot_turn")
++	app:command("bot_sends_hold")
++	send(app, "Check logout too")
++	expect(app:tree(".send-state")).to_contain("Sending")
++	app:command("bot_sends_land")
++	app:frames(30)
++	expect(app:has(".send-state")).to_be(false)
++	expect(app:tree("#transcript")).to_contain("Check logout too")
++end)
++
++test("sent offline it says Queued, and once back online Sent while offline", function()
++	local app = chat("bot_turn")
++	app:command("connection_offline")
++	app:frames(10)
++	send(app, "Check logout too")
++	expect(app:tree(".send-state")).to_contain("Queued")
++	app:command("connection_back")
++	app:frames(30)
++	expect(app:tree(".send-state")).to_contain("Sent while offline")
++	app:command("bot_send_delivered")
++	app:frames(30)
++	expect(app:tree(".send-state")).to_contain("Sent while offline")
++end)
++
++test("a message sent behind one still sending says Queued", function()
++	local app = chat("bot_turn")
++	app:command("bot_sends_hold")
++	send(app, "First thing")
++	send(app, "Second thing")
++	expect(app:count(".send-state")).to_be(2)
++	local states = app:tree("#transcript")
++	local sending, queued = string.find(states, "Sending", 1, true), string.find(states, "Queued", 1, true)
++	expect(sending ~= nil and queued ~= nil and (sending :: number) < (queued :: number)).to_be(true)
++end)
++
++test("a send that fails says Not sent, and offers Resend and Delete", function()
++	local app = chat("bot_turn")
++	app:command("send_fails")
++	send(app, "Check logout too")
++	local line = app:tree(".send-state")
++	expect(line).to_contain("Not sent")
++	expect(app:tree()).never.to_contain("Your message didn't send")
++	app:click('.send-state >> role:button "Resend"')
++	app:frames(10)
++	expect(app:state("calls")).to_contain("retry:s1:")
++	app:click('.send-state >> role:button "Delete"')
++	app:frames(30)
++	expect(app:state("calls")).to_contain("discard:s1:")
++	expect(app:tree("#transcript")).never.to_contain("Check logout too")
++end)
++
++test("a running worker's card keeps its own Stop, which says Stopping… once pressed", function()
++	local app = chat("bot_workers")
++	expect(app:has('#worker-w1 >> role:button "Stop"')).to_be(true)
++	expect(app:has('#worker-w3 >> role:button "Stop"')).to_be(false)
++	app:click('#worker-w1 >> role:button "Stop"')
++	app:frames(20)
++	expect(app:state("calls")).to_contain("stop:w1")
++	expect(app:tree("#worker-w1")).to_contain("Stopping…")
++end)
++
++test("a normal chat still turns Send into Stop and queues a message sent mid-turn", function()
++	local app = chat("bot_turn_not_a_bot")
++	expect(app:has('role:button "Stop"')).to_be(true)
++	send(app, "Check logout too")
++	expect(app:state("calls")).to_contain("send:s1:Check logout too")
++	expect(app:state("calls")).never.to_contain("steer:Check logout too")
++	expect(app:has(".send-state")).to_be(false)
++	expect(app:tree("#transcript")).never.to_contain("Check logout too")
++end)
+diff --git a/crates/engine/src/doc_host.rs b/crates/engine/src/doc_host.rs
+index 9b4c3faf15ee2d3beae0fe34bafce66f29b9696c..9ff5db7f6ae73b060a4a59ca9c399bb1858df1ac 100644
+--- a/crates/engine/src/doc_host.rs
++++ b/crates/engine/src/doc_host.rs
+@@ -4816,9 +4816,34 @@ impl DocHost {
+         steer_at_tool_boundary: bool,
+         transfers: Vec<crate::uploads::AttachmentTransfer>,
+         config: Option<zeron_proto::ChatConfig>,
++    ) -> Result<String, EngineError> {
++        self.queue_message_as(
++            new_id(),
++            chat_id,
++            text,
++            attachments,
++            hold_for_turn_end,
++            steer_at_tool_boundary,
++            transfers,
++            config,
++        )
++    }
++
++    /// [`Self::queue_message_with_config`] under the id the sender already
++    /// shows the message with, so its delivered copy is the same row.
++    #[allow(clippy::too_many_arguments)]
++    pub fn queue_message_as(
++        &self,
++        id: String,
++        chat_id: &str,
++        text: &str,
++        attachments: Vec<String>,
++        hold_for_turn_end: bool,
++        steer_at_tool_boundary: bool,
++        transfers: Vec<crate::uploads::AttachmentTransfer>,
++        config: Option<zeron_proto::ChatConfig>,
+     ) -> Result<String, EngineError> {
+         let handle = self.open(chat_id)?;
+-        let id = new_id();
+         let item = QueuedMessage {
+             id: id.clone(),
+             text: queued_row_text(text, !attachments.is_empty()).to_string(),
+diff --git a/crates/engine/src/rpc.rs b/crates/engine/src/rpc.rs
+index 2f64070b0f932f28eebec2093a038fe95b3c5fcf..aea9a0221cd3e9f596e4fa119163711ce04a2fad 100644
+--- a/crates/engine/src/rpc.rs
++++ b/crates/engine/src/rpc.rs
+@@ -189,6 +189,8 @@ struct TakeProjectActionSetupParams {
+ #[serde(rename_all = "camelCase")]
+ struct QueueMessageParams {
+     chat_id: String,
++    #[serde(default)]
++    id: Option<String>,
+     text: String,
+     #[serde(default)]
+     attachments: Vec<String>,
+@@ -4739,7 +4741,8 @@ impl RpcService for EngineRpc {
+                 }
+                 let id = self
+                     .doc_host
+-                    .queue_message_with_config(
++                    .queue_message_as(
++                        p.id.unwrap_or_else(crate::new_id),
+                         &p.chat_id,
+                         &p.text,
+                         p.attachments,
+diff --git a/crates/engine/tests/bots.rs b/crates/engine/tests/bots.rs
+index 958a7a9bb22bdb165a2746f5caaa55ef8fd86b82..b8733bfa39c2caf6c9a24913b017aefcf291b14a 100644
+--- a/crates/engine/tests/bots.rs
++++ b/crates/engine/tests/bots.rs
+@@ -589,3 +589,143 @@ async fn a_bots_folder_moves_into_a_project_and_back_to_its_own_scratch_folder()
+     assert!(gone.is_err_and(|e| e.contains("No such project")));
+     rig.core.sessions.shutdown().await;
+ }
++
++struct ReadsAtToolBoundaries(Arc<Ledger>);
++
++#[async_trait]
++impl Harness for ReadsAtToolBoundaries {
++    fn id(&self) -> HarnessId {
++        HarnessId::Mock
++    }
++    fn display_name(&self) -> &str {
++        "Reads at tool boundaries"
++    }
++    fn supports_steering(&self) -> bool {
++        true
++    }
++    fn steering_mode(&self) -> SteeringMode {
++        SteeringMode::StepBoundary
++    }
++    fn delivers_at_tool_boundary(&self) -> bool {
++        true
++    }
++    fn reasoning_levels(&self) -> &[ReasoningLevel] {
++        &[]
++    }
++    fn deterministic_turn_end(&self) -> bool {
++        true
++    }
++    fn stops_turn_in_place(&self) -> bool {
++        true
++    }
++    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
++        Ok(vec![])
++    }
++    async fn run(
++        &self,
++        request: RunRequest,
++        mut controls: RunControls,
++    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
++        let ledger = self.0.clone();
++        ledger.spawns.fetch_add(1, Ordering::SeqCst);
++        let (tx, rx) = mpsc::channel(64);
++        tokio::spawn(async move {
++            let heard = |prompt: &str| {
++                ledger.turns.lock().unwrap().push(Turn {
++                    prompt: prompt.to_owned(),
++                    launched_with: None,
++                    harness: HarnessId::Mock,
++                    model: None,
++                    cwd: request.cwd.clone(),
++                })
++            };
++            let started = AgentEvent::SessionStarted {
++                harness: HarnessId::Mock,
++                model: "boundaries".into(),
++                tools: vec![],
++                cwd: request.cwd.clone(),
++                session_id: "provider-session".into(),
++                assistant_message_id: "a0".into(),
++            };
++            let call = AgentEvent::ToolCall {
++                id: "t1".into(),
++                call: zeron_proto::ToolCall::Unknown { name: "Bash".into(), input: None },
++            };
++            let result = AgentEvent::ToolResult {
++                id: "t1".into(),
++                is_error: false,
++                output: None,
++                diff: None,
++                preview_paths: Vec::new(),
++                image_payloads: Vec::new(),
++                exit_code: None,
++            };
++            heard(&request.prompt);
++            for event in [started, call, result] {
++                if tx.send(Ok(event)).await.is_err() {
++                    return;
++                }
++            }
++            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
++            while tokio::time::Instant::now() < deadline && !controls.interrupt.is_cancelled() {
++                let soon = tokio::time::Instant::now() + Duration::from_millis(50);
++                let read = controls.turn.take_at_tool_boundary(&mut controls.steering, soon).await;
++                if !read.is_empty() {
++                    for message in &read {
++                        heard(&message.prompt);
++                    }
++                    let steered = AgentEvent::Steered { assistant_message_id: None, next_assistant_message_id: None };
++                    let _ = tx.send(Ok(steered)).await;
++                    break;
++                }
++                tokio::time::sleep(Duration::from_millis(20)).await;
++            }
++            let _ = tx.send(Ok(done())).await;
++        });
++        Ok(futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|e| (e, rx)) }).boxed())
++    }
++}
++
++#[tokio::test]
++async fn a_message_sent_while_a_bot_works_reaches_its_running_turn_at_the_next_step_under_its_own_id() {
++    let dir = tempfile::tempdir().unwrap();
++    let ledger = Arc::new(Ledger::default());
++    let registry = HarnessRegistry::new();
++    registry.register(Arc::new(ReadsAtToolBoundaries(ledger.clone())));
++    let core = EngineCore::assemble(dir.path(), Arc::new(registry), HarnessId::Mock, None).unwrap();
++    core.sessions.set_no_ipc_port();
++    let rig = Rig { core, ledger };
++    let atlas = rig.create_bot("Atlas", "").await;
++    let payload = SessionCommandPayload::Run { request: request("Fix the token refresh"), message_id: "m-first".into() };
++    rig.core.doc_host.queue_command(&atlas, payload).unwrap();
++    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
++    while rig.core.sessions.session_status(&atlas).is_none_or(|s| s.status != SessionStatus::Working) {
++        assert!(tokio::time::Instant::now() < deadline, "the bot's turn never started");
++        tokio::time::sleep(Duration::from_millis(20)).await;
++    }
++
++    rig.rpc(
++        methods::QUEUE_MESSAGE,
++        json!({ "chatId": atlas, "id": "m-mid", "text": "Check logout too", "holdForTurnEnd": true, "steerAtToolBoundary": true }),
++    )
++    .await
++    .unwrap();
++
++    let heard = rig.turn_seen(&atlas, "Check logout too").await;
++    assert!(heard.prompt.ends_with("Check logout too"), "{}", heard.prompt);
++    assert_eq!(rig.ledger.spawns.load(Ordering::SeqCst), 1, "read in the same run, not a new turn");
++    let user_ids: Vec<String> = rig
++        .core
++        .doc_host
++        .open(&atlas)
++        .unwrap()
++        .doc()
++        .read_entries()
++        .unwrap()
++        .into_iter()
++        .filter(|e| e.role == MessageRole::User)
++        .map(|e| e.id)
++        .collect();
++    assert_eq!(user_ids, ["m-first", "m-mid"]);
++    rig.core.sessions.shutdown().await;
++}
+-- 
+2.50.1
+
