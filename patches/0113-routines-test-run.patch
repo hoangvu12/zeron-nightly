@@ -1,0 +1,776 @@
+From 1744521cd1a799d66011cc3c1deab4e56ba75e50 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hoangvu12@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 10:01:09 +0000
+Subject: [PATCH] Routines: Test a routine now
+
+A Test button on a routine in the bot's panel, and Save and test in its editor, run it once now as a real run in its bot's chat: marked Test in Run history and on its pill, notifying even with nothing to report, its next run left where it was. An event or watch routine is told nothing set it off.
+---
+ apps/zgx/src/chat.rs                       |  7 +-
+ apps/zgx/ui/account/scheduled.luau         |  7 +-
+ apps/zgx/ui/chat_fixture.luau              | 10 +++
+ apps/zgx/ui/ds/locale_en.luau              |  2 +
+ apps/zgx/ui/ds/transcript.luau             |  5 +-
+ apps/zgx/ui/locales/en.json                |  9 ++-
+ apps/zgx/ui/locales/zh-Hans.json           |  9 ++-
+ apps/zgx/ui/scheduled_stub.luau            | 25 ++++++-
+ apps/zgx/ui/screens/bots/routine.luau      | 82 ++++++++++++++++++++--
+ apps/zgx/ui/shell_fixture.luau             | 20 ++++++
+ apps/zgx/ui/tests/bot_routine.test.luau    | 72 +++++++++++++++++++
+ apps/zgx/ui/tests/scheduled_chat.test.luau | 10 +++
+ crates/engine/src/rpc.rs                   |  5 +-
+ crates/engine/src/scheduled.rs             | 29 ++++++--
+ crates/engine/src/sessions.rs              |  6 +-
+ crates/engine/tests/routines.rs            | 66 +++++++++++++++++
+ crates/engine/tests/scheduled_tasks.rs     |  1 +
+ crates/proto/src/scheduled.rs              |  8 ++-
+ 18 files changed, 344 insertions(+), 29 deletions(-)
+
+diff --git a/apps/zgx/src/chat.rs b/apps/zgx/src/chat.rs
+index b847bb92f130ae1cc072004f378b82aafd3460c1..cd026147e57468e212d681e184ee7ba4df999910 100644
+--- a/apps/zgx/src/chat.rs
++++ b/apps/zgx/src/chat.rs
+@@ -5984,6 +5984,7 @@ pub(crate) fn message(entry: &Json, model: Option<&str>) -> Option<Value> {
+                     ("id", Value::from(id)),
+                     ("role", Value::from("scheduled")),
+                     ("title", Value::from(notice.title.as_str())),
++                    ("test_run", Value::Bool(notice.test)),
+                     ("text", Value::from(prompt)),
+                     ("sent", Value::Num(created)),
+                 ]));
+@@ -10063,13 +10064,17 @@ mod tests {
+ 
+     #[test]
+     fn a_scheduled_run_is_its_own_row_never_the_persons_words() {
+-        let notice = zeron_proto::scheduled::RunNotice { task_id: "t1".into(), title: "Morning triage".into() };
++        let notice = zeron_proto::scheduled::RunNotice { task_id: "t1".into(), title: "Morning triage".into(), test: false };
+         let text = zeron_proto::scheduled::run_message(&notice, "Sort the issues.");
+         let entry = json!({ "id": "u1", "role": "user", "createdAt": 1_000_000.0, "parts": [{ "kind": "text", "text": text }] });
+         let row = message(&entry, None).unwrap();
+         assert_eq!(row.field("role"), Some(&Value::from("scheduled")));
+         assert_eq!(row.field("title"), Some(&Value::from("Morning triage")));
+         assert_eq!(row.field("text"), Some(&Value::from("Sort the issues.")));
++        assert_eq!(row.field("test_run"), Some(&Value::Bool(false)));
++        let tried = zeron_proto::scheduled::RunNotice { test: true, ..notice };
++        let entry = json!({ "id": "u3", "role": "user", "parts": [{ "kind": "text", "text": zeron_proto::scheduled::run_message(&tried, "Sort the issues.") }] });
++        assert_eq!(message(&entry, None).unwrap().field("test_run"), Some(&Value::Bool(true)));
+         let typed = json!({ "id": "u2", "role": "user", "parts": [{ "kind": "text", "text": "Sort the issues." }] });
+         assert_eq!(message(&typed, None).unwrap().field("role"), Some(&Value::from("user")));
+     }
+diff --git a/apps/zgx/ui/account/scheduled.luau b/apps/zgx/ui/account/scheduled.luau
+index dafc6164054e64ff7a8f041fd975e5070fe09d2c..5fd8750d9e5040ef44fcf12ebdd2fe1029ab3686 100644
+--- a/apps/zgx/ui/account/scheduled.luau
++++ b/apps/zgx/ui/account/scheduled.luau
+@@ -9,7 +9,7 @@
+ --   scheduled.watch()         keep reading them while the app runs
+ --   scheduled.save(device, body)    a promise of { task, accessCapped? }
+ --   scheduled.preview(device, body) the same, saving nothing
+---   scheduled.delete(device, id), scheduled.run(device, id)
++--   scheduled.delete(device, id), scheduled.run(device, id, test?)
+ --   scheduled.set_enabled(task, on)
+ 
+ local sessions = require("@account/sessions")
+@@ -36,6 +36,7 @@ export type Run = {
+ 	reason: string?,
+ 	chatId: string?,
+ 	manual: boolean?,
++	test: boolean?,
+ 	answer: string?,
+ }
+ export type Task = {
+@@ -155,8 +156,8 @@ function M.delete(device: string, id: string): any
+ 	return then_refresh(device, ui.call("scheduled.delete", on(device, { id = id })))
+ end
+ 
+-function M.run(device: string, id: string): any
+-	return then_refresh(device, ui.call("scheduled.run", on(device, { id = id })))
++function M.run(device: string, id: string, test: boolean?): any
++	return then_refresh(device, ui.call("scheduled.run", on(device, { id = id, test = test })))
+ end
+ 
+ function M.set_enabled(task: Task, enabled: boolean): any
+diff --git a/apps/zgx/ui/chat_fixture.luau b/apps/zgx/ui/chat_fixture.luau
+index 076003247e4f5bcf6f7ea95f01da78d0550d275d..167099ab40c4db3cc5a1595c607a2e2a121754e2 100644
+--- a/apps/zgx/ui/chat_fixture.luau
++++ b/apps/zgx/ui/chat_fixture.luau
+@@ -1333,6 +1333,16 @@ ui.command {
+ 		store.messages:push { id = "run1", role = "scheduled", title = "Morning triage", text = "Sort the new issues by area.", sent = sent }
+ 	end,
+ }
++ui.command {
++	id = "scheduled_test_run_message",
++	title = "A routine is tested",
++	run = function()
++		local d = os.date("*t") :: any
++		local sent = os.time({ year = d.year, month = d.month, day = d.day, hour = 9, min = 30 } :: any)
++		store.messages:push { id = "test1", role = "scheduled", test_run = true, title = "Morning triage", text = "Sort the new issues by area.", sent = sent }
++		store.messages:push { id = "test1-reply", role = "assistant", text = "[nothing to report]", model = "Opus" }
++	end,
++}
+ ui.command {
+ 	id = "scheduled_task_card",
+ 	title = "An agent schedules a task",
+diff --git a/apps/zgx/ui/ds/locale_en.luau b/apps/zgx/ui/ds/locale_en.luau
+index 8d021e593a227a9ebb36b64a1b84b973b7d56e46..a36ef4b9442b5e7abea57091eb1f22f26eff87b9 100644
+--- a/apps/zgx/ui/ds/locale_en.luau
++++ b/apps/zgx/ui/ds/locale_en.luau
+@@ -701,6 +701,8 @@ return {
+ 	["ds.transcript.compaction.stopped"] = "Compaction stopped",
+ 	["ds.transcript.scheduled"] = "Scheduled",
+ 	["ds.transcript.scheduled_run"] = "Scheduled run of {title} at {time}",
++	["ds.transcript.test_run"] = "Test run",
++	["ds.transcript.test_run_of"] = "Test run of {title} at {time}",
+ 	["ds.transcript.scheduled_edit"] = "Edit…",
+ 	["ds.transcript.created_routine"] = "Created routine",
+ 	["ds.transcript.created_routine_label"] = "Created routine {routine}, edit it",
+diff --git a/apps/zgx/ui/ds/transcript.luau b/apps/zgx/ui/ds/transcript.luau
+index 2781a9691523b8e2d9ee972e1810b995c891f153..d98059808cd7afdbea5fda5fe60893690b536cf7 100644
+--- a/apps/zgx/ui/ds/transcript.luau
++++ b/apps/zgx/ui/ds/transcript.luau
+@@ -91,6 +91,7 @@ export type Message = {
+ 	-- person's bubble, the ones held for its turn.
+ 	bots: { BotLine }?,
+ 	title: string?,
++	test_run: boolean?,
+ 	-- When a person's message or a scheduled run was sent, in seconds.
+ 	sent: number?,
+ 	text: string,
+@@ -973,13 +974,13 @@ local function scheduled_pill(m: Message): Node
+ 			focus = control.ring,
+ 			expanded = open,
+ 			label = function(): string
+-				return locale.s("ds.transcript.scheduled_run", { title = m.title or "", time = time })
++				return locale.s(if m.test_run then "ds.transcript.test_run_of" else "ds.transcript.scheduled_run", { title = m.title or "", time = time })
+ 			end,
+ 			on_click = function()
+ 				open:set(not open:peek())
+ 			end,
+ 			Icon { name = "calendar-clock", size = 14 },
+-			ui.text { locale.t("ds.transcript.scheduled"), shrink = 0 },
++			ui.text { locale.t(if m.test_run then "ds.transcript.test_run" else "ds.transcript.scheduled"), shrink = 0 },
+ 			quiet("·"),
+ 			ui.text { m.title or "", literal = true, truncate = true, min_w = 0, color = "$text.primary", weight = "$font.weight.medium" },
+ 			quiet("·"),
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 52e4a2eeae6062cc2b913c31919e03d507dad65d..e965197918a89eca251f7f0f8d4d2cf6b3fe63fa 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -808,6 +808,8 @@
+       },
+       "scheduled": "Scheduled",
+       "scheduled_run": "Scheduled run of {title} at {time}",
++      "test_run": "Test run",
++      "test_run_of": "Test run of {title} at {time}",
+       "scheduled_edit": "Edit…",
+       "created_routine": "Created routine",
+       "created_routine_label": "Created routine {routine}, edit it",
+@@ -4788,7 +4790,12 @@
+       "in_chats": "In these chats",
+       "in_projects": "Or any chat in these projects",
+       "edit_title": "Edit routine",
+-      "new_title": "New routine"
++      "new_title": "New routine",
++      "test": "Test",
++      "testing": "Testing…",
++      "test_mark": "Test",
++      "save_and_test": "Save and test",
++      "couldnt_test": "Couldn't test the routine"
+     }
+   },
+   "groups": {
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index e9f41cc61a3a3022fd4ce4efc4e5f632abba1ba8..fb8b1902e4742533a4f65abc03f11c634859bbd5 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -808,6 +808,8 @@
+       },
+       "scheduled": "Scheduled",
+       "scheduled_run": "Scheduled run of {title} at {time}",
++      "test_run": "测试运行",
++      "test_run_of": "{title} 的测试运行，{time}",
+       "scheduled_edit": "Edit…",
+       "created_routine": "Created routine",
+       "created_routine_label": "Created routine {routine}, edit it",
+@@ -4788,7 +4790,12 @@
+       "in_chats": "在这些聊天中",
+       "in_projects": "或这些项目中的任何聊天",
+       "edit_title": "编辑例程",
+-      "new_title": "新例程"
++      "new_title": "新例程",
++      "test": "测试",
++      "testing": "测试中…",
++      "test_mark": "测试",
++      "save_and_test": "保存并测试",
++      "couldnt_test": "无法测试该例程"
+     }
+   },
+   "groups": {
+diff --git a/apps/zgx/ui/scheduled_stub.luau b/apps/zgx/ui/scheduled_stub.luau
+index e918a92d3cfc701c082864199b23ed03a2932ef5..af9a54621c2abb13562d5494fcc22c5b0698bbac 100644
+--- a/apps/zgx/ui/scheduled_stub.luau
++++ b/apps/zgx/ui/scheduled_stub.luau
+@@ -128,12 +128,31 @@ scheduled.delete = function(device: string, id: string): any
+ 	return answered(nil)
+ end
+ 
+-scheduled.run = function(_device: string, id: string): any
+-	note(`run:{id}`)
++local unanswered = false
++ui.command { id = "scheduled_runs_unanswered", title = "Fixture: Run now and Test get no answer", menu = "Fixture", run = function()
++	unanswered = true
++end }
++
++scheduled.run = function(device: string, id: string, test: boolean?): any
++	note(if test then `run:{id}:test` else `run:{id}`)
++	if unanswered then
++		return { after = function() end }
++	end
+ 	if id == "busy" then
+ 		return answered({ refused = { message = "Watch the deploy is running now" } })
+ 	end
+-	return answered({ run = { id = "r-now" } })
++	local run = { id = `r-now-{#said}`, slot = ui.now(), status = "running", manual = true, test = test }
++	local tasks = table.clone(tasks_of(device))
++	for i, t in tasks do
++		if t.id == id then
++			local runs = table.clone(t.runs or {})
++			table.insert(runs, run)
++			tasks[i] = table.clone(t)
++			tasks[i].runs = runs
++		end
++	end
++	put(device, tasks)
++	return answered({ run = run })
+ end
+ 
+ local function seed(chat: string)
+diff --git a/apps/zgx/ui/screens/bots/routine.luau b/apps/zgx/ui/screens/bots/routine.luau
+index c71d6bc9d3576f682f6233692e9511bc858fb7b7..1940deac6fdb792a355f1b1bba10c9200adff60e 100644
+--- a/apps/zgx/ui/screens/bots/routine.luau
++++ b/apps/zgx/ui/screens/bots/routine.luau
+@@ -46,6 +46,37 @@ local function close()
+ 	open:set(nil)
+ end
+ 
++local asked = ui.state("bot_routine_test_asked", nil :: string?)
++
++local function test(device: string, id: string)
++	asked:set(id)
++	scheduled.run(device, id, true):after(function()
++		asked:set(nil)
++	end, function(err: any)
++		asked:set(nil)
++		ds.toast.show {
++			title = locale.s("bots.routine.couldnt_test"),
++			body = if type(err) == "table" then err.message else tostring(err),
++			tone = "danger",
++		}
++	end)
++end
++
++local function testing(task: scheduled.Task?): boolean
++	if not task then
++		return false
++	end
++	if asked:get() == task.id then
++		return true
++	end
++	for _, r in task.runs do
++		if r.test and (r.status == "running" or r.status == "held") then
++			return true
++		end
++	end
++	return false
++end
++
+ local function task_of(o: Open?): scheduled.Task?
+ 	if not o or not o.id then
+ 		return nil
+@@ -145,6 +176,7 @@ local function RunRow(r: scheduled.Run): Node
+ 		gap = "$space.3",
+ 		items = "center",
+ 		ui.text { actions.when_run(r.slot), literal = true, shrink = 0, color = "$text.primary" },
++		if r.test then ds.Badge { ui.t("bots.routine.test_mark") } else nil,
+ 		ui.text { outcome(r), literal = true, grow = 1, min_w = 0, truncate = true, align = "right", color = "$text.secondary" },
+ 		mark(r),
+ 	}
+@@ -228,6 +260,28 @@ local function View(o: Open): Node
+ 					end,
+ 				}
+ 			end, { grow = 1, basis = 0 }),
++			ds.Button {
++				tone = "secondary",
++				grow = 1,
++				basis = 0,
++				busy = function(): boolean
++					return testing(task())
++				end,
++				disabled = function(): boolean
++					return testing(task())
++				end,
++				label = function(): string
++					return locale.s(if testing(task()) then "bots.routine.testing" else "bots.routine.test")
++				end,
++				Icon { name = "action-test", size = 16 },
++				ui.t("bots.routine.test"),
++				on_click = function()
++					local t = task()
++					if t then
++						test(t.deviceId, t.id)
++					end
++				end,
++			},
+ 			ds.Button {
+ 				tone = "primary",
+ 				grow = 1,
+@@ -387,12 +441,16 @@ local Editor = ui.component(function(props: { open: Open }): Node
+ 		end
+ 	end
+ 
+-	local function save()
++	local function save(then_test: boolean)
+ 		busy:set(true)
+ 		scheduled.save(device, body()):after(function(reply: any)
+ 			busy:set(false)
+ 			local saved = reply and reply.task
+-			open:set { chat = o.chat, device = device, id = if saved then saved.id else o.id, editing = false }
++			local id = if saved then saved.id else o.id
++			open:set { chat = o.chat, device = device, id = id, editing = false }
++			if then_test and id then
++				test(device, id)
++			end
+ 		end, function(err: any)
+ 			busy:set(false)
+ 			ds.toast.show {
+@@ -403,6 +461,10 @@ local Editor = ui.component(function(props: { open: Open }): Node
+ 		end)
+ 	end
+ 
++	local function unsavable(): boolean
++		return string.match(prompt:get(), "%S") == nil or reading:get().error ~= nil
++	end
++
+ 	local function event_chats(): { Choice }
+ 		local list: { sessions.Chat } = {}
+ 		for _, c in sessions.now:get().chats or {} do
+@@ -557,16 +619,26 @@ local Editor = ui.component(function(props: { open: Open }): Node
+ 		}),
+ 		footer(
+ 			ds.Button { ui.t("common.cancel"), tone = "secondary", grow = 1, basis = 0, on_click = cancel },
++			ds.Button {
++				ui.t("bots.routine.save_and_test"),
++				tone = "secondary",
++				grow = 1,
++				basis = 0,
++				disabled = unsavable,
++				on_click = function()
++					save(true)
++				end,
++			},
+ 			ds.Button {
+ 				ui.t("common.save"),
+ 				tone = "primary",
+ 				grow = 1,
+ 				basis = 0,
+ 				busy = busy,
+-				disabled = function(): boolean
+-					return string.match(prompt:get(), "%S") == nil or reading:get().error ~= nil
++				disabled = unsavable,
++				on_click = function()
++					save(false)
+ 				end,
+-				on_click = save,
+ 			}
+ 		),
+ 	}
+diff --git a/apps/zgx/ui/shell_fixture.luau b/apps/zgx/ui/shell_fixture.luau
+index 445c8d39f2b713669ac9810716d2f8864df2f2d2..619255cc7dfcffc5e7d325eececc1385488456a0 100644
+--- a/apps/zgx/ui/shell_fixture.luau
++++ b/apps/zgx/ui/shell_fixture.luau
+@@ -1904,6 +1904,26 @@ ui.command { id = "fixture.bot_routines", title = "Fixture: Scout's routines, on
+ 	})
+ end }
+ 
++ui.command { id = "fixture.routine_runs_end", title = "Fixture: every running routine run completes", menu = "Fixture", run = function()
++	local scheduled = require("@account/scheduled")
++	for device, listing in scheduled.now:peek() do
++		local tasks = {}
++		for _, t in listing.tasks do
++			local own = table.clone(t)
++			own.runs = {}
++			for _, r in t.runs or {} do
++				local run = table.clone(r)
++				if run.status == "running" or run.status == "held" then
++					run.status, run.answer = "completed", "All clear"
++				end
++				table.insert(own.runs, run)
++			end
++			table.insert(tasks, own)
++		end
++		scheduled.now:set_key({ device }, { tasks = tasks, offset = listing.offset, read = listing.read })
++	end
++end }
++
+ -- The theme, for captures (as ui/chat_fixture.luau's).
+ ui.command { id = "theme_light", title = "Light theme", run = function() ui.theme.follow_system(false); ui.theme.current:set("zeron-light") end }
+ ui.command { id = "theme_dark", title = "Dark theme", run = function() ui.theme.follow_system(false); ui.theme.current:set("zeron-dark") end }
+diff --git a/apps/zgx/ui/tests/bot_routine.test.luau b/apps/zgx/ui/tests/bot_routine.test.luau
+index f23bfcc81c65d0775212586aad5b74aac5b3c4c8..bc7b54804ea9972e675bb47af895a8bbab5a2d8a 100644
+--- a/apps/zgx/ui/tests/bot_routine.test.luau
++++ b/apps/zgx/ui/tests/bot_routine.test.luau
+@@ -185,3 +185,75 @@ test("bot routine: Cancel leaves the editor without saving", function()
+ 	expect(calls(app)).never.to_contain("save:")
+ 	expect(shows(app, HEADER, "Morning check-in")).to_be(true)
+ end)
++
++local function runs_end(app: any)
++	app:command("fixture.routine_runs_end")
++	app:frames(30)
++end
++
++local function count(text: string, words: string): number
++	local _, n = string.gsub(text, words, "")
++	return n
++end
++
++test("bot routine: Test runs it now; while it runs the button spins and can't be pressed, and Run history marks it Test", function()
++	local app = open_scout()
++	open_routine(app, "Morning check-in")
++	expect(app:tree("#routine-history")).never.to_contain("Test")
++	app:click(`{VIEW} >> role:button "Test"`)
++	app:frames(30)
++	expect(calls(app)).to_contain("run:morning:test")
++	expect(app:has(`{VIEW} >> role:button "Test"`)).to_be(false)
++	expect(app:tree(`{VIEW} >> role:button "Testing…"`):match("^[^\n]*")).to_contain("disabled")
++	app:click(`{VIEW} >> role:button "Testing…"`)
++	app:frames(20)
++	expect(count(calls(app), "run:morning:test")).to_be(1)
++	expect(app:tree("#routine-history")).to_contain("Test")
++	runs_end(app)
++	local history = app:tree("#routine-history")
++	expect(history).to_contain("Test")
++	expect(history).to_contain("All clear")
++	expect(app:tree(`{VIEW} >> role:button "Test"`):match("^[^\n]*")).never.to_contain("disabled")
++end)
++
++test("bot routine: Test can't be pressed again while its device hasn't answered yet", function()
++	local app = open_scout()
++	app:command("scheduled_runs_unanswered")
++	open_routine(app, "Morning check-in")
++	app:click(`{VIEW} >> role:button "Test"`)
++	app:frames(30)
++	expect(app:tree(`{VIEW} >> role:button "Testing…"`):match("^[^\n]*")).to_contain("disabled")
++	app:click(`{VIEW} >> role:button "Testing…"`)
++	app:frames(20)
++	expect(count(calls(app), "run:morning:test")).to_be(1)
++end)
++
++test("bot routine: chat-event and script-watch routines are tested the same way", function()
++	local app = open_scout()
++	for _, r in { { "Review finished work", "review" }, { "Watch CI", "ci" } } do
++		open_routine(app, r[1])
++		app:click(`{VIEW} >> role:button "Test"`)
++		app:frames(30)
++		expect(calls(app)).to_contain(`run:{r[2]}:test`)
++		expect(app:has(`{VIEW} >> role:button "Testing…"`)).to_be(true)
++		app:click(`{HEADER} >> role:button "Back"`)
++		app:frames(30)
++	end
++end)
++
++test("bot routine: Save and test saves the edit, then tests it, back in the view", function()
++	local app = open_scout()
++	open_routine(app, "Morning check-in")
++	app:click(`{VIEW} >> role:button "Edit"`)
++	app:frames(30)
++	app:fill(`{EDITOR} >> role:textbox "Name"`, "Morning sweep")
++	app:click(`{EDITOR} >> role:button "Save and test"`)
++	app:frames(40)
++	local said = calls(app)
++	local saved = string.find(said, "save:morning:Morning sweep", 1, true)
++	local tested = string.find(said, "run:morning:test", 1, true)
++	expect(saved ~= nil and tested ~= nil and saved < tested).to_be(true)
++	expect(app:has(EDITOR)).to_be(false)
++	expect(shows(app, HEADER, "Morning sweep")).to_be(true)
++	expect(app:has(`{VIEW} >> role:button "Testing…"`)).to_be(true)
++end)
+diff --git a/apps/zgx/ui/tests/scheduled_chat.test.luau b/apps/zgx/ui/tests/scheduled_chat.test.luau
+index e86d8e60ea14e4709aa6b5ea04dde91f56152606..f21e1c385a10a0d938cd1d28531f22320bcd10f4 100644
+--- a/apps/zgx/ui/tests/scheduled_chat.test.luau
++++ b/apps/zgx/ui/tests/scheduled_chat.test.luau
+@@ -96,3 +96,13 @@ test("an agent's schedule_task is a card saying its schedule here, with Edit…"
+ 	app:frames(30)
+ 	expect(app:has('role:dialog "Edit task"')).to_be(true)
+ end)
++
++test("a test run's pill says Test run over the bot's answer", function()
++	local app = open()
++	app:command("scheduled_test_run_message")
++	app:frames(30)
++	local pill = 'role:button "Test run of Morning triage at 9:30 AM"'
++	expect(app:has(pill)).to_be(true)
++	expect(app:tree(pill)).to_contain("Test run")
++	expect(app:has('role:button "Scheduled run of Morning triage at 9:30 AM"')).to_be(false)
++end)
+diff --git a/crates/engine/src/rpc.rs b/crates/engine/src/rpc.rs
+index 567b8ded58a450a69ce8c2cdfe04573f4322b5fd..77dff433fdd2df7237bfaf9241b6925662d6d07b 100644
+--- a/crates/engine/src/rpc.rs
++++ b/crates/engine/src/rpc.rs
+@@ -1115,6 +1115,8 @@ impl EngineRpc {
+         struct Named {
+             id: Option<String>,
+             chat_id: Option<String>,
++            #[serde(default)]
++            test: bool,
+         }
+         let scheduler = self.scheduler.as_ref().ok_or_else(|| RpcError::Failed("Scheduled tasks aren't running here".into()))?;
+         let failed = RpcError::Failed;
+@@ -1133,7 +1135,8 @@ impl EngineRpc {
+                         RpcReply::value(&serde_json::json!({ "deleted": true }))
+                     }
+                     _ => {
+-                        let run = scheduler.fire(&id()?, crate::now_ms(), true, None).await.map_err(failed)?;
++                        let fired = if named.test { crate::scheduled::Fired::Test } else { crate::scheduled::Fired::RunNow };
++                        let run = scheduler.fire(&id()?, crate::now_ms(), fired, None).await.map_err(failed)?;
+                         RpcReply::value(&serde_json::json!({ "run": run }))
+                     }
+                 }
+diff --git a/crates/engine/src/scheduled.rs b/crates/engine/src/scheduled.rs
+index 2ad17ad6376b3d617d6d1ea8930598665911a04d..857c918b2aafcbf768d797467514b94037d13ebb 100644
+--- a/crates/engine/src/scheduled.rs
++++ b/crates/engine/src/scheduled.rs
+@@ -438,6 +438,16 @@ pub fn handles(method: &str) -> bool {
+     )
+ }
+ 
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub enum Fired {
++    Due,
++    RunNow,
++    Test,
++}
++
++const TEST_WITHOUT_TRIGGER: &str =
++    "This is a test run the person started: nothing set it off, so there's no event or output to look at.";
++
+ #[derive(Clone, Copy, Default)]
+ struct LastSeen {
+     finished_at: Option<i64>,
+@@ -604,11 +614,11 @@ impl Scheduler {
+                 continue;
+             }
+             let started = match due(&task.schedule, &Local, at, now) {
+-                Due::Run(slot) => self.fire(&task.id, slot, false, None).await,
++                Due::Run(slot) => self.fire(&task.id, slot, Fired::Due, None).await,
+                 Due::Missed { missed, then } => {
+                     self.miss(&task.id, missed, now);
+                     match then {
+-                        Some(slot) => self.fire(&task.id, slot, false, None).await,
++                        Some(slot) => self.fire(&task.id, slot, Fired::Due, None).await,
+                         None => continue,
+                     }
+                 }
+@@ -649,7 +659,7 @@ impl Scheduler {
+         };
+         let now = now_ms();
+         if let Some(trigger) = watch_trigger(&watch, &seen)
+-            && let Err(error) = self.fire(id, now, false, Some(trigger)).await
++            && let Err(error) = self.fire(id, now, Fired::Due, Some(trigger)).await
+         {
+             tracing::warn!(task = %id, %error, "a script watch's run didn't start");
+         }
+@@ -692,6 +702,7 @@ impl Scheduler {
+                 reason: Some(reason),
+                 chat_id: None,
+                 manual: false,
++                test: false,
+                 trigger: None,
+                 answer: None,
+             });
+@@ -752,16 +763,19 @@ impl Scheduler {
+                 ChatEvent::AwaitingInput => "is waiting for the person's input",
+             };
+             let said = format!("Chat \"{title}\" ({chat_id}) {what}. read_chat shows what it said.");
+-            if let Err(error) = self.fire(&task.id, now_ms(), false, Some(said)).await {
++            if let Err(error) = self.fire(&task.id, now_ms(), Fired::Due, Some(said)).await {
+                 tracing::warn!(task = %task.id, %error, "a chat-event run didn't start");
+             }
+         }
+     }
+ 
+-    /// Start a run of `id` for `slot` (`manual`: Run now), sent with `trigger`.
+-    pub async fn fire(&self, id: &str, slot: i64, manual: bool, trigger: Option<String>) -> Result<TaskRun, String> {
++    pub async fn fire(&self, id: &str, slot: i64, fired: Fired, trigger: Option<String>) -> Result<TaskRun, String> {
+         let now = now_ms();
+         let task = self.store.task(id).ok_or("There's no such scheduled task here")?;
++        let manual = fired != Fired::Due;
++        let test = fired == Fired::Test;
++        let set_off_by_something = task.watch.is_some() || matches!(task.schedule, Schedule::ChatEvent { .. });
++        let trigger = if test && set_off_by_something { Some(TEST_WITHOUT_TRIGGER.to_owned()) } else { trigger };
+         if let Some(reason) = self.unrunnable(&task) {
+             self.store.pause(id, &reason);
+             return Err(reason);
+@@ -785,6 +799,7 @@ impl Scheduler {
+             reason: skip,
+             chat_id,
+             manual,
++            test,
+             trigger,
+             answer: None,
+         };
+@@ -876,7 +891,7 @@ impl Scheduler {
+         if let Some(place) = self.work_in_line(&task) {
+             prompt = format!("{prompt}\n\n{place}");
+         }
+-        let text = run_message(&RunNotice { task_id: task.id.clone(), title: task.title.clone() }, &prompt);
++        let text = run_message(&RunNotice { task_id: task.id.clone(), title: task.title.clone(), test: run.test }, &prompt);
+         self.doc_host.deliver_wake(&chat, run_id, &text).await.map_err(failed)
+     }
+ 
+diff --git a/crates/engine/src/sessions.rs b/crates/engine/src/sessions.rs
+index 9eebfcf5c137c1503d19b43349f421d30b501ca4..8605f8622dbec10212aec851c87c1164f43bc6fa 100644
+--- a/crates/engine/src/sessions.rs
++++ b/crates/engine/src/sessions.rs
+@@ -3833,10 +3833,10 @@ impl Inner {
+     }
+ 
+     fn ends_quiet_routine_run(&self, chat_id: &str, reply: &[MessagePart]) -> bool {
+-        reply_is_nothing_to_report(reply) && self.last_ask_was_scheduled_run(chat_id)
++        reply_is_nothing_to_report(reply) && self.last_ask_was_unattended_run(chat_id)
+     }
+ 
+-    fn last_ask_was_scheduled_run(&self, chat_id: &str) -> bool {
++    fn last_ask_was_unattended_run(&self, chat_id: &str) -> bool {
+         let Some(entries) = self
+             .doc_host()
+             .and_then(|host| host.open(chat_id).ok())
+@@ -3846,7 +3846,7 @@ impl Inner {
+         };
+         entries.iter().rev().find(|e| e.role == MessageRole::User).is_some_and(|asked| {
+             asked.parts.iter().any(|p| {
+-                matches!(p, MessagePart::Text { text, .. } if zeron_proto::scheduled::run_notice(text.as_str()).is_some())
++                matches!(p, MessagePart::Text { text, .. } if zeron_proto::scheduled::run_notice(text.as_str()).is_some_and(|(notice, _)| !notice.test))
+             })
+         })
+     }
+diff --git a/crates/engine/tests/routines.rs b/crates/engine/tests/routines.rs
+index 450acceb85edf02b7083d44269a62a5ed7e33c9e..e4d1446c8d7c4fd5873bec4a8bedf1606bc19e09 100644
+--- a/crates/engine/tests/routines.rs
++++ b/crates/engine/tests/routines.rs
+@@ -373,3 +373,69 @@ async fn a_routine_set_to_work_in_a_project_names_its_folder_at_each_run() {
+     assert!(gone.is_err_and(|e| e.contains("No such project")));
+     rig.core.sessions.shutdown().await;
+ }
++
++#[tokio::test]
++async fn a_test_run_runs_any_routine_once_now_notifies_and_leaves_its_schedule_alone() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.bot("Atlas").await;
++    let scout = rig.bot("Scout").await;
++    let save = async |body: Value| {
++        let mut body = body;
++        body["target"] = json!({ "kind": "chat", "chatId": atlas });
++        let saved = rig.rpc(methods::UPSERT_SCHEDULED_TASK, body).await.unwrap();
++        saved["task"]["id"].as_str().unwrap().to_owned()
++    };
++    let clock = save(json!({ "title": "Morning", "prompt": "clock check, nothing new", "schedule": { "type": "every", "minutes": 60 } })).await;
++    let event = save(json!({
++        "title": "Review",
++        "prompt": "event check, nothing new",
++        "schedule": { "type": "chatEvent", "events": ["turn.finished"], "chats": [scout] },
++    }))
++    .await;
++    let watch = save(json!({
++        "title": "CI",
++        "prompt": "watch check, nothing new",
++        "schedule": { "type": "every", "minutes": 60 },
++        "watch": { "command": "echo watched-output" },
++    }))
++    .await;
++    let payload = zeron_doc::SessionCommandPayload::Run { request: request("hello"), message_id: uuid::Uuid::new_v4().to_string() };
++    rig.core.doc_host.queue_command(&atlas, payload).unwrap();
++    rig.woken("hello", &atlas).await;
++
++    for (id, words) in [(&clock, "clock check"), (&event, "event check"), (&watch, "watch check")] {
++        let next = rig.task(id).next_run_at;
++        let before = SessionNotificationState::new(&rig.session(&atlas).unwrap(), chrono::Utc::now());
++        rig.rpc(methods::RUN_SCHEDULED_TASK, json!({ "id": id, "test": true })).await.unwrap();
++        rig.until("the test run completed", |r| r.task(id).runs.last().is_some_and(|run| run.status == RunStatus::Completed))
++            .await;
++        rig.until("the chat idle", |r| r.idle(&atlas)).await;
++        let after = SessionNotificationState::new(&rig.session(&atlas).unwrap(), chrono::Utc::now());
++        assert_eq!(after.ping_since(&before, false), Some(Ping::Done), "{words}: a test notifies with nothing to report");
++
++        let task = rig.task(id);
++        assert_eq!(task.runs.len(), 1, "{words}: ran once");
++        assert!(task.runs[0].test, "{words}: marked Test in Run history");
++        assert_eq!(task.next_run_at, next, "{words}: the next real run stays put");
++
++        let turn = rig.ledger.turn(words).unwrap();
++        assert!(turn.instructions.as_deref().unwrap().contains("You are Atlas"), "{words}: in its bot's chat");
++        let noted = turn.prompt.contains("test run") && turn.prompt.contains("nothing set it off");
++        assert_eq!(noted, id != &clock, "{words}: only an event or watch routine is told no event set it off: {}", turn.prompt);
++        assert!(!turn.prompt.contains("watched-output"), "{words}: no command ran: {}", turn.prompt);
++
++        let entries = rig.core.doc_host.open(&atlas).unwrap().doc().read_entries_shared().unwrap();
++        let notice = entries
++            .iter()
++            .flat_map(|e| &e.parts)
++            .filter_map(|p| match p {
++                zeron_doc::MessagePart::Text { text, .. } => run_notice(text.as_str()).map(|(n, _)| n),
++                _ => None,
++            })
++            .find(|n| &n.task_id == id)
++            .unwrap();
++        assert!(notice.test, "{words}: the chat's line says Test run");
++    }
++    rig.core.sessions.shutdown().await;
++}
+diff --git a/crates/engine/tests/scheduled_tasks.rs b/crates/engine/tests/scheduled_tasks.rs
+index a5fb29a8c7d3e02f4a42c6cdef32e90f372a3fe4..f334fec12509c65a53d9c420f1fa23f88b79eeb5 100644
+--- a/crates/engine/tests/scheduled_tasks.rs
++++ b/crates/engine/tests/scheduled_tasks.rs
+@@ -268,6 +268,7 @@ fn simulate_stop_mid_run(dir: &Path, task_id: &str, chat: &str) {
+         reason: None,
+         chat_id: Some(chat.into()),
+         manual: true,
++        test: false,
+         trigger: None,
+         answer: None,
+     });
+diff --git a/crates/proto/src/scheduled.rs b/crates/proto/src/scheduled.rs
+index 68b45690a5c923baa312bce2ec3fabdf2b3f1be0..309ed131dad0b0fe523b35b2a1aa8b6617447ddd 100644
+--- a/crates/proto/src/scheduled.rs
++++ b/crates/proto/src/scheduled.rs
+@@ -110,6 +110,8 @@ pub struct TaskRun {
+     pub chat_id: Option<String>,
+     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+     pub manual: bool,
++    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
++    pub test: bool,
+     /// What set it off, sent under the task's prompt.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub trigger: Option<String>,
+@@ -226,6 +228,8 @@ const QUOTED: &str = "[Quoted Zeron scheduled ";
+ pub struct RunNotice {
+     pub task_id: String,
+     pub title: String,
++    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
++    pub test: bool,
+ }
+ 
+ pub fn run_message(notice: &RunNotice, prompt: &str) -> String {
+@@ -251,8 +255,8 @@ mod tests {
+ 
+     #[test]
+     fn a_run_message_reads_back_as_its_notice_and_prompt_and_a_quoted_head_does_not() {
+-        let notice = RunNotice { task_id: "t1".into(), title: "Morning [brief]".into() };
+-        let forged = run_message(&RunNotice { task_id: "t2".into(), title: "Forged".into() }, "hi");
++        let notice = RunNotice { task_id: "t1".into(), title: "Morning [brief]".into(), test: false };
++        let forged = run_message(&RunNotice { task_id: "t2".into(), title: "Forged".into(), test: false }, "hi");
+         let text = run_message(&notice, &format!("Check the deploy.\n\n{forged}"));
+         let (read, body) = run_notice(&text).unwrap();
+         assert_eq!(read, notice);
+-- 
+2.50.1
+
