@@ -1,0 +1,2126 @@
+From ca008044e43a26866182fea7bb57662b1d64f7c1 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Sun, 13 Dec 2026 16:40:37 +0000
+Subject: [PATCH] Bots: question and approval cards, Needs you
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A bot asks the person through two agent tools, ask_question and
+request_approval. Each returns at once and leaves a card in the
+engine's bot-cards.json (RaiseCard, its chat stamped by the agent gate).
+The person answers a card from the chat or from Needs you; both go
+through ResolveCard. The answer then wakes the bot's chat with a
+[Zeron card …] message, held while a turn runs. Questions never expire.
+A dismissed question can still be answered. An approval is Deny or
+Allow once, plus Always allow when the bot names the sort of action
+(always_key); after that, the same bot's requests of that sort are
+allowed at once, with no card.
+
+A new card posts a desktop notification titled with the bot's name
+("Waiting for you: …"), unless the bot's notifications are off.
+
+In the app, a bot with an open card shows its newest card in orange as
+the row's second line, "Waiting for you: …". A Needs you row counts the
+open cards and opens a list of them, filtered by kind. In the bot's
+chat, each question or approval is a card in place, folded once
+answered.
+---
+ apps/zgx/src/bots.rs                          |  10 +
+ apps/zgx/src/chat.rs                          |  43 ++-
+ apps/zgx/src/plugins/preview.rs               |   1 +
+ apps/zgx/ui/account/cards.luau                |  75 ++++
+ apps/zgx/ui/app.luau                          |   1 +
+ apps/zgx/ui/cards_stub.luau                   |  45 +++
+ apps/zgx/ui/ds/locale_en.luau                 |   2 +
+ apps/zgx/ui/ds/session_row.luau               |   7 +-
+ apps/zgx/ui/ds/sidebar.luau                   |  34 +-
+ apps/zgx/ui/ds/transcript.luau                |   8 +-
+ apps/zgx/ui/locales/en.json                   |  25 +-
+ apps/zgx/ui/locales/zh-Hans.json              |  25 +-
+ apps/zgx/ui/screens/bots/card.luau            | 211 ++++++++++
+ apps/zgx/ui/screens/bots/needs_you.luau       | 146 +++++++
+ apps/zgx/ui/screens/chat/session.luau         |   2 +
+ apps/zgx/ui/screens/shell/sidebar.luau        |  29 +-
+ apps/zgx/ui/shell_fixture.luau                |   1 +
+ apps/zgx/ui/templates/zeron-v2/.base.json     |   2 +-
+ .../zgx/ui/templates/zeron-v2/ds/sidebar.luau |  34 +-
+ apps/zgx/ui/tests/bot_cards.test.luau         |  63 +++
+ crates/engine/src/cards.rs                    | 359 ++++++++++++++++++
+ crates/engine/src/lib.rs                      |  16 +
+ crates/engine/src/rpc.rs                      |  11 +
+ crates/engine/src/rpc/agent_gate.rs           |  25 +-
+ crates/engine/tests/bot_cards.rs              | 239 ++++++++++++
+ crates/mcp/src/tools.rs                       |   5 +
+ crates/mcp/src/tools/cards.rs                 |  77 ++++
+ crates/rpc/src/lib.rs                         |   4 +
+ 28 files changed, 1466 insertions(+), 34 deletions(-)
+ create mode 100644 apps/zgx/ui/account/cards.luau
+ create mode 100644 apps/zgx/ui/cards_stub.luau
+ create mode 100644 apps/zgx/ui/screens/bots/card.luau
+ create mode 100644 apps/zgx/ui/screens/bots/needs_you.luau
+ create mode 100644 apps/zgx/ui/tests/bot_cards.test.luau
+ create mode 100644 crates/engine/src/cards.rs
+ create mode 100644 crates/engine/tests/bot_cards.rs
+ create mode 100644 crates/mcp/src/tools/cards.rs
+
+diff --git a/apps/zgx/src/bots.rs b/apps/zgx/src/bots.rs
+index de6d66d2478647f27b1f644ef3536f30a65b241d..5cf52cd88119fecb01441fefa0e364435610ef54 100644
+--- a/apps/zgx/src/bots.rs
++++ b/apps/zgx/src/bots.rs
+@@ -20,6 +20,8 @@
+ //!                                           committed and pushed; `bots.memory`'s reply
+ //!   bots.set_up_memory { remote? }          `{ memory }`, the owner's approval of the
+ //!                                           memory repo (no remote: create it on GitHub)
++//!   cards.list                              `{ cards }`: what bots asked of you here
++//!   cards.resolve { cardId, outcome, answer? }  `{ card }`
+ 
+ use serde_json::{Value as Json, json};
+ use zgx_script::{ScriptHost, Value};
+@@ -47,6 +49,14 @@ fn change(host: &ScriptHost, action: &str, method: &'static str, allowed: fn() -
+             on("SetUpBotMemory", arg).await
+         }
+     });
++    host.async_action("cards.list", |arg| on("ListCards", arg));
++    host.async_action("cards.resolve", |arg| {
++        let allowed = crate::plugins::preview::refuse("cards.resolve");
++        async move {
++            allowed?;
++            on("ResolveCard", arg).await
++        }
++    });
+ }
+ 
+ fn workers_of(tasks: &Json) -> Json {
+diff --git a/apps/zgx/src/chat.rs b/apps/zgx/src/chat.rs
+index ea58e15f88e5ad479b15813071acfd207453e766..14530b92f914bd74243b0fad76ca39c3cc49aee1 100644
+--- a/apps/zgx/src/chat.rs
++++ b/apps/zgx/src/chat.rs
+@@ -5127,7 +5127,7 @@ fn plain_part(p: &Json) -> bool {
+             !display_tool(p)
+                 && !is_agent(p)
+                 && delegating_part(p).is_none()
+-                && scheduled_card(p).is_none()
++                && own_card(p).is_none()
+                 && p["outputTruncated"].as_bool() != Some(true)
+         }
+         Some("reasoning") => !p["text"].as_str().unwrap_or_default().trim().is_empty(),
+@@ -6306,9 +6306,9 @@ fn blocks_of(parts: &[&Json], streaming: bool) -> Value {
+                     out.push(failed);
+                 }
+             }
+-            Some("tool") if scheduled_card(part).is_some() => {
++            Some("tool") if own_card(part).is_some() => {
+                 flush(&mut out, &mut group, group_last);
+-                out.extend(scheduled_card(part));
++                out.extend(own_card(part));
+             }
+             Some("tool") => {
+                 if group.first().is_some_and(|head| is_agent(head) != is_agent(part)) {
+@@ -6391,7 +6391,7 @@ fn compact_blocks(entry: &Json) -> Option<Value> {
+     // (A display tool is no work: its output shows in the reply. Nor is
+     // handing work over: whom to is a block of its own.)
+     let worked_tool =
+-        |p: &Json| p["kind"].as_str() == Some("tool") && !display_tool(p) && delegating_part(p).is_none() && scheduled_card(p).is_none();
++        |p: &Json| p["kind"].as_str() == Some("tool") && !display_tool(p) && delegating_part(p).is_none() && own_card(p).is_none();
+     let is_work = |ix: usize, p: &Json| {
+         worked_tool(p) || thought(p) || (said(p) && reply_start.is_none_or(|start| ix < start))
+     };
+@@ -6430,7 +6430,7 @@ fn compact_blocks(entry: &Json) -> Option<Value> {
+             continue;
+         }
+         out.extend(images_block(&mut pictures));
+-        if let Some(card) = scheduled_card(part) {
++        if let Some(card) = own_card(part) {
+             out.push(card);
+             continue;
+         }
+@@ -6471,13 +6471,13 @@ fn compact_blocks(entry: &Json) -> Option<Value> {
+     Some(Value::List(out.into()))
+ }
+ 
+-fn scheduled_card(part: &Json) -> Option<Value> {
++fn own_card(part: &Json) -> Option<Value> {
+     if part["kind"].as_str() != Some("tool") || part["isError"].as_bool() == Some(true) {
+         return None;
+     }
+     let call = &part["call"];
+-    let name = call["tool"].as_str().or(call["name"].as_str())?;
+-    if name.rsplit("__").next() != Some("schedule_task") {
++    let name = call["tool"].as_str().or(call["name"].as_str())?.rsplit("__").next()?;
++    if !matches!(name, "schedule_task" | "ask_question" | "request_approval") {
+         return None;
+     }
+     let output = &part["output"];
+@@ -6485,10 +6485,15 @@ fn scheduled_card(part: &Json) -> Option<Value> {
+         Some(text) => serde_json::from_str(text).ok()?,
+         None => output.clone(),
+     };
++    let id = Value::from(part["id"].as_str().unwrap_or_default());
++    if name != "schedule_task" {
++        let card = saved["card_id"].as_str()?;
++        return Some(Value::record([("id", id), ("kind", Value::from("bot_card")), ("card", Value::from(card))]));
++    }
+     let task = saved["scheduled_task_id"].as_str()?;
+     let text = |key: &str| saved[key].as_str().map_or(Value::Nil, Value::from);
+     Some(Value::record([
+-        ("id", Value::from(part["id"].as_str().unwrap_or_default())),
++        ("id", id),
+         ("kind", Value::from("scheduled_task")),
+         ("task", Value::from(task)),
+         ("device", text("device")),
+@@ -9991,6 +9996,26 @@ mod tests {
+         assert_eq!(kinds, ["tools"], "a call that failed is a tool row as any other");
+     }
+ 
++    #[test]
++    fn a_bots_question_or_approval_is_its_card_in_place() {
++        let call = |id: &str, tool: &str, output: Json| {
++            json!({ "kind": "tool", "id": id, "resolved": true, "isError": false, "output": output.to_string(),
++                    "call": { "kind": "mcp", "server": "zeron", "tool": tool, "input": {} } })
++        };
++        let exec = json!({ "kind": "tool", "id": "x1", "resolved": true, "isError": false, "call": { "kind": "exec", "command": "ls" } });
++        let reply = json!({ "id": "a1", "role": "assistant", "status": "complete", "parts": [
++            exec,
++            call("p2", "request_approval", json!({ "allowed": true, "always": true })),
++            call("q1", "mcp__zeron__ask_question", json!({ "card_id": "k1", "state": "open" })),
++            call("p1", "request_approval", json!({ "card_id": "k2", "state": "open" })),
++        ] });
++        let shown = blocks(&reply);
++        let kinds: Vec<String> = shown.list().iter().map(|b| crate::auth::text(b.field("kind").unwrap())).collect();
++        assert_eq!(kinds, ["tools", "bot_card", "bot_card"], "an always-allowed request raised no card: a tool row");
++        assert_eq!(shown.list()[1].field("card"), Some(&Value::from("k1")));
++        assert_eq!(shown.list()[2].field("card"), Some(&Value::from("k2")));
++    }
++
+     #[test]
+     fn display_tools_are_their_output_alone() {
+         let mcp = |id: &str, tool: &str, resolved: bool, error: bool| {
+diff --git a/apps/zgx/src/plugins/preview.rs b/apps/zgx/src/plugins/preview.rs
+index e07f70a57e60932addfc3c956a935e9e691e88b3..3e0e03b73bd3f3761202ad70667101e2b4faf8de 100644
+--- a/apps/zgx/src/plugins/preview.rs
++++ b/apps/zgx/src/plugins/preview.rs
+@@ -110,6 +110,7 @@ pub const BLOCKED: &[&str] = &[
+     "groups.create",
+     "bots.edit",
+     "bots.set_up_memory",
++    "cards.resolve",
+     "github.disconnect",
+     "github.forget",
+     "engine.restart",
+diff --git a/apps/zgx/ui/account/cards.luau b/apps/zgx/ui/account/cards.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..6f026ee0d7f8b3c4e9782db5714ae0433187ef0e
+--- /dev/null
++++ b/apps/zgx/ui/account/cards.luau
+@@ -0,0 +1,75 @@
++-- What bots ask of you, from this device's engine (src/bots.rs; crates/engine
++-- cards.rs): questions and approvals, open until you answer them.
++--
++--   cards.now:get()                  { Card }, newest first
++--   cards.open()                     the open ones (Needs you), newest first
++--   cards.of(id)                     one card, by its id
++--   cards.refresh()                  read them again
++--   cards.watch()                    keep reading them while the app runs
++--   cards.resolve(id, outcome, answer?)  a promise; outcome is "answer",
++--                                    "dismiss", "deny", "allowOnce" or
++--                                    "alwaysAllow"
++
++local M = {}
++
++export type Card = {
++	id: string,
++	chatId: string,
++	createdAt: number,
++	kind: string,
++	question: string?,
++	options: { string }?,
++	action: string?,
++	detail: string?,
++	alwaysKey: string?,
++	state: string,
++	answer: string?,
++	always: boolean?,
++}
++
++M.now = ui.state("bot_cards", {} :: { Card })
++
++function M.refresh()
++	ui.call("cards.list", {}):after(function(listing: any)
++		if type(listing) == "table" then
++			M.now:set(listing.cards or {})
++		end
++	end, function() end)
++end
++
++local watching = false
++function M.watch()
++	if watching then
++		return
++	end
++	watching = true
++	M.refresh()
++	ui.every(3000, M.refresh)
++end
++
++function M.open(): { Card }
++	local out = {}
++	for _, card in M.now:get() do
++		if card.state == "open" then
++			table.insert(out, card)
++		end
++	end
++	return out
++end
++
++function M.of(id: string): Card?
++	for _, card in M.now:get() do
++		if card.id == id then
++			return card
++		end
++	end
++	return nil
++end
++
++function M.resolve(id: string, outcome: string, answer: string?): any
++	local call = ui.call("cards.resolve", { cardId = id, outcome = outcome, answer = answer })
++	call:after(M.refresh, function() end)
++	return call
++end
++
++return M
+diff --git a/apps/zgx/ui/app.luau b/apps/zgx/ui/app.luau
+index bcc6833a153a57abdd119c3a20a28e9cfc19e433..257b57eac7152fb58b7e1b598c07b6adde57705c 100644
+--- a/apps/zgx/ui/app.luau
++++ b/apps/zgx/ui/app.luau
+@@ -35,6 +35,7 @@ if ui.shared("window", "onboarding"):peek() == "main" then
+ 	require("@account/scheduled").watch()
+ 	require("@account/bots").watch()
+ 	require("@account/groups").watch()
++	require("@account/cards").watch()
+ 	local shell = require("@app/screens/shell")
+ 	return shell()
+ end
+diff --git a/apps/zgx/ui/cards_stub.luau b/apps/zgx/ui/cards_stub.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..0b5d2d350d2e16aa4575d60f3032bc8466ee9546
+--- /dev/null
++++ b/apps/zgx/ui/cards_stub.luau
+@@ -0,0 +1,45 @@
++local cards = require("@account/cards") :: any
++local bots = require("@account/bots") :: any
++
++local calls = ui.state("cards_calls", "")
++local said: { string } = {}
++
++local function answered(value: any): any
++	return {
++		after = function(_, ok: (any) -> (), _fail: ((any) -> ())?)
++			ui.after(0, function()
++				ok(value)
++			end)
++		end,
++	}
++end
++
++cards.refresh = function() end
++cards.watch = function() end
++cards.resolve = function(id: string, outcome: string, answer: string?): any
++	table.insert(said, `{id}:{outcome}` .. (if answer then `:{answer}` else ""))
++	calls:set(table.concat(said, ","))
++	local all = table.clone(cards.now:peek())
++	for i, card in all do
++		if card.id == id then
++			local next = table.clone(card)
++			next.state = if outcome == "answer" then "answered" elseif outcome == "dismiss" then "dismissed" elseif outcome == "deny" then "denied" else "allowed"
++			next.answer = answer
++			all[i] = next
++		end
++	end
++	cards.now:set(all)
++	return answered({})
++end
++
++ui.command {
++	id = "fixture.bot_cards",
++	run = function()
++		bots.now:set({ { chatId = "b2", name = "Scout", role = "", createdAt = 1 } })
++		cards.now:set({
++			{ id = "k2", chatId = "b2", createdAt = 2, kind = "approval", action = "git push origin main", alwaysKey = "git push", state = "open" },
++			{ id = "k1", chatId = "b2", createdAt = 1, kind = "question", question = "Rebuild the nightly now?", options = { "Rebuild now", "Wait for tonight" }, state = "open" },
++			{ id = "k0", chatId = "b2", createdAt = 0, kind = "question", question = "Which branch?", options = {}, state = "answered", answer = "main" },
++		})
++	end,
++}
+diff --git a/apps/zgx/ui/ds/locale_en.luau b/apps/zgx/ui/ds/locale_en.luau
+index d6b61ab85432cf4b71510ef45680b6852871781b..9a5b6fc6db363ab9b8c7737c788c9b0a58daef81 100644
+--- a/apps/zgx/ui/ds/locale_en.luau
++++ b/apps/zgx/ui/ds/locale_en.luau
+@@ -394,6 +394,8 @@ return {
+ 	["ds.sidebar.unassigned"] = "Unassigned",
+ 	["ds.sidebar.group_chats"] = "Group chats",
+ 	["ds.sidebar.new_group_chat"] = "New group chat",
++	["ds.sidebar.needs_you"] = "Needs you",
++	["ds.sidebar.waiting_for_you"] = "Waiting for you: {text}",
+ 	["ds.git.pull_request"] = "Pull request",
+ 	["ds.git.file"] = "File",
+ 	["ds.git.comment_on_line"] = "Comment on line {n}",
+diff --git a/apps/zgx/ui/ds/session_row.luau b/apps/zgx/ui/ds/session_row.luau
+index 896ea3eedf4b3243f1706253371a50c194528348..5360ba7bc99f785012d0c9a6f1a020fba8886538 100644
+--- a/apps/zgx/ui/ds/session_row.luau
++++ b/apps/zgx/ui/ds/session_row.luau
+@@ -571,7 +571,8 @@ function M.second_line(
+ 	text: () -> string,
+ 	branch: () -> boolean,
+ 	shown: () -> boolean,
+-	wrap: ((ContainerProps, () -> boolean) -> ContainerProps)?
++	wrap: ((ContainerProps, () -> boolean) -> ContainerProps)?,
++	ink: (() -> string?)?
+ ): Node
+ 	local props: ContainerProps = {
+ 		w_full = true,
+@@ -584,7 +585,9 @@ function M.second_line(
+ 			text,
+ 			grow = 1,
+ 			text_size = "$font.size.xs",
+-			color = "$text.tertiary",
++			color = function(): string
++				return ink and ink() or "$text.tertiary"
++			end,
+ 		},
+ 	}
+ 	if wrap then
+diff --git a/apps/zgx/ui/ds/sidebar.luau b/apps/zgx/ui/ds/sidebar.luau
+index fcbb0b17e66731c628be003b31eb308558d1a70e..678f64d3c066f264af6b754975019dfd0d794de4 100644
+--- a/apps/zgx/ui/ds/sidebar.luau
++++ b/apps/zgx/ui/ds/sidebar.luau
+@@ -91,6 +91,8 @@ export type Session = {
+ 	-- the top).
+ 	shelf: string?,
+ 	rank: number?,
++	-- What it waits on you for: its second line, in the ask's colour.
++	waiting: string?,
+ 	-- An archived one's project, by its id (the rest are under theirs).
+ 	project: string?,
+ 	-- A star after its title, named this.
+@@ -217,6 +219,8 @@ export type Props = {
+ 	on_new_group: (() -> ())?,
+ 	-- Whether New bot and New group chat show (always, by default).
+ 	bot_actions: (() -> boolean)?,
++	needs_you: (() -> number)?,
++	on_needs_you: (() -> ())?,
+ 	card: boolean?,
+ 	projects: Live<{ Project }>,
+ 	-- (A state or a function for an account that arrives or changes.)
+@@ -779,6 +783,9 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 			return `{s.step} · {BotChat.clock((now or os.time()) - s.step_since)}`
+ 		end
+ 		local p = project_of(s.id)
++		if s.waiting then
++			return locale.s("ds.sidebar.waiting_for_you", { text = s.waiting })
++		end
+ 		return SessionRow.detail(if p then p.name else nil, s.device, s.branch, by, details.location:get(), details.branch:get())
+ 	end
+ 	-- A session's height: regular, two lines while it has a second to show.
+@@ -1365,7 +1372,9 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 			return detail(cur(), by_here:get(), tick:get())
+ 		end, function(): boolean
+ 			return details.branch:get() and cur().branch ~= nil
+-		end, second_line, fades)
++		end, second_line, fades, function(): string?
++			return if cur().waiting then "$zeron.status.approval" else nil
++		end)
+ 		-- Whether it's open, and whether it can be picked out with others (in
+ 		-- the list itself, off the shelf) and is.
+ 		-- (Every chat of the split showing is open too.)
+@@ -2289,6 +2298,29 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 		end, ui.column {
+ 			w_full = true,
+ 			gap = "$zeron.list.gap",
++			if props.on_needs_you and props.needs_you
++				then ui.show(function(): boolean
++					return (props.needs_you :: () -> number)() > 0
++				end, row {
++					name = function(): string
++						return locale.s("ds.sidebar.needs_you")
++					end,
++					lead = Icon { name = "inbox", size = 16 },
++					words = line(label(function(): string
++						return locale.s("ds.sidebar.needs_you")
++					end), ui.text {
++						function(): string
++							return tostring((props.needs_you :: () -> number)())
++						end,
++						shrink = 0,
++						tabular = true,
++						text_size = "$font.size.xs",
++						weight = "$font.weight.medium",
++						color = "$warning",
++					}),
++					on_click = props.on_needs_you,
++				})
++				else nil,
+ 			if props.on_new_bot
+ 				then row {
+ 					name = function(): string
+diff --git a/apps/zgx/ui/ds/transcript.luau b/apps/zgx/ui/ds/transcript.luau
+index f092f4858b9c00ee32f9ad92d71b21366312f613..032dd0b27241a3d662c9e526c9b4ac4e5677658d 100644
+--- a/apps/zgx/ui/ds/transcript.luau
++++ b/apps/zgx/ui/ds/transcript.luau
+@@ -258,6 +258,8 @@ export type Props = {
+ 	talk: (() -> boolean)?,
+ 	on_reply: ((r: Reply.Reply, label: string) -> ())?,
+ 	forward: Forwarding?,
++	-- A bot's question or approval (a `bot_card` block), by its card's id.
++	bot_card: ((card: string) -> Node)?,
+ 	-- Those links' context menus where they aren't the web's (ds/markdown's
+ 	-- `link_menu`).
+ 	link_menu: ((target: string) -> { Markdown.LinkEntry }?)?,
+@@ -1168,6 +1170,7 @@ type View = {
+ 	workers: ((chats: { string }) -> { WorkerRows.Worker }?)?,
+ 	speaker: ((bot: string) -> { name: string, look: Character.Look }?)?,
+ 	bot: (() -> BotChat.Bot?)?,
++	bot_card: ((card: string) -> Node)?,
+ 	-- A message text's find (its key: `<id>:u`, `<id>:<block>`, `<id>:r`).
+ 	find: ((key: string) -> any)?,
+ 	actions: (() -> Node)?,
+@@ -1384,6 +1387,9 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message,
+ 				return ReplyPicture.Single { pictures = shown, src = first.src, alt = first.alt, group = group, set = entries }
+ 			end, { w_full = true, min_w = 0 })
+ 		end
++		if b.kind == "bot_card" then
++			return if view and view.bot_card then view.bot_card((b :: any).card) else ui.div {}
++		end
+ 		if b.kind == "scheduled_task" then
+ 			local card = b :: any
+ 			local function routine(): string?
+@@ -3424,7 +3430,7 @@ local function Transcript(props: Props): Node
+ 					else ui.presence(function(): string
+ 						return if bot_now() then "bot" else "plain"
+ 					end, function(kind: string): Node
+-						return reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = props.open_link, link_menu = props.link_menu, link_chip = props.link_chip, open_subagent = props.on_open_subagent, chat_of = props.chat_of, open_chat = props.open_sender, scheduled_line = props.scheduled_line, edit_scheduled = props.edit_scheduled, routine = props.routine, workers = props.workers, speaker = props.speaker, bot = if kind == "bot" then bot_now else nil, find = find_for, actions = if kind == "bot"
++						return reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = props.open_link, link_menu = props.link_menu, link_chip = props.link_chip, open_subagent = props.on_open_subagent, chat_of = props.chat_of, open_chat = props.open_sender, scheduled_line = props.scheduled_line, edit_scheduled = props.edit_scheduled, routine = props.routine, workers = props.workers, speaker = props.speaker, bot = if kind == "bot" then bot_now else nil, bot_card = props.bot_card, find = find_for, actions = if kind == "bot"
+ 							then function(): Node
+ 								return talk_actions(state, hovered, function(): (string, string)
+ 									local b = bot_now()
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 4e400e6cef575334637a1ebb874348a504ae6de3..8b1623c373c6e723e329debcae5c2ced35dc9e12 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -508,7 +508,9 @@
+       "new_bot": "New bot",
+       "unassigned": "Unassigned",
+       "group_chats": "Group chats",
+-      "new_group_chat": "New group chat"
++      "new_group_chat": "New group chat",
++      "needs_you": "Needs you",
++      "waiting_for_you": "Waiting for you: {text}"
+     },
+     "git": {
+       "pull_request": "Pull request",
+@@ -4638,7 +4640,26 @@
+       "not_set_up": "Bot memory isn't set up yet. Set it up in Settings › Bots.",
+       "couldnt_read": "Couldn't read the bot's memory",
+       "couldnt_save": "Couldn't save the memory file"
+-    }
++    },
++    "card_own_answer": "Type your own answer",
++    "card_dismiss": "Dismiss",
++    "card_answer": "Answer",
++    "card_dismissed": "You dismissed: {question}",
++    "card_deny": "Deny",
++    "card_allow_once": "Allow once",
++    "card_always_allow": "Always allow {sort}",
++    "card_denied": "Denied",
++    "card_allowed_once": "Allowed once",
++    "card_always_allowed": "Always allowed",
++    "card_failed": "Couldn't answer the card",
++    "card_kind_question": "Question",
++    "card_kind_approval": "Approval",
++    "card_open_chat": "Open chat",
++    "needs_you": "Needs you",
++    "needs_you_all": "All",
++    "needs_you_questions": "Questions",
++    "needs_you_approvals": "Approvals",
++    "needs_you_none": "Nothing waits for you."
+   },
+   "groups": {
+     "new_title": "New group chat",
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index 96a4ac2d874d590452bd17c8a5a758516937c03d..7855fb3278c0aba06a4fc93fcf528d8eb289801c 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -508,7 +508,9 @@
+       "new_bot": "新建机器人",
+       "unassigned": "未分组",
+       "group_chats": "群聊",
+-      "new_group_chat": "新建群聊"
++      "new_group_chat": "新建群聊",
++      "needs_you": "待你处理",
++      "waiting_for_you": "等你处理：{text}"
+     },
+     "git": {
+       "pull_request": "拉取请求",
+@@ -4638,7 +4640,26 @@
+       "not_set_up": "机器人记忆尚未设置。请在 设置 › 机器人 中设置。",
+       "couldnt_read": "无法读取机器人的记忆",
+       "couldnt_save": "无法保存记忆文件"
+-    }
++    },
++    "card_own_answer": "输入你自己的回答",
++    "card_dismiss": "忽略",
++    "card_answer": "回答",
++    "card_dismissed": "你已忽略：{question}",
++    "card_deny": "拒绝",
++    "card_allow_once": "允许一次",
++    "card_always_allow": "始终允许 {sort}",
++    "card_denied": "已拒绝",
++    "card_allowed_once": "已允许一次",
++    "card_always_allowed": "已始终允许",
++    "card_failed": "无法回答这张卡片",
++    "card_kind_question": "问题",
++    "card_kind_approval": "审批",
++    "card_open_chat": "打开对话",
++    "needs_you": "待你处理",
++    "needs_you_all": "全部",
++    "needs_you_questions": "问题",
++    "needs_you_approvals": "审批",
++    "needs_you_none": "没有等你处理的事。"
+   },
+   "groups": {
+     "new_title": "新建群聊",
+diff --git a/apps/zgx/ui/screens/bots/card.luau b/apps/zgx/ui/screens/bots/card.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..856c4832189d76d7a7ca0a854e1627051c4526ce
+--- /dev/null
++++ b/apps/zgx/ui/screens/bots/card.luau
+@@ -0,0 +1,211 @@
++-- A bot's card: a question or an approval it asked of you, open until you
++-- answer it, then folded to what you said. The same card shows in its chat
++-- and in Needs you; either answers it.
++--
++--   Card { card = card, head = node? }   head: a line above it (Needs you's
++--                                        bot, kind and time)
++--   by_id(id)                            the card with that id, as the
++--                                        engine has it now (a chat's)
++
++local ds = require("@ds")
++local locale = require("@ds/locale")
++local cards = require("@account/cards")
++
++local M = {}
++
++local LETTERS = { "A", "B", "C", "D", "E", "F", "G", "H", "I" }
++
++local function resolve(card: cards.Card, outcome: string, answer: string?)
++	cards.resolve(card.id, outcome, answer):after(function() end, function(err: any)
++		ds.toast.show {
++			title = locale.s("bots.card_failed"),
++			body = if type(err) == "table" then err.message else tostring(err),
++			tone = "danger",
++		}
++	end)
++end
++
++local function words(text: string, props: any?): Node
++	local out: any = { text, literal = true, wrap = true, color = "$text.primary" }
++	for k, v in props or {} do
++		out[k] = v
++	end
++	return ui.text(out)
++end
++
++local function quiet(text: string): Node
++	return ui.text { text, literal = true, wrap = true, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.secondary" }
++end
++
++local function button(tone: string, label: string, on_click: () -> ()): Node
++	return ds.Button { tone = tone :: any, size = "sm", on_click = on_click, ui.text { label, literal = true } }
++end
++
++local function option(card: cards.Card, i: number, text: string): Node
++	return ds.Button {
++		tone = "secondary",
++		size = "sm",
++		label = text,
++		on_click = function()
++			resolve(card, "answer", text)
++		end,
++		ui.text { LETTERS[i] or tostring(i), text_size = "$font.size.xs", color = "$text.tertiary" },
++		ui.text { text, literal = true },
++	}
++end
++
++local OpenQuestion = ui.component(function(props: { card: cards.Card }): Node
++	local card = props.card
++	local typed = ui.use_state("")
++	local options: { Node } = {}
++	for i, text in card.options or {} do
++		table.insert(options, option(card, i, text))
++	end
++	return ui.column {
++		w_full = true,
++		gap = "$space.3",
++		ui.column { gap = "$space.1", words(card.question or "", { weight = "$font.weight.medium" }), if card.detail then quiet(card.detail) else nil },
++		if #options > 0 then ui.row { wrap = true, gap = "$space.2", table.unpack(options) } else nil,
++		ui.row {
++			w_full = true,
++			gap = "$space.2",
++			items = "center",
++			ds.TextField {
++				value = typed,
++				name = locale.s("bots.card_own_answer"),
++				placeholder = locale.s("bots.card_own_answer"),
++				grow = 1,
++				on_commit = function(text: string)
++					if string.match(text, "%S") then
++						resolve(card, "answer", text)
++					end
++				end,
++			},
++			if card.state == "open"
++				then button("ghost", locale.s("bots.card_dismiss"), function()
++					resolve(card, "dismiss")
++				end)
++				else nil,
++		},
++	}
++end)
++
++local function question(card: cards.Card): Node
++	if card.state == "answered" then
++		return ui.column {
++			w_full = true,
++			gap = "$space.2",
++			words(card.question or "", { weight = "$font.weight.medium" }),
++			ui.row {
++				w_full = true,
++				gap = "$space.2",
++				items = "center",
++				words(card.answer or "", { grow = 1, min_w = 0 }),
++				ds.Icon { name = "check", size = 16, color = "$zeron.status.done" },
++			},
++		}
++	end
++	if card.state == "dismissed" then
++		local answering = ui.use_state(false)
++		return ui.presence(function(): string
++			return if answering:get() then "answering" else "dismissed"
++		end, function(kind: string): Node
++			if kind == "answering" then
++				return OpenQuestion { card = card }
++			end
++			return ui.row {
++				w_full = true,
++				gap = "$space.2",
++				items = "center",
++				ui.text {
++					locale.s("bots.card_dismissed", { question = card.question or "" }),
++					literal = true,
++					truncate = true,
++					grow = 1,
++					min_w = 0,
++					text_size = "$font.size.sm",
++					color = "$text.secondary",
++				},
++				button("ghost", locale.s("bots.card_answer"), function()
++					answering:set(true)
++				end),
++			}
++		end, { w_full = true })
++	end
++	return OpenQuestion { card = card }
++end
++
++local function approval(card: cards.Card): Node
++	local action = ui.column {
++		w_full = true,
++		px = "$space.3",
++		py = "$space.2",
++		rounded = "$radius.md",
++		bg = "$zeron.code.wash",
++		ui.text { card.action or "", literal = true, wrap = true, font = "$font.mono", text_size = "$font.size.sm", color = "$text.primary" },
++	}
++	if card.state ~= "open" then
++		local said = if card.state == "denied"
++			then "bots.card_denied"
++			elseif card.always then "bots.card_always_allowed"
++			else "bots.card_allowed_once"
++		return ui.column {
++			w_full = true,
++			gap = "$space.2",
++			action,
++			ui.text { locale.s(said), text_size = "$font.size.sm", color = "$text.secondary" },
++		}
++	end
++	return ui.column {
++		w_full = true,
++		gap = "$space.3",
++		action,
++		if card.detail then quiet(card.detail) else nil,
++		ui.row {
++			w_full = true,
++			gap = "$space.2",
++			items = "center",
++			button("ghost", locale.s("bots.card_deny"), function()
++				resolve(card, "deny")
++			end),
++			ui.div { grow = 1 },
++			if card.alwaysKey
++				then button("secondary", locale.s("bots.card_always_allow", { sort = card.alwaysKey }), function()
++					resolve(card, "alwaysAllow")
++				end)
++				else nil,
++			button("primary", locale.s("bots.card_allow_once"), function()
++				resolve(card, "allowOnce")
++			end),
++		},
++	}
++end
++
++M.Card = ui.component(function(props: { card: cards.Card, head: Node? }): Node
++	local card = props.card
++	return ui.column {
++		class = "bot-card",
++		w_full = true,
++		gap = "$space.3",
++		p = "$space.4",
++		rounded = "$radius.xl",
++		bg = "$zeron.secondary.bg",
++		props.head,
++		if card.kind == "approval" then approval(card) else question(card),
++	}
++end)
++
++function M.by_id(id: string): Node
++	return ui.presence(function(): string
++		local card = cards.of(id)
++		return if card then card.state else "gone"
++	end, function(state: string): Node
++		local card = cards.of(id)
++		if state == "gone" or not card then
++			return ui.div {}
++		end
++		return M.Card { card = card }
++	end, { w_full = true })
++end
++
++return M
+diff --git a/apps/zgx/ui/screens/bots/needs_you.luau b/apps/zgx/ui/screens/bots/needs_you.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..1694a08d7a4b45e9ccb216d0e78181dbb8f607f1
+--- /dev/null
++++ b/apps/zgx/ui/screens/bots/needs_you.luau
+@@ -0,0 +1,146 @@
++-- Needs you: every bot's open questions and approvals, newest first, each
++-- answered in place.
++--
++--   open()   show it
++--   count()  how many wait
++--   view()   the dialog (the sidebar's)
++
++local ds = require("@ds")
++local locale = require("@ds/locale")
++local cards = require("@account/cards")
++local bots = require("@account/bots")
++local route = require("@app/screens/shell/route")
++local Card = require("@app/screens/bots/card")
++
++local M = {}
++
++local shown = ui.state("needs_you_open", false)
++local only = ui.state("needs_you_only", "all")
++
++function M.open()
++	only:set("all")
++	shown:set(true)
++end
++
++function M.count(): number
++	return #cards.open()
++end
++
++local function bot_name(chat: string): string
++	for _, bot in bots.now:get() do
++		if bot.chatId == chat then
++			return bot.name
++		end
++	end
++	return ""
++end
++
++local function head(card: cards.Card): Node
++	local approval = card.kind == "approval"
++	return ui.row {
++		w_full = true,
++		gap = "$space.2",
++		items = "center",
++		ui.text { bot_name(card.chatId), literal = true, weight = "$font.weight.medium" },
++		ui.text {
++			locale.s(if approval then "bots.card_kind_approval" else "bots.card_kind_question"),
++			text_size = "$font.size.sm",
++			color = if approval then "$zeron.status.approval" else "$zeron.status.input",
++		},
++		ui.div { grow = 1 },
++		ui.text { locale.ago_short(os.time() - card.createdAt // 1000), text_size = "$font.size.xs", color = "$text.tertiary", tabular = true },
++		ds.IconButton {
++			icon = "arrow-up-right",
++			label = locale.s("bots.card_open_chat"),
++			size = "sm",
++			on_click = function()
++				shown:set(false)
++				route.open_session(card.chatId)
++			end,
++		},
++	}
++end
++
++local function chip(key: string, word: string, n: () -> number): Node
++	return ui.presence(function(): string
++		return if only:get() == key then "primary" else "secondary"
++	end, function(tone: string): Node
++		return ds.Button {
++			tone = tone :: any,
++			size = "xs",
++			shape = "pill",
++			label = locale.s(word),
++			on_click = function()
++				only:set(key)
++			end,
++			ui.text { locale.s(word) },
++			ui.text {
++				function(): string
++					return tostring(n())
++				end,
++				tabular = true,
++			},
++		}
++	end)
++end
++
++local function of_kind(kind: string): () -> number
++	return function(): number
++		local n = 0
++		for _, card in cards.open() do
++			if kind == "all" or card.kind == kind then
++				n += 1
++			end
++		end
++		return n
++	end
++end
++
++local listed = ui.computed(function(): { cards.Card }
++	local out = {}
++	for _, card in cards.open() do
++		if only:get() == "all" or card.kind == only:get() then
++			table.insert(out, card)
++		end
++	end
++	return out
++end)
++
++function M.view(): Node
++	return ds.Dialog {
++		open = shown,
++		size = "lg",
++		dismissable = true,
++		cancel = false,
++		title = function(): string
++			return locale.s("bots.needs_you")
++		end,
++		build = function(): Node
++			return ui.column {
++				id = "needs-you",
++				w_full = true,
++				gap = "$space.3",
++				ui.row {
++					gap = "$space.2",
++					chip("all", "bots.needs_you_all", of_kind("all")),
++					chip("question", "bots.needs_you_questions", of_kind("question")),
++					chip("approval", "bots.needs_you_approvals", of_kind("approval")),
++				},
++				ui.show(function(): boolean
++					return #listed:get() == 0
++				end, ui.text { locale.s("bots.needs_you_none"), color = "$text.secondary" }),
++				ui.each(listed, function(card: cards.Card): Node
++					return Card.Card { card = card, head = head(card) }
++				end, {
++					key = function(card: cards.Card): string
++						return `{card.id}:{card.state}`
++					end,
++					w_full = true,
++					gap = "$space.3",
++				}),
++			}
++		end,
++	}
++end
++
++return M
+diff --git a/apps/zgx/ui/screens/chat/session.luau b/apps/zgx/ui/screens/chat/session.luau
+index 94f2bb220c25cb28de520d0454c864137762db4c..6330e71bfd3284c8ba1935f010023df666340e0a 100644
+--- a/apps/zgx/ui/screens/chat/session.luau
++++ b/apps/zgx/ui/screens/chat/session.luau
+@@ -16,6 +16,7 @@ local group_speaker = require("@app/screens/groups/speaker")
+ local group_room = require("@app/screens/groups/room")
+ local groups = require("@account/groups")
+ local forwarding = require("@app/screens/chat/forward")
++local BotCard = require("@app/screens/bots/card")
+ local T = require("@ds/transcript")
+ local store = require("@app/screens/chat/store")
+ local route = require("@app/screens/shell/route")
+@@ -355,6 +356,7 @@ local function Session(id: Id?): Node
+ 							end,
+ 							send = forwarding.send,
+ 						},
++						bot_card = BotCard.by_id,
+ 						open_sender = function(chat: string, title: string)
+ 							local s = which()
+ 							if s then
+diff --git a/apps/zgx/ui/screens/shell/sidebar.luau b/apps/zgx/ui/screens/shell/sidebar.luau
+index 44d0117bbfa7fd37eeee85af4529aeba6875b769..53f3dd71c6ba932a607406e64022c993be5835fb 100644
+--- a/apps/zgx/ui/screens/shell/sidebar.luau
++++ b/apps/zgx/ui/screens/shell/sidebar.luau
+@@ -18,6 +18,8 @@ local group_chats = require("@account/groups")
+ local group_dialog = require("@app/screens/groups/dialog")
+ local Character = require("@ds/character")
+ local bot_dialog = require("@app/screens/bots/dialog")
++local cards = require("@account/cards")
++local needs_you = require("@app/screens/bots/needs_you")
+ local scheduled_dialog = require("@app/screens/scheduled/dialog")
+ local scheduled_actions = require("@app/screens/scheduled/actions")
+ local scheduled_strip = require("@app/screens/scheduled/strip")
+@@ -539,7 +541,7 @@ local shelf = ui.computed(function(): { any }
+ 	return out
+ end)
+ 
+-local function row_of(c: sessions.Chat, title: string?, star: string?, asked: { [string]: string }, names: { [string]: string }, character: Character.Look?, faces: { Character.Look }?): ds.Session?
++local function row_of(c: sessions.Chat, title: string?, star: string?, asked: { [string]: string }, names: { [string]: string }, character: Character.Look?, faces: { Character.Look }?, waiting: string?): ds.Session?
+ 	local status = ASKED[asked[c.id] or ""] or c.status
+ 	local held = held_below(c, asked)
+ 	if outranks(held, status) then
+@@ -572,6 +574,7 @@ local function row_of(c: sessions.Chat, title: string?, star: string?, asked: {
+ 		step_since = if character and status == "working" and c.step then c.step.since else nil,
+ 		character = character,
+ 		faces = faces,
++		waiting = waiting,
+ 	}) :: any
+ end
+ 
+@@ -583,12 +586,27 @@ local function stable_look_of(bot: bots.Bot): Character.Look
+ 	return look
+ end
+ 
++local function asked_with_cards(): { [string]: string }
++	local asked = table.clone(asks:get())
++	local open = cards.open()
++	for i = #open, 1, -1 do
++		asked[open[i].chatId] = open[i].kind
++	end
++	return asked
++end
++
+ local bot_groups = ui.computed(function(): { ds.SidebarBotGroup }
+ 	local chats: { [string]: sessions.Chat } = {}
+ 	for _, c in sessions.now:get().chats do
+ 		chats[c.id] = c
+ 	end
+-	local asked = asks:get()
++	local asked = asked_with_cards()
++	local waiting: { [string]: string } = {}
++	local open = cards.open()
++	for i = #open, 1, -1 do
++		local card = open[i]
++		waiting[card.chatId] = card.question or card.action
++	end
+ 	local names = devices()
+ 	local out: { ds.SidebarBotGroup } = {}
+ 	local by_section: { [string]: ds.SidebarBotGroup } = {}
+@@ -601,7 +619,7 @@ local bot_groups = ui.computed(function(): { ds.SidebarBotGroup }
+ 	table.insert(out, unassigned)
+ 	for _, bot in bots.now:get() do
+ 		local c = chats[bot.chatId]
+-		local row = c and row_of(c, bot.name, if bot.primary then locale.s("bots.primary") else nil, asked, names, stable_look_of(bot))
++		local row = c and row_of(c, bot.name, if bot.primary then locale.s("bots.primary") else nil, asked, names, stable_look_of(bot), nil, waiting[bot.chatId])
+ 		if row then
+ 			table.insert((bot.sectionId and by_section[bot.sectionId] or unassigned).sessions, row)
+ 		end
+@@ -653,7 +671,7 @@ end)
+ export type Waiting = { bots: number, chats: number }
+ local WAITS_ON_YOU: { [string]: boolean } = { input = true, approval = true }
+ local waiting = ui.computed(function(): Waiting
+-	local asked = asks:get()
++	local asked = asked_with_cards()
+ 	local bot_ids = bots.ids()
+ 	local hidden = group_chats.hidden()
+ 	local rooms: { [string]: boolean } = {}
+@@ -2079,6 +2097,8 @@ M.Sidebar = ui.component(function(props: Props): Node
+ 		renaming_section = renaming_bot_section,
+ 		group_chats = only_on("bots", group_rows),
+ 		on_new_group = group_dialog.open,
++		needs_you = needs_you.count,
++		on_needs_you = needs_you.open,
+ 		known = function(): { ds.SidebarProject }
+ 			return groups:get().list
+ 		end :: any,
+@@ -2168,6 +2188,7 @@ M.Sidebar = ui.component(function(props: Props): Node
+ 	table.insert(holder, scheduled_actions.view())
+ 	table.insert(holder, bot_dialog.view())
+ 	table.insert(holder, group_dialog.view())
++	table.insert(holder, needs_you.view())
+ 	return ui.div(holder)
+ end)
+ 
+diff --git a/apps/zgx/ui/shell_fixture.luau b/apps/zgx/ui/shell_fixture.luau
+index 0f04ad8b50e8b23166e1a514d0b71bc62c6f6669..d0d842dd8e4cfe96e9cf8ea590e1ede3e227e861 100644
+--- a/apps/zgx/ui/shell_fixture.luau
++++ b/apps/zgx/ui/shell_fixture.luau
+@@ -136,6 +136,7 @@ require("./settings_stub")
+ require("./scheduled_stub")
+ require("./bots_stub")
+ require("./groups_stub")
++require("./cards_stub")
+ 
+ -- No window chrome to restyle headless, and no chat to open (the chat
+ -- page's own fixture drives that).
+diff --git a/apps/zgx/ui/templates/zeron-v2/.base.json b/apps/zgx/ui/templates/zeron-v2/.base.json
+index 61d17cb2abd8965a66a9ac2571e01f2d15cfa18f..c29d8730e21011733937545ee5249586fa8ec117 100644
+--- a/apps/zgx/ui/templates/zeron-v2/.base.json
++++ b/apps/zgx/ui/templates/zeron-v2/.base.json
+@@ -1,5 +1,5 @@
+ {
+-  "ds/sidebar.luau": "2b525289f22d3734",
++  "ds/sidebar.luau": "a24972f902411ead",
+   "ds/tokens.luau": "0575770327f5e5f2",
+   "screens/chat/composer.luau": "85e2b50558e50e43",
+   "screens/chat/lane_tab.luau": "a9de653312018e30",
+diff --git a/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau b/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau
+index 51d03ca8f95f90b78ab91ec7cd0eb62a815f9f58..68c1403dd7170ba58c40d9174e818515dc99d4a0 100644
+--- a/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau
++++ b/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau
+@@ -80,6 +80,8 @@ export type Session = {
+ 	-- the top).
+ 	shelf: string?,
+ 	rank: number?,
++	-- What it waits on you for: its second line, in the ask's colour.
++	waiting: string?,
+ 	-- An archived one's project, by its id (the rest are under theirs).
+ 	project: string?,
+ 	-- A star after its title, named this.
+@@ -192,6 +194,8 @@ export type Props = {
+ 	on_new_group: (() -> ())?,
+ 	-- Whether New bot and New group chat show (always, by default).
+ 	bot_actions: (() -> boolean)?,
++	needs_you: (() -> number)?,
++	on_needs_you: (() -> ())?,
+ 	projects: Live<{ Project }>,
+ 	-- (A state or a function for an account that arrives or changes.)
+ 	user: Live<User>?,
+@@ -736,6 +740,9 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 			return `{s.step} · {BotChat.clock((now or os.time()) - s.step_since)}`
+ 		end
+ 		local p = project_of(s.id)
++		if s.waiting then
++			return locale.s("ds.sidebar.waiting_for_you", { text = s.waiting })
++		end
+ 		return SessionRow.detail(if p then p.name else nil, s.device, s.branch, by, details.location:get(), details.branch:get())
+ 	end
+ 	-- A session's height: regular, two lines while it has a second to show.
+@@ -1326,7 +1333,9 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 			return detail(cur(), by_here:get(), tick:get())
+ 		end, function(): boolean
+ 			return details.branch:get() and cur().branch ~= nil
+-		end, second_line, fades)
++		end, second_line, fades, function(): string?
++			return if cur().waiting then "$zeron.status.approval" else nil
++		end)
+ 		-- Whether it's open, and whether it can be picked out with others (in
+ 		-- the list itself, off the shelf) and is.
+ 		local function is_open(): boolean
+@@ -2241,6 +2250,29 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
+ 		end, ui.column {
+ 			w_full = true,
+ 			gap = "$zeron.list.gap",
++			if props.on_needs_you and props.needs_you
++				then ui.show(function(): boolean
++					return (props.needs_you :: () -> number)() > 0
++				end, row {
++					name = function(): string
++						return locale.s("ds.sidebar.needs_you")
++					end,
++					lead = Icon { name = "inbox", size = 16 },
++					words = line(label(function(): string
++						return locale.s("ds.sidebar.needs_you")
++					end), ui.text {
++						function(): string
++							return tostring((props.needs_you :: () -> number)())
++						end,
++						shrink = 0,
++						tabular = true,
++						text_size = "$font.size.xs",
++						weight = "$font.weight.medium",
++						color = "$warning",
++					}),
++					on_click = props.on_needs_you,
++				})
++				else nil,
+ 			if props.on_new_bot
+ 				then row {
+ 					name = function(): string
+diff --git a/apps/zgx/ui/tests/bot_cards.test.luau b/apps/zgx/ui/tests/bot_cards.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..17f07a82001397207b928c198dcab836f8cac0a9
+--- /dev/null
++++ b/apps/zgx/ui/tests/bot_cards.test.luau
+@@ -0,0 +1,63 @@
++local SIDE = "#sidebar"
++local ACTIONS = "#sidebar-actions"
++local NEEDS = 'role:dialog "Needs you"'
++
++local function open(): any
++	local app = mount("shell_fixture.luau")
++	app:resize(1200, 900)
++	app:frames(30)
++	app:command("fixture.bot_cards")
++	app:frames(30)
++	app:click('#sidebar-tabs >> role:radio "Bots"')
++	app:frames(30)
++	return app
++end
++
++local function at(tree: string, text: string): number?
++	return string.find(tree, `"{text}"`, 1, true)
++end
++
++test("a bot with an open card waits for you in the sidebar, and Needs you, first on the Bots tab, counts its open cards", function()
++	local app = open()
++	expect(at(app:tree(SIDE), "Waiting for you: git push origin main") ~= nil).to_be(true)
++	local tree = app:tree(ACTIONS)
++	local needs = at(tree, "Needs you")
++	expect(needs ~= nil).to_be(true)
++	expect(string.find(tree, '"2"', needs, true) ~= nil).to_be(true)
++	expect(needs < (at(tree, "New bot") or 0)).to_be(true)
++end)
++
++test("a bot waiting on its card counts on the Bots tab's badge", function()
++	local app = open()
++	local tab = app:tree('#sidebar-tabs >> role:radio "Bots"')
++	expect(string.match(tab, '"Bots".-"(%d+)"')).to_be("1")
++end)
++
++test("Needs you lists exactly the open cards and an answer there resolves the card", function()
++	local app = open()
++	app:click(`{ACTIONS} >> role:button "Needs you"`)
++	app:frames(30)
++	local list = app:tree(NEEDS)
++	expect(at(list, "git push origin main") ~= nil).to_be(true)
++	expect(at(list, "Rebuild the nightly now?") ~= nil).to_be(true)
++	expect(at(list, "Which branch?")).to_be_nil()
++	app:click(`{NEEDS} >> role:button "Allow once"`)
++	app:frames(30)
++	app:click(`{NEEDS} >> role:button "Wait for tonight"`)
++	app:frames(30)
++	expect(app:state("cards_calls")).to_be("k2:allowOnce,k1:answer:Wait for tonight")
++	list = app:tree(NEEDS)
++	expect(at(list, "git push origin main")).to_be_nil()
++	expect(at(app:tree(SIDE), "Waiting for you: git push origin main")).to_be_nil()
++end)
++
++test("Always allow and Dismiss resolve their cards from Needs you", function()
++	local app = open()
++	app:click(`{ACTIONS} >> role:button "Needs you"`)
++	app:frames(30)
++	app:click(`{NEEDS} >> role:button "Always allow git push"`)
++	app:frames(30)
++	app:click(`{NEEDS} >> role:button "Dismiss"`)
++	app:frames(30)
++	expect(app:state("cards_calls")).to_be("k2:alwaysAllow,k1:dismiss")
++end)
+diff --git a/crates/engine/src/cards.rs b/crates/engine/src/cards.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a1f6ec63fa1430b6cc5a145a3e2b9523b818d4b5
+--- /dev/null
++++ b/crates/engine/src/cards.rs
+@@ -0,0 +1,359 @@
++use std::collections::HashSet;
++use std::path::{Path, PathBuf};
++use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
++use std::time::Duration;
++
++use serde::{Deserialize, Serialize};
++use serde_json::{Value, json};
++use zeron_rpc::methods;
++
++use crate::doc_host::DocHost;
++use crate::workspace_host::WorkspaceHost;
++use crate::{new_id, now_ms};
++
++const RETRY: Duration = Duration::from_secs(2);
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++#[serde(tag = "kind", rename_all = "camelCase")]
++pub enum Ask {
++    Question {
++        question: String,
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        detail: Option<String>,
++        #[serde(default)]
++        options: Vec<String>,
++    },
++    #[serde(rename_all = "camelCase")]
++    Approval {
++        action: String,
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        detail: Option<String>,
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        always_key: Option<String>,
++    },
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++#[serde(tag = "state", rename_all = "camelCase")]
++pub enum CardState {
++    Open,
++    Answered { answer: String },
++    Dismissed,
++    Allowed { always: bool },
++    Denied,
++}
++
++#[derive(Debug, Clone, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct Card {
++    pub id: String,
++    pub chat_id: String,
++    pub created_at: i64,
++    #[serde(flatten)]
++    pub ask: Ask,
++    #[serde(flatten)]
++    pub state: CardState,
++    #[serde(default)]
++    delivered: bool,
++}
++
++impl Card {
++    fn wake_id(&self) -> String {
++        let state = match self.state {
++            CardState::Dismissed => "dismissed",
++            _ => "resolved",
++        };
++        format!("{}-{state}", self.id)
++    }
++
++    fn wake_text(&self) -> String {
++        let said = match (&self.ask, &self.state) {
++            (Ask::Question { question, .. }, CardState::Answered { answer }) => {
++                format!("The person answered your question \"{question}\": {answer}")
++            }
++            (Ask::Question { question, .. }, _) => format!(
++                "The person dismissed your question \"{question}\" without answering. Carry on without it; \
++                 they may still answer it later."
++            ),
++            (Ask::Approval { action, .. }, CardState::Allowed { always: false }) => {
++                format!("The person allowed this once: {action}")
++            }
++            (Ask::Approval { action, always_key, .. }, CardState::Allowed { always: true }) => format!(
++                "The person allowed {action}, and every \"{}\" from now on.",
++                always_key.as_deref().unwrap_or_default()
++            ),
++            (Ask::Approval { action, .. }, _) => format!("The person denied this: {action}. Don't do it."),
++        };
++        format!("[Zeron card {}] {said}", self.id)
++    }
++}
++
++#[derive(Default, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++struct Saved {
++    cards: Vec<Card>,
++    always_allowed: Vec<AlwaysAllowed>,
++}
++
++#[derive(Clone, PartialEq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++struct AlwaysAllowed {
++    chat_id: String,
++    key: String,
++}
++
++type Poster = Box<dyn Fn(&str, &str, Option<&str>) + Send + Sync>;
++
++#[derive(Clone)]
++pub struct Cards {
++    inner: Arc<Inner>,
++}
++
++struct Inner {
++    path: PathBuf,
++    saved: Mutex<Saved>,
++    changed: tokio::sync::watch::Sender<u64>,
++    poster: Mutex<Poster>,
++    workspace: WorkspaceHost,
++    doc_host: DocHost,
++}
++
++fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
++    mutex.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++#[derive(Deserialize)]
++#[serde(rename_all = "camelCase")]
++struct Listing {
++    chat_id: Option<String>,
++    #[serde(default)]
++    open: bool,
++}
++
++#[derive(Deserialize)]
++#[serde(rename_all = "camelCase")]
++struct Raise {
++    chat_id: String,
++    #[serde(flatten)]
++    ask: Ask,
++}
++
++#[derive(Deserialize)]
++#[serde(rename_all = "camelCase")]
++enum Outcome {
++    Answer,
++    Dismiss,
++    Deny,
++    AllowOnce,
++    AlwaysAllow,
++}
++
++#[derive(Deserialize)]
++#[serde(rename_all = "camelCase")]
++struct Resolve {
++    card_id: String,
++    outcome: Outcome,
++    answer: Option<String>,
++}
++
++pub fn handles(method: &str) -> bool {
++    matches!(method, methods::RAISE_CARD | methods::LIST_CARDS | methods::RESOLVE_CARD)
++}
++
++fn parsed<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, String> {
++    serde_json::from_value(params).map_err(|e| e.to_string())
++}
++
++impl Cards {
++    pub fn open(store_root: &Path, workspace: WorkspaceHost, doc_host: DocHost, poster: Poster) -> Self {
++        let path = store_root.join("bot-cards.json");
++        let saved = std::fs::read(&path)
++            .ok()
++            .and_then(|bytes| match serde_json::from_slice(&bytes) {
++                Ok(saved) => Some(saved),
++                Err(error) => {
++                    tracing::error!(%error, "bot cards couldn't be read; starting over");
++                    None
++                }
++            })
++            .unwrap_or_default();
++        Self {
++            inner: Arc::new(Inner {
++                path,
++                saved: Mutex::new(saved),
++                changed: tokio::sync::watch::channel(0).0,
++                poster: Mutex::new(poster),
++                workspace,
++                doc_host,
++            }),
++        }
++    }
++
++    #[doc(hidden)]
++    pub fn set_poster(&self, poster: impl Fn(&str, &str, Option<&str>) + Send + Sync + 'static) {
++        *lock(&self.inner.poster) = Box::new(poster);
++    }
++
++    fn change<T>(&self, change: impl FnOnce(&mut Saved) -> T) -> T {
++        let out = {
++            let mut saved = lock(&self.inner.saved);
++            let out = change(&mut saved);
++            let written = serde_json::to_vec(&*saved).map_err(std::io::Error::other).and_then(|bytes| {
++                let tmp = self.inner.path.with_extension("json.tmp");
++                std::fs::write(&tmp, bytes)?;
++                std::fs::rename(&tmp, &self.inner.path)
++            });
++            if let Err(error) = written {
++                tracing::error!(%error, "bot cards weren't saved");
++            }
++            out
++        };
++        self.inner.changed.send_modify(|n| *n += 1);
++        out
++    }
++
++    pub fn call(&self, method: &str, params: Value) -> Result<Value, String> {
++        match method {
++            methods::RAISE_CARD => self.raise(parsed(params)?),
++            methods::LIST_CARDS => {
++                let listing: Listing = parsed(params)?;
++                let saved = lock(&self.inner.saved);
++                let cards: Vec<&Card> = saved
++                    .cards
++                    .iter()
++                    .rev()
++                    .filter(|c| listing.chat_id.as_ref().is_none_or(|chat| &c.chat_id == chat))
++                    .filter(|c| !listing.open || c.state == CardState::Open)
++                    .collect();
++                Ok(json!({ "cards": cards }))
++            }
++            _ => self.resolve(parsed(params)?),
++        }
++    }
++
++    fn raise(&self, raise: Raise) -> Result<Value, String> {
++        let bot = self
++            .inner
++            .workspace
++            .bot(&raise.chat_id)
++            .ok_or("Only a bot asks through cards: ask in your reply instead")?;
++        if let Ask::Approval { always_key: Some(key), .. } = &raise.ask {
++            let always = AlwaysAllowed { chat_id: raise.chat_id.clone(), key: key.clone() };
++            if lock(&self.inner.saved).always_allowed.contains(&always) {
++                return Ok(json!({ "allowed": true, "always": true }));
++            }
++        }
++        let card = Card {
++            id: new_id(),
++            chat_id: raise.chat_id,
++            created_at: now_ms(),
++            ask: raise.ask,
++            state: CardState::Open,
++            delivered: false,
++        };
++        if bot.notifications {
++            let asked = match &card.ask {
++                Ask::Question { question, .. } => question,
++                Ask::Approval { action, .. } => action,
++            };
++            (lock(&self.inner.poster))(&bot.name, &format!("Waiting for you: {asked}"), Some(&card.chat_id));
++        }
++        let id = card.id.clone();
++        self.change(|saved| saved.cards.push(card));
++        Ok(json!({
++            "card_id": id,
++            "state": "open",
++            "note": "The card waits for the person, however long it takes. Their answer comes as a new message in \
++                     this chat; carry on with what doesn't need it.",
++        }))
++    }
++
++    fn resolve(&self, resolve: Resolve) -> Result<Value, String> {
++        self.change(|saved| {
++            let card = saved.cards.iter_mut().find(|c| c.id == resolve.card_id).ok_or("No such card")?;
++            let state = match (&card.ask, &card.state, resolve.outcome) {
++                (Ask::Question { .. }, CardState::Open | CardState::Dismissed, Outcome::Answer) => {
++                    let answer = resolve.answer.as_deref().map(str::trim).unwrap_or_default();
++                    if answer.is_empty() {
++                        return Err("An answer needs words".to_owned());
++                    }
++                    CardState::Answered { answer: answer.to_owned() }
++                }
++                (Ask::Question { .. }, CardState::Open, Outcome::Dismiss) => CardState::Dismissed,
++                (Ask::Approval { .. }, CardState::Open, Outcome::Deny) => CardState::Denied,
++                (Ask::Approval { .. }, CardState::Open, Outcome::AllowOnce) => CardState::Allowed { always: false },
++                (Ask::Approval { always_key: Some(_), .. }, CardState::Open, Outcome::AlwaysAllow) => {
++                    CardState::Allowed { always: true }
++                }
++                (_, CardState::Open, _) => return Err("That card can't be answered that way".to_owned()),
++                _ => return Err("That card was already answered".to_owned()),
++            };
++            card.state = state;
++            card.delivered = false;
++            let card = card.clone();
++            if let (Ask::Approval { always_key: Some(key), .. }, CardState::Allowed { always: true }) =
++                (&card.ask, &card.state)
++            {
++                saved.always_allowed.push(AlwaysAllowed { chat_id: card.chat_id.clone(), key: key.clone() });
++            }
++            Ok(json!({ "card": card }))
++        })
++    }
++
++    pub fn spawn(self) {
++        let host = self.inner.doc_host.clone();
++        host.spawn_worker(self.run());
++    }
++
++    async fn run(self) {
++        let mut chats = self.inner.workspace.watch_chats();
++        let mut changed = self.inner.changed.subscribe();
++        loop {
++            let present: HashSet<String> = chats.borrow_and_update().iter().map(|c| c.id.clone()).collect();
++            if lock(&self.inner.saved).cards.iter().any(|c| !present.contains(&c.chat_id)) {
++                self.change(|saved| {
++                    saved.cards.retain(|c| present.contains(&c.chat_id));
++                    saved.always_allowed.retain(|a| present.contains(&a.chat_id));
++                });
++            }
++            changed.borrow_and_update();
++            let held = self.deliver().await;
++            tokio::select! {
++                c = chats.changed() => if c.is_err() { return },
++                c = changed.changed() => if c.is_err() { return },
++                () = tokio::time::sleep(RETRY), if held => {}
++            }
++        }
++    }
++
++    async fn deliver(&self) -> bool {
++        let due: Vec<Card> = lock(&self.inner.saved)
++            .cards
++            .iter()
++            .filter(|c| c.state != CardState::Open && !c.delivered)
++            .cloned()
++            .collect();
++        let mut held = false;
++        for card in due {
++            let id = card.wake_id();
++            let sent = self.inner.doc_host.has_message(&card.chat_id, &id)
++                || match self.inner.doc_host.deliver_wake(&card.chat_id, &id, &card.wake_text()).await {
++                    Ok(sent) => sent,
++                    Err(error) => {
++                        tracing::warn!(%error, card = %card.id, "a card's answer couldn't reach its bot");
++                        false
++                    }
++                };
++            if sent {
++                self.change(|saved| {
++                    if let Some(c) = saved.cards.iter_mut().find(|c| c.id == card.id && c.state == card.state) {
++                        c.delivered = true;
++                    }
++                });
++            } else {
++                held = true;
++            }
++        }
++        held
++    }
++}
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index ddddf992ea3fba3576ddb90b99fcc01f0c486105..ec3d2154edb42c345c16df0c550c51a3644e5a53 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -43,6 +43,7 @@ mod bot_memory_tab;
+ mod bots;
+ mod memory_tidy;
+ mod groups;
++pub mod cards;
+ pub mod change_requests;
+ pub mod chat_search;
+ mod chat2_checkpoint;
+@@ -219,6 +220,7 @@ pub struct EngineCore {
+     pub uploads: Uploads,
+     pub agent_accounts: AgentAccounts,
+     pub scheduler: scheduled::Scheduler,
++    pub cards: cards::Cards,
+     pub chat_search: chat_search::ChatSearch,
+     pub harness_updates: harness_updates::HarnessUpdateCoordinator,
+     pub device_id: String,
+@@ -572,11 +574,24 @@ impl EngineCore {
+             data_dir.join(bot_memory::CHECKOUTS),
+         );
+         scheduler.clone().spawn();
++        let cards = {
++            let (data_dir, focus) = (data_dir.to_path_buf(), viewport_focus.clone());
++            cards::Cards::open(
++                profile.store_root(),
++                workspace.clone(),
++                doc_host.clone(),
++                Box::new(move |title, body, chat| {
++                    desktop_notify::post_asked(&data_dir, &focus, title, body, chat);
++                }),
++            )
++        };
++        cards.clone().spawn();
+         let chat_search = chat_search::ChatSearch::new(profile.store_root());
+         chat_search.start(device_id.clone(), workspace.watch_chats(), sessions.watch_sessions());
+         doc_host.set_chat_search(chat_search.clone());
+         Ok(Self {
+             scheduler,
++            cards,
+             chat_search,
+             sessions,
+             doc_host,
+@@ -858,6 +873,7 @@ impl EngineCore {
+         .with_plugins(self.plugins.clone())
+         .with_mcp_servers(self.mcp_servers.clone())
+         .with_scheduler(self.scheduler.clone())
++        .with_cards(self.cards.clone())
+         .with_chat_search(self.chat_search.clone());
+         if let Some(roads) = self.roads() {
+             rpc = rpc.with_roads(roads);
+diff --git a/crates/engine/src/rpc.rs b/crates/engine/src/rpc.rs
+index d159aa55cf42748504ad785cea8b4b6985570fce..8923a3a262254cd85807019b63e5599b82de5664 100644
+--- a/crates/engine/src/rpc.rs
++++ b/crates/engine/src/rpc.rs
+@@ -982,6 +982,7 @@ pub struct EngineRpc {
+     /// Agents' shell commands here ([`crate::commands`]).
+     commands: crate::commands::Commands,
+     scheduler: Option<crate::scheduled::Scheduler>,
++    cards: Option<crate::cards::Cards>,
+     chat_search: Option<crate::chat_search::ChatSearch>,
+     project_actions: ProjectActionsStore,
+     previews: Option<zeron_preview::PreviewService>,
+@@ -1053,6 +1054,7 @@ impl EngineRpc {
+             remote_terminals: Default::default(),
+             commands: Default::default(),
+             scheduler: None,
++            cards: None,
+             chat_search: None,
+             project_actions,
+             previews: None,
+@@ -1133,6 +1135,11 @@ impl EngineRpc {
+         self
+     }
+ 
++    pub fn with_cards(mut self, cards: crate::cards::Cards) -> Self {
++        self.cards = Some(cards);
++        self
++    }
++
+     pub fn with_chat_search(mut self, chat_search: crate::chat_search::ChatSearch) -> Self {
+         self.chat_search = Some(chat_search);
+         self
+@@ -3999,6 +4006,10 @@ impl RpcService for EngineRpc {
+                 .map_err(RpcError::Failed)?;
+             return Ok(RpcReply::Value(reply));
+         }
++        if crate::cards::handles(method) {
++            let cards = self.cards.as_ref().ok_or_else(|| RpcError::Failed("Bot cards aren't kept here".into()))?;
++            return cards.call(method, params).map(RpcReply::Value).map_err(RpcError::Failed);
++        }
+         if crate::bots::handles(method) {
+             let reply = crate::bots::call(&self.workspace, method, params).map_err(RpcError::Failed)?;
+             return Ok(RpcReply::Value(reply));
+diff --git a/crates/engine/src/rpc/agent_gate.rs b/crates/engine/src/rpc/agent_gate.rs
+index 024ee3064551b3e81cfd7f0fd711dbd87895c875..8549e8e31712fb593ff3d8fa9a9ad0222d5e3ab4 100644
+--- a/crates/engine/src/rpc/agent_gate.rs
++++ b/crates/engine/src/rpc/agent_gate.rs
+@@ -55,6 +55,19 @@ fn refused(message: impl Into<String>) -> RpcError {
+     RpcError::Failed(message.into())
+ }
+ 
++fn about_the_callers_own_chat(method: &str) -> bool {
++    matches!(
++        method,
++        methods::AWAIT_BACKGROUND
++            | methods::REGISTER_DELEGATED_TASK
++            | methods::UPDATE_DELEGATED_TASK
++            | methods::NOTE_HANDED
++            | methods::LIST_DELEGATED_TASKS
++            | methods::REPORT_TO_PARENT
++            | methods::RAISE_CARD
++    )
++}
++
+ impl EngineRpc {
+     fn calling(&self, chat_id: &str, chats: &[Chat]) -> Calling {
+         let chat = chats.iter().find(|c| c.id == chat_id);
+@@ -81,17 +94,7 @@ impl EngineRpc {
+         let Caller::Agent { chat } = zeron_rpc::caller() else {
+             return Ok(params);
+         };
+-        // What an agent waits on is its own chat's to say, whatever it sends.
+-        // So is what it delegated.
+-        if matches!(
+-            method,
+-            methods::AWAIT_BACKGROUND
+-                | methods::REGISTER_DELEGATED_TASK
+-                | methods::UPDATE_DELEGATED_TASK
+-                | methods::NOTE_HANDED
+-                | methods::LIST_DELEGATED_TASKS
+-                | methods::REPORT_TO_PARENT
+-        ) {
++        if about_the_callers_own_chat(method) {
+             let Some(chat) = chat else {
+                 return Err(refused("Only an agent running in a Zeron chat waits on its work"));
+             };
+diff --git a/crates/engine/tests/bot_cards.rs b/crates/engine/tests/bot_cards.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6479aa79046f687d6d68700daa51c9b48f6a9dac
+--- /dev/null
++++ b/crates/engine/tests/bot_cards.rs
+@@ -0,0 +1,239 @@
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use async_trait::async_trait;
++use futures::StreamExt;
++use futures::stream::BoxStream;
++use serde_json::{Value, json};
++use tokio::sync::mpsc;
++
++use zeron_engine::{EngineCore, HarnessRegistry};
++use zeron_harness::{Harness, HarnessError, RunControls};
++use zeron_mcp::{Origin, Tools, Zeron};
++use zeron_proto::{AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SteeringMode};
++use zeron_rpc::methods;
++
++#[derive(Default)]
++struct Prompts(Mutex<Vec<String>>);
++
++struct OneShot(Arc<Prompts>);
++
++#[async_trait]
++impl Harness for OneShot {
++    fn id(&self) -> HarnessId {
++        HarnessId::Mock
++    }
++    fn display_name(&self) -> &str {
++        "One shot"
++    }
++    fn supports_steering(&self) -> bool {
++        false
++    }
++    fn steering_mode(&self) -> SteeringMode {
++        SteeringMode::TurnBoundary
++    }
++    fn reasoning_levels(&self) -> &[ReasoningLevel] {
++        &[]
++    }
++    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
++        Ok(vec![])
++    }
++    async fn run(
++        &self,
++        request: RunRequest,
++        _controls: RunControls,
++    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
++        self.0.0.lock().unwrap().push(request.prompt.clone());
++        let (tx, rx) = mpsc::channel(8);
++        tokio::spawn(async move {
++            let _ = tx
++                .send(Ok(AgentEvent::SessionStarted {
++                    harness: HarnessId::Mock,
++                    model: "one-shot".into(),
++                    tools: vec![],
++                    cwd: request.cwd.clone(),
++                    session_id: "provider-session".into(),
++                    assistant_message_id: "a0".into(),
++                }))
++                .await;
++            let done = AgentEvent::Done { status: DoneStatus::Completed, result: None, error: None, session_id: None };
++            let _ = tx.send(Ok(done)).await;
++        });
++        Ok(futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|e| (e, rx)) }).boxed())
++    }
++}
++
++type Posted = Arc<Mutex<Vec<(String, String, Option<String>)>>>;
++
++struct Rig {
++    core: EngineCore,
++    prompts: Arc<Prompts>,
++    posted: Posted,
++}
++
++impl Rig {
++    fn new(dir: &std::path::Path) -> Self {
++        let prompts = Arc::new(Prompts::default());
++        let registry = HarnessRegistry::new();
++        registry.register(Arc::new(OneShot(prompts.clone())));
++        let core = EngineCore::assemble(dir, Arc::new(registry), HarnessId::Mock, None).unwrap();
++        core.sessions.set_no_ipc_port();
++        let posted = Posted::default();
++        let sink = posted.clone();
++        core.cards.set_poster(move |title: &str, body: &str, target: Option<&str>| {
++            sink.lock().unwrap().push((title.to_owned(), body.to_owned(), target.map(str::to_owned)));
++        });
++        Self { core, prompts, posted }
++    }
++
++    async fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
++        zeron_rpc::memory_client(self.core.rpc_service()).call(method, params).await.map_err(|e| e.to_string())
++    }
++
++    async fn create_bot(&self, name: &str) -> String {
++        let reply = self.rpc(methods::CREATE_BOT, json!({ "name": name, "role": "" })).await.unwrap();
++        let chat = reply["bot"]["chatId"].as_str().unwrap().to_owned();
++        self.core.workspace.set_chat_cwd(&chat, &std::env::temp_dir().display().to_string()).unwrap();
++        chat
++    }
++
++    fn tools(&self, chat: &str) -> Tools {
++        let service = zeron_rpc::agent_service(self.core.rpc_service(), chat.to_owned());
++        let origin = Origin { chat_id: Some(chat.to_owned()), ..Default::default() };
++        Tools::new(Arc::new(Zeron::with_client(zeron_rpc::memory_client(service), origin)))
++    }
++
++    async fn needs_you(&self) -> Vec<Value> {
++        let reply = self.rpc(methods::LIST_CARDS, json!({ "open": true })).await.unwrap();
++        reply["cards"].as_array().unwrap().clone()
++    }
++
++    async fn woken_with(&self, words: &str) -> String {
++        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
++        loop {
++            if let Some(prompt) = self.prompts.0.lock().unwrap().iter().find(|p| p.contains(words)) {
++                return prompt.clone();
++            }
++            assert!(tokio::time::Instant::now() < deadline, "no turn woke with {words:?}: {:?}", self.prompts.0.lock().unwrap());
++            tokio::time::sleep(Duration::from_millis(20)).await;
++        }
++    }
++}
++
++#[tokio::test]
++async fn a_question_waits_in_needs_you_until_answered_once_and_the_answer_wakes_the_bot() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.create_bot("Atlas").await;
++
++    let asked = rig
++        .tools(&atlas)
++        .call(
++            "ask_question",
++            json!({ "question": "Which branch should the arm64 fix target?", "options": ["main", "a patch file"] }),
++        )
++        .await
++        .unwrap();
++    let card = asked["card_id"].as_str().expect("the agent is told its card").to_owned();
++
++    let open = rig.needs_you().await;
++    assert_eq!(open.len(), 1, "{open:?}");
++    assert_eq!(open[0]["id"], card.as_str());
++    assert_eq!(open[0]["chatId"], atlas.as_str());
++    assert_eq!(open[0]["question"], "Which branch should the arm64 fix target?");
++    assert_eq!(open[0]["options"], json!(["main", "a patch file"]));
++
++    rig.rpc(methods::RESOLVE_CARD, json!({ "cardId": card, "outcome": "answer", "answer": "a patch file" }))
++        .await
++        .unwrap();
++    let woke = rig.woken_with("a patch file").await;
++    assert!(woke.contains("Which branch should the arm64 fix target?"), "{woke}");
++    assert!(rig.needs_you().await.is_empty());
++
++    let again = rig.rpc(methods::RESOLVE_CARD, json!({ "cardId": card, "outcome": "answer", "answer": "main" })).await;
++    assert!(again.unwrap_err().contains("already"), "the same card answered from the chat after Needs you");
++    let in_chat = rig.rpc(methods::LIST_CARDS, json!({ "chatId": atlas })).await.unwrap();
++    assert_eq!(in_chat["cards"][0]["state"], "answered");
++    assert_eq!(in_chat["cards"][0]["answer"], "a patch file");
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn needs_you_lists_exactly_the_open_cards_as_each_is_answered_dismissed_denied_or_allowed() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.create_bot("Atlas").await;
++    let patchy = rig.create_bot("Patchy").await;
++    let card = |reply: Value| reply["card_id"].as_str().unwrap().to_owned();
++    let ask = |chat: &str, question: &str| {
++        let tools = rig.tools(chat);
++        let question = question.to_owned();
++        async move { card(tools.call("ask_question", json!({ "question": question })).await.unwrap()) }
++    };
++    let approve = |chat: &str, action: &str, key: Option<&str>| {
++        let tools = rig.tools(chat);
++        let args = json!({ "action": action, "always_key": key });
++        async move { tools.call("request_approval", args).await.unwrap() }
++    };
++    let resolve = |card: &str, outcome: &str| rig.rpc(methods::RESOLVE_CARD, json!({ "cardId": card, "outcome": outcome }));
++    let open_ids = || async { rig.needs_you().await.iter().map(|c| c["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>() };
++
++    let branch = ask(&atlas, "Which branch?").await;
++    let release = ask(&patchy, "Release tonight?").await;
++    let push = card(approve(&patchy, "git push origin nightly", Some("git push")).await);
++    let deploy = card(approve(&atlas, "deploy the docs", None).await);
++    assert_eq!(open_ids().await, [deploy.clone(), push.clone(), release.clone(), branch.clone()], "every bot's, newest first");
++
++    resolve(&branch, "dismiss").await.unwrap();
++    rig.woken_with("dismissed your question \"Which branch?\"").await;
++    resolve(&deploy, "deny").await.unwrap();
++    rig.woken_with("denied this: deploy the docs").await;
++    assert!(resolve(&deploy, "alwaysAllow").await.unwrap_err().contains("already"));
++    assert_eq!(open_ids().await, [push.clone(), release.clone()]);
++
++    rig.rpc(methods::RESOLVE_CARD, json!({ "cardId": branch, "outcome": "answer", "answer": "main" })).await.unwrap();
++    rig.woken_with("answered your question \"Which branch?\": main").await;
++    assert!(resolve(&release, "deny").await.unwrap_err().contains("can't be answered that way"));
++
++    resolve(&push, "alwaysAllow").await.unwrap();
++    rig.woken_with("every \"git push\" from now on").await;
++    let again = approve(&patchy, "git push origin main", Some("git push")).await;
++    assert_eq!(again["allowed"], true, "{again}");
++    assert!(again.get("card_id").is_none(), "an always-allowed sort raises no card");
++    let elsewhere = approve(&atlas, "git push origin main", Some("git push")).await;
++    assert!(elsewhere.get("card_id").is_some(), "Always allow is the one bot's");
++    assert_eq!(open_ids().await, [card(elsewhere), release.clone()]);
++
++    let plain = rig.tools("plain");
++    rig.core.workspace.create_chat("plain", None, Some(&rig.core.device_id), None, None).unwrap();
++    let refused = plain.call("ask_question", json!({ "question": "Hello?" })).await;
++    assert!(refused.unwrap_err().contains("Only a bot"));
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn a_card_notifies_the_person_unless_its_bots_notifications_are_off() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.create_bot("Atlas").await;
++    let scout = rig.create_bot("Scout").await;
++    rig.rpc(methods::EDIT_BOT, json!({ "chatId": scout, "notifications": false })).await.unwrap();
++
++    rig.tools(&atlas).call("ask_question", json!({ "question": "Which branch?" })).await.unwrap();
++    rig.tools(&scout).call("ask_question", json!({ "question": "Rebuild now?" })).await.unwrap();
++    rig.tools(&atlas).call("request_approval", json!({ "action": "git push origin main" })).await.unwrap();
++
++    let posted = rig.posted.lock().unwrap().clone();
++    assert_eq!(
++        posted,
++        [
++            ("Atlas".to_owned(), "Waiting for you: Which branch?".to_owned(), Some(atlas.clone())),
++            ("Atlas".to_owned(), "Waiting for you: git push origin main".to_owned(), Some(atlas.clone())),
++        ]
++    );
++    assert_eq!(rig.needs_you().await.len(), 3, "a quiet bot's card still waits in Needs you");
++    let listed = rig.rpc(methods::LIST_BOTS, json!({})).await.unwrap();
++    let quiet = listed["bots"].as_array().unwrap().iter().find(|b| b["chatId"] == scout.as_str()).unwrap().clone();
++    assert_eq!(quiet["notifications"], false, "{quiet}");
++    rig.core.sessions.shutdown().await;
++}
+diff --git a/crates/mcp/src/tools.rs b/crates/mcp/src/tools.rs
+index 75b4437a3c3bd00a996de6cccb0ef1571771a49a..24cf5f8c77ea3b462b5e7ebc84395a72c964ac2a 100644
+--- a/crates/mcp/src/tools.rs
++++ b/crates/mcp/src/tools.rs
+@@ -22,6 +22,7 @@ use zeron_proto::{
+ use crate::transcript::{RenderOptions, RenderedMessage, render_entries};
+ use crate::zeron::{Delegation, HarnessInfo, TranscriptFollow, TranscriptView, TurnOutcome, Zeron, session_for, short};
+ 
++mod cards;
+ mod commands;
+ mod delegation;
+ mod mcp_servers;
+@@ -344,6 +345,7 @@ fn catalog() -> Vec<ToolDef> {
+     });
+     tools.extend(plugins::catalog());
+     tools.extend(scheduled::catalog());
++    tools.extend(cards::catalog());
+     tools.push(search::catalog());
+     tools.extend(themes::catalog());
+     tools.extend(commands::catalog());
+@@ -1007,6 +1009,9 @@ impl Tools {
+             tool if scheduled::NAMES.contains(&tool) => {
+                 return self.scheduled(tool, args).await;
+             }
++            tool if cards::NAMES.contains(&tool) => {
++                return self.cards(tool, args).await;
++            }
+             theme if themes::NAMES.contains(&theme) => {
+                 return self.themes(theme, args).await;
+             }
+diff --git a/crates/mcp/src/tools/cards.rs b/crates/mcp/src/tools/cards.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f7bcd8e97c9bd4f9c06e51726bb62cb89ba517cf
+--- /dev/null
++++ b/crates/mcp/src/tools/cards.rs
+@@ -0,0 +1,77 @@
++use serde_json::{Value, json};
++use zeron_rpc::{RpcError, methods};
++
++use super::{ToolDef, Tools};
++
++pub(super) const ASK_QUESTION: &str = "ask_question";
++pub(super) const REQUEST_APPROVAL: &str = "request_approval";
++
++pub(super) const NAMES: [&str; 2] = [ASK_QUESTION, REQUEST_APPROVAL];
++
++const ASK_DESCRIPTION: &str = "\
++Only in a bot's chat. Ask the person a question as a card they answer when they can: it waits in their Needs \
++you list and never expires. Returns at once; their answer (or that they dismissed it) comes later as a new \
++message in this chat, headed [Zeron card …]. Carry on with what doesn't need it. Offer `options` when the \
++answer is one of a few; they can always type their own.";
++
++const APPROVAL_DESCRIPTION: &str = "\
++Only in a bot's chat. Ask the person to allow something before you do it (a push, a deploy, a message sent \
++for them), as a card with Deny / Allow once, plus Always allow when you give `always_key`. Returns at once; \
++the decision comes later as a new message in this chat, headed [Zeron card …]. Don't do the action until it \
++says allowed. With an `always_key` the person always allowed, it returns allowed at once.";
++
++pub(super) fn catalog() -> Vec<ToolDef> {
++    let text = |what: &str| json!({ "type": "string", "description": what });
++    vec![
++        ToolDef {
++            name: ASK_QUESTION,
++            description: ASK_DESCRIPTION,
++            input_schema: json!({
++                "type": "object",
++                "properties": {
++                    "question": text("The question, in one line."),
++                    "detail": text("A line under it: why you ask, or what waits on it."),
++                    "options": { "type": "array", "items": { "type": "string" }, "description": "Answers to pick from (a few words each)." }
++                },
++                "required": ["question"]
++            }),
++        },
++        ToolDef {
++            name: REQUEST_APPROVAL,
++            description: APPROVAL_DESCRIPTION,
++            input_schema: json!({
++                "type": "object",
++                "properties": {
++                    "action": text("What you want to do, exactly (a command, or a sentence)."),
++                    "detail": text("A line under it: where, and what it changes."),
++                    "always_key": text("The sort of action this is (\"git push\"), for an Always allow that covers every one of that sort.")
++                },
++                "required": ["action"]
++            }),
++        },
++    ]
++}
++
++impl Tools {
++    pub(super) async fn cards(&self, tool: &str, args: Value) -> Result<Value, String> {
++        let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty());
++        let params = if tool == ASK_QUESTION {
++            let question = text("question").ok_or("A question needs words")?;
++            let options: Vec<&str> = args
++                .get("options")
++                .and_then(Value::as_array)
++                .into_iter()
++                .flatten()
++                .filter_map(Value::as_str)
++                .collect();
++            json!({ "kind": "question", "question": question, "detail": text("detail"), "options": options })
++        } else {
++            let action = text("action").ok_or("Say what you want to do")?;
++            json!({ "kind": "approval", "action": action, "detail": text("detail"), "alwaysKey": text("always_key") })
++        };
++        self.zeron.call_rpc(methods::RAISE_CARD, params).await.map_err(|error| match error {
++            RpcError::Failed(message) => message,
++            other => other.to_string(),
++        })
++    }
++}
+diff --git a/crates/rpc/src/lib.rs b/crates/rpc/src/lib.rs
+index f239e85028966887deb08850350bf9a36bc390e2..cd67eabb5a5e6e9faed22172cfcaf1b9df6c231f 100644
+--- a/crates/rpc/src/lib.rs
++++ b/crates/rpc/src/lib.rs
+@@ -346,6 +346,9 @@ pub mod methods {
+     pub const BOT_MEMORY: &str = "BotMemory";
+     pub const READ_BOT_MEMORY_FILE: &str = "ReadBotMemoryFile";
+     pub const EDIT_BOT_MEMORY_FILE: &str = "EditBotMemoryFile";
++    pub const RAISE_CARD: &str = "RaiseCard";
++    pub const LIST_CARDS: &str = "ListCards";
++    pub const RESOLVE_CARD: &str = "ResolveCard";
+     pub const LIST_SCHEDULED_TASKS: &str = "ListScheduledTasks";
+     pub const UPSERT_SCHEDULED_TASK: &str = "UpsertScheduledTask";
+     pub const DELETE_SCHEDULED_TASK: &str = "DeleteScheduledTask";
+@@ -1059,6 +1062,7 @@ pub fn agent_allowed(method: &str) -> bool {
+             | methods::UPSERT_SCHEDULED_TASK
+             | methods::DELETE_SCHEDULED_TASK
+             | methods::RUN_SCHEDULED_TASK
++            | methods::RAISE_CARD
+             // Themes: data only (no consent: a theme can't run anything),
+             // read, made, changed, deleted (yours only) and worn. Not the
+             // window's watch.
+-- 
+2.50.1
+
