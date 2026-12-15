@@ -1,0 +1,892 @@
+From 688c30c8ba560605082dc6eb2bbe174eeec45638 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Tue, 15 Dec 2026 06:01:07 +0000
+Subject: [PATCH] Bots: a bot's shape, colour and picture change after it is
+ made, and its standing instructions reach every turn (0147)
+
+---
+ crates/doc/src/registry.rs          |  2 +-
+ crates/doc/src/registry/bots.rs     | 92 +++++++++++++++++++++++++++-
+ crates/engine/src/bot_picture.rs    | 56 +++++++++++++++++
+ crates/engine/src/bots.rs           | 74 +++++++++++++++++++---
+ crates/engine/src/cards.rs          | 21 ++++++-
+ crates/engine/src/lib.rs            |  1 +
+ crates/engine/src/rpc.rs            | 13 +++-
+ crates/engine/src/rpc/agent_gate.rs |  1 +
+ crates/engine/src/rpc/team.rs       | 28 ++++++++-
+ crates/engine/src/workspace_host.rs | 12 ++++
+ crates/engine/tests/bot_team.rs     | 22 +++++++
+ crates/engine/tests/bots.rs         | 95 +++++++++++++++++++++++++++++
+ crates/mcp/src/tools.rs             |  4 +-
+ crates/mcp/src/tools/team.rs        | 26 +++++++-
+ crates/proto/src/delegation.rs      |  3 +-
+ crates/rpc/src/lib.rs               |  3 +
+ 16 files changed, 434 insertions(+), 19 deletions(-)
+ create mode 100644 crates/engine/src/bot_picture.rs
+
+diff --git a/crates/doc/src/registry.rs b/crates/doc/src/registry.rs
+index 839d4dff1ccefcadca9da2e2fe8c53f567a99754..ff47cc7056a24e73750f23d73e1bce22751b3712 100644
+--- a/crates/doc/src/registry.rs
++++ b/crates/doc/src/registry.rs
+@@ -46,7 +46,7 @@ pub const KIND_SIDEBAR_PINS: &str = "sidebarPins";
+ /// A repository's name and icon, shared by its copies; see `repository_looks`.
+ pub const KIND_REPOSITORY_LOOKS: &str = "repositoryLooks";
+ mod bots;
+-pub use bots::{Bot, BotDefaults, BotEdit, BotSection, BotSetup, KIND_BOTS};
++pub use bots::{Bot, BotDefaults, BotEdit, BotPicture, BotSection, BotSetup, KIND_BOTS, PictureCrop};
+ mod bot_messages;
+ pub use bot_messages::{BotMessage, KIND_BOT_MESSAGES};
+ mod cloud_agents;
+diff --git a/crates/doc/src/registry/bots.rs b/crates/doc/src/registry/bots.rs
+index b9984601816a9505e2d8012105a1c57f423f9a45..098049d038f3f3755d2d4390fb24ab95057f5bd6 100644
+--- a/crates/doc/src/registry/bots.rs
++++ b/crates/doc/src/registry/bots.rs
+@@ -3,6 +3,7 @@ use super::*;
+ pub const KIND_BOTS: &str = "bots";
+ const KIND_BOT_SECTIONS: &str = "botSections";
+ pub const KIND_BOT_MEMORY: &str = "botMemory";
++pub const KIND_BOT_PICTURES: &str = "botPictures";
+ 
+ const MEMORY_REPO: &str = "repo";
+ const REMOTE: &str = "remote";
+@@ -14,6 +15,9 @@ const SECTION: &str = "section";
+ const TITLE: &str = "title";
+ const SHAPE: &str = "shape";
+ const COLOR: &str = "color";
++const PICTURE: &str = "picture";
++const INSTRUCTIONS: &str = "instructions";
++const DATA: &str = "data";
+ const NOTIFICATIONS: &str = "notifications";
+ const HIDDEN: &str = "hidden";
+ const UNREAD: &str = "unread";
+@@ -48,6 +52,10 @@ pub struct Bot {
+     pub shape: Option<String>,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub color: Option<String>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub picture: Option<BotPicture>,
++    #[serde(default)]
++    pub instructions: String,
+     pub notifications: bool,
+     pub created_at: i64,
+     pub memory_folder: String,
+@@ -64,6 +72,25 @@ pub struct Bot {
+     pub unread: bool,
+ }
+ 
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub enum PictureCrop {
++    Circle,
++    Rounded,
++    Square,
++}
++
++/// A picture in place of a bot's drawn face: its bytes are `parts` rows of
++/// [`KIND_BOT_PICTURES`], named by `id` (their hash) and the part's number.
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct BotPicture {
++    pub id: String,
++    pub parts: usize,
++    pub mime: String,
++    pub crop: PictureCrop,
++}
++
+ #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(rename_all = "camelCase")]
+ pub struct BotDefaults {
+@@ -81,6 +108,8 @@ pub struct BotEdit<'a> {
+     pub title: Option<&'a str>,
+     pub shape: Option<&'a str>,
+     pub color: Option<&'a str>,
++    pub picture: Option<Option<&'a BotPicture>>,
++    pub instructions: Option<&'a str>,
+     pub notifications: Option<bool>,
+     pub hidden: Option<bool>,
+     pub unread: Option<bool>,
+@@ -107,6 +136,10 @@ fn flag(row: &RegistryRow, field: &str) -> bool {
+     row.fields.get(field).and_then(Value::as_bool).unwrap_or_default()
+ }
+ 
++fn picture_part(id: &str, n: usize) -> String {
++    format!("{id}.{n}")
++}
++
+ fn section_of_row(row: &RegistryRow) -> BotSection {
+     BotSection { id: row.id.clone(), name: text(row, NAME), order: number(row, ORDER) }
+ }
+@@ -121,6 +154,8 @@ impl RegistryDoc {
+             title: text(row, TITLE),
+             shape: Some(text(row, SHAPE)).filter(|shape| !shape.is_empty()),
+             color: Some(text(row, COLOR)).filter(|color| !color.is_empty()),
++            picture: row.fields.get(PICTURE).cloned().and_then(|v| serde_json::from_value(v).ok()),
++            instructions: text(row, INSTRUCTIONS),
+             notifications: row.fields.get(NOTIFICATIONS).and_then(Value::as_bool).unwrap_or(true),
+             created_at: number(row, CREATED_AT),
+             primary: primary == Some(row.id.as_str()),
+@@ -195,7 +230,11 @@ impl RegistryDoc {
+             (NOTIFICATIONS, json!(bot.notifications)),
+             (CREATED_AT, json!(bot.created_at)),
+             (MEMORY_FOLDER, json!(bot.memory_folder)),
++            (INSTRUCTIONS, json!(bot.instructions)),
+         ]);
++        if let Some(picture) = &bot.picture {
++            set.insert(PICTURE.to_owned(), json!(picture));
++        }
+         if let Some(setup) = bot.setup {
+             set.insert(SETUP.to_owned(), json!(setup));
+         }
+@@ -270,6 +309,8 @@ impl RegistryDoc {
+             (TITLE, edit.title.map(|v| json!(v))),
+             (SHAPE, edit.shape.map(|v| json!(v))),
+             (COLOR, edit.color.map(|v| json!(v))),
++            (PICTURE, edit.picture.map(|v| json!(v))),
++            (INSTRUCTIONS, edit.instructions.map(|v| json!(v))),
+             (NOTIFICATIONS, edit.notifications.map(|v| json!(v))),
+             (HIDDEN, edit.hidden.map(|v| json!(v))),
+             (UNREAD, edit.unread.map(|v| json!(v))),
+@@ -298,12 +339,59 @@ impl RegistryDoc {
+             clocks: None,
+         };
+         if !fits_op_budget(&op) {
+-            return Err("A bot's role is too long to share with your other devices".into());
++            return Err("That's too long to share with your other devices".into());
+         }
+         self.enqueue_ops(vec![op]);
+         Ok(())
+     }
+ 
++    /// Every part of a picture's bytes as one op each, each within the op
++    /// budget. Written before the bot row points at them.
++    pub fn store_bot_picture(&mut self, id: &str, parts: &[String]) {
++        let ops = parts
++            .iter()
++            .enumerate()
++            .map(|(n, data)| RowOp {
++                kind: KIND_BOT_PICTURES.to_owned(),
++                id: picture_part(id, n),
++                op: OpKind::Upsert,
++                set: Some(fields([(DATA, json!(data))])),
++                hlc: self.next_hlc(),
++                clocks: None,
++            })
++            .collect();
++        self.enqueue_ops(ops);
++    }
++
++    /// The picture's parts in order, once every one has synced here.
++    pub fn bot_picture_parts(&self, picture: &BotPicture) -> Option<Vec<String>> {
++        (0..picture.parts)
++            .map(|n| {
++                let row = self.overlay_row(KIND_BOT_PICTURES, &picture_part(&picture.id, n))?;
++                row.fields.get(DATA).and_then(Value::as_str).map(str::to_owned)
++            })
++            .collect()
++    }
++
++    /// Drops a picture's parts unless a bot other than `chat_id` still
++    /// shows it (a duplicate shares its source's).
++    pub fn drop_bot_picture(&mut self, chat_id: &str, picture: &BotPicture) {
++        if self.bots().iter().any(|bot| bot.chat_id != chat_id && bot.picture.as_ref().is_some_and(|p| p.id == picture.id)) {
++            return;
++        }
++        let ops = (0..picture.parts)
++            .map(|n| RowOp {
++                kind: KIND_BOT_PICTURES.to_owned(),
++                id: picture_part(&picture.id, n),
++                op: OpKind::Delete,
++                set: None,
++                hlc: self.next_hlc(),
++                clocks: None,
++            })
++            .collect();
++        self.enqueue_ops(ops);
++    }
++
+     pub fn bot_section(&self, id: &str) -> Option<BotSection> {
+         self.overlay_row(KIND_BOT_SECTIONS, id).map(|row| section_of_row(&row))
+     }
+@@ -347,6 +435,8 @@ mod tests {
+             title: String::new(),
+             shape: None,
+             color: None,
++            picture: None,
++            instructions: String::new(),
+             notifications: true,
+             created_at: 1,
+             memory_folder: chat_id.into(),
+diff --git a/crates/engine/src/bot_picture.rs b/crates/engine/src/bot_picture.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9dac9ee381dfae00fa9168db49e06cd2b107b869
+--- /dev/null
++++ b/crates/engine/src/bot_picture.rs
+@@ -0,0 +1,56 @@
++use std::io::Cursor;
++use std::path::Path;
++
++use base64::Engine;
++use base64::engine::general_purpose::STANDARD;
++use image::{DynamicImage, GenericImageView, ImageFormat, imageops::FilterType};
++use sha2::{Digest, Sha256};
++use zeron_doc::{BotPicture, PictureCrop};
++
++const MAX_FILE_BYTES: u64 = 25 * 1024 * 1024;
++const MAX_SIDE: u32 = 512;
++const PART_CHARS: usize = 12_000;
++const JPEG_QUALITY: u8 = 85;
++
++pub struct Prepared {
++    pub picture: BotPicture,
++    pub parts: Vec<String>,
++}
++
++pub fn prepare(path: &Path, crop: PictureCrop) -> Result<Prepared, String> {
++    let unreadable = |e: std::io::Error| format!("The picture couldn't be read: {e}");
++    if std::fs::metadata(path).map_err(unreadable)?.len() > MAX_FILE_BYTES {
++        return Err("A picture is at most 25 MB".into());
++    }
++    let bytes = std::fs::read(path).map_err(unreadable)?;
++    let format = image::guess_format(&bytes).ok().filter(|f| {
++        matches!(f, ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP)
++    });
++    let format = format.ok_or("A picture is a PNG, JPEG, GIF or WebP file")?;
++    let image = image::load_from_memory_with_format(&bytes, format)
++        .map_err(|e| format!("The picture couldn't be opened: {e}"))?;
++    let (width, height) = image.dimensions();
++    let image = if width.max(height) > MAX_SIDE { image.resize(MAX_SIDE, MAX_SIDE, FilterType::Lanczos3) } else { image };
++    let (encoded, mime) = encode(&image)?;
++    let id = format!("{:x}", Sha256::digest(&encoded));
++    let text = STANDARD.encode(&encoded);
++    let parts: Vec<String> = text.as_bytes().chunks(PART_CHARS).map(|c| String::from_utf8_lossy(c).into_owned()).collect();
++    Ok(Prepared { picture: BotPicture { id, parts: parts.len(), mime: mime.to_owned(), crop }, parts })
++}
++
++fn encode(image: &DynamicImage) -> Result<(Vec<u8>, &'static str), String> {
++    let mut out = Cursor::new(Vec::new());
++    let see_through = image.color().has_alpha() && image.to_rgba8().pixels().any(|p| p.0[3] < 255);
++    let written = if see_through {
++        image.write_to(&mut out, ImageFormat::Png).map(|()| "image/png")
++    } else {
++        let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY);
++        image.to_rgb8().write_with_encoder(encoder).map(|()| "image/jpeg")
++    };
++    let mime = written.map_err(|e| format!("The picture couldn't be saved: {e}"))?;
++    Ok((out.into_inner(), mime))
++}
++
++pub fn data_url(picture: &BotPicture, parts: &[String]) -> String {
++    format!("data:{};base64,{}", picture.mime, parts.concat())
++}
+diff --git a/crates/engine/src/bots.rs b/crates/engine/src/bots.rs
+index e02d94797e1b4d0267dc606805d3becf20740563..0b69d1f6dda288b1aafe0004bedda76778935659 100644
+--- a/crates/engine/src/bots.rs
++++ b/crates/engine/src/bots.rs
+@@ -1,6 +1,6 @@
+ use serde::Deserialize;
+ use serde_json::{Value, json};
+-use zeron_doc::{Bot, BotDefaults, BotEdit, BotSetup};
++use zeron_doc::{Bot, BotDefaults, BotEdit, BotSetup, PictureCrop};
+ use zeron_proto::{AccessMode, ChatConfig, SandboxLevel};
+ use zeron_proto::scheduled::NOTHING_TO_REPORT;
+ use zeron_rpc::methods;
+@@ -9,6 +9,7 @@ use crate::workspace_host::WorkspaceHost;
+ 
+ const MAX_NAME_CHARS: usize = 60;
+ const MAX_TITLE_CHARS: usize = 40;
++const MAX_INSTRUCTIONS_CHARS: usize = 8000;
+ 
+ pub fn handles(method: &str) -> bool {
+     matches!(
+@@ -23,6 +24,7 @@ pub fn handles(method: &str) -> bool {
+             | methods::SET_PRIMARY_BOT
+             | methods::ANSWER_BOT_SETUP
+             | methods::SET_BOT_DEFAULTS
++            | methods::BOT_PICTURE
+     )
+ }
+ 
+@@ -60,6 +62,12 @@ struct Edit {
+     name: Option<String>,
+     role: Option<String>,
+     title: Option<String>,
++    shape: Option<String>,
++    color: Option<String>,
++    instructions: Option<String>,
++    #[serde(default, deserialize_with = "present")]
++    picture: Option<Option<NewPicture>>,
++    crop: Option<PictureCrop>,
+     notifications: Option<bool>,
+     hidden: Option<bool>,
+     unread: Option<bool>,
+@@ -68,8 +76,14 @@ struct Edit {
+     space_id: Option<Option<String>>,
+ }
+ 
+-fn present<'de, D: serde::Deserializer<'de>>(given: D) -> Result<Option<Option<String>>, D::Error> {
+-    Option::<String>::deserialize(given).map(Some)
++#[derive(Deserialize)]
++struct NewPicture {
++    path: String,
++    crop: PictureCrop,
++}
++
++fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(given: D) -> Result<Option<Option<T>>, D::Error> {
++    Option::<T>::deserialize(given).map(Some)
+ }
+ 
+ #[derive(Deserialize)]
+@@ -132,6 +146,14 @@ pub(crate) fn checked_title(title: &str) -> Result<&str, String> {
+     Ok(title)
+ }
+ 
++pub(crate) fn checked_instructions(text: &str) -> Result<&str, String> {
++    let text = text.trim();
++    if text.chars().count() > MAX_INSTRUCTIONS_CHARS {
++        return Err(format!("A bot's instructions are at most {MAX_INSTRUCTIONS_CHARS} characters"));
++    }
++    Ok(text)
++}
++
+ fn look(choice: Option<String>) -> Option<String> {
+     choice.map(|value| value.trim().to_owned()).filter(|value| !value.is_empty())
+ }
+@@ -238,18 +260,42 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+             workspace.delete_bot_section(&delete.id);
+             Ok(json!({}))
+         }
++        methods::BOT_PICTURE => {
++            let choose: Choose = parsed(params)?;
++            let bot = workspace.bot(&choose.chat_id).ok_or("No such bot")?;
++            let src = bot.picture.and_then(|picture| {
++                let parts = workspace.bot_picture_parts(&picture)?;
++                Some(crate::bot_picture::data_url(&picture, &parts))
++            });
++            Ok(json!({ "src": src }))
++        }
+         _ => {
+             let edit: Edit = parsed(params)?;
+-            if workspace.bot(&edit.chat_id).is_none() {
+-                return Err("No such bot".into());
+-            }
++            let bot = workspace.bot(&edit.chat_id).ok_or("No such bot")?;
+             let name = edit.name.as_deref().map(checked_name).transpose()?;
++            let prepared = match &edit.picture {
++                Some(Some(new)) => Some(crate::bot_picture::prepare(std::path::Path::new(&new.path), new.crop)?),
++                _ => None,
++            };
++            let cropped = match (&edit.crop, &bot.picture) {
++                (Some(crop), Some(picture)) => Some(zeron_doc::BotPicture { crop: *crop, ..picture.clone() }),
++                (Some(_), None) => return Err(format!("{} has no picture to crop", bot.name)),
++                (None, _) => None,
++            };
++            let picture = match (&edit.picture, &prepared) {
++                (Some(None), _) => Some(None),
++                (_, Some(prepared)) => Some(Some(&prepared.picture)),
++                _ => cropped.as_ref().map(Some),
++            };
++            let (shape, color) = (look(edit.shape.clone()), look(edit.color.clone()));
+             let changes = BotEdit {
+                 name,
+                 role: edit.role.as_deref().map(str::trim),
+                 title: edit.title.as_deref().map(checked_title).transpose()?,
+-                shape: None,
+-                color: None,
++                shape: shape.as_deref(),
++                color: color.as_deref(),
++                picture,
++                instructions: edit.instructions.as_deref().map(checked_instructions).transpose()?,
+                 notifications: edit.notifications,
+                 hidden: edit.hidden,
+                 unread: edit.unread,
+@@ -261,7 +307,13 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+             if let Some(space) = &edit.space_id {
+                 work_in(workspace, &edit.chat_id, space.as_deref())?;
+             }
++            if let Some(prepared) = &prepared {
++                workspace.store_bot_picture(&prepared.picture.id, &prepared.parts);
++            }
+             workspace.edit_bot(&edit.chat_id, &changes)?;
++            if let Some(old) = bot.picture.filter(|old| picture.is_some_and(|new| new.is_none_or(|new| new.id != old.id))) {
++                workspace.drop_bot_picture(&edit.chat_id, &old);
++            }
+             if let Some(name) = name {
+                 workspace.rename_chat(&edit.chat_id, name).map_err(|e| e.to_string())?;
+             }
+@@ -297,6 +349,8 @@ pub(crate) fn create(workspace: &WorkspaceHost, new: NewBot) -> Result<Bot, Stri
+         title: checked_title(new.title)?.to_owned(),
+         shape: look(new.shape),
+         color: look(new.color),
++        picture: None,
++        instructions: String::new(),
+         notifications: true,
+         created_at: crate::now_ms(),
+         primary: false,
+@@ -453,5 +507,9 @@ pub fn instructions(workspace: &WorkspaceHost, chat_id: &str) -> Option<String>
+         text.push_str("\n\nYour role, as the person wrote it:\n\n");
+         text.push_str(&bot.role);
+     }
++    if !bot.instructions.is_empty() {
++        text.push_str("\n\nYour standing instructions from the person. Follow them in every turn, routine runs included:\n\n");
++        text.push_str(&bot.instructions);
++    }
+     Some(text)
+ }
+diff --git a/crates/engine/src/cards.rs b/crates/engine/src/cards.rs
+index 1da008b0a0ab3159cbd1173860ca1af44f3672aa..877ed978e0189c02fa6e27e237f5f4be38244762 100644
+--- a/crates/engine/src/cards.rs
++++ b/crates/engine/src/cards.rs
+@@ -60,6 +60,11 @@ pub enum Ask {
+     DeleteBot {
+         bot: Chip,
+     },
++    Instructions {
++        bot: Chip,
++        before: String,
++        after: String,
++    },
+ }
+ 
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+@@ -178,6 +183,15 @@ impl Card {
+                 format!("The person applied your team plan. {}", team_summary(steps, sections))
+             }
+             (Ask::DeleteBot { bot }, CardState::Applied { .. }) => format!("The person deleted {}.", bot.name),
++            (Ask::Instructions { .. }, CardState::Applied { .. }) => {
++                "The person saved your new instructions: they apply from your next turn.".into()
++            }
++            (Ask::Instructions { .. }, CardState::Failed { error }) => {
++                format!("Your new instructions couldn't be saved, so the old ones stand: {error}.")
++            }
++            (Ask::Instructions { .. }, _) => "The person kept your instructions as they were. Don't propose them \
++                                               again unless they ask."
++                .into(),
+             (Ask::Team { .. } | Ask::DeleteBot { .. }, CardState::Failed { error }) => format!(
+                 "Your proposal couldn't be applied, so nothing changed: {error}. Read the team again and propose \
+                  anew if it's still needed, and tell the person what happened."
+@@ -398,6 +412,7 @@ impl Cards {
+         if let Some(bot) = self.inner.workspace.bot(chat_id).filter(|bot| open && bot.notifications) {
+             let asked = match &card.ask {
+                 Ask::DeleteBot { bot } => format!("Delete {}?", bot.name),
++                Ask::Instructions { bot, .. } => format!("Update {}'s instructions?", bot.name),
+                 _ => "Apply a change to your team?".to_owned(),
+             };
+             (lock(&self.inner.poster))(&bot.name, &format!("Waiting for you: {asked}"), Some(chat_id));
+@@ -519,7 +534,9 @@ impl Cards {
+             Ask::Question { question, .. } => Some(question),
+             Ask::Approval { action, .. } => Some(action),
+             Ask::ActionNeeded { step, .. } => Some(step),
+-            Ask::Secret { .. } | Ask::Draft { .. } | Ask::Team { .. } | Ask::DeleteBot { .. } => None,
++            Ask::Secret { .. } | Ask::Draft { .. } | Ask::Team { .. } | Ask::DeleteBot { .. } | Ask::Instructions { .. } => {
++                None
++            }
+         };
+         if let (true, Some(asked)) = (bot.notifications, asked) {
+             (lock(&self.inner.poster))(&bot.name, &format!("Waiting for you: {asked}"), Some(&card.chat_id));
+@@ -575,7 +592,7 @@ impl Cards {
+                 (Ask::ActionNeeded { .. }, CardState::Open | CardState::TakenOver, Outcome::Skip) => {
+                     CardState::Skipped
+                 }
+-                (Ask::Team { .. } | Ask::DeleteBot { .. }, _, _) => {
++                (Ask::Team { .. } | Ask::DeleteBot { .. } | Ask::Instructions { .. }, _, _) => {
+                     return Err("That card can't be answered that way".to_owned());
+                 }
+                 (_, CardState::Open, _) => return Err("That card can't be answered that way".to_owned()),
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index 20a9080880c4a42e438eb0c0cb127b292fe13b6b..ea1f2dfacf48e7931cf8196c035eabfa591c1426 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -39,6 +39,7 @@ pub mod auth;
+ mod change_request_store;
+ mod bot_guard;
+ mod bot_memory;
++mod bot_picture;
+ mod bot_library;
+ mod bot_memory_tab;
+ mod bot_messages;
+diff --git a/crates/engine/src/rpc.rs b/crates/engine/src/rpc.rs
+index bd736cd8e47295c9b853ac43ebd95cec68f99b71..dbd80ac140cc3b7765f7e01596d3e6c705a143ad 100644
+--- a/crates/engine/src/rpc.rs
++++ b/crates/engine/src/rpc.rs
+@@ -1127,6 +1127,9 @@ impl EngineRpc {
+             self.workspace.detach_chat(&worker.id).map_err(|e| RpcError::Failed(e.to_string()))?;
+         }
+         self.mutate(MutateParams::DeleteChat { chat_id: chat_id.clone() })?;
++        if let Some(picture) = &bot.picture {
++            self.workspace.drop_bot_picture(&chat_id, picture);
++        }
+         let workspace = self.workspace.clone();
+         let root = self.repos.data_dir().join(crate::bot_memory::CHECKOUTS);
+         tokio::spawn(async move {
+@@ -4100,7 +4103,15 @@ impl RpcService for EngineRpc {
+             return self.delete_bot(params).await.map(RpcReply::Value);
+         }
+         if crate::bots::handles(method) {
+-            let mut reply = crate::bots::call(&self.workspace, method, params).map_err(RpcError::Failed)?;
++            let mut reply = if params["picture"]["path"].is_string() {
++                let workspace = self.workspace.clone();
++                tokio::task::spawn_blocking(move || crate::bots::call(&workspace, methods::EDIT_BOT, params))
++                    .await
++                    .map_err(|e| RpcError::Failed(e.to_string()))?
++            } else {
++                crate::bots::call(&self.workspace, method, params)
++            }
++            .map_err(RpcError::Failed)?;
+             if method == methods::LIST_BOTS {
+                 reply["memoryStatus"] = self.memory_set_up.describe(&self.workspace);
+             }
+diff --git a/crates/engine/src/rpc/agent_gate.rs b/crates/engine/src/rpc/agent_gate.rs
+index eb150908f7722c356f15b169e6311d7fc858bb30..7f9bc4acd65a703e0d6c5e7861596b7fb0b1439f 100644
+--- a/crates/engine/src/rpc/agent_gate.rs
++++ b/crates/engine/src/rpc/agent_gate.rs
+@@ -69,6 +69,7 @@ fn about_the_callers_own_chat(method: &str) -> bool {
+             | methods::READ_TEAM
+             | methods::PROPOSE_TEAM
+             | methods::PROPOSE_BOT_DELETION
++            | methods::PROPOSE_BOT_INSTRUCTIONS
+     )
+ }
+ 
+diff --git a/crates/engine/src/rpc/team.rs b/crates/engine/src/rpc/team.rs
+index 65e63b088ea6e36a16b5bade10e14ea76e2243dc..b9b61c7113f10c5284ef9e20f40f26da26bdcf14 100644
+--- a/crates/engine/src/rpc/team.rs
++++ b/crates/engine/src/rpc/team.rs
+@@ -11,7 +11,10 @@ use crate::team::{self, Checked, DeviceModels, HarnessModels, ModelChoice};
+ const DEVICE_WAIT: Duration = Duration::from_secs(5);
+ 
+ pub(super) fn handles(method: &str) -> bool {
+-    matches!(method, methods::READ_TEAM | methods::PROPOSE_TEAM | methods::PROPOSE_BOT_DELETION)
++    matches!(
++        method,
++        methods::READ_TEAM | methods::PROPOSE_TEAM | methods::PROPOSE_BOT_DELETION | methods::PROPOSE_BOT_INSTRUCTIONS
++    )
+ }
+ 
+ fn value(reply: RpcReply) -> Result<Value, String> {
+@@ -42,6 +45,20 @@ fn reply(card: &Card, note: &str) -> Value {
+     out
+ }
+ 
++fn propose_instructions(cards: &Cards, caller: &zeron_doc::Bot, text: &str) -> Result<Value, String> {
++    let after = crate::bots::checked_instructions(text)?;
++    if after == caller.instructions {
++        return Err("Those are already your instructions".into());
++    }
++    let ask = Ask::Instructions { bot: chip(caller), before: caller.instructions.clone(), after: after.to_owned() };
++    let card = cards.add(&caller.chat_id, ask, CardState::Open);
++    Ok(reply(
++        &card,
++        "Your new instructions wait for the person's approval on a card in your chat. Don't propose again and don't \
++         check on it: their decision comes to you as a message.",
++    ))
++}
++
+ impl EngineRpc {
+     pub(super) async fn team_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
+         let cards = self.cards.clone().ok_or("Bot cards aren't kept here")?;
+@@ -55,6 +72,9 @@ impl EngineRpc {
+                 Ok(team::read(&self.workspace, self.team_catalog().await))
+             }
+             methods::PROPOSE_TEAM => self.propose_team(&cards, &caller, &params["plan"]).await,
++            methods::PROPOSE_BOT_INSTRUCTIONS => {
++                propose_instructions(&cards, &caller, params["instructions"].as_str().unwrap_or_default())
++            }
+             _ => self.propose_deletion(&cards, &caller, params["target"].as_str().unwrap_or_default()).await,
+         }
+     }
+@@ -149,7 +169,7 @@ impl EngineRpc {
+     pub(super) fn team_card(&self, params: &Value) -> Option<(Cards, Card)> {
+         let cards = self.cards.clone()?;
+         let card = cards.get(params["cardId"].as_str()?)?;
+-        matches!(card.ask, Ask::Team { .. } | Ask::DeleteBot { .. }).then_some((cards, card))
++        matches!(card.ask, Ask::Team { .. } | Ask::DeleteBot { .. } | Ask::Instructions { .. }).then_some((cards, card))
+     }
+ 
+     pub(super) async fn resolve_team_card(&self, cards: &Cards, card: Card, params: &Value) -> Result<Value, String> {
+@@ -170,6 +190,10 @@ impl EngineRpc {
+                         .await
+                         .map(|_| (card.ask.clone(), None))
+                         .map_err(|e| e.to_string()),
++                    Ask::Instructions { bot, after, .. } => {
++                        let edit = zeron_doc::BotEdit { instructions: Some(after), ..Default::default() };
++                        self.workspace.edit_bot(&bot.chat_id, &edit).map(|()| (card.ask.clone(), None))
++                    }
+                     _ => Err("That card can't be applied".into()),
+                 };
+                 match applied {
+diff --git a/crates/engine/src/workspace_host.rs b/crates/engine/src/workspace_host.rs
+index add44cf52827ecb28b782b60bab1863925d7be78..f579701a2ab7ca88946762eb45b89339efbad55d 100644
+--- a/crates/engine/src/workspace_host.rs
++++ b/crates/engine/src/workspace_host.rs
+@@ -950,6 +950,18 @@ impl WorkspaceHost {
+         self.mutate(|doc| doc.edit_bot(chat_id, edit))
+     }
+ 
++    pub fn store_bot_picture(&self, id: &str, parts: &[String]) {
++        self.mutate(|doc| doc.store_bot_picture(id, parts))
++    }
++
++    pub fn bot_picture_parts(&self, picture: &zeron_doc::BotPicture) -> Option<Vec<String>> {
++        self.read(|doc| doc.bot_picture_parts(picture))
++    }
++
++    pub fn drop_bot_picture(&self, chat_id: &str, picture: &zeron_doc::BotPicture) {
++        self.mutate(|doc| doc.drop_bot_picture(chat_id, picture))
++    }
++
+     pub fn file_bot(&self, chat_id: &str, section_id: Option<&str>) -> Result<(), String> {
+         self.mutate(|doc| doc.file_bot(chat_id, section_id))
+     }
+diff --git a/crates/engine/tests/bot_team.rs b/crates/engine/tests/bot_team.rs
+index 0f12e805307992a6bb9d2765da28f4596411724b..b2bcfd5133f6b5486daf546c02d5a48fc89b3652 100644
+--- a/crates/engine/tests/bot_team.rs
++++ b/crates/engine/tests/bot_team.rs
+@@ -531,3 +531,25 @@ async fn the_primary_bot_sees_the_roster_sections_and_models_each_turn_and_every
+     }
+     rig.core.sessions.shutdown().await;
+ }
++
++#[tokio::test]
++async fn a_bot_changes_its_own_instructions_only_when_the_person_approves_its_card() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path()).await;
++    let scout = rig.scout.clone();
++    rig.cue("from now on", "update_instructions", json!({ "instructions": "Always link the CI run." }));
++
++    let asked = rig.say_to(&scout, "from now on, link the run").await.result.unwrap().unwrap();
++    assert_eq!(asked["state"], "open", "it waits even in the person's own turn: {asked}");
++    assert_eq!(rig.named("Scout").await.unwrap()["instructions"], "");
++    rig.resolve(&asked["card_id"], "cancel", None).await.unwrap();
++    rig.turn_with("kept your instructions").await;
++    assert_eq!(rig.named("Scout").await.unwrap()["instructions"], "");
++
++    let again = rig.say_to(&scout, "from now on, really link it").await.result.unwrap().unwrap();
++    rig.resolve(&again["card_id"], "apply", None).await.unwrap();
++    let told = rig.turn_with("saved your new instructions").await;
++    assert!(told.instructions.contains("Always link the CI run."), "{}", told.instructions);
++    assert_eq!(rig.named("Scout").await.unwrap()["instructions"], "Always link the CI run.");
++    rig.core.sessions.shutdown().await;
++}
+diff --git a/crates/engine/tests/bots.rs b/crates/engine/tests/bots.rs
+index 0aa8462ce63090590306e8120a491925c450c98d..b150c82d37ceb164f496f2ddd2646695ee5aa3b4 100644
+--- a/crates/engine/tests/bots.rs
++++ b/crates/engine/tests/bots.rs
+@@ -741,3 +741,98 @@ async fn a_message_sent_while_a_bot_works_reaches_its_running_turn_at_the_next_s
+     assert_eq!(user_ids, ["m-first", "m-mid"]);
+     rig.core.sessions.shutdown().await;
+ }
++
++fn photo(dir: &std::path::Path, name: &str, width: u32, height: u32) -> String {
++    let path = dir.join(name);
++    image::RgbImage::from_pixel(width, height, image::Rgb([200, 80, 40])).save(&path).unwrap();
++    path.display().to_string()
++}
++
++async fn picture_size(rig: &Rig, chat: &str) -> Option<(u32, u32)> {
++    let reply = rig.rpc(methods::BOT_PICTURE, json!({ "chatId": chat })).await.unwrap();
++    let src = reply["src"].as_str()?;
++    let encoded = src.strip_prefix("data:image/jpeg;base64,").expect(src);
++    let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded).unwrap();
++    let image = image::load_from_memory(&bytes).unwrap();
++    Some((image.width(), image.height()))
++}
++
++#[tokio::test]
++async fn a_bots_look_and_picture_change_after_it_is_made_and_survive_a_restart() {
++    let dir = tempfile::tempdir().unwrap();
++    let files = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.create_bot("Atlas", "Keep the release checklist.").await;
++    rig.rpc(methods::EDIT_BOT, json!({ "chatId": atlas, "shape": "cloud", "color": "teal" })).await.unwrap();
++    let big = photo(files.path(), "big.png", 2048, 1200);
++    let edited = rig
++        .rpc(methods::EDIT_BOT, json!({ "chatId": atlas, "picture": { "path": big, "crop": "rounded" } }))
++        .await
++        .unwrap();
++    assert_eq!(edited["bot"]["picture"]["crop"], "rounded", "{edited}");
++    assert_eq!(picture_size(&rig, &atlas).await, Some((512, 300)), "a copy at most 512 px is kept");
++    rig.rpc(methods::EDIT_BOT, json!({ "chatId": atlas, "crop": "square" })).await.unwrap();
++    rig.core.shutdown().await;
++    drop(rig);
++
++    let rig = Rig::new(dir.path());
++    let listed = rig.rpc(methods::LIST_BOTS, json!({})).await.unwrap();
++    let bot = &listed["bots"][0];
++    assert_eq!((bot["shape"].as_str(), bot["color"].as_str()), (Some("cloud"), Some("teal")), "{bot}");
++    assert_eq!(bot["picture"]["crop"], "square", "{bot}");
++    assert_eq!(picture_size(&rig, &atlas).await, Some((512, 300)));
++
++    let small = photo(files.path(), "small.jpg", 64, 48);
++    rig.rpc(methods::EDIT_BOT, json!({ "chatId": atlas, "picture": { "path": small, "crop": "circle" } })).await.unwrap();
++    assert_eq!(picture_size(&rig, &atlas).await, Some((64, 48)), "a small picture isn't blown up");
++    rig.rpc(methods::EDIT_BOT, json!({ "chatId": atlas, "picture": null })).await.unwrap();
++    let listed = rig.rpc(methods::LIST_BOTS, json!({})).await.unwrap();
++    assert!(listed["bots"][0].get("picture").is_none(), "{listed}");
++    assert_eq!(picture_size(&rig, &atlas).await, None);
++    let crop = rig.rpc(methods::EDIT_BOT, json!({ "chatId": atlas, "crop": "circle" })).await;
++    assert!(crop.unwrap_err().contains("no picture"));
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn a_picture_must_be_an_image_of_at_most_25_mb() {
++    let dir = tempfile::tempdir().unwrap();
++    let files = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.create_bot("Atlas", "Keep the release checklist.").await;
++    let notes = files.path().join("notes.txt");
++    std::fs::write(&notes, "not a picture").unwrap();
++    let huge = files.path().join("huge.png");
++    std::fs::File::create(&huge).unwrap().set_len(25 * 1024 * 1024 + 1).unwrap();
++    for (path, refusal) in [(notes, "PNG, JPEG, GIF or WebP"), (huge, "at most 25 MB")] {
++        let picture = json!({ "path": path.display().to_string(), "crop": "circle" });
++        let tried = rig.rpc(methods::EDIT_BOT, json!({ "chatId": atlas, "picture": picture })).await;
++        assert!(tried.unwrap_err().contains(refusal), "{refusal}");
++    }
++    let listed = rig.rpc(methods::LIST_BOTS, json!({})).await.unwrap();
++    assert!(listed["bots"][0].get("picture").is_none(), "{listed}");
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn a_bots_instructions_reach_every_turn_after_its_role() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let scout = rig.create_bot("Scout", "Watch the CI dashboard.").await;
++    let edited = rig
++        .rpc(methods::EDIT_BOT, json!({ "chatId": scout, "instructions": "  Always link the failing run.\n" }))
++        .await
++        .unwrap();
++    assert_eq!(edited["bot"]["instructions"], "Always link the failing run.");
++    let sent = rig.turn(&scout, "anything red?").await.unwrap();
++    let role = sent.find("Watch the CI dashboard.").expect(&sent);
++    let rule = sent.find("Always link the failing run.").expect(&sent);
++    assert!(role < rule, "{sent}");
++
++    let essay = rig.rpc(methods::EDIT_BOT, json!({ "chatId": scout, "instructions": "x".repeat(8001) })).await;
++    assert!(essay.unwrap_err().contains("at most 8000"));
++    rig.rpc(methods::EDIT_BOT, json!({ "chatId": scout, "instructions": "" })).await.unwrap();
++    let next = rig.turn(&scout, "and now?").await.unwrap();
++    assert!(!next.contains("Always link the failing run."), "{next}");
++    rig.core.sessions.shutdown().await;
++}
+diff --git a/crates/mcp/src/tools.rs b/crates/mcp/src/tools.rs
+index 9dfa78b87f6c913f04a81f5ea0a761afbfeb48da..8fdd27fa95543ae02169a42fd2366fb1046fec15 100644
+--- a/crates/mcp/src/tools.rs
++++ b/crates/mcp/src/tools.rs
+@@ -2565,8 +2565,8 @@ mod tests {
+             team::NAMES.into_iter().filter(|name| tools.has(name)).collect::<Vec<_>>()
+         };
+         use crate::zeron::BotRole::{Bot, None as Plain, Primary};
+-        assert_eq!(offered(Some("atlas"), Primary), ["read_team", "propose_team", "delete_bot"]);
+-        assert_eq!(offered(Some("scout"), Bot), ["create_bot"]);
++        assert_eq!(offered(Some("atlas"), Primary), ["read_team", "propose_team", "delete_bot", "update_instructions"]);
++        assert_eq!(offered(Some("scout"), Bot), ["create_bot", "update_instructions"]);
+         assert!(offered(Some("chat"), Plain).is_empty());
+         assert!(offered(None, Primary).is_empty(), "only a chat's agent manages bots");
+ 
+diff --git a/crates/mcp/src/tools/team.rs b/crates/mcp/src/tools/team.rs
+index 7fd49d8b4a350c6899ccb49f9afe3446711ddc04..4c109d715dfa5bd5452daa1f5cb67b03fd93d33d 100644
+--- a/crates/mcp/src/tools/team.rs
++++ b/crates/mcp/src/tools/team.rs
+@@ -8,12 +8,14 @@ pub(super) const READ_TEAM: &str = "read_team";
+ pub(super) const PROPOSE_TEAM: &str = "propose_team";
+ pub(super) const DELETE_BOT: &str = "delete_bot";
+ pub(super) const CREATE_BOT: &str = "create_bot";
++pub(super) const UPDATE_INSTRUCTIONS: &str = "update_instructions";
+ 
+-pub(super) const NAMES: [&str; 4] = [READ_TEAM, PROPOSE_TEAM, DELETE_BOT, CREATE_BOT];
++pub(super) const NAMES: [&str; 5] = [READ_TEAM, PROPOSE_TEAM, DELETE_BOT, CREATE_BOT, UPDATE_INSTRUCTIONS];
+ 
+ pub(super) fn offered(name: &str, role: BotRole) -> bool {
+     match name {
+         CREATE_BOT => role == BotRole::Bot,
++        UPDATE_INSTRUCTIONS => role != BotRole::None,
+         _ => role == BotRole::Primary,
+     }
+ }
+@@ -42,6 +44,12 @@ const CREATE_BOT_DESCRIPTION: &str = "\
+ Make one bot, only when the person asks you to in this chat (not in a routine run or for another bot). It joins \
+ your sidebar section and runs on your model unless you give one. One bot per request.";
+ 
++const UPDATE_INSTRUCTIONS_DESCRIPTION: &str = "\
++Propose new standing instructions for yourself: what the person wants you to always do or never do, sent with \
++every turn and routine run after your role. Use it when they say something like \"from now on, always...\". Give \
++the whole new text, your current instructions with the change made. It waits for the person's approval on a card \
++in your chat, and their decision comes back to you as a message.";
++
+ fn model_schema() -> Value {
+     json!({
+         "type": "object",
+@@ -118,6 +126,18 @@ pub(super) fn catalog() -> Vec<ToolDef> {
+                 "required": ["bot"]
+             }),
+         },
++        ToolDef {
++            name: UPDATE_INSTRUCTIONS,
++            description: UPDATE_INSTRUCTIONS_DESCRIPTION,
++            input_schema: json!({
++                "type": "object",
++                "properties": {
++                    "instructions": { "type": "string", "description": "The whole new instructions, at most 8000 characters." }
++                },
++                "required": ["instructions"],
++                "additionalProperties": false
++            }),
++        },
+         ToolDef {
+             name: CREATE_BOT,
+             description: CREATE_BOT_DESCRIPTION,
+@@ -138,6 +158,10 @@ impl Tools {
+             READ_TEAM => (methods::READ_TEAM, json!({ "chatId": chat })),
+             PROPOSE_TEAM => (methods::PROPOSE_TEAM, json!({ "chatId": chat, "plan": args })),
+             DELETE_BOT => (methods::PROPOSE_BOT_DELETION, json!({ "chatId": chat, "target": args["bot"] })),
++            UPDATE_INSTRUCTIONS => (
++                methods::PROPOSE_BOT_INSTRUCTIONS,
++                json!({ "chatId": chat, "instructions": args["instructions"] }),
++            ),
+             _ => (methods::PROPOSE_TEAM, json!({ "chatId": chat, "plan": { "bots": [args] } })),
+         };
+         self.zeron.call(method, params).await.map_err(|e| format!("{e:#}"))
+diff --git a/crates/proto/src/delegation.rs b/crates/proto/src/delegation.rs
+index 16dbff5606e33bbdeaf036a11d837ec6f0908622..a653c726e681a0c1f941aba74368740e3b45c2c2 100644
+--- a/crates/proto/src/delegation.rs
++++ b/crates/proto/src/delegation.rs
+@@ -305,11 +305,12 @@ fn zeron_tool(call: &crate::ToolCall) -> Option<(&str, Option<&serde_json::Value
+ }
+ 
+ /// The Zeron tools a chat draws as a card made from what they returned.
+-pub const CARD_TOOLS: [&str; 12] = [
++pub const CARD_TOOLS: [&str; 13] = [
+     "message_bot",
+     "create_bot",
+     "propose_team",
+     "delete_bot",
++    "update_instructions",
+     "share_file",
+     "share_page",
+     "schedule_task",
+diff --git a/crates/rpc/src/lib.rs b/crates/rpc/src/lib.rs
+index 685e875bc1d27e112f3dfeddfd860864a92e41bf..1d5b62ea9ca6be1ebe1ab3eba66f6a58eb37fc0f 100644
+--- a/crates/rpc/src/lib.rs
++++ b/crates/rpc/src/lib.rs
+@@ -342,6 +342,8 @@ pub mod methods {
+     pub const SET_PRIMARY_BOT: &str = "SetPrimaryBot";
+     pub const ANSWER_BOT_SETUP: &str = "AnswerBotSetup";
+     pub const SET_BOT_DEFAULTS: &str = "SetBotDefaults";
++    pub const BOT_PICTURE: &str = "BotPicture";
++    pub const PROPOSE_BOT_INSTRUCTIONS: &str = "ProposeBotInstructions";
+     pub const DUPLICATE_BOT: &str = "DuplicateBot";
+     pub const DELETE_BOT: &str = "DeleteBot";
+     pub const SET_UP_BOT_MEMORY: &str = "SetUpBotMemory";
+@@ -1106,6 +1108,7 @@ pub fn agent_allowed(method: &str) -> bool {
+             | methods::READ_TEAM
+             | methods::PROPOSE_TEAM
+             | methods::PROPOSE_BOT_DELETION
++            | methods::PROPOSE_BOT_INSTRUCTIONS
+             // Themes: data only (no consent: a theme can't run anything),
+             // read, made, changed, deleted (yours only) and worn. Not the
+             // window's watch.
+-- 
+2.50.1
+
