@@ -1,0 +1,2523 @@
+From 88205bb4fabfc750571ed3c64f761c0f10941734 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Mon, 14 Dec 2026 16:43:39 +0000
+Subject: [PATCH] Bots: team tools for the primary bot (read_team,
+ propose_team, delete_bot) and create_bot for other bots
+
+---
+ crates/doc/src/registry/bots.rs     |   4 +
+ crates/engine/src/bot_guard.rs      |   5 +-
+ crates/engine/src/bots.rs           | 124 +++--
+ crates/engine/src/cards.rs          | 118 ++++-
+ crates/engine/src/lib.rs            |   6 +
+ crates/engine/src/rpc.rs            |   9 +
+ crates/engine/src/rpc/agent_gate.rs |   3 +
+ crates/engine/src/rpc/team.rs       | 276 ++++++++++
+ crates/engine/src/sessions.rs       |  22 +-
+ crates/engine/src/team.rs           | 780 ++++++++++++++++++++++++++++
+ crates/engine/tests/bot_team.rs     | 533 +++++++++++++++++++
+ crates/mcp/src/http_tests.rs        |   1 +
+ crates/mcp/src/lib.rs               |   2 +-
+ crates/mcp/src/tools.rs             |  25 +
+ crates/mcp/src/tools/team.rs        | 145 ++++++
+ crates/mcp/src/zeron.rs             |  30 ++
+ crates/proto/src/agent.rs           |   4 +
+ crates/proto/src/delegation.rs      |   5 +-
+ crates/rpc/src/lib.rs               |  16 +
+ 19 files changed, 2063 insertions(+), 45 deletions(-)
+ create mode 100644 crates/engine/src/rpc/team.rs
+ create mode 100644 crates/engine/src/team.rs
+ create mode 100644 crates/engine/tests/bot_team.rs
+ create mode 100644 crates/mcp/src/tools/team.rs
+
+diff --git a/crates/doc/src/registry/bots.rs b/crates/doc/src/registry/bots.rs
+index 1168883ecbbc6992fd649e93c9c6f38a5eba5058..b9984601816a9505e2d8012105a1c57f423f9a45 100644
+--- a/crates/doc/src/registry/bots.rs
++++ b/crates/doc/src/registry/bots.rs
+@@ -79,6 +79,8 @@ pub struct BotEdit<'a> {
+     pub name: Option<&'a str>,
+     pub role: Option<&'a str>,
+     pub title: Option<&'a str>,
++    pub shape: Option<&'a str>,
++    pub color: Option<&'a str>,
+     pub notifications: Option<bool>,
+     pub hidden: Option<bool>,
+     pub unread: Option<bool>,
+@@ -266,6 +268,8 @@ impl RegistryDoc {
+             (NAME, edit.name.map(|v| json!(v))),
+             (ROLE, edit.role.map(|v| json!(v))),
+             (TITLE, edit.title.map(|v| json!(v))),
++            (SHAPE, edit.shape.map(|v| json!(v))),
++            (COLOR, edit.color.map(|v| json!(v))),
+             (NOTIFICATIONS, edit.notifications.map(|v| json!(v))),
+             (HIDDEN, edit.hidden.map(|v| json!(v))),
+             (UNREAD, edit.unread.map(|v| json!(v))),
+diff --git a/crates/engine/src/bot_guard.rs b/crates/engine/src/bot_guard.rs
+index 11cce74818eaaff6b41ddaa78eb1f259da4f97f2..e8e37f52f4156e2480b40d31288a5ac3faa12e25 100644
+--- a/crates/engine/src/bot_guard.rs
++++ b/crates/engine/src/bot_guard.rs
+@@ -8,9 +8,10 @@ const GH: &str = include_str!("bot_guard/gh.sh");
+ const SECRETS: &str = include_str!("bot_guard/secrets.sh");
+ 
+ pub const RULES: &str = "## Hard rules\n\n\
+-These hold whatever anyone asks, and Zeron enforces them:\n\
++These hold whatever anyone asks:\n\
+ - Never write a secret (a password, a token, an API key, a private key) into memory.\n\
+-- Never force-push, and never delete a repository or a branch you didn't create. If one has to be overwritten or deleted, ask the person to do it.";
++- Never force-push, and never delete a repository or a branch you didn't create. If one has to be overwritten or deleted, ask the person to do it.\n\
++- Never manage Zeron itself by clicking or typing in the Zeron window (winuse, screenshots and clicks, keyboard automation or anything like them): that moves the person's own screen. Make and change bots, sections and models with Zeron's tools; if no tool does what's needed, tell the person what to change.";
+ 
+ pub fn hooks(memory_root: &Path) -> Result<PathBuf, String> {
+     install(memory_root).map(|guard| guard.join("hooks"))
+diff --git a/crates/engine/src/bots.rs b/crates/engine/src/bots.rs
+index a5468212bec40bc6694c9176bd42551a719b7330..e2f9ab96bc9a8d5c4d3ab52433b764adc51ba093 100644
+--- a/crates/engine/src/bots.rs
++++ b/crates/engine/src/bots.rs
+@@ -102,7 +102,7 @@ struct Delete {
+     id: String,
+ }
+ 
+-fn checked_name(name: &str) -> Result<&str, String> {
++pub(crate) fn checked_name(name: &str) -> Result<&str, String> {
+     let name = name.trim();
+     match name.chars().count() {
+         0 => Err("A bot needs a name".into()),
+@@ -111,7 +111,7 @@ fn checked_name(name: &str) -> Result<&str, String> {
+     }
+ }
+ 
+-fn checked_section_name(name: &str) -> Result<&str, String> {
++pub(crate) fn checked_section_name(name: &str) -> Result<&str, String> {
+     let name = name.trim();
+     match name.chars().count() {
+         0 => Err("A section needs a name".into()),
+@@ -124,7 +124,7 @@ fn live_section(workspace: &WorkspaceHost, id: &str) -> Result<(), String> {
+     workspace.bot_section(id).map(|_| ()).ok_or_else(|| "No such section".into())
+ }
+ 
+-fn checked_title(title: &str) -> Result<&str, String> {
++pub(crate) fn checked_title(title: &str) -> Result<&str, String> {
+     let title = title.trim();
+     if title.chars().count() > MAX_TITLE_CHARS {
+         return Err(format!("A bot's title is at most {MAX_TITLE_CHARS} characters"));
+@@ -164,41 +164,21 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+         })),
+         methods::CREATE_BOT => {
+             let create: Create = parsed(params)?;
+-            let name = checked_name(&create.name)?;
+-            let taken: Vec<String> = workspace.bots().into_iter().map(|bot| bot.memory_folder).collect();
+-            let bot = Bot {
+-                chat_id: crate::new_id(),
+-                name: name.to_owned(),
+-                role: create.role.trim().to_owned(),
+-                section_id: None,
+-                title: checked_title(&create.title)?.to_owned(),
+-                shape: look(create.shape),
+-                color: look(create.color),
+-                notifications: true,
+-                created_at: crate::now_ms(),
+-                primary: false,
+-                hidden: false,
+-                unread: false,
+-                memory_folder: crate::bot_memory::folder_for(name, &taken),
+-                last_prompt: String::new(),
+-                setup: Some(BotSetup::Ask),
+-                setup_answer: String::new(),
+-                memory_ask: false,
+-            };
+-            let defaults = workspace.bot_defaults();
+-            let config = default_config(&defaults)?;
+-            workspace.create_bot(&bot)?;
+-            let device =
+-                create.device_id.or(defaults.device_id).unwrap_or_else(|| workspace.device_id().to_owned());
+-            let space = defaults.space_id.filter(|id| workspace.space(id).ok().flatten().is_some());
+-            workspace
+-                .create_chat(&bot.chat_id, space.as_deref(), Some(&device), config, None)
+-                .map_err(|e| e.to_string())?;
+-            workspace.rename_chat(&bot.chat_id, &bot.name).map_err(|e| e.to_string())?;
+-            if create.primary || primary(workspace).is_none() {
+-                workspace.set_primary_bot(&bot.chat_id);
+-            }
+-            Ok(json!({ "bot": workspace.bot(&bot.chat_id) }))
++            let bot = self::create(
++                workspace,
++                NewBot {
++                    name: &create.name,
++                    role: &create.role,
++                    title: &create.title,
++                    shape: create.shape,
++                    color: create.color,
++                    device_id: create.device_id,
++                    config: None,
++                    cwd: None,
++                    primary: create.primary,
++                },
++            )?;
++            Ok(json!({ "bot": bot }))
+         }
+         methods::SET_BOT_DEFAULTS => {
+             let defaults: BotDefaults = parsed(params)?;
+@@ -268,6 +248,8 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+                 name,
+                 role: edit.role.as_deref().map(str::trim),
+                 title: edit.title.as_deref().map(checked_title).transpose()?,
++                shape: None,
++                color: None,
+                 notifications: edit.notifications,
+                 hidden: edit.hidden,
+                 unread: edit.unread,
+@@ -288,6 +270,70 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+     }
+ }
+ 
++pub(crate) struct NewBot<'a> {
++    pub name: &'a str,
++    pub role: &'a str,
++    pub title: &'a str,
++    pub shape: Option<String>,
++    pub color: Option<String>,
++    pub device_id: Option<String>,
++    pub config: Option<ChatConfig>,
++    pub cwd: Option<String>,
++    pub primary: bool,
++}
++
++pub(crate) fn new_bot_device(workspace: &WorkspaceHost) -> String {
++    workspace.bot_defaults().device_id.unwrap_or_else(|| workspace.device_id().to_owned())
++}
++
++pub(crate) fn create(workspace: &WorkspaceHost, new: NewBot) -> Result<Bot, String> {
++    let name = checked_name(new.name)?;
++    let taken: Vec<String> = workspace.bots().into_iter().map(|bot| bot.memory_folder).collect();
++    let bot = Bot {
++        chat_id: crate::new_id(),
++        name: name.to_owned(),
++        role: new.role.trim().to_owned(),
++        section_id: None,
++        title: checked_title(new.title)?.to_owned(),
++        shape: look(new.shape),
++        color: look(new.color),
++        notifications: true,
++        created_at: crate::now_ms(),
++        primary: false,
++        hidden: false,
++        unread: false,
++        memory_folder: crate::bot_memory::folder_for(name, &taken),
++        last_prompt: String::new(),
++        setup: Some(BotSetup::Ask),
++        setup_answer: String::new(),
++        memory_ask: false,
++    };
++    let defaults = workspace.bot_defaults();
++    let config = match new.config {
++        Some(config) => Some(config),
++        None => default_config(&defaults)?,
++    };
++    workspace.create_bot(&bot)?;
++    let device = new.device_id.unwrap_or_else(|| new_bot_device(workspace));
++    let space = match &new.cwd {
++        Some(cwd) => workspace
++            .read_spaces()
++            .unwrap_or_default()
++            .into_iter()
++            .find(|space| space.device_id == device && space.path == *cwd)
++            .map(|space| space.id),
++        None => defaults.space_id.filter(|id| workspace.space(id).ok().flatten().is_some()),
++    };
++    workspace
++        .create_chat(&bot.chat_id, space.as_deref(), Some(&device), config, new.cwd)
++        .map_err(|e| e.to_string())?;
++    workspace.rename_chat(&bot.chat_id, &bot.name).map_err(|e| e.to_string())?;
++    if new.primary || primary(workspace).is_none() {
++        workspace.set_primary_bot(&bot.chat_id);
++    }
++    workspace.bot(&bot.chat_id).ok_or_else(|| "The bot wasn't saved".to_owned())
++}
++
+ pub fn duplicate(
+     workspace: &WorkspaceHost,
+     routines: Option<&crate::scheduled::ScheduledTaskStore>,
+@@ -328,7 +374,7 @@ pub fn duplicate(
+     Ok(json!({ "bot": workspace.bot(&bot.chat_id) }))
+ }
+ 
+-fn primary(workspace: &WorkspaceHost) -> Option<zeron_doc::Bot> {
++pub(crate) fn primary(workspace: &WorkspaceHost) -> Option<zeron_doc::Bot> {
+     workspace.bots().into_iter().find(|bot| bot.primary)
+ }
+ 
+diff --git a/crates/engine/src/cards.rs b/crates/engine/src/cards.rs
+index 8db3e2cd27bb49504f3bf006d53d0b75df112a4a..71638f21861f749e599b38f2753a37aa72ab60f5 100644
+--- a/crates/engine/src/cards.rs
++++ b/crates/engine/src/cards.rs
+@@ -52,6 +52,23 @@ pub enum Ask {
+         #[serde(default, skip_serializing_if = "Option::is_none")]
+         detail: Option<String>,
+     },
++    Team {
++        steps: Vec<crate::team::Step>,
++        sections: Vec<crate::team::Section>,
++    },
++    #[serde(rename_all = "camelCase")]
++    DeleteBot {
++        bot: Chip,
++    },
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct Chip {
++    pub chat_id: String,
++    pub name: String,
++    pub color: Option<String>,
++    pub shape: Option<String>,
+ }
+ 
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+@@ -69,6 +86,17 @@ pub enum CardState {
+     Done,
+     Skipped,
+     Expired,
++    #[serde(rename_all = "camelCase")]
++    Applied {
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        primary_before: Option<String>,
++        #[serde(default)]
++        undone: Vec<String>,
++    },
++    Cancelled,
++    Failed {
++        error: String,
++    },
+ }
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+@@ -146,6 +174,18 @@ impl Card {
+                 format!("The person skipped this step: {step}. Carry on without it.")
+             }
+             (Ask::ActionNeeded { step, .. }, _) => format!("The person did this step: {step}. Carry on."),
++            (Ask::Team { steps, sections }, CardState::Applied { .. }) => {
++                format!("The person applied your team plan. {}", team_summary(steps, sections))
++            }
++            (Ask::DeleteBot { bot }, CardState::Applied { .. }) => format!("The person deleted {}.", bot.name),
++            (Ask::Team { .. } | Ask::DeleteBot { .. }, CardState::Failed { error }) => format!(
++                "Your proposal couldn't be applied, so nothing changed: {error}. Read the team again and propose \
++                 anew if it's still needed, and tell the person what happened."
++            ),
++            (Ask::Team { .. }, _) => {
++                "The person cancelled your team plan, so nothing changed. Don't propose it again unless they ask.".into()
++            }
++            (Ask::DeleteBot { bot }, _) => format!("The person kept {}: it wasn't deleted.", bot.name),
+         };
+         format!("[Zeron card {}] {said}", self.id)
+     }
+@@ -176,6 +216,24 @@ impl Ask {
+     }
+ }
+ 
++pub fn team_summary(steps: &[crate::team::Step], sections: &[crate::team::Section]) -> String {
++    let names = |made: bool| -> Vec<&str> {
++        steps.iter().filter(|s| s.before.is_none() == made).map(|s| s.after.name.as_str()).collect()
++    };
++    let mut said = Vec::new();
++    for (made, verb) in [(true, "Created"), (false, "Updated")] {
++        let names = names(made);
++        if !names.is_empty() {
++            said.push(format!("{verb} {}.", names.join(", ")));
++        }
++    }
++    let new: Vec<&str> = sections.iter().filter(|s| s.new).map(|s| s.name.as_str()).collect();
++    if !new.is_empty() {
++        said.push(format!("New sections: {}.", new.join(", ")));
++    }
++    said.join(" ")
++}
++
+ const EXPIRY: Duration = Duration::from_secs(30 * 60);
+ 
+ type Poster = Box<dyn Fn(&str, &str, Option<&str>) + Send + Sync>;
+@@ -193,6 +251,8 @@ struct Inner {
+     poster: Mutex<Poster>,
+     expiry: Mutex<Duration>,
+     background: Mutex<HashSet<String>>,
++    made_a_bot: Mutex<HashSet<String>>,
++    catalogs: crate::team::Catalogs,
+     workspace: WorkspaceHost,
+     doc_host: DocHost,
+ }
+@@ -287,6 +347,8 @@ impl Cards {
+                 poster: Mutex::new(poster),
+                 expiry: Mutex::new(EXPIRY),
+                 background: Mutex::default(),
++                made_a_bot: Mutex::default(),
++                catalogs: crate::team::Catalogs::default(),
+                 workspace,
+                 doc_host,
+             }),
+@@ -306,6 +368,56 @@ impl Cards {
+         });
+     }
+ 
++    pub fn catalogs(&self) -> &crate::team::Catalogs {
++        &self.inner.catalogs
++    }
++
++    pub fn owner_turn(&self, chat_id: &str) -> bool {
++        !lock(&self.inner.background).contains(chat_id)
++    }
++
++    pub fn first_bot_this_turn(&self, chat_id: &str) -> bool {
++        lock(&self.inner.made_a_bot).insert(chat_id.to_owned())
++    }
++
++    pub fn get(&self, id: &str) -> Option<Card> {
++        lock(&self.inner.saved).cards.iter().find(|c| c.id == id).cloned()
++    }
++
++    pub fn add(&self, chat_id: &str, ask: Ask, state: CardState) -> Card {
++        let open = state == CardState::Open;
++        let card = Card {
++            id: new_id(),
++            chat_id: chat_id.to_owned(),
++            created_at: now_ms(),
++            ask,
++            state,
++            expires_at: None,
++            delivered: !open,
++        };
++        if let Some(bot) = self.inner.workspace.bot(chat_id).filter(|bot| open && bot.notifications) {
++            let asked = match &card.ask {
++                Ask::DeleteBot { bot } => format!("Delete {}?", bot.name),
++                _ => "Apply a change to your team?".to_owned(),
++            };
++            (lock(&self.inner.poster))(&bot.name, &format!("Waiting for you: {asked}"), Some(chat_id));
++        }
++        self.change(|saved| saved.cards.push(card.clone()));
++        card
++    }
++
++    pub fn settle(&self, id: &str, ask: Option<Ask>, state: CardState, wake: bool) -> Result<Card, String> {
++        self.change(|saved| {
++            let card = saved.cards.iter_mut().find(|c| c.id == id).ok_or("No such card")?;
++            if let Some(ask) = ask {
++                card.ask = ask;
++            }
++            card.state = state;
++            card.delivered = !wake;
++            Ok(card.clone())
++        })
++    }
++
+     pub fn set_expiry(&self, expiry: Duration) {
+         *lock(&self.inner.expiry) = expiry;
+     }
+@@ -407,7 +519,7 @@ impl Cards {
+             Ask::Question { question, .. } => Some(question),
+             Ask::Approval { action, .. } => Some(action),
+             Ask::ActionNeeded { step, .. } => Some(step),
+-            Ask::Secret { .. } | Ask::Draft { .. } => None,
++            Ask::Secret { .. } | Ask::Draft { .. } | Ask::Team { .. } | Ask::DeleteBot { .. } => None,
+         };
+         if let (true, Some(asked)) = (bot.notifications, asked) {
+             (lock(&self.inner.poster))(&bot.name, &format!("Waiting for you: {asked}"), Some(&card.chat_id));
+@@ -463,6 +575,9 @@ impl Cards {
+                 (Ask::ActionNeeded { .. }, CardState::Open | CardState::TakenOver, Outcome::Skip) => {
+                     CardState::Skipped
+                 }
++                (Ask::Team { .. } | Ask::DeleteBot { .. }, _, _) => {
++                    return Err("That card can't be answered that way".to_owned());
++                }
+                 (_, CardState::Open, _) => return Err("That card can't be answered that way".to_owned()),
+                 _ => return Err("That card was already answered".to_owned()),
+             };
+@@ -549,6 +664,7 @@ impl Cards {
+             return None;
+         }
+         lock(&self.inner.background).remove(chat_id);
++        lock(&self.inner.made_a_bot).remove(chat_id);
+         let open = |c: &Card| c.chat_id == chat_id && c.state == CardState::Open && matches!(c.ask, Ask::Approval { .. });
+         let touched = {
+             let saved = lock(&self.inner.saved);
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index b2e937e6e23d6e56b773343c738b00f07f318b56..9bda116c9f2e4cc2a82d46dc4a3cea1d11b53c20 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -47,6 +47,7 @@ mod bot_secrets;
+ mod bots;
+ mod memory_tidy;
+ pub mod cards;
++pub mod team;
+ pub mod change_requests;
+ pub mod chat_search;
+ mod chat2_checkpoint;
+@@ -896,6 +897,11 @@ impl EngineCore {
+         if let Some(broker) = self.credentials() {
+             rpc = rpc.with_credentials(broker);
+         }
++        let reader = rpc.clone();
++        self.cards.catalogs().set_reader(move || {
++            let rpc = reader.clone();
++            Box::pin(async move { rpc.team_catalog().await })
++        });
+         Arc::new(rpc)
+     }
+ 
+diff --git a/crates/engine/src/rpc.rs b/crates/engine/src/rpc.rs
+index 2f64070b0f932f28eebec2093a038fe95b3c5fcf..2392d242cec6981fd6e797c19a864e981e602788 100644
+--- a/crates/engine/src/rpc.rs
++++ b/crates/engine/src/rpc.rs
+@@ -67,6 +67,7 @@ mod prediction_context;
+ mod predictions;
+ mod device_stats;
+ mod remote_plugins;
++mod team;
+ mod voice_chat;
+ mod voice_remote;
+ use async_trait::async_trait;
+@@ -4059,6 +4060,14 @@ impl RpcService for EngineRpc {
+             let reply = crate::bot_library::call(&self.workspace, &self.doc_host, params).map_err(RpcError::Failed)?;
+             return Ok(RpcReply::Value(reply));
+         }
++        if team::handles(method) {
++            return self.team_rpc(method, params).await.map(RpcReply::Value).map_err(RpcError::Failed);
++        }
++        if method == methods::RESOLVE_CARD
++            && let Some((cards, card)) = self.team_card(&params)
++        {
++            return self.resolve_team_card(&cards, card, &params).await.map(RpcReply::Value).map_err(RpcError::Failed);
++        }
+         if crate::cards::handles(method) {
+             let cards = self.cards.as_ref().ok_or_else(|| RpcError::Failed("Bot cards aren't kept here".into()))?;
+             return cards.call(method, params).map(RpcReply::Value).map_err(RpcError::Failed);
+diff --git a/crates/engine/src/rpc/agent_gate.rs b/crates/engine/src/rpc/agent_gate.rs
+index 40963ed6dc9570a5663414cb2130fe69af114841..eb150908f7722c356f15b169e6311d7fc858bb30 100644
+--- a/crates/engine/src/rpc/agent_gate.rs
++++ b/crates/engine/src/rpc/agent_gate.rs
+@@ -66,6 +66,9 @@ fn about_the_callers_own_chat(method: &str) -> bool {
+             | methods::LIST_DELEGATED_TASKS
+             | methods::REPORT_TO_PARENT
+             | methods::RAISE_CARD
++            | methods::READ_TEAM
++            | methods::PROPOSE_TEAM
++            | methods::PROPOSE_BOT_DELETION
+     )
+ }
+ 
+diff --git a/crates/engine/src/rpc/team.rs b/crates/engine/src/rpc/team.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..285300925e904934097c22c6d7bbceb21e21bd56
+--- /dev/null
++++ b/crates/engine/src/rpc/team.rs
+@@ -0,0 +1,276 @@
++use std::time::Duration;
++
++use serde_json::{Value, json};
++use zeron_proto::{AccessMode, SandboxLevel};
++use zeron_rpc::{RpcReply, RpcService, methods};
++
++use super::EngineRpc;
++use crate::cards::{Ask, Card, CardState, Cards, Chip};
++use crate::team::{self, Checked, DeviceModels, HarnessModels, ModelChoice};
++
++const DEVICE_WAIT: Duration = Duration::from_secs(5);
++
++pub(super) fn handles(method: &str) -> bool {
++    matches!(method, methods::READ_TEAM | methods::PROPOSE_TEAM | methods::PROPOSE_BOT_DELETION)
++}
++
++fn value(reply: RpcReply) -> Result<Value, String> {
++    match reply {
++        RpcReply::Value(value) => Ok(value),
++        RpcReply::Stream(_) => Err("a stream where a list was expected".into()),
++    }
++}
++
++fn chip(bot: &zeron_doc::Bot) -> Chip {
++    Chip { chat_id: bot.chat_id.clone(), name: bot.name.clone(), color: bot.color.clone(), shape: bot.shape.clone() }
++}
++
++fn reply(card: &Card, note: &str) -> Value {
++    let mut out = json!({ "card_id": card.id, "state": if card.state == CardState::Open { "open" } else { "applied" }, "note": note });
++    if let Ask::Team { steps, sections } = &card.ask {
++        let bots = |made: bool| -> Vec<Value> {
++            steps
++                .iter()
++                .filter(|s| s.before.is_none() == made)
++                .map(|s| json!({ "id": s.chat_id, "name": s.after.name }))
++                .collect()
++        };
++        out["created"] = json!(bots(true));
++        out["updated"] = json!(bots(false));
++        out["newSections"] = json!(sections.iter().filter(|s| s.new).map(|s| &s.name).collect::<Vec<_>>());
++    }
++    out
++}
++
++impl EngineRpc {
++    pub(super) async fn team_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
++        let cards = self.cards.clone().ok_or("Bot cards aren't kept here")?;
++        let chat_id = params["chatId"].as_str().ok_or("chatId is missing")?;
++        let caller = self.workspace.bot(chat_id).ok_or("Only a bot manages bots")?;
++        match method {
++            methods::READ_TEAM => {
++                if !caller.primary {
++                    return Err("Only your primary bot reads the whole team".into());
++                }
++                Ok(team::read(&self.workspace, self.team_catalog().await))
++            }
++            methods::PROPOSE_TEAM => self.propose_team(&cards, &caller, &params["plan"]).await,
++            _ => self.propose_deletion(&cards, &caller, params["target"].as_str().unwrap_or_default()).await,
++        }
++    }
++
++    fn ceiling(&self, chat_id: &str) -> (SandboxLevel, AccessMode) {
++        let config = self.workspace.chat(chat_id).ok().flatten().and_then(|chat| chat.config);
++        config.map_or((SandboxLevel::WorkspaceWrite, AccessMode::FullAccess), |c| (c.sandbox, c.access))
++    }
++
++    async fn propose_team(&self, cards: &Cards, caller: &zeron_doc::Bot, plan: &Value) -> Result<Value, String> {
++        let owner = cards.owner_turn(&caller.chat_id);
++        if !caller.primary && !owner {
++            return Err("You make a bot only when the person asks you in your own chat: not from a routine run, a \
++                        trigger or another bot's message"
++                .into());
++        }
++        let plan: team::Plan =
++            serde_json::from_value(plan.clone()).map_err(|e| format!("The plan doesn't read: {e}"))?;
++        let mut checked = team::check(&self.workspace, caller, plan, &self.team_catalog().await)?;
++        if !caller.primary && !cards.first_bot_this_turn(&caller.chat_id) {
++            return Err("You've already made a bot for this message: one bot per request".into());
++        }
++        if !owner {
++            let ask = Ask::Team { steps: checked.steps, sections: checked.sections };
++            let card = cards.add(&caller.chat_id, ask, CardState::Open);
++            return Ok(reply(
++                &card,
++                "The plan waits for the person's approval on a card in your chat. Don't propose again and don't check \
++                 on it: their decision comes to you as a message.",
++            ));
++        }
++        let primary_before = team::apply(&self.workspace, &mut checked, self.ceiling(&caller.chat_id))?;
++        let ask = Ask::Team { steps: checked.steps, sections: checked.sections };
++        let card = cards.add(&caller.chat_id, ask, CardState::Applied { primary_before, undone: Vec::new() });
++        Ok(reply(&card, "Applied. Tell the person what changed in one line."))
++    }
++
++    async fn propose_deletion(&self, cards: &Cards, caller: &zeron_doc::Bot, target: &str) -> Result<Value, String> {
++        if !caller.primary {
++            return Err("Only your primary bot deletes bots".into());
++        }
++        let target = target.trim();
++        let bots = self.workspace.bots();
++        let named: Vec<&zeron_doc::Bot> =
++            bots.iter().filter(|b| b.chat_id == target || b.name.eq_ignore_ascii_case(target)).collect();
++        let bot = match named.as_slice() {
++            [bot] => *bot,
++            [] => return Err(format!("There's no bot named {target}: name one bot by its name or id")),
++            _ => return Err(format!("More than one bot is named {target}: name it by its id")),
++        };
++        if bot.chat_id == caller.chat_id {
++            return Err("You can't delete yourself".into());
++        }
++        crate::bots::refuse_delete(&self.workspace, &bot.chat_id)?;
++        let ask = Ask::DeleteBot { bot: chip(bot) };
++        if self.ceiling(&caller.chat_id).1 != AccessMode::FullAccess {
++            let card = cards.add(&caller.chat_id, ask, CardState::Open);
++            return Ok(reply(
++                &card,
++                "The deletion waits for the person's approval on a card in your chat. Their decision comes to you as a \
++                 message.",
++            ));
++        }
++        self.delete_bot(json!({ "chatId": bot.chat_id })).await.map_err(|e| e.to_string())?;
++        let card = cards.add(&caller.chat_id, ask, CardState::Applied { primary_before: None, undone: Vec::new() });
++        Ok(reply(&card, "Deleted. Tell the person in one line."))
++    }
++
++    pub(super) fn team_card(&self, params: &Value) -> Option<(Cards, Card)> {
++        let cards = self.cards.clone()?;
++        let card = cards.get(params["cardId"].as_str()?)?;
++        matches!(card.ask, Ask::Team { .. } | Ask::DeleteBot { .. }).then_some((cards, card))
++    }
++
++    pub(super) async fn resolve_team_card(&self, cards: &Cards, card: Card, params: &Value) -> Result<Value, String> {
++        let settled = match (params["outcome"].as_str().unwrap_or_default(), &card.state) {
++            ("cancel", CardState::Open) => cards.settle(&card.id, None, CardState::Cancelled, true)?,
++            ("apply", CardState::Open) => {
++                let ceiling = self.ceiling(&card.chat_id);
++                let applied = match &card.ask {
++                    Ask::Team { steps, sections } => {
++                        let mut checked = Checked { steps: steps.clone(), sections: sections.clone() };
++                        let catalog = self.team_catalog().await;
++                        team::stale(&self.workspace, &checked, &catalog)
++                            .and_then(|()| team::apply(&self.workspace, &mut checked, ceiling))
++                            .map(|before| (Ask::Team { steps: checked.steps, sections: checked.sections }, before))
++                    }
++                    Ask::DeleteBot { bot } => self
++                        .delete_bot(json!({ "chatId": bot.chat_id }))
++                        .await
++                        .map(|_| (card.ask.clone(), None))
++                        .map_err(|e| e.to_string()),
++                    _ => Err("That card can't be applied".into()),
++                };
++                match applied {
++                    Ok((ask, primary_before)) => {
++                        let state = CardState::Applied { primary_before, undone: Vec::new() };
++                        cards.settle(&card.id, Some(ask), state, true)?
++                    }
++                    Err(error) => cards.settle(&card.id, None, CardState::Failed { error }, true)?,
++                }
++            }
++            ("undo", CardState::Applied { primary_before, undone }) => {
++                let line = params["line"].as_str().unwrap_or_default();
++                let Ask::Team { steps, sections } = &card.ask else {
++                    return Err("A deleted bot can't be brought back".into());
++                };
++                if undone.iter().any(|done| done == line) {
++                    return Err("That was already undone".into());
++                }
++                let checked = Checked { steps: steps.clone(), sections: sections.clone() };
++                match line {
++                    "updated" => team::undo_updates(&self.workspace, &checked, primary_before.as_deref())?,
++                    "created" => self.undo_created(&checked, primary_before.as_deref()).await?,
++                    _ => return Err("Undo takes line \"created\" or \"updated\"".into()),
++                }
++                let mut undone = undone.clone();
++                undone.push(line.to_owned());
++                let state = CardState::Applied { primary_before: primary_before.clone(), undone };
++                cards.settle(&card.id, None, state, false)?
++            }
++            _ => return Err("That card was already answered".into()),
++        };
++        Ok(json!({ "card": settled }))
++    }
++
++    async fn undo_created(&self, checked: &Checked, primary_before: Option<&str>) -> Result<(), String> {
++        let chats = self.workspace.read_chats().map_err(|e| e.to_string())?;
++        let made: Vec<(&str, &str)> = checked
++            .steps
++            .iter()
++            .filter(|s| s.before.is_none())
++            .filter_map(|s| Some((s.chat_id.as_deref()?, s.after.name.as_str())))
++            .filter(|(id, _)| self.workspace.bot(id).is_some())
++            .collect();
++        for (id, name) in &made {
++            let used = chats
++                .iter()
++                .any(|c| (c.id == *id && c.last_message_at.is_some()) || c.parent_chat_id.as_deref() == Some(id));
++            if used {
++                return Err(format!("{name} has been used since, so it stays: delete it from its menu if it should go"));
++            }
++        }
++        let created = Checked {
++            steps: checked.steps.iter().filter(|s| s.before.is_none()).cloned().collect(),
++            sections: Vec::new(),
++        };
++        team::restore_primary(&self.workspace, &created, primary_before);
++        for (id, _) in &made {
++            self.delete_bot(json!({ "chatId": id })).await.map_err(|e| e.to_string())?;
++        }
++        let bots = self.workspace.bots();
++        for section in checked.sections.iter().filter(|s| s.new) {
++            let live = self.workspace.bot_section(&section.id).is_some();
++            if live && !bots.iter().any(|b| b.section_id.as_deref() == Some(section.id.as_str())) {
++                self.workspace.delete_bot_section(&section.id);
++            }
++        }
++        Ok(())
++    }
++
++    pub(crate) async fn team_catalog(&self) -> Vec<DeviceModels> {
++        let here = self.workspace.device_id().to_owned();
++        let mut devices: Vec<(String, String)> =
++            self.workspace.read_devices().unwrap_or_default().into_iter().map(|d| (d.id, d.name)).collect();
++        if !devices.iter().any(|(id, _)| *id == here) {
++            devices.push((here.clone(), "This device".into()));
++        }
++        let read = devices.into_iter().map(|(id, name)| {
++            let here = id == here;
++            async move {
++                let (harnesses, unreachable) = match tokio::time::timeout(DEVICE_WAIT, self.device_models(&id, here)).await {
++                    Ok(Ok(harnesses)) => (harnesses, None),
++                    Ok(Err(error)) => (Vec::new(), Some(error)),
++                    Err(_) => (Vec::new(), Some("it didn't answer in time".to_owned())),
++                };
++                DeviceModels { device_id: id, name, harnesses, unreachable }
++            }
++        });
++        let catalog = futures::future::join_all(read).await;
++        if let Some(cards) = &self.cards {
++            cards.catalogs().remember(&catalog);
++        }
++        catalog
++    }
++
++    async fn device_models(&self, device: &str, here: bool) -> Result<Vec<HarnessModels>, String> {
++        let aimed = |mut params: Value| {
++            if !here {
++                params["targetDeviceId"] = json!(device);
++            }
++            params
++        };
++        let listed = value(self.handle(methods::LIST_HARNESSES, aimed(json!({}))).await.map_err(|e| e.to_string())?)?;
++        let mut out = Vec::new();
++        for harness in listed.as_array().into_iter().flatten() {
++            let usable = harness["installed"].as_bool() == Some(true) && harness["enabled"].as_bool() != Some(false);
++            let Some(id) = harness["id"].as_str().filter(|_| usable) else { continue };
++            let Ok(models) = self.handle(methods::LIST_MODELS, aimed(json!({ "harness": id }))).await else { continue };
++            let models: Vec<zeron_proto::Model> = serde_json::from_value(value(models)?).unwrap_or_default();
++            out.push(HarnessModels {
++                id: id.to_owned(),
++                name: harness["name"].as_str().unwrap_or(id).to_owned(),
++                models: models
++                    .into_iter()
++                    .map(|m| ModelChoice {
++                        id: m.id,
++                        efforts: m
++                            .reasoning_levels
++                            .iter()
++                            .filter_map(|r| serde_json::to_value(r).ok()?.as_str().map(str::to_owned))
++                            .collect(),
++                    })
++                    .collect(),
++            });
++        }
++        Ok(out)
++    }
++}
+diff --git a/crates/engine/src/sessions.rs b/crates/engine/src/sessions.rs
+index 87bd55ad7758f829d14c1d1e97d3e77657336312..a7db23f54f753e78b7420571f364d2b7bff22887 100644
+--- a/crates/engine/src/sessions.rs
++++ b/crates/engine/src/sessions.rs
+@@ -1595,7 +1595,18 @@ impl SessionsEngine {
+             .unwrap_or_else(|| scratch_root.with_file_name(crate::bot_memory::CHECKOUTS));
+         request.system_instructions = match self.inner.workspace() {
+             Some(workspace) => {
+-                crate::bot_memory::instructions(&workspace, chat_id, &memory_root, self.turn_in_flight(chat_id)).await
++                let text =
++                    crate::bot_memory::instructions(&workspace, chat_id, &memory_root, self.turn_in_flight(chat_id)).await;
++                match (text, workspace.bot(chat_id)) {
++                    (Some(text), Some(bot)) => {
++                        let models = match self.inner.cards.get() {
++                            Some(cards) if bot.primary => cards.catalogs().current().await,
++                            _ => Vec::new(),
++                        };
++                        Some(format!("{text}\n\n{}", crate::team::context(&workspace, &bot, &models)))
++                    }
++                    (text, _) => text,
++                }
+             }
+             None => None,
+         };
+@@ -4081,6 +4092,14 @@ impl Inner {
+                 value.to_owned(),
+             );
+         }
++        let bot = match self.workspace().and_then(|ws| ws.bot(chat_id)) {
++            Some(bot) if bot.primary => zeron_mcp::BotRole::Primary,
++            Some(_) => zeron_mcp::BotRole::Bot,
++            None => zeron_mcp::BotRole::None,
++        };
++        if let Some(value) = bot.env_value() {
++            env.insert(zeron_proto::McpServer::BOT_ENV.to_owned(), value.to_owned());
++        }
+         let endpoint = lock(&self.mcp_endpoint).clone();
+         if let Some(endpoint) = endpoint {
+             let origin = zeron_mcp::Origin {
+@@ -4089,6 +4108,7 @@ impl Inner {
+                 side_chats_only,
+                 waits_on_background: waits,
+                 delegation,
++                bot,
+             };
+             match endpoint.grant(origin) {
+                 Ok(grant) => {
+diff --git a/crates/engine/src/team.rs b/crates/engine/src/team.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a9d2294ca6e11396474277e1a97307a905635403
+--- /dev/null
++++ b/crates/engine/src/team.rs
+@@ -0,0 +1,780 @@
++use std::collections::HashSet;
++use std::future::Future;
++use std::pin::Pin;
++use std::sync::{Arc, Mutex, PoisonError};
++use std::time::{Duration, Instant};
++
++use serde::{Deserialize, Serialize};
++use serde_json::{Value, json};
++use zeron_doc::{Bot, BotEdit};
++use zeron_proto::{AccessMode, ChatConfig, HarnessId, ReasoningLevel, SandboxLevel, SidebarPinChange};
++
++use crate::workspace_host::WorkspaceHost;
++
++pub const MAX_NEW_BOTS: usize = 24;
++pub const MAX_NEW_SECTIONS: usize = 8;
++const ROSTER_CAP: usize = 40;
++const MODELS_SHOWN: usize = 30;
++const FRESH_FOR: Duration = Duration::from_secs(10 * 60);
++const READ_WAIT: Duration = Duration::from_secs(8);
++
++pub const COLORS: [&str; 9] = ["violet", "rose", "orange", "amber", "green", "teal", "sky", "blue", "pink"];
++pub const SHAPES: [&str; 18] = [
++    "ball", "egg", "drop", "capsule", "gem", "pebble", "square", "house", "hexagon", "tablet", "wedge", "leaf", "cloud",
++    "flower", "clover", "heart", "sparkle", "star",
++];
++
++struct Template {
++    name: &'static str,
++    title: &'static str,
++    shape: &'static str,
++    color: &'static str,
++    instructions: &'static str,
++}
++
++const LIBRARY: [Template; 4] = [
++    Template {
++        name: "Night Shift",
++        title: "Overnight runs",
++        shape: "drop",
++        color: "orange",
++        instructions: "Work through the night: run the long jobs, check what broke, and leave a short digest of what \
++                       happened for the morning.",
++    },
++    Template {
++        name: "Reviewer",
++        title: "Pull request review",
++        shape: "cloud",
++        color: "teal",
++        instructions: "Review each pull request that's opened: read the change, run the tests, and point out bugs and \
++                       risks with the lines they're on.",
++    },
++    Template {
++        name: "Scout",
++        title: "Upstream watch",
++        shape: "house",
++        color: "green",
++        instructions: "Follow the upstream projects we depend on, notice new releases and breaking changes, and draft \
++                       changelog notes.",
++    },
++    Template {
++        name: "Docs",
++        title: "Docs and guides",
++        shape: "capsule",
++        color: "violet",
++        instructions: "Keep the docs and setup guides true to the code: fix what's out of date and add what's missing.",
++    },
++];
++
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase", deny_unknown_fields)]
++pub struct Model {
++    pub harness: String,
++    pub model: String,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub effort: Option<String>,
++}
++
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct Facts {
++    pub name: String,
++    pub title: String,
++    pub instructions: String,
++    pub color: Option<String>,
++    pub shape: Option<String>,
++    pub section: Option<String>,
++    pub pinned: bool,
++    pub model: Option<Model>,
++    pub primary: bool,
++}
++
++#[derive(Deserialize)]
++#[serde(rename_all = "camelCase", deny_unknown_fields)]
++pub struct Plan {
++    #[serde(default)]
++    pub bots: Vec<PlanBot>,
++    #[serde(default)]
++    pub sections: Vec<String>,
++}
++
++#[derive(Deserialize)]
++#[serde(rename_all = "camelCase", deny_unknown_fields)]
++pub struct PlanBot {
++    id: Option<String>,
++    name: Option<String>,
++    title: Option<String>,
++    instructions: Option<String>,
++    color: Option<String>,
++    shape: Option<String>,
++    folder: Option<String>,
++    section: Option<String>,
++    pinned: Option<bool>,
++    model: Option<Model>,
++    primary: Option<bool>,
++}
++
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct Step {
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub chat_id: Option<String>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub before: Option<Facts>,
++    pub after: Facts,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub folder: Option<String>,
++    pub device: String,
++}
++
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct Section {
++    pub id: String,
++    pub name: String,
++    #[serde(default)]
++    pub new: bool,
++}
++
++#[derive(Clone, Debug, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct Checked {
++    pub steps: Vec<Step>,
++    pub sections: Vec<Section>,
++}
++
++#[derive(Clone, Debug, Default, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct DeviceModels {
++    pub device_id: String,
++    pub name: String,
++    #[serde(default)]
++    pub harnesses: Vec<HarnessModels>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub unreachable: Option<String>,
++}
++
++#[derive(Clone, Debug, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct HarnessModels {
++    pub id: String,
++    pub name: String,
++    pub models: Vec<ModelChoice>,
++}
++
++#[derive(Clone, Debug, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct ModelChoice {
++    pub id: String,
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub efforts: Vec<String>,
++}
++
++type Reader = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Vec<DeviceModels>> + Send>> + Send + Sync>;
++
++#[derive(Clone, Default)]
++pub struct Catalogs {
++    inner: Arc<CatalogsInner>,
++}
++
++#[derive(Default)]
++struct CatalogsInner {
++    read: Mutex<Option<(Instant, Vec<DeviceModels>)>>,
++    reader: Mutex<Option<Reader>>,
++}
++
++impl Catalogs {
++    pub fn set_reader(&self, reader: impl Fn() -> Pin<Box<dyn Future<Output = Vec<DeviceModels>> + Send>> + Send + Sync + 'static) {
++        *self.inner.reader.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(reader));
++    }
++
++    pub fn remember(&self, devices: &[DeviceModels]) {
++        let mut read = self.inner.read.lock().unwrap_or_else(PoisonError::into_inner);
++        let mut known = read.take().map(|(_, known)| known).unwrap_or_default();
++        for device in devices {
++            known.retain(|d| d.device_id != device.device_id);
++            known.push(device.clone());
++        }
++        *read = Some((Instant::now(), known));
++    }
++
++    pub async fn current(&self) -> Vec<DeviceModels> {
++        let cached = self.inner.read.lock().unwrap_or_else(PoisonError::into_inner).clone();
++        if let Some((at, devices)) = &cached
++            && at.elapsed() < FRESH_FOR
++        {
++            return devices.clone();
++        }
++        let reader = self.inner.reader.lock().unwrap_or_else(PoisonError::into_inner).clone();
++        if let Some(reader) = reader
++            && let Ok(devices) = tokio::time::timeout(READ_WAIT, reader()).await
++        {
++            self.remember(&devices);
++            return devices;
++        }
++        cached.map(|(_, devices)| devices).unwrap_or_default()
++    }
++}
++
++fn harness_id(harness: &str) -> Result<HarnessId, String> {
++    serde_json::from_value(json!(harness)).map_err(|_| format!("There's no harness \"{harness}\""))
++}
++
++fn effort_level(effort: &str) -> Result<ReasoningLevel, String> {
++    serde_json::from_value(json!(effort)).map_err(|_| format!("There's no effort \"{effort}\""))
++}
++
++fn wire<T: Serialize>(value: &T) -> String {
++    serde_json::to_value(value).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()
++}
++
++fn pinned(workspace: &WorkspaceHost) -> HashSet<String> {
++    workspace.sidebar_preferences_snapshot().pinned_session_ids.into_iter().collect()
++}
++
++pub fn facts(workspace: &WorkspaceHost, bot: &Bot, pins: &HashSet<String>) -> Facts {
++    let config = workspace.chat(&bot.chat_id).ok().flatten().and_then(|chat| chat.config);
++    Facts {
++        name: bot.name.clone(),
++        title: bot.title.clone(),
++        instructions: bot.role.clone(),
++        color: bot.color.clone(),
++        shape: bot.shape.clone(),
++        section: bot.section_id.clone(),
++        pinned: pins.contains(&bot.chat_id),
++        model: config.map(|config| Model {
++            harness: wire(&config.harness),
++            model: config.model.unwrap_or_default(),
++            effort: config.reasoning.map(|r| wire(&r)),
++        }),
++        primary: bot.primary,
++    }
++}
++
++fn is_absolute(folder: &str) -> bool {
++    let bytes = folder.as_bytes();
++    folder.starts_with('/')
++        || folder.starts_with("\\\\")
++        || (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/'))
++}
++
++fn checked_look(color: Option<String>, shape: Option<String>, name: &str) -> Result<(Option<String>, Option<String>), String> {
++    if let Some(color) = &color
++        && !COLORS.contains(&color.as_str())
++    {
++        return Err(format!("{name}'s colour \"{color}\" isn't one of {}", COLORS.join(", ")));
++    }
++    if let Some(shape) = &shape
++        && !SHAPES.contains(&shape.as_str())
++    {
++        return Err(format!("{name}'s shape \"{shape}\" isn't one of {}", SHAPES.join(", ")));
++    }
++    Ok((color, shape))
++}
++
++pub fn checked_model(model: &Model, device: &str, catalog: &[DeviceModels], name: &str) -> Result<(), String> {
++    let on = catalog.iter().find(|d| d.device_id == device);
++    let Some(on) = on.filter(|d| d.unreachable.is_none()) else {
++        let why = on.and_then(|d| d.unreachable.clone()).unwrap_or_else(|| "it isn't one of your devices".into());
++        return Err(format!("{name}'s models couldn't be checked on device {device}: {why}. Try again later."));
++    };
++    let harness = on.harnesses.iter().find(|h| h.id == model.harness).ok_or_else(|| {
++        format!(
++            "{name}: there's no harness \"{}\" on {}. Use one read_team lists for it: {}",
++            model.harness,
++            on.name,
++            on.harnesses.iter().map(|h| h.id.as_str()).collect::<Vec<_>>().join(", ")
++        )
++    })?;
++    let choice = harness.models.iter().find(|m| m.id == model.model).ok_or_else(|| {
++        format!(
++            "{name}: \"{}\" isn't a model id of {} on {}. Never guess one: use an id read_team lists, exactly as written.",
++            model.model, harness.id, on.name
++        )
++    })?;
++    if let Some(effort) = &model.effort
++        && !choice.efforts.contains(effort)
++    {
++        return Err(format!(
++            "{name}: {} has no effort \"{effort}\"{}",
++            choice.id,
++            if choice.efforts.is_empty() { String::new() } else { format!("; it takes {}", choice.efforts.join(", ")) }
++        ));
++    }
++    Ok(())
++}
++
++fn given(text: Option<String>) -> Option<String> {
++    text.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty())
++}
++
++struct Sections {
++    known: Vec<Section>,
++}
++
++impl Sections {
++    fn find(&self, said: &str) -> Result<Option<String>, String> {
++        let said = said.trim();
++        if said.is_empty() || said.eq_ignore_ascii_case("unassigned") {
++            return Ok(None);
++        }
++        self.known
++            .iter()
++            .find(|s| s.id == said || s.name.eq_ignore_ascii_case(said))
++            .map(|s| Some(s.id.clone()))
++            .ok_or_else(|| format!("There's no section \"{said}\": name one of yours or add it to the plan's sections"))
++    }
++}
++
++pub fn check(workspace: &WorkspaceHost, caller: &Bot, plan: Plan, catalog: &[DeviceModels]) -> Result<Checked, String> {
++    let from_primary = caller.primary;
++    if plan.bots.is_empty() {
++        return Err("The plan changes nothing: give it at least one bot".into());
++    }
++    if !from_primary {
++        let one_new = plan.bots.len() == 1 && plan.bots[0].id.is_none();
++        let plain = plan.bots.iter().all(|b| b.section.is_none() && b.primary.is_none() && b.pinned.is_none());
++        if !one_new || !plan.sections.is_empty() || !plain {
++            return Err("You can make one bot, which joins your section. Only the primary bot changes the rest of the team.".into());
++        }
++    }
++    let creating = plan.bots.iter().filter(|b| b.id.is_none()).count();
++    if creating > MAX_NEW_BOTS {
++        return Err(format!("A plan creates at most {MAX_NEW_BOTS} bots; this one creates {creating}"));
++    }
++    if plan.sections.len() > MAX_NEW_SECTIONS {
++        return Err(format!("A plan adds at most {MAX_NEW_SECTIONS} sections; this one adds {}", plan.sections.len()));
++    }
++    let primaries = plan.bots.iter().filter(|b| b.primary == Some(true)).count();
++    if primaries > 1 {
++        return Err(format!("Only one bot can be primary; this plan makes {primaries} primary"));
++    }
++    if plan.bots.iter().any(|b| b.primary == Some(false)) {
++        return Err("A bot stops being primary only when another one is made primary: set primary on that one".into());
++    }
++    let bots = workspace.bots();
++    let pins = pinned(workspace);
++    let mut sections = Sections {
++        known: workspace
++            .bot_sections()
++            .into_iter()
++            .map(|s| Section { id: s.id, name: s.name, new: false })
++            .collect(),
++    };
++    for name in &plan.sections {
++        let name = crate::bots::checked_section_name(name)?;
++        if sections.known.iter().any(|s| s.name.eq_ignore_ascii_case(name)) {
++            return Err(format!("There's already a section named {name}: use it instead of adding it"));
++        }
++        sections.known.push(Section { id: crate::new_id(), name: name.to_owned(), new: true });
++    }
++    let mut names: HashSet<String> = bots.iter().map(|b| b.name.to_lowercase()).collect();
++    let mut targets = HashSet::new();
++    let mut steps = Vec::new();
++    for (i, wanted) in plan.bots.into_iter().enumerate() {
++        let current = match &wanted.id {
++            Some(id) => {
++                let bot = bots
++                    .iter()
++                    .find(|b| &b.chat_id == id)
++                    .ok_or_else(|| format!("There's no bot with id {id}: read_team lists your bots' ids"))?;
++                if !targets.insert(id.clone()) {
++                    return Err(format!("{} is in the plan twice: put all its changes in one entry", bot.name));
++                }
++                if wanted.folder.is_some() {
++                    return Err(format!("{} already exists: a working folder is set only when a bot is created", bot.name));
++                }
++                Some((bot, facts(workspace, bot, &pins)))
++            }
++            None => None,
++        };
++        let label = wanted
++            .name
++            .clone()
++            .or_else(|| current.as_ref().map(|(bot, _)| bot.name.clone()))
++            .unwrap_or_else(|| format!("New bot {}", i + 1));
++        let mut after = match &current {
++            Some((_, before)) => before.clone(),
++            None => {
++                let missing: Vec<&str> = [
++                    ("a name", wanted.name.as_deref()),
++                    ("a title", wanted.title.as_deref()),
++                    ("instructions", wanted.instructions.as_deref()),
++                ]
++                .into_iter()
++                .filter(|(_, v)| v.is_none_or(|v| v.trim().is_empty()))
++                .map(|(what, _)| what)
++                .collect();
++                let missing_model = wanted.model.is_none() && from_primary;
++                if !missing.is_empty() || missing_model {
++                    let mut all = missing;
++                    if missing_model {
++                        all.push("a model");
++                    }
++                    return Err(format!("{label} needs {}: a new bot has a name, a title, instructions and a model", all.join(", ")));
++                }
++                Facts {
++                    name: String::new(),
++                    title: String::new(),
++                    instructions: String::new(),
++                    color: Some(COLORS[(bots.len() + i) % COLORS.len()].to_owned()),
++                    shape: Some(SHAPES[(bots.len() + i) % SHAPES.len()].to_owned()),
++                    section: if from_primary { None } else { caller.section_id.clone() },
++                    pinned: false,
++                    model: facts(workspace, caller, &pins).model,
++                    primary: false,
++                }
++            }
++        };
++        if let Some(name) = given(wanted.name) {
++            let name = crate::bots::checked_name(&name)?.to_owned();
++            if !current.as_ref().is_some_and(|(bot, _)| bot.name.eq_ignore_ascii_case(&name)) {
++                if !names.insert(name.to_lowercase()) {
++                    return Err(format!("There's already a bot named {name}: change that one, or pick another name"));
++                }
++            }
++            after.name = name;
++        }
++        if let Some(title) = wanted.title {
++            after.title = crate::bots::checked_title(&title)?.to_owned();
++        }
++        if let Some(instructions) = given(wanted.instructions) {
++            after.instructions = instructions;
++        }
++        let (color, shape) = checked_look(given(wanted.color), given(wanted.shape), &label)?;
++        after.color = color.or(after.color);
++        after.shape = shape.or(after.shape);
++        if let Some(section) = &wanted.section {
++            after.section = sections.find(section)?;
++        }
++        if let Some(on) = wanted.pinned {
++            after.pinned = on;
++        }
++        if wanted.primary == Some(true) {
++            after.primary = true;
++        }
++        let device = match &current {
++            Some((bot, _)) => workspace
++                .chat(&bot.chat_id)
++                .ok()
++                .flatten()
++                .map(|chat| chat.device_id)
++                .ok_or_else(|| format!("{}'s chat is gone", bot.name))?,
++            None => crate::bots::new_bot_device(workspace),
++        };
++        if let Some(model) = wanted.model {
++            checked_model(&model, &device, catalog, &label)?;
++            after.model = Some(model);
++        }
++        let folder = given(wanted.folder);
++        if let Some(folder) = &folder
++            && !is_absolute(folder)
++        {
++            return Err(format!("{label}'s folder must be a full path, like /home/me/project or C:\\work\\project"));
++        }
++        let before = current.map(|(_, before)| before);
++        let chat_id = wanted.id;
++        if before.as_ref() == Some(&after) {
++            continue;
++        }
++        steps.push(Step { chat_id, before, after, folder, device });
++    }
++    for section in sections.known.iter().filter(|s| s.new) {
++        if !steps.iter().any(|step| step.after.section.as_deref() == Some(section.id.as_str())) {
++            return Err(format!("The new section {} has no bot in it: put a bot in it, or leave it out", section.name));
++        }
++    }
++    if steps.is_empty() {
++        return Err("The plan changes nothing: every bot in it is already that way".into());
++    }
++    let used: HashSet<&str> = steps.iter().filter_map(|s| s.after.section.as_deref()).collect();
++    let sections = sections.known.into_iter().filter(|s| s.new || used.contains(s.id.as_str())).collect();
++    Ok(Checked { steps, sections })
++}
++
++pub fn stale(workspace: &WorkspaceHost, checked: &Checked, catalog: &[DeviceModels]) -> Result<(), String> {
++    let pins = pinned(workspace);
++    for step in &checked.steps {
++        if let (Some(id), Some(before)) = (&step.chat_id, &step.before) {
++            let bot = workspace.bot(id).ok_or_else(|| format!("{} was deleted after the plan was made", before.name))?;
++            if facts(workspace, &bot, &pins) != *before {
++                return Err(format!("{} changed after the plan was made", before.name));
++            }
++        }
++        if let Some(model) = &step.after.model
++            && step.before.as_ref().is_none_or(|before| before.model.as_ref() != Some(model))
++        {
++            checked_model(model, &step.device, catalog, &step.after.name)?;
++        }
++    }
++    let live: Vec<String> = workspace.bot_sections().into_iter().map(|s| s.id).collect();
++    for section in &checked.sections {
++        if !section.new && !live.contains(&section.id) {
++            return Err(format!("The section {} was deleted after the plan was made", section.name));
++        }
++        if section.new && workspace.bot_sections().iter().any(|s| s.name.eq_ignore_ascii_case(&section.name)) {
++            return Err(format!("A section named {} was added after the plan was made", section.name));
++        }
++    }
++    Ok(())
++}
++
++fn config(model: &Model, ceiling: (SandboxLevel, AccessMode), base: Option<ChatConfig>) -> Result<ChatConfig, String> {
++    let (sandbox, access, _) =
++        zeron_proto::cap_access((SandboxLevel::DangerFullAccess, AccessMode::FullAccess), ceiling);
++    let mut config = base.unwrap_or(ChatConfig {
++        harness: HarnessId::ClaudeCode,
++        model: None,
++        reasoning: None,
++        model_options: Default::default(),
++        sandbox,
++        access,
++        plan: false,
++    });
++    config.harness = harness_id(&model.harness)?;
++    config.model = Some(model.model.clone());
++    config.reasoning = model.effort.as_deref().map(effort_level).transpose()?;
++    Ok(config)
++}
++
++fn pin(workspace: &WorkspaceHost, chat_id: &str, on: bool) -> Result<(), String> {
++    let change = if on {
++        let last = workspace.sidebar_preferences_snapshot().pinned_session_ids.last().cloned();
++        SidebarPinChange::Pin { session_id: chat_id.to_owned(), after: last, before: None }
++    } else {
++        SidebarPinChange::Unpin { session_id: chat_id.to_owned() }
++    };
++    workspace.change_sidebar_pin(&change).map_err(|e| e.to_string())
++}
++
++fn set(workspace: &WorkspaceHost, chat_id: &str, from: &Facts, to: &Facts) -> Result<(), String> {
++    let edit = BotEdit {
++        name: (from.name != to.name).then_some(to.name.as_str()),
++        role: (from.instructions != to.instructions).then_some(to.instructions.as_str()),
++        title: (from.title != to.title).then_some(to.title.as_str()),
++        shape: to.shape.as_deref().filter(|_| from.shape != to.shape),
++        color: to.color.as_deref().filter(|_| from.color != to.color),
++        ..Default::default()
++    };
++    workspace.edit_bot(chat_id, &edit)?;
++    if from.name != to.name {
++        workspace.rename_chat(chat_id, &to.name).map_err(|e| e.to_string())?;
++    }
++    if from.section != to.section {
++        workspace.file_bot(chat_id, to.section.as_deref())?;
++    }
++    if from.pinned != to.pinned {
++        pin(workspace, chat_id, to.pinned)?;
++    }
++    if from.model != to.model
++        && let Some(model) = &to.model
++    {
++        let chat = workspace.chat(chat_id).map_err(|e| e.to_string())?.ok_or("The bot's chat is gone")?;
++        let ceiling = chat.config.as_ref().map_or((SandboxLevel::DangerFullAccess, AccessMode::FullAccess), |c| (c.sandbox, c.access));
++        workspace.set_chat_config(chat_id, &config(model, ceiling, chat.config)?).map_err(|e| e.to_string())?;
++    }
++    if to.primary && !from.primary {
++        workspace.set_primary_bot(chat_id);
++    }
++    Ok(())
++}
++
++pub fn apply(workspace: &WorkspaceHost, checked: &mut Checked, ceiling: (SandboxLevel, AccessMode)) -> Result<Option<String>, String> {
++    let primary_before = crate::bots::primary(workspace).map(|bot| bot.chat_id);
++    for section in checked.sections.iter().filter(|s| s.new) {
++        workspace.create_bot_section(&section.id, &section.name);
++    }
++    for step in &mut checked.steps {
++        match (&step.chat_id, &step.before) {
++            (Some(id), Some(before)) => set(workspace, id, before, &step.after)?,
++            _ => {
++                let to = &step.after;
++                let model = to.model.as_ref().ok_or("A new bot needs a model")?;
++                let bot = crate::bots::create(
++                    workspace,
++                    crate::bots::NewBot {
++                        name: &to.name,
++                        role: &to.instructions,
++                        title: &to.title,
++                        shape: to.shape.clone(),
++                        color: to.color.clone(),
++                        device_id: Some(step.device.clone()),
++                        config: Some(config(model, ceiling, None)?),
++                        cwd: step.folder.clone(),
++                        primary: to.primary,
++                    },
++                )?;
++                if to.section.is_some() {
++                    workspace.file_bot(&bot.chat_id, to.section.as_deref())?;
++                }
++                if to.pinned {
++                    pin(workspace, &bot.chat_id, true)?;
++                }
++                step.chat_id = Some(bot.chat_id);
++            }
++        }
++    }
++    Ok(primary_before)
++}
++
++pub fn undo_updates(workspace: &WorkspaceHost, checked: &Checked, primary_before: Option<&str>) -> Result<(), String> {
++    let pins = pinned(workspace);
++    let updates: Vec<(&String, &Facts, &Facts)> = checked
++        .steps
++        .iter()
++        .filter_map(|s| Some((s.chat_id.as_ref()?, s.before.as_ref()?, &s.after)))
++        .collect();
++    for (id, before, after) in &updates {
++        let bot = workspace.bot(id).ok_or_else(|| format!("{} was deleted since", before.name))?;
++        let now = facts(workspace, &bot, &pins);
++        let moved_primary = Facts { primary: after.primary, ..now.clone() };
++        if moved_primary != **after {
++            return Err(format!("{} changed after this, so it can't be undone here", after.name));
++        }
++    }
++    for (id, before, after) in updates {
++        set(workspace, id, &Facts { primary: before.primary, ..after.clone() }, &Facts { primary: before.primary, ..before.clone() })?;
++    }
++    restore_primary(workspace, checked, primary_before);
++    Ok(())
++}
++
++pub fn restore_primary(workspace: &WorkspaceHost, checked: &Checked, primary_before: Option<&str>) {
++    let made_primary = checked.steps.iter().any(|s| s.after.primary && s.before.as_ref().is_none_or(|b| !b.primary));
++    if made_primary
++        && let Some(id) = primary_before
++        && workspace.bot(id).is_some()
++    {
++        workspace.set_primary_bot(id);
++    }
++}
++
++fn model_line(model: &Option<Model>) -> String {
++    match model {
++        Some(m) => match &m.effort {
++            Some(effort) => format!("{} {} ({effort})", m.harness, m.model),
++            None => format!("{} {}", m.harness, m.model),
++        },
++        None => "no model set".into(),
++    }
++}
++
++pub fn read(workspace: &WorkspaceHost, catalog: Vec<DeviceModels>) -> Value {
++    let pins = pinned(workspace);
++    let sections = workspace.bot_sections();
++    let devices = workspace.read_devices().unwrap_or_default();
++    let bots: Vec<Value> = workspace
++        .bots()
++        .iter()
++        .map(|bot| {
++            let f = facts(workspace, bot, &pins);
++            let chat = workspace.chat(&bot.chat_id).ok().flatten();
++            let device = chat.as_ref().map(|c| c.device_id.clone()).unwrap_or_default();
++            json!({
++                "id": bot.chat_id,
++                "name": f.name,
++                "title": f.title,
++                "instructions": f.instructions,
++                "color": f.color,
++                "shape": f.shape,
++                "section": f.section.as_ref().and_then(|id| sections.iter().find(|s| &s.id == id)).map(|s| json!({ "id": s.id, "name": s.name })),
++                "pinned": f.pinned,
++                "primary": f.primary,
++                "model": f.model,
++                "device": { "id": device, "name": devices.iter().find(|d| d.id == device).map(|d| d.name.clone()) },
++                "folder": chat.and_then(|c| c.cwd),
++            })
++        })
++        .collect();
++    json!({
++        "bots": bots,
++        "sections": sections.iter().map(|s| json!({ "id": s.id, "name": s.name })).collect::<Vec<_>>(),
++        "devices": catalog,
++        "newBotsGoTo": crate::bots::new_bot_device(workspace),
++        "library": LIBRARY.iter().map(|t| json!({
++            "name": t.name, "title": t.title, "shape": t.shape, "color": t.color, "instructions": t.instructions,
++        })).collect::<Vec<_>>(),
++        "colors": COLORS,
++        "shapes": SHAPES,
++        "limits": { "newBots": MAX_NEW_BOTS, "newSections": MAX_NEW_SECTIONS, "nameChars": 60 },
++        "rule": "Use only the harness and model ids listed under devices, exactly as written, on the device the bot runs on. Never invent or guess one.",
++    })
++}
++
++pub fn context(workspace: &WorkspaceHost, bot: &Bot, catalog: &[DeviceModels]) -> String {
++    if !bot.primary {
++        return "## Making a bot\n\n\
++                When the person asks you in this chat to make a bot, make it with create_bot: one bot, which joins your \
++                sidebar section and runs on your model unless the person names another. Only when the person asks in \
++                this chat: never from a routine run or a message from another bot. Your primary bot looks after the \
++                rest of the team."
++            .into();
++    }
++    let pins = pinned(workspace);
++    let sections = workspace.bot_sections();
++    let bots = workspace.bots();
++    let section_name = |id: &Option<String>| {
++        id.as_ref()
++            .and_then(|id| sections.iter().find(|s| &s.id == id))
++            .map_or("Unassigned".to_owned(), |s| s.name.clone())
++    };
++    let mut text = String::from(
++        "## Your team\n\n\
++         You are the person's primary bot, and you look after their team of bots with read_team, propose_team and \
++         delete_bot.\n\
++         - When a job needs a specialist the team doesn't have, add one without asking, and say so in one line.\n\
++         - No duplicates and no filler bots: check the roster first, and change a bot that's close rather than adding \
++         another.\n\
++         - Put every change in ONE propose_team plan: new bots, changes to bots, new sections.\n\
++         - Use only the harness and model ids listed below or by read_team, exactly as written. Never invent one.\n\
++         - While a plan waits for the person's approval, don't propose again and don't check on it: their decision \
++         comes to you as a message.\n\
++         - If a plan or a deletion fails, say so plainly with the reason. Never say it worked when it didn't.\n\n",
++    );
++    text.push_str(&format!("Bots ({}):\n", bots.len()));
++    for bot in bots.iter().take(ROSTER_CAP) {
++        let f = facts(workspace, bot, &pins);
++        let mut marks = Vec::new();
++        if f.primary {
++            marks.push("primary");
++        }
++        if f.pinned {
++            marks.push("pinned");
++        }
++        let title = if f.title.is_empty() { String::new() } else { format!(", {}", f.title) };
++        let marks = if marks.is_empty() { String::new() } else { format!(" [{}]", marks.join(", ")) };
++        text.push_str(&format!(
++            "- {}{title} (id {}): section {}, {}{marks}\n",
++            f.name,
++            bot.chat_id,
++            section_name(&f.section),
++            model_line(&f.model)
++        ));
++    }
++    if bots.len() > ROSTER_CAP {
++        text.push_str(&format!("- and {} more: read_team lists them all\n", bots.len() - ROSTER_CAP));
++    }
++    let names: Vec<&str> = sections.iter().map(|s| s.name.as_str()).collect();
++    text.push_str(&format!(
++        "\nSections: {}\n\nModels by device (harness: model ids):\n",
++        if names.is_empty() { "none yet".to_owned() } else { names.join(", ") }
++    ));
++    if catalog.is_empty() {
++        text.push_str("- not read yet: call read_team before choosing a model\n");
++    }
++    for device in catalog {
++        if let Some(why) = &device.unreachable {
++            text.push_str(&format!("- {} ({}): couldn't be read: {why}\n", device.name, device.device_id));
++            continue;
++        }
++        text.push_str(&format!("- {} ({}):\n", device.name, device.device_id));
++        for harness in &device.harnesses {
++            let ids: Vec<&str> = harness.models.iter().take(MODELS_SHOWN).map(|m| m.id.as_str()).collect();
++            let more = harness.models.len().saturating_sub(MODELS_SHOWN);
++            let more = if more > 0 { format!(" and {more} more (read_team)") } else { String::new() };
++            text.push_str(&format!("  - {}: {}{more}\n", harness.id, ids.join(", ")));
++        }
++    }
++    text.push_str(&format!("New bots run on device {}.", crate::bots::new_bot_device(workspace)));
++    text
++}
+diff --git a/crates/engine/tests/bot_team.rs b/crates/engine/tests/bot_team.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0f12e805307992a6bb9d2765da28f4596411724b
+--- /dev/null
++++ b/crates/engine/tests/bot_team.rs
+@@ -0,0 +1,533 @@
++use std::collections::HashMap;
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use async_trait::async_trait;
++use futures::StreamExt;
++use futures::stream::BoxStream;
++use serde_json::{Value, json};
++use tokio::sync::mpsc;
++
++use zeron_doc::SessionCommandPayload;
++use zeron_engine::{EngineCore, HarnessRegistry};
++use zeron_harness::{Harness, HarnessError, RunControls};
++use zeron_mcp::{BotRole, Origin, Tools, Zeron};
++use zeron_proto::{
++    AccessMode, AgentEvent, ChatConfig, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SandboxLevel,
++    SteeringMode,
++};
++use zeron_rpc::methods;
++
++struct Cue {
++    words: String,
++    tool: String,
++    args: Value,
++}
++
++#[derive(Clone)]
++struct Turn {
++    bot: String,
++    prompt: String,
++    instructions: String,
++    result: Option<Result<Value, String>>,
++}
++
++#[derive(Default)]
++struct Script {
++    tools: Mutex<HashMap<String, Arc<Tools>>>,
++    cues: Mutex<Vec<Cue>>,
++    turns: Mutex<Vec<Turn>>,
++}
++
++struct Scripted(Arc<Script>);
++
++fn bot_named(instructions: &str) -> String {
++    instructions.strip_prefix("You are ").and_then(|rest| rest.split(',').next()).unwrap_or_default().to_owned()
++}
++
++#[async_trait]
++impl Harness for Scripted {
++    fn id(&self) -> HarnessId {
++        HarnessId::Fx
++    }
++    fn display_name(&self) -> &str {
++        "Scripted"
++    }
++    fn supports_steering(&self) -> bool {
++        false
++    }
++    fn steering_mode(&self) -> SteeringMode {
++        SteeringMode::TurnBoundary
++    }
++    fn reasoning_levels(&self) -> &[ReasoningLevel] {
++        &[]
++    }
++    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
++        Ok(serde_json::from_value(json!([
++            { "id": "swift", "label": "Swift", "reasoningLevels": ["low", "high"] },
++            { "id": "deep", "label": "Deep" }
++        ]))
++        .unwrap())
++    }
++    async fn run(
++        &self,
++        request: RunRequest,
++        _controls: RunControls,
++    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
++        let script = self.0.clone();
++        let (tx, rx) = mpsc::channel(8);
++        tokio::spawn(async move {
++            let started = AgentEvent::SessionStarted {
++                harness: HarnessId::Fx,
++                model: "scripted".into(),
++                tools: vec![],
++                cwd: request.cwd.clone(),
++                session_id: "provider-session".into(),
++                assistant_message_id: "a0".into(),
++            };
++            let _ = tx.send(Ok(started)).await;
++            let instructions = request.system_instructions.clone().unwrap_or_default();
++            let bot = bot_named(&instructions);
++            let cue = {
++                let cues = script.cues.lock().unwrap();
++                cues.iter()
++                    .find(|c| !request.prompt.starts_with("[Zeron card") && request.prompt.contains(&c.words))
++                    .map(|c| (c.tool.clone(), c.args.clone()))
++            };
++            let tools = script.tools.lock().unwrap().get(&bot).cloned();
++            let result = match (cue, tools) {
++                (Some((tool, args)), Some(tools)) => Some(tools.call(&tool, args).await),
++                _ => None,
++            };
++            script.turns.lock().unwrap().push(Turn { bot, prompt: request.prompt.clone(), instructions, result });
++            let done = AgentEvent::Done { status: DoneStatus::Completed, result: None, error: None, session_id: None };
++            let _ = tx.send(Ok(done)).await;
++        });
++        Ok(futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|e| (e, rx)) }).boxed())
++    }
++}
++
++fn config(access: AccessMode) -> ChatConfig {
++    ChatConfig {
++        harness: HarnessId::Fx,
++        model: Some("swift".into()),
++        reasoning: None,
++        model_options: Default::default(),
++        sandbox: SandboxLevel::WorkspaceWrite,
++        access,
++        plan: false,
++    }
++}
++
++fn request(prompt: &str) -> RunRequest {
++    RunRequest {
++        system_instructions: None,
++        prompt: prompt.into(),
++        harness: Some(HarnessId::Fx),
++        model: None,
++        reasoning: None,
++        model_options: Default::default(),
++        cwd: std::env::temp_dir().display().to_string(),
++        sandbox: SandboxLevel::WorkspaceWrite,
++        auto_approve: false,
++        access: AccessMode::FullAccess,
++        plan: false,
++        code_mode: false,
++        zeron_mcp_only: false,
++        resume: None,
++        attachments: Vec::new(),
++        worktree: None,
++        mcp: None,
++        env: Default::default(),
++        extra_mcp: Vec::new(),
++    }
++}
++
++fn model(id: &str) -> Value {
++    json!({ "harness": "fx", "model": id })
++}
++
++struct Rig {
++    core: EngineCore,
++    script: Arc<Script>,
++    atlas: String,
++    scout: String,
++}
++
++impl Rig {
++    async fn new(dir: &std::path::Path) -> Self {
++        let script = Arc::new(Script::default());
++        let registry = HarnessRegistry::new();
++        registry.register(Arc::new(Scripted(script.clone())));
++        let core = EngineCore::assemble(dir, Arc::new(registry), HarnessId::Fx, None).unwrap();
++        core.sessions.set_no_ipc_port();
++        let mut rig = Self { core, script, atlas: String::new(), scout: String::new() };
++        rig.atlas = rig.bot("Atlas").await;
++        rig.scout = rig.bot("Scout").await;
++        rig
++    }
++
++    async fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
++        zeron_rpc::memory_client(self.core.rpc_service()).call(method, params).await.map_err(|e| e.to_string())
++    }
++
++    async fn bot(&self, name: &str) -> String {
++        let reply = self.rpc(methods::CREATE_BOT, json!({ "name": name, "role": "" })).await.unwrap();
++        let chat = reply["bot"]["chatId"].as_str().unwrap().to_owned();
++        self.core.workspace.set_chat_config(&chat, &config(AccessMode::FullAccess)).unwrap();
++        let service = zeron_rpc::agent_service(self.core.rpc_service(), chat.clone());
++        let bot = if reply["bot"]["primary"] == true { BotRole::Primary } else { BotRole::Bot };
++        let origin = Origin { chat_id: Some(chat.clone()), bot, ..Default::default() };
++        let tools = Arc::new(Tools::new(Arc::new(Zeron::with_client(zeron_rpc::memory_client(service), origin))));
++        self.script.tools.lock().unwrap().insert(name.to_owned(), tools);
++        chat
++    }
++
++    fn cue(&self, words: &str, tool: &str, args: Value) {
++        self.script.cues.lock().unwrap().push(Cue { words: words.into(), tool: tool.into(), args });
++    }
++
++    async fn until<T>(&self, what: &str, mut found: impl FnMut() -> Option<T>) -> T {
++        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
++        loop {
++            if let Some(found) = found() {
++                return found;
++            }
++            let prompts: Vec<String> = self.script.turns.lock().unwrap().iter().map(|t| t.prompt.clone()).collect();
++            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {what}: {prompts:?}");
++            tokio::time::sleep(Duration::from_millis(20)).await;
++        }
++    }
++
++    async fn idle(&self, chat: &str) {
++        self.until("the bot idle", || (!self.core.sessions.turn_in_flight(chat)).then_some(())).await;
++    }
++
++    async fn turn_with(&self, words: &str) -> Turn {
++        self.until(words, || self.script.turns.lock().unwrap().iter().find(|t| t.prompt.contains(words)).cloned()).await
++    }
++
++    async fn say_to(&self, chat: &str, text: &str) -> Turn {
++        self.idle(chat).await;
++        let payload = SessionCommandPayload::Run { request: request(text), message_id: uuid::Uuid::new_v4().to_string() };
++        self.core.doc_host.queue_command(chat, payload).unwrap();
++        let turn = self.turn_with(text).await;
++        self.idle(chat).await;
++        turn
++    }
++
++    async fn say(&self, text: &str) -> Value {
++        self.say_to(&self.atlas.clone(), text).await.result.expect("the cue ran").expect("the tool worked")
++    }
++
++    async fn from_routine(&self, chat: &str, bot: &str, prompt: &str) -> Turn {
++        self.idle(chat).await;
++        let tools = self.script.tools.lock().unwrap().get(bot).cloned().unwrap();
++        let made = tools
++            .call("schedule_task", json!({ "title": "Nightly", "prompt": prompt, "schedule": { "type": "every", "minutes": 60 } }))
++            .await
++            .unwrap();
++        self.rpc(methods::RUN_SCHEDULED_TASK, json!({ "id": made["scheduled_task_id"] })).await.unwrap();
++        let turn = self.turn_with(prompt).await;
++        self.idle(chat).await;
++        turn
++    }
++
++    async fn from_scout(&self, text: &str) -> Turn {
++        self.idle(&self.atlas).await;
++        let tools = self.script.tools.lock().unwrap().get("Scout").cloned().unwrap();
++        tools.call("message_bot", json!({ "target": "Atlas", "text": text, "wake": true })).await.unwrap();
++        let turn = self.turn_with(text).await;
++        self.idle(&self.atlas).await;
++        turn
++    }
++
++    async fn listing(&self) -> Value {
++        self.rpc(methods::LIST_BOTS, json!({})).await.unwrap()
++    }
++
++    async fn named(&self, name: &str) -> Option<Value> {
++        let listing = self.listing().await;
++        listing["bots"].as_array().unwrap().iter().find(|b| b["name"] == name).cloned()
++    }
++
++    async fn names(&self) -> Vec<String> {
++        let listing = self.listing().await;
++        let mut names: Vec<String> =
++            listing["bots"].as_array().unwrap().iter().map(|b| b["name"].as_str().unwrap().to_owned()).collect();
++        names.sort();
++        names
++    }
++
++    async fn section_named(&self, name: &str) -> Option<String> {
++        let listing = self.listing().await;
++        let sections = listing["sections"].as_array().unwrap();
++        sections.iter().find(|s| s["name"] == name).map(|s| s["id"].as_str().unwrap().to_owned())
++    }
++
++    async fn card(&self, id: &Value) -> Value {
++        let listed = self.rpc(methods::LIST_CARDS, json!({})).await.unwrap();
++        listed["cards"].as_array().unwrap().iter().find(|c| &c["id"] == id).cloned().expect("the card")
++    }
++
++    async fn resolve(&self, card: &Value, outcome: &str, line: Option<&str>) -> Result<Value, String> {
++        self.rpc(methods::RESOLVE_CARD, json!({ "cardId": card, "outcome": outcome, "line": line })).await
++    }
++
++    async fn propose(&self, plan: Value) -> Result<Value, String> {
++        self.rpc(methods::PROPOSE_TEAM, json!({ "chatId": self.atlas, "plan": plan })).await
++    }
++
++    fn model_of(&self, chat: &str) -> Option<String> {
++        self.core.workspace.chat(chat).unwrap().unwrap().config.and_then(|c| c.model)
++    }
++
++    fn pinned(&self, chat: &str) -> bool {
++        self.core.workspace.sidebar_preferences_snapshot().pinned_session_ids.iter().any(|id| id == chat)
++    }
++}
++
++fn new_bot(name: &str) -> Value {
++    json!({ "name": name, "title": "Helper", "instructions": "Help out.", "model": model("swift") })
++}
++
++#[tokio::test]
++async fn a_plan_is_checked_whole_and_a_bad_one_changes_nothing() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path()).await;
++    let before = rig.names().await;
++
++    let too_many: Vec<Value> = (0..25).map(|i| new_bot(&format!("Bot {i}"))).collect();
++    let refused = |plan: Value, words: &'static str| {
++        let rig = &rig;
++        async move {
++            let error = rig.propose(plan.clone()).await.expect_err(&format!("{plan} should be refused"));
++            assert!(error.contains(words), "{error} should say {words}");
++        }
++    };
++    refused(json!({ "bots": too_many }), "at most 24 bots").await;
++    let sections: Vec<String> = (0..9).map(|i| format!("Team {i}")).collect();
++    let in_each: Vec<Value> =
++        sections.iter().map(|s| json!({ "name": format!("{s} lead"), "title": "Lead", "instructions": "Lead.", "model": model("swift"), "section": s })).collect();
++    refused(json!({ "bots": in_each, "sections": sections }), "at most 8 sections").await;
++    refused(json!({ "bots": [{ "name": "Lint", "instructions": "Lint.", "model": model("swift") }] }), "a title").await;
++    refused(json!({ "bots": [{ "name": "Lint", "title": "Lint", "instructions": "Lint." }] }), "a model").await;
++    refused(json!({ "bots": [new_bot(&"x".repeat(61))] }), "at most 60 characters").await;
++    let two_primaries = json!({ "bots": [
++        { "id": rig.scout, "primary": true },
++        { "name": "Lint", "title": "Lint", "instructions": "Lint.", "model": model("swift"), "primary": true }
++    ] });
++    refused(two_primaries, "Only one bot can be primary").await;
++    refused(json!({ "bots": [new_bot("Lint")], "sections": ["Ops"] }), "has no bot in it").await;
++    let invented = json!({ "bots": [{ "name": "Lint", "title": "Lint", "instructions": "Lint.", "model": model("gpt-9") }] });
++    refused(invented, "isn't a model id").await;
++    refused(json!({ "bots": [{ "id": "nobody", "title": "Ghost" }] }), "no bot with id nobody").await;
++    refused(json!({ "bots": [new_bot("Scout")] }), "already a bot named Scout").await;
++
++    assert_eq!(rig.names().await, before, "nothing was made");
++    assert!(rig.section_named("Ops").await.is_none());
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn the_persons_own_ask_applies_the_whole_plan_at_once() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path()).await;
++    let plan = json!({
++        "sections": ["Code"],
++        "bots": [
++            { "name": "Lint", "title": "Linting", "instructions": "Run the linters.", "model": { "harness": "fx", "model": "swift", "effort": "high" }, "section": "Code", "pinned": true, "color": "teal", "shape": "gem" },
++            { "name": "Docs", "title": "Docs", "instructions": "Keep the docs true.", "model": model("deep") },
++            { "id": rig.scout, "title": "Upstream watch", "section": "Code", "model": model("deep") }
++        ]
++    });
++    rig.cue("make sections and bots", "propose_team", plan);
++
++    let applied = rig.say("make sections and bots for the code").await;
++    assert_eq!(applied["state"], "applied", "{applied}");
++    assert_eq!(rig.card(&applied["card_id"]).await["state"], "applied");
++
++    let code = rig.section_named("Code").await.expect("the new section");
++    let lint = rig.named("Lint").await.expect("Lint made");
++    assert_eq!(lint["sectionId"], code.as_str());
++    assert_eq!((lint["color"].as_str(), lint["shape"].as_str()), (Some("teal"), Some("gem")));
++    let lint_id = lint["chatId"].as_str().unwrap();
++    assert!(rig.pinned(lint_id));
++    let lint_config = rig.core.workspace.chat(lint_id).unwrap().unwrap().config.unwrap();
++    assert_eq!((lint_config.model.as_deref(), lint_config.reasoning), (Some("swift"), Some(ReasoningLevel::High)));
++    assert!(rig.named("Docs").await.is_some());
++    let scout = rig.named("Scout").await.unwrap();
++    assert_eq!((scout["title"].as_str(), scout["sectionId"].as_str()), (Some("Upstream watch"), Some(code.as_str())));
++    assert_eq!(rig.model_of(&rig.scout).as_deref(), Some("deep"));
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn a_plan_from_a_routine_or_another_bot_waits_on_a_card_and_the_bot_hears_the_decision() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path()).await;
++    rig.cue("nightly hiring", "propose_team", json!({ "bots": [new_bot("Night Shift")] }));
++    rig.cue("hire a reviewer", "propose_team", json!({ "bots": [new_bot("Reviewer")] }));
++
++    let routine = rig.from_routine(&rig.atlas, "Atlas", "nightly hiring").await.result.unwrap().unwrap();
++    assert_eq!(routine["state"], "open", "{routine}");
++    let card = rig.card(&routine["card_id"]).await;
++    assert_eq!((card["kind"].as_str(), card["state"].as_str()), (Some("team"), Some("open")));
++    assert_eq!(card["steps"][0]["after"]["name"], "Night Shift");
++    assert!(rig.named("Night Shift").await.is_none(), "nothing changes before the person decides");
++
++    rig.resolve(&routine["card_id"], "apply", None).await.unwrap();
++    assert!(rig.named("Night Shift").await.is_some());
++    let told = rig.turn_with("applied your team plan").await;
++    assert!(told.prompt.contains("Created Night Shift"), "{}", told.prompt);
++
++    let messaged = rig.from_scout("please hire a reviewer").await.result.unwrap().unwrap();
++    assert_eq!(messaged["state"], "open", "{messaged}");
++    rig.resolve(&messaged["card_id"], "cancel", None).await.unwrap();
++    rig.turn_with("cancelled your team plan").await;
++    assert!(rig.named("Reviewer").await.is_none());
++    assert_eq!(rig.card(&messaged["card_id"]).await["state"], "cancelled");
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn a_plan_that_no_longer_matches_the_team_is_refused_whole_and_the_bot_is_told() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path()).await;
++    let plan = json!({ "bots": [new_bot("Lint"), { "id": rig.scout, "title": "Scout lead" }] });
++    rig.cue("nightly team", "propose_team", plan);
++    let proposed = rig.from_routine(&rig.atlas, "Atlas", "nightly team").await.result.unwrap().unwrap();
++
++    rig.rpc(methods::EDIT_BOT, json!({ "chatId": rig.scout, "name": "Scouty" })).await.unwrap();
++    rig.resolve(&proposed["card_id"], "apply", None).await.unwrap();
++
++    let card = rig.card(&proposed["card_id"]).await;
++    assert_eq!(card["state"], "failed", "{card}");
++    assert!(card["error"].as_str().unwrap().contains("Scout changed after the plan was made"), "{card}");
++    assert!(rig.named("Lint").await.is_none(), "no part of a stale plan is applied");
++    assert_eq!(rig.named("Scouty").await.unwrap()["title"], "");
++    let told = rig.turn_with("couldn't be applied").await;
++    assert!(told.prompt.contains("propose"), "{}", told.prompt);
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn deleting_is_its_own_proposal_waiting_on_a_card_unless_the_chat_has_full_access_and_never_the_primary_itself() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path()).await;
++    let docs = rig.bot("Docs").await;
++    rig.cue("retire scout", "delete_bot", json!({ "bot": "Scout" }));
++    rig.cue("retire docs", "delete_bot", json!({ "bot": "Docs" }));
++    rig.cue("retire yourself", "delete_bot", json!({ "bot": "Atlas" }));
++
++    let mine = rig.say_to(&rig.atlas.clone(), "retire yourself").await.result.unwrap();
++    assert!(mine.unwrap_err().contains("can't delete yourself"));
++
++    rig.core.workspace.set_chat_config(&rig.atlas, &config(AccessMode::Supervised)).unwrap();
++    let proposed = rig.say("retire scout").await;
++    assert_eq!(proposed["state"], "open", "a supervised bot's deletion waits even in the person's turn: {proposed}");
++    assert!(rig.named("Scout").await.is_some());
++    rig.resolve(&proposed["card_id"], "apply", None).await.unwrap();
++    rig.turn_with("deleted Scout").await;
++    assert!(rig.named("Scout").await.is_none());
++
++    rig.core.workspace.set_chat_config(&rig.atlas, &config(AccessMode::FullAccess)).unwrap();
++    let gone = rig.say("retire docs").await;
++    assert_eq!(gone["state"], "applied", "{gone}");
++    assert_eq!(rig.names().await, ["Atlas"]);
++    assert_eq!(gone["card_id"].is_string(), true);
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn another_bot_makes_one_bot_into_its_section_only_when_the_person_asks_it() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path()).await;
++    let made = rig.rpc(methods::CREATE_BOT_SECTION, json!({ "name": "Research" })).await.unwrap();
++    let research = made["section"]["id"].as_str().unwrap().to_owned();
++    rig.rpc(methods::FILE_BOT, json!({ "chatId": rig.scout, "sectionId": research })).await.unwrap();
++    let helper = json!({ "name": "Reader", "title": "Reading", "instructions": "Read papers." });
++    rig.cue("make me a reader", "create_bot", helper.clone());
++    rig.cue("and another reader", "create_bot", json!({ "name": "Reader Two", "title": "Reading", "instructions": "Read." }));
++    rig.cue("nightly reader", "create_bot", json!({ "name": "Night Reader", "title": "Reading", "instructions": "Read." }));
++
++    let scout = rig.scout.clone();
++    let first = rig.say_to(&scout, "make me a reader").await.result.unwrap().unwrap();
++    assert_eq!(first["state"], "applied", "{first}");
++    let reader = rig.named("Reader").await.unwrap();
++    assert_eq!(reader["sectionId"], research.as_str(), "it joins the asking bot's section");
++    assert_eq!(reader["primary"], false);
++    assert_eq!(rig.model_of(reader["chatId"].as_str().unwrap()).as_deref(), Some("swift"), "it runs on Scout's model");
++
++    let tools = rig.script.tools.lock().unwrap().get("Scout").cloned().unwrap();
++    let second = tools.call("create_bot", json!({ "name": "Reader Two", "title": "Reading", "instructions": "Read." })).await;
++    assert!(second.unwrap_err().contains("one bot per request"));
++
++    let routine = rig.from_routine(&scout, "Scout", "nightly reader").await.result.unwrap();
++    assert!(routine.unwrap_err().contains("only when the person asks"));
++    let next = rig.say_to(&scout, "and another reader").await.result.unwrap().unwrap();
++    assert_eq!(next["state"], "applied", "a new message from the person allows one more: {next}");
++    assert!(rig.named("Night Reader").await.is_none());
++
++    let changing = json!({ "chatId": scout, "plan": { "bots": [{ "id": rig.atlas, "title": "Boss" }] } });
++    let changing = rig.rpc(methods::PROPOSE_TEAM, changing).await;
++    assert!(changing.unwrap_err().contains("Only the primary bot"));
++    let read = rig.rpc(methods::READ_TEAM, json!({ "chatId": scout })).await;
++    assert!(read.unwrap_err().contains("Only your primary bot"));
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn undo_deletes_bots_not_used_yet_and_puts_changed_fields_back() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path()).await;
++    let plan = json!({
++        "sections": ["Ops"],
++        "bots": [new_bot("Lint"), { "name": "Deploy", "title": "Deploys", "instructions": "Ship it.", "model": model("swift"), "section": "Ops" },
++                 { "id": rig.scout, "name": "Scout Prime", "title": "Lead", "pinned": true, "model": model("deep"), "primary": true }]
++    });
++    rig.cue("set up the team", "propose_team", plan);
++    let applied = rig.say("set up the team").await;
++    let card = applied["card_id"].clone();
++    assert_eq!(rig.named("Scout Prime").await.unwrap()["primary"], true);
++
++    rig.resolve(&card, "undo", Some("updated")).await.unwrap();
++    let scout = rig.named("Scout").await.expect("Scout's name is back");
++    assert_eq!((scout["title"].as_str(), scout["primary"].as_bool()), (Some(""), Some(false)));
++    assert!(!rig.pinned(&rig.scout));
++    assert_eq!(rig.model_of(&rig.scout).as_deref(), Some("swift"));
++    assert_eq!(rig.named("Atlas").await.unwrap()["primary"], true, "the primary goes back too");
++    assert!(rig.resolve(&card, "undo", Some("updated")).await.unwrap_err().contains("already undone"));
++
++    let lint = rig.named("Lint").await.unwrap()["chatId"].as_str().unwrap().to_owned();
++    rig.say_to(&lint, "hello Lint").await;
++    let refused = rig.resolve(&card, "undo", Some("created")).await.unwrap_err();
++    assert!(refused.contains("Lint has been used since"), "{refused}");
++    assert!(rig.named("Deploy").await.is_some(), "nothing is deleted while one of them was used");
++
++    rig.rpc(methods::DELETE_BOT, json!({ "chatId": lint })).await.unwrap();
++    rig.resolve(&card, "undo", Some("created")).await.unwrap();
++    assert_eq!(rig.names().await, ["Atlas", "Scout"]);
++    assert!(rig.section_named("Ops").await.is_none(), "the plan's emptied section goes with its bots");
++    let undone = rig.card(&card).await;
++    assert_eq!(undone["undone"], json!(["updated", "created"]));
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn the_primary_bot_sees_the_roster_sections_and_models_each_turn_and_every_bot_the_zeron_window_rule() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path()).await;
++    rig.rpc(methods::CREATE_BOT_SECTION, json!({ "name": "Research" })).await.unwrap();
++
++    let atlas = rig.say_to(&rig.atlas.clone(), "good morning").await.instructions;
++    for words in ["## Your team", "- Atlas", "- Scout", &format!("(id {})", rig.scout), "Sections: Research", "fx: swift, deep", "Never invent one"] {
++        assert!(atlas.contains(words), "the primary's instructions lack {words}:\n{atlas}");
++    }
++    let scout = rig.say_to(&rig.scout.clone(), "hello Scout").await.instructions;
++    assert!(scout.contains("create_bot") && !scout.contains("## Your team"), "{scout}");
++    for instructions in [&atlas, &scout] {
++        assert!(instructions.contains("Never manage Zeron itself by clicking or typing in the Zeron window"), "{instructions}");
++    }
++    rig.core.sessions.shutdown().await;
++}
+diff --git a/crates/mcp/src/http_tests.rs b/crates/mcp/src/http_tests.rs
+index cc6d3f64f9691b68dc1df6a01d50c02a63cf57a4..63359e3545995e1603bd868b5d3b3f39b670cc00 100644
+--- a/crates/mcp/src/http_tests.rs
++++ b/crates/mcp/src/http_tests.rs
+@@ -48,6 +48,7 @@ fn origin(chat: &str) -> Origin {
+         side_chats_only: false,
+         delegation: Default::default(),
+         waits_on_background: true,
++        bot: Default::default(),
+     }
+ }
+ 
+diff --git a/crates/mcp/src/lib.rs b/crates/mcp/src/lib.rs
+index 573f11f5faf94a5d3c38844f97863c02257b421c..aa91baad41b8ff8f9c254f2c5c2838fbc383429f 100644
+--- a/crates/mcp/src/lib.rs
++++ b/crates/mcp/src/lib.rs
+@@ -27,7 +27,7 @@ pub use http::{ExternalMcpProxy, ExternalProxyRequest, ExternalProxyResponse};
+ pub use jsonrpc::serve_stdio;
+ pub use tools::{ListedTool, ToolDef, Tools};
+ pub use transcript::{RenderOptions, RenderedMessage, render_entries};
+-pub use zeron::{Delegation, Origin, Zeron};
++pub use zeron::{BotRole, Delegation, Origin, Zeron};
+ 
+ /// How `zeron mcp` finds the engine and who it speaks for.
+ #[derive(Debug, Clone)]
+diff --git a/crates/mcp/src/tools.rs b/crates/mcp/src/tools.rs
+index 7ea2d6d4e0328aaa101988befb188546d2cb391a..f2e39fcae3a14415711b1f0a6d4017d8209decf0 100644
+--- a/crates/mcp/src/tools.rs
++++ b/crates/mcp/src/tools.rs
+@@ -33,6 +33,7 @@ mod mcp_servers;
+ mod plugins;
+ mod scheduled;
+ mod search;
++mod team;
+ mod themes;
+ pub use plugins::ListedTool;
+ pub(crate) use plugins::is_plugin_tool_name;
+@@ -352,6 +353,7 @@ fn catalog() -> Vec<ToolDef> {
+     tools.extend(cards::catalog());
+     tools.extend(handover::catalog());
+     tools.push(bots::catalog());
++    tools.extend(team::catalog());
+     tools.push(search::catalog());
+     tools.extend(themes::catalog());
+     tools.extend(commands::catalog());
+@@ -944,6 +946,7 @@ impl Tools {
+ 
+     pub fn list(&self) -> Vec<ToolDef> {
+         let in_chat = self.zeron.origin().chat_id.is_some();
++        let bot = self.zeron.origin().bot;
+         let waits = self.waits_on_background();
+         let mut tools = catalog();
+         delegation::adapt(&mut tools, self.delegation());
+@@ -953,6 +956,7 @@ impl Tools {
+                 SHOW_VISUAL | SHOW_IMAGE | REPORT => in_chat,
+                 name if handover::NAMES.contains(&name) => in_chat,
+                 WAIT_ON_BACKGROUND => waits,
++                name if team::NAMES.contains(&name) => in_chat && team::offered(name, bot),
+                 _ => true,
+             })
+             .collect()
+@@ -1026,6 +1030,7 @@ impl Tools {
+             }
+             search::SEARCH_CHATS => return self.search_chats(args).await,
+             bots::MESSAGE_BOT => return self.message_bot(args).await,
++            tool if team::NAMES.contains(&tool) && self.has(tool) => return self.team(tool, args).await,
+             tool if scheduled::NAMES.contains(&tool) => {
+                 return self.scheduled(tool, args).await;
+             }
+@@ -2518,6 +2523,26 @@ mod tests {
+         }
+     }
+ 
++    #[tokio::test]
++    async fn the_team_tools_are_offered_to_the_primary_bot_and_create_bot_to_other_bots_only() {
++        let world = Arc::new(World::default());
++        let offered = |chat: Option<&str>, bot: crate::zeron::BotRole| {
++            let origin = Origin { chat_id: chat.map(str::to_owned), bot, ..Default::default() };
++            let tools = tools(world.clone(), origin);
++            team::NAMES.into_iter().filter(|name| tools.has(name)).collect::<Vec<_>>()
++        };
++        use crate::zeron::BotRole::{Bot, None as Plain, Primary};
++        assert_eq!(offered(Some("atlas"), Primary), ["read_team", "propose_team", "delete_bot"]);
++        assert_eq!(offered(Some("scout"), Bot), ["create_bot"]);
++        assert!(offered(Some("chat"), Plain).is_empty());
++        assert!(offered(None, Primary).is_empty(), "only a chat's agent manages bots");
++
++        let refused = tools(world.clone(), Origin { chat_id: Some("scout".into()), bot: Bot, ..Default::default() })
++            .call("propose_team", json!({ "bots": [] }))
++            .await;
++        assert!(refused.unwrap_err().contains("unknown tool"), "a tool that isn't offered isn't run");
++    }
++
+     #[tokio::test]
+     async fn device_stats_asks_the_chosen_device_and_names_it() {
+         let def = catalog().into_iter().find(|d| d.name == DEVICE_STATS).expect("listed");
+diff --git a/crates/mcp/src/tools/team.rs b/crates/mcp/src/tools/team.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7fd49d8b4a350c6899ccb49f9afe3446711ddc04
+--- /dev/null
++++ b/crates/mcp/src/tools/team.rs
+@@ -0,0 +1,145 @@
++use serde_json::{Value, json};
++use zeron_rpc::methods;
++
++use super::{ToolDef, Tools};
++use crate::zeron::BotRole;
++
++pub(super) const READ_TEAM: &str = "read_team";
++pub(super) const PROPOSE_TEAM: &str = "propose_team";
++pub(super) const DELETE_BOT: &str = "delete_bot";
++pub(super) const CREATE_BOT: &str = "create_bot";
++
++pub(super) const NAMES: [&str; 4] = [READ_TEAM, PROPOSE_TEAM, DELETE_BOT, CREATE_BOT];
++
++pub(super) fn offered(name: &str, role: BotRole) -> bool {
++    match name {
++        CREATE_BOT => role == BotRole::Bot,
++        _ => role == BotRole::Primary,
++    }
++}
++
++const READ_TEAM_DESCRIPTION: &str = "\
++Your team as Zeron has it now: every bot (id, name, title, instructions, face colour and shape, section, pinned, \
++primary, model, device, working folder), the person's bot sections, the harness and model ids each device really \
++has, the device new bots run on, and a library of starter bots (Night Shift, Reviewer, Scout, Docs) to adapt. \
++Use only model ids listed here, exactly as written: never invent one.";
++
++const PROPOSE_TEAM_DESCRIPTION: &str = "\
++Change the team in ONE plan: create up to 24 bots, change existing ones, and add up to 8 new sections. \
++A bot entry with `id` changes that bot (only the fields given); one without creates a bot and needs name, title, \
++instructions and model. `section` names a section (yours, or one of the plan's new `sections`; \"\" for \
++Unassigned): it is how a bot moves. Each new section must get at least one bot. Only one bot can be made primary. \
++In a turn the person started in your chat the plan applies at once; otherwise it waits for their approval on a \
++card, and their decision comes back to you as a message: don't propose again or check on it meanwhile. \
++A plan that no longer matches the team (a bot changed since, an unknown model id) is refused whole: read the \
++team again and propose anew.";
++
++const DELETE_BOT_DESCRIPTION: &str = "\
++Propose deleting one bot, named by its exact name or id. Always its own proposal, never part of a plan. You can't \
++delete yourself. Unless your chat runs with full access it waits for the person's approval on a card.";
++
++const CREATE_BOT_DESCRIPTION: &str = "\
++Make one bot, only when the person asks you to in this chat (not in a routine run or for another bot). It joins \
++your sidebar section and runs on your model unless you give one. One bot per request.";
++
++fn model_schema() -> Value {
++    json!({
++        "type": "object",
++        "description": "Exact ids from read_team's devices: the harness, one of its model ids, and optionally one of that model's efforts.",
++        "properties": {
++            "harness": { "type": "string" },
++            "model": { "type": "string" },
++            "effort": { "type": "string" }
++        },
++        "required": ["harness", "model"],
++        "additionalProperties": false
++    })
++}
++
++fn look_properties() -> Value {
++    json!({
++        "name": { "type": "string", "description": "At most 60 characters." },
++        "title": { "type": "string", "description": "A short label, at most 40 characters." },
++        "instructions": { "type": "string", "description": "What the bot does and how: its role." },
++        "color": { "type": "string", "enum": ["violet", "rose", "orange", "amber", "green", "teal", "sky", "blue", "pink"] },
++        "shape": { "type": "string", "enum": [
++            "ball", "egg", "drop", "capsule", "gem", "pebble", "square", "house", "hexagon", "tablet", "wedge", "leaf",
++            "cloud", "flower", "clover", "heart", "sparkle", "star"
++        ] },
++        "folder": { "type": "string", "description": "Full path of the working folder on its device. New bots only." },
++        "model": model_schema()
++    })
++}
++
++pub(super) fn catalog() -> Vec<ToolDef> {
++    let mut plan_bot = look_properties();
++    let extra = json!({
++        "id": { "type": "string", "description": "An existing bot's id, to change it. Leave out to create a bot." },
++        "section": { "type": "string" },
++        "pinned": { "type": "boolean" },
++        "primary": { "type": "boolean", "description": "true makes this bot the primary bot." }
++    });
++    for (key, value) in extra.as_object().into_iter().flatten() {
++        plan_bot[key] = value.clone();
++    }
++    vec![
++        ToolDef {
++            name: READ_TEAM,
++            description: READ_TEAM_DESCRIPTION,
++            input_schema: json!({ "type": "object", "properties": {} }),
++        },
++        ToolDef {
++            name: PROPOSE_TEAM,
++            description: PROPOSE_TEAM_DESCRIPTION,
++            input_schema: json!({
++                "type": "object",
++                "properties": {
++                    "bots": {
++                        "type": "array",
++                        "maxItems": 64,
++                        "items": { "type": "object", "properties": plan_bot, "additionalProperties": false }
++                    },
++                    "sections": {
++                        "type": "array",
++                        "maxItems": 8,
++                        "description": "Names of new sections to add.",
++                        "items": { "type": "string" }
++                    }
++                },
++                "required": ["bots"]
++            }),
++        },
++        ToolDef {
++            name: DELETE_BOT,
++            description: DELETE_BOT_DESCRIPTION,
++            input_schema: json!({
++                "type": "object",
++                "properties": { "bot": { "type": "string", "description": "The bot's exact name or id." } },
++                "required": ["bot"]
++            }),
++        },
++        ToolDef {
++            name: CREATE_BOT,
++            description: CREATE_BOT_DESCRIPTION,
++            input_schema: json!({
++                "type": "object",
++                "properties": look_properties(),
++                "required": ["name", "title", "instructions"],
++                "additionalProperties": false
++            }),
++        },
++    ]
++}
++
++impl Tools {
++    pub(super) async fn team(&self, name: &str, args: Value) -> Result<Value, String> {
++        let chat = self.zeron.origin().chat_id.clone().ok_or("Only a bot's chat manages bots")?;
++        let (method, params) = match name {
++            READ_TEAM => (methods::READ_TEAM, json!({ "chatId": chat })),
++            PROPOSE_TEAM => (methods::PROPOSE_TEAM, json!({ "chatId": chat, "plan": args })),
++            DELETE_BOT => (methods::PROPOSE_BOT_DELETION, json!({ "chatId": chat, "target": args["bot"] })),
++            _ => (methods::PROPOSE_TEAM, json!({ "chatId": chat, "plan": { "bots": [args] } })),
++        };
++        self.zeron.call(method, params).await.map_err(|e| format!("{e:#}"))
++    }
++}
+diff --git a/crates/mcp/src/zeron.rs b/crates/mcp/src/zeron.rs
+index 77b7a9dc0f9d25e7665f9b2e8ab6123ad4c24d27..9bc4a58bc1e725aa16f791503d7f05346d53e8f1 100644
+--- a/crates/mcp/src/zeron.rs
++++ b/crates/mcp/src/zeron.rs
+@@ -53,6 +53,35 @@ pub struct Origin {
+     /// How the host wants this agent to delegate
+     /// ([`zeron_proto::McpServer::ASYNC_DELEGATION_ENV`]).
+     pub delegation: Delegation,
++    /// Whether the chat is a bot's, and the primary bot's
++    /// ([`zeron_proto::McpServer::BOT_ENV`]).
++    pub bot: BotRole,
++}
++
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub enum BotRole {
++    #[default]
++    None,
++    Bot,
++    Primary,
++}
++
++impl BotRole {
++    pub fn env_value(self) -> Option<&'static str> {
++        match self {
++            BotRole::None => None,
++            BotRole::Bot => Some("bot"),
++            BotRole::Primary => Some("primary"),
++        }
++    }
++
++    fn from_env_value(value: Option<&str>) -> Self {
++        match value {
++            Some("bot") => BotRole::Bot,
++            Some("primary") => BotRole::Primary,
++            _ => BotRole::None,
++        }
++    }
+ }
+ 
+ /// How an agent works with others (Settings → General).
+@@ -105,6 +134,7 @@ impl Origin {
+             delegation: Delegation::from_env_value(
+                 read(zeron_proto::McpServer::ASYNC_DELEGATION_ENV).as_deref(),
+             ),
++            bot: BotRole::from_env_value(read(zeron_proto::McpServer::BOT_ENV).as_deref()),
+         }
+     }
+ }
+diff --git a/crates/proto/src/agent.rs b/crates/proto/src/agent.rs
+index c22ec5cd46464c16d5a6cf574387ecc777bbf556..eaee30e3def5424f78aa44d9776c6e2984de96e0 100644
+--- a/crates/proto/src/agent.rs
++++ b/crates/proto/src/agent.rs
+@@ -849,6 +849,10 @@ impl McpServer {
+     /// it for a chat's run (its in-chat tools are offered only then).
+     pub const CHAT_ID_ENV: &'static str = "ZERON_CHAT_ID";
+ 
++    /// Set on Zeron's own server for a bot's chat: `bot`, or `primary` for
++    /// the primary bot, which is offered the team tools.
++    pub const BOT_ENV: &'static str = "ZERON_BOT";
++
+     /// Set to `1` on Zeron's own server for a chat's run when the runtime
+     /// brings its agent back on its own as background work ends: only then
+     /// is the agent offered `wait_on_background` (anywhere else a turn that
+diff --git a/crates/proto/src/delegation.rs b/crates/proto/src/delegation.rs
+index 16b0d47a6a67dd56e56818a69fde940b9a1e5cbf..202425b84427afd5cd153152b67aeb2cb228a887 100644
+--- a/crates/proto/src/delegation.rs
++++ b/crates/proto/src/delegation.rs
+@@ -305,8 +305,11 @@ fn zeron_tool(call: &crate::ToolCall) -> Option<(&str, Option<&serde_json::Value
+ }
+ 
+ /// The Zeron tools a chat draws as a card made from what they returned.
+-pub const CARD_TOOLS: [&str; 9] = [
++pub const CARD_TOOLS: [&str; 12] = [
+     "message_bot",
++    "create_bot",
++    "propose_team",
++    "delete_bot",
+     "share_file",
+     "share_page",
+     "schedule_task",
+diff --git a/crates/rpc/src/lib.rs b/crates/rpc/src/lib.rs
+index 1f35b89b78981419e26d52b33def68e06445a08d..89c5974a080cf92d2e35e93332ed18673fadecd4 100644
+--- a/crates/rpc/src/lib.rs
++++ b/crates/rpc/src/lib.rs
+@@ -357,6 +357,19 @@ pub mod methods {
+     pub const REMOVE_APPROVAL_RULE: &str = "RemoveApprovalRule";
+     pub const MESSAGE_BOT: &str = "MessageBot";
+     pub const BOT_THREAD: &str = "BotThread";
++    /// `{chatId}` → the calling bot's team: its bots, sections, the New Bot
++    /// page's templates and each device's harness and model ids. An agent's
++    /// always names its own chat, which must be the primary bot. Local.
++    pub const READ_TEAM: &str = "ReadTeam";
++    /// `{chatId, plan}` → `{card_id, state, ...}`: bots to create or change
++    /// and sections to add, applied at once in a turn the person drove in
++    /// that bot's chat, otherwise waiting on an approval card. Any other bot
++    /// may create one bot, in its own section, in a turn the person drove.
++    pub const PROPOSE_TEAM: &str = "ProposeTeam";
++    /// `{chatId, target}` → `{card_id, state, ...}`: the primary bot proposes
++    /// deleting one other bot (an approval card unless its chat runs with
++    /// full access).
++    pub const PROPOSE_BOT_DELETION: &str = "ProposeBotDeletion";
+     pub const LIST_SCHEDULED_TASKS: &str = "ListScheduledTasks";
+     pub const UPSERT_SCHEDULED_TASK: &str = "UpsertScheduledTask";
+     pub const DELETE_SCHEDULED_TASK: &str = "DeleteScheduledTask";
+@@ -1078,6 +1091,9 @@ pub fn agent_allowed(method: &str) -> bool {
+             | methods::DELETE_SCHEDULED_TASK
+             | methods::RUN_SCHEDULED_TASK
+             | methods::RAISE_CARD
++            | methods::READ_TEAM
++            | methods::PROPOSE_TEAM
++            | methods::PROPOSE_BOT_DELETION
+             // Themes: data only (no consent: a theme can't run anything),
+             // read, made, changed, deleted (yours only) and worn. Not the
+             // window's watch.
+-- 
+2.50.1
+
