@@ -1,0 +1,2830 @@
+From 2707f0d2573c8fb88fa3c4b287b4d565be3a3ad5 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Tue, 15 Dec 2026 09:07:46 +0000
+Subject: [PATCH] Bots: connect apps, UI: the Connect apps window, the Connect
+ card, the sidebar pill and a bot's Apps & tools (0152)
+
+---
+ apps/zgx/src/mcp.rs                     |  60 +++
+ apps/zgx/src/plugins/preview.rs         |   3 +
+ apps/zgx/ui/account/apps.luau           | 374 +++++++++++++++
+ apps/zgx/ui/account/bots.luau           |   6 +-
+ apps/zgx/ui/account/cards.luau          |   4 +
+ apps/zgx/ui/account/mcp.luau            |  28 ++
+ apps/zgx/ui/apps_card_fixture.luau      |  33 ++
+ apps/zgx/ui/apps_fixture.luau           |   3 +
+ apps/zgx/ui/apps_stub.luau              | 224 +++++++++
+ apps/zgx/ui/bots_stub.luau              |   9 +
+ apps/zgx/ui/cards_stub.luau             |   1 +
+ apps/zgx/ui/locales/en.json             | 109 +++++
+ apps/zgx/ui/locales/zh-Hans.json        | 109 +++++
+ apps/zgx/ui/screens/apps/catalog.luau   | 598 ++++++++++++++++++++++++
+ apps/zgx/ui/screens/apps/logo.luau      |  39 ++
+ apps/zgx/ui/screens/apps/pill.luau      | 119 +++++
+ apps/zgx/ui/screens/bots/apps_page.luau | 315 +++++++++++++
+ apps/zgx/ui/screens/bots/card.luau      | 118 +++++
+ apps/zgx/ui/screens/bots/panel.luau     |  22 +
+ apps/zgx/ui/screens/settings/mcp.luau   |  39 +-
+ apps/zgx/ui/screens/shell/sidebar.luau  |   4 +
+ apps/zgx/ui/tests/apps.test.luau        | 275 +++++++++++
+ 22 files changed, 2453 insertions(+), 39 deletions(-)
+ create mode 100644 apps/zgx/ui/account/apps.luau
+ create mode 100644 apps/zgx/ui/apps_card_fixture.luau
+ create mode 100644 apps/zgx/ui/apps_fixture.luau
+ create mode 100644 apps/zgx/ui/apps_stub.luau
+ create mode 100644 apps/zgx/ui/screens/apps/catalog.luau
+ create mode 100644 apps/zgx/ui/screens/apps/logo.luau
+ create mode 100644 apps/zgx/ui/screens/apps/pill.luau
+ create mode 100644 apps/zgx/ui/screens/bots/apps_page.luau
+ create mode 100644 apps/zgx/ui/tests/apps.test.luau
+
+diff --git a/apps/zgx/src/mcp.rs b/apps/zgx/src/mcp.rs
+index afe4a469296f30a7e8fd27846ffb6804678c4b3c..3985fe473e7b8d5f26ba506471c94f0e92405f98 100644
+--- a/apps/zgx/src/mcp.rs
++++ b/apps/zgx/src/mcp.rs
+@@ -15,6 +15,10 @@
+ //!   `mcp.disconnect_auth`  DisconnectMcpAuth
+ //!   `mcp.cancel_auth`      CancelMcpAuth
+ //!   `mcp.start_auth`       StartMcpAuth + open browser + poll PollMcpAuth
++//!   `mcp.composio_key`     SetComposioKey (none removes it)
++//!   `mcp.composio_apps`    ListComposioApps
++//!   `mcp.composio_connect` ConnectComposioApp + open browser
++//!   `mcp.composio_poll`    PollComposioApp (done: the list as it now stands)
+ 
+ use std::{
+     cell::RefCell,
+@@ -467,6 +471,62 @@ pub fn install(host: &ScriptHost) {
+         } }
+     });
+ 
++    let m = mcp.clone();
++    host.async_action("mcp.composio_key", move |args| {
++        let m = m.clone();
++        let key = args.field("key").map(text).filter(|k| !k.trim().is_empty());
++        { let allowed = crate::plugins::preview::refuse("mcp.composio_key"); async move {
++            allowed?;
++            let reply = engine::get().call("SetComposioKey", json!({ "key": key })).await?;
++            if reply.is_object() {
++                m.take_snapshot(reply.clone());
++            }
++            Ok(json_value(&reply))
++        } }
++    });
++
++    host.async_action("mcp.composio_apps", move |args| {
++        let search = args.field("search").map(text).filter(|s| !s.trim().is_empty());
++        async move {
++            let reply = engine::get().call("ListComposioApps", json!({ "search": search })).await?;
++            Ok(json_value(&reply))
++        }
++    });
++
++    host.async_action("mcp.composio_connect", move |args| {
++        let toolkit = args.field("toolkit").map(text).unwrap_or_default();
++        let label = args.field("label").map(text).filter(|s| !s.trim().is_empty());
++        { let allowed = crate::plugins::preview::refuse("mcp.composio_connect"); async move {
++            allowed?;
++            let reply = engine::get()
++                .call("ConnectComposioApp", json!({ "toolkit": toolkit, "label": label }))
++                .await?;
++            let url = reply["url"].as_str().unwrap_or_default();
++            if !openable_auth_url(url) {
++                return Err("Refused to open an invalid authorization URL.".to_string());
++            }
++            open_sign_in(url).map_err(|error| format!("Could not open browser for sign-in: {error}"))?;
++            Ok(json_value(&reply))
++        } }
++    });
++
++    let m = mcp.clone();
++    host.async_action("mcp.composio_poll", move |args| {
++        let m = m.clone();
++        let flow_id = args.field("flowId").map(text).unwrap_or_default();
++        { let allowed = crate::plugins::preview::refuse("mcp.composio_poll"); async move {
++            allowed?;
++            let reply = engine::get().call("PollComposioApp", json!({ "flowId": flow_id })).await?;
++            if reply["status"] == "done"
++                && let Ok(snapshot) = engine::get().call("ListMcpServers", json!({})).await
++                && snapshot.is_object()
++            {
++                m.take_snapshot(snapshot);
++            }
++            Ok(json_value(&reply))
++        } }
++    });
++
+     let m = mcp;
+     host.async_action("mcp.start_auth", move |args| {
+         let m = m.clone();
+diff --git a/apps/zgx/src/plugins/preview.rs b/apps/zgx/src/plugins/preview.rs
+index 4d656cae649497bd121d03aec512b5cf26d62973..ab615fa872034df7852bba32fa9c2445e28c0219 100644
+--- a/apps/zgx/src/plugins/preview.rs
++++ b/apps/zgx/src/plugins/preview.rs
+@@ -135,6 +135,9 @@ pub const BLOCKED: &[&str] = &[
+     "mcp.cancel_auth",
+     "mcp.disconnect_auth",
+     "mcp.resolve_request",
++    "mcp.composio_key",
++    "mcp.composio_connect",
++    "mcp.composio_poll",
+ ];
+ 
+ pub fn blocked(action: &str) -> bool {
+diff --git a/apps/zgx/ui/account/apps.luau b/apps/zgx/ui/account/apps.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..581636bb48fc9d11bed9d3ef5d42aa8459d17aba
+--- /dev/null
++++ b/apps/zgx/ui/account/apps.luau
+@@ -0,0 +1,374 @@
++-- The apps a person can connect, one each however it's reached, as Connect
++-- apps, a Connect card and a bot's Apps & tools show them: the vendors' own
++-- servers (a browser sign-in, or open to all), the person's own Composio
++-- key's apps, a pasted token, and any server of their own. An app's
++-- accounts are the servers it has (`apps.app_of`, as the engine's
++-- app_grants.rs keys a bot's grants).
++--
++--   apps.list()                 { App }, connected first
++--   apps.connect(app, way, …)   its sign-in, `done(err?)` once it's over
++--   apps.composio               the Composio key's apps, as they load
++
++local mcp = require("@account/mcp")
++
++local M = {}
++
++export type Way = "open" | "signIn" | "composio" | "token" | "custom"
++
++export type App = {
++	-- What a bot's grants name it by: a preset's id, `composio:<slug>`, or
++	-- a server's own id.
++	id: string,
++	name: string,
++	description: string,
++	category: string,
++	icon: string?,
++	capabilities: { string },
++	-- Its ways in, the cheapest first.
++	ways: { Way },
++	preset: mcp.Preset?,
++	slug: string?,
++	accounts: { mcp.Server },
++}
++
++export type Composio = {
++	phase: "idle" | "loading" | "ready" | "error",
++	apps: { mcp.ComposioApp },
++	error: string?,
++}
++
++M.COMPOSIO = "composio:"
++M.CATEGORIES = { "Work", "Dev", "Money", "Notes", "Meetings", "Data", "Design", "Marketing", "Search", "More" }
++
++local RANK: { [Way]: number } = { open = 1, signIn = 2, composio = 3, token = 4, custom = 5 }
++local POLL_MS, POLL_LIMIT = 1500, 200
++
++M.composio = ui.state("apps_composio", { phase = "idle", apps = {} } :: Composio)
++
++-- What's under way per app: its sign-in waiting on the browser.
++M.waiting = ui.state("apps_waiting", {} :: { [string]: boolean })
++
++function M.app_of(s: mcp.Server): string
++	return if s.preset and s.preset ~= "" then s.preset else s.id
++end
++
++function M.ready(s: mcp.Server): boolean
++	return s.enabled and (s.status == "connected" or s.authKind == "none")
++end
++
++function M.connected(app: App): boolean
++	for _, s in app.accounts do
++		if M.ready(s) then
++			return true
++		end
++	end
++	return false
++end
++
++-- Connected once, and not now: its sign-in has run out.
++function M.expired(app: App): boolean
++	return #app.accounts > 0 and not M.connected(app)
++end
++
++local COMPOSIO_CATEGORIES: { { string } } = {
++	{ "develop", "Dev" },
++	{ "code", "Dev" },
++	{ "finance", "Money" },
++	{ "account", "Money" },
++	{ "payment", "Money" },
++	{ "meeting", "Meetings" },
++	{ "calendar", "Meetings" },
++	{ "schedul", "Meetings" },
++	{ "note", "Notes" },
++	{ "document", "Notes" },
++	{ "data", "Data" },
++	{ "analytic", "Data" },
++	{ "spreadsheet", "Data" },
++	{ "design", "Design" },
++	{ "market", "Marketing" },
++	{ "social", "Marketing" },
++	{ "search", "Search" },
++	{ "product", "Work" },
++	{ "crm", "Work" },
++	{ "communicat", "Work" },
++	{ "email", "Work" },
++	{ "collaborat", "Work" },
++}
++
++local function category_of(categories: { string }): string
++	for _, c in categories do
++		local lower = string.lower(c)
++		for _, pair in COMPOSIO_CATEGORIES do
++			if string.find(lower, pair[1], 1, true) then
++				return pair[2]
++			end
++		end
++	end
++	return "More"
++end
++
++local function way_of(p: mcp.Preset): Way
++	if p.token then
++		return "token"
++	end
++	return if p.authKind == "none" then "open" else "signIn"
++end
++
++local function add_way(app: App, way: Way)
++	table.insert(app.ways, way)
++	table.sort(app.ways, function(a: Way, b: Way): boolean
++		return RANK[a] < RANK[b]
++	end)
++end
++
++function M.list(): { App }
++	local now = mcp.now:get()
++	local out: { App } = {}
++	local by_id: { [string]: App } = {}
++	local function put(app: App)
++		table.insert(out, app)
++		by_id[app.id] = app
++	end
++	for _, p in now.presets or {} do
++		put {
++			id = p.id,
++			name = p.name,
++			description = p.description,
++			category = p.category,
++			icon = p.icon,
++			capabilities = p.capabilities or {},
++			ways = { way_of(p) },
++			preset = p,
++			accounts = {},
++		}
++	end
++	local composio = M.composio:get()
++	if now.composio and composio.phase == "ready" then
++		for _, c in composio.apps do
++			local same = by_id[c.slug]
++			if same then
++				same.slug = c.slug
++				add_way(same, "composio")
++			else
++				put {
++					id = M.COMPOSIO .. c.slug,
++					name = c.name,
++					description = c.description,
++					category = category_of(c.categories),
++					capabilities = {},
++					ways = { "composio" },
++					slug = c.slug,
++					accounts = {},
++				}
++			end
++		end
++	end
++	for _, s in now.servers or {} do
++		local key = M.app_of(s)
++		local slug = if string.sub(key, 1, #M.COMPOSIO) == M.COMPOSIO then string.sub(key, #M.COMPOSIO + 1) else nil
++		local app = by_id[key] or (if slug then by_id[slug] else nil)
++		if not app then
++			app = {
++				id = key,
++				name = s.name,
++				description = s.url or s.command or "",
++				category = "More",
++				capabilities = {},
++				ways = if slug then { "composio" } else { "custom" },
++				slug = slug,
++				accounts = {},
++			}
++			put(app :: App)
++		end
++		table.insert((app :: App).accounts, s)
++	end
++	table.sort(out, function(a: App, b: App): boolean
++		local ca, cb = #a.accounts > 0, #b.accounts > 0
++		if ca ~= cb then
++			return ca
++		end
++		return string.lower(a.name) < string.lower(b.name)
++	end)
++	return out
++end
++
++function M.find(id: string): App?
++	for _, app in M.list() do
++		if app.id == id or app.slug == id or M.COMPOSIO .. (app.slug or "") == id then
++			return app
++		end
++	end
++	return nil
++end
++
++function M.load_composio()
++	local phase = M.composio:peek().phase
++	if phase == "loading" or phase == "ready" then
++		return
++	end
++	M.composio:set { phase = "loading", apps = {} }
++	mcp.composio_apps(nil):after(function(reply: any)
++		M.composio:set { phase = "ready", apps = if type(reply) == "table" and reply.apps then reply.apps else {} }
++	end, function(err: any)
++		M.composio:set { phase = "error", apps = {}, error = if type(err) == "string" then err else nil }
++	end)
++end
++
++-- Keeps the person's Composio key (nil forgets it), and its apps afresh.
++function M.set_composio_key(key: string?, done: (err: string?) -> ())
++	mcp.composio_key(key):after(function()
++		M.composio:set { phase = "idle", apps = {} }
++		if key then
++			M.load_composio()
++		end
++		done(nil)
++	end, function(err: any)
++		done(if type(err) == "string" then err else "")
++	end)
++end
++
++local function settle(app: App, done: (err: string?) -> (), err: string?)
++	local waiting = table.clone(M.waiting:peek())
++	waiting[app.id] = nil
++	M.waiting:set(waiting)
++	done(err)
++end
++
++local function wait(app: App)
++	local waiting = table.clone(M.waiting:peek())
++	waiting[app.id] = true
++	M.waiting:set(waiting)
++end
++
++local function message(err: any): string
++	if type(err) == "table" and type(err.message) == "string" then
++		return err.message
++	end
++	return if type(err) == "string" then err else ""
++end
++
++local function watch_sign_in(app: App, id: string, done: (err: string?) -> (), tries: number)
++	if not M.waiting:peek()[app.id] then
++		return
++	end
++	local flow = mcp.auth_flows:peek()[id]
++	if flow and flow.phase == "done" then
++		settle(app, done, nil)
++	elseif flow and flow.phase == "error" then
++		settle(app, done, flow.error or "")
++	elseif (not flow and tries > 0) or tries >= POLL_LIMIT then
++		settle(app, done, "cancelled")
++	else
++		ui.after(POLL_MS, function()
++			watch_sign_in(app, id, done, tries + 1)
++		end)
++	end
++end
++
++local function sign_in(app: App, id: string, done: (err: string?) -> ())
++	mcp.start_auth(id):after(function()
++		watch_sign_in(app, id, done, 0)
++	end, function(err: any)
++		settle(app, done, message(err))
++	end)
++end
++
++local function poll_composio(app: App, flow: string, done: (err: string?) -> (), tries: number)
++	if not M.waiting:peek()[app.id] then
++		return
++	end
++	if tries >= POLL_LIMIT then
++		settle(app, done, "cancelled")
++		return
++	end
++	ui.after(POLL_MS, function()
++		mcp.composio_poll(flow):after(function(reply: any)
++			if reply.status == "done" then
++				settle(app, done, nil)
++			elseif reply.status == "failed" then
++				settle(app, done, reply.error or "")
++			else
++				poll_composio(app, flow, done, tries + 1)
++			end
++		end, function(err: any)
++			settle(app, done, message(err))
++		end)
++	end)
++end
++
++local function added(reply: any, before: { [string]: boolean }, key: string): mcp.Server?
++	local servers: { mcp.Server } = if type(reply) == "table" and reply.servers then reply.servers else mcp.now:peek().servers
++	for _, s in servers do
++		if not before[s.id] and M.app_of(s) == key then
++			return s
++		end
++	end
++	return nil
++end
++
++-- Connects `app` the `way` asked: `label` names a further account ("Work"),
++-- `token` is what was pasted, and `again` signs in afresh an account whose
++-- sign-in ran out. `done` hears how it ended ("cancelled" when the person
++-- gave up on it).
++function M.connect(app: App, way: Way, opts: { label: string?, token: string?, again: mcp.Server? }, done: (err: string?) -> ())
++	wait(app)
++	local label = if opts.label and opts.label ~= "" then opts.label else nil
++	if way == "composio" then
++		mcp.composio_connect(app.slug or app.id, label):after(function(reply: any)
++			poll_composio(app, reply.flowId, done, 0)
++		end, function(err: any)
++			settle(app, done, message(err))
++		end)
++		return
++	end
++	local again = opts.again
++	if again and way == "signIn" then
++		sign_in(app, again.id, done)
++		return
++	end
++	local p = app.preset
++	if not p then
++		settle(app, done, "")
++		return
++	end
++	local before: { [string]: boolean } = {}
++	for _, s in mcp.now:peek().servers do
++		before[s.id] = true
++	end
++	mcp.upsert({
++		id = if again then again.id else nil,
++		name = p.name,
++		preset = p.id,
++		transport = p.transport,
++		url = p.url,
++		authKind = p.authKind,
++		bearerToken = if way == "token" then opts.token else nil,
++		enabled = true,
++		localOnly = not mcp.now:peek().vaultAvailable,
++		accountLabel = label,
++	}):after(function(reply: any)
++		local made = added(reply, before, p.id)
++		if way == "signIn" and made then
++			sign_in(app, made.id, done)
++		else
++			settle(app, done, nil)
++		end
++	end, function(err: any)
++		settle(app, done, message(err))
++	end)
++end
++
++-- Gives up on the sign-in under way.
++function M.cancel(app: App)
++	for _, s in app.accounts do
++		local flow = mcp.auth_flows:peek()[s.id]
++		if flow and flow.phase == "authorizing" then
++			mcp.cancel_auth(s.id, flow.flowId):after(function() end, function() end)
++		end
++	end
++	local waiting = table.clone(M.waiting:peek())
++	waiting[app.id] = nil
++	M.waiting:set(waiting)
++end
++
++return M
+diff --git a/apps/zgx/ui/account/bots.luau b/apps/zgx/ui/account/bots.luau
+index fbba3d4625ca15eb28996597d28cf803cdd04576..6325c1586ced021bec6ff491cad5529e7b14a113 100644
+--- a/apps/zgx/ui/account/bots.luau
++++ b/apps/zgx/ui/account/bots.luau
+@@ -59,7 +59,11 @@
+ local M = {}
+ 
+ export type Setup = "ask" | "done"
+-export type Bot = { chatId: string, name: string, title: string?, role: string, sectionId: string?, createdAt: number, shape: string?, color: string?, notifications: boolean, memoryFolder: string, primary: boolean?, lastPrompt: string?, setup: Setup?, setupAnswer: string?, memoryAsk: boolean?, hidden: boolean?, unread: boolean? }
++export type Bot = { chatId: string, name: string, title: string?, role: string, sectionId: string?, createdAt: number, shape: string?, color: string?, notifications: boolean, memoryFolder: string, primary: boolean?, lastPrompt: string?, setup: Setup?, setupAnswer: string?, memoryAsk: boolean?, hidden: boolean?, unread: boolean?, apps: Apps? }
++-- Which connected apps the bot may use (engine registry/bots.rs BotApps):
++-- an app with no grant is the bot's unless only the chosen ones are.
++export type AppGrant = { access: "off" | "read" | "readWrite", account: string? }
++export type Apps = { off: boolean?, onlyChosen: boolean?, apps: { [string]: AppGrant }? }
+ export type Section = { id: string, name: string }
+ export type TaskStatus = "queued" | "running" | "awaitingInput" | "completed" | "failed" | "cancelled"
+ export type Worker = { chat: string, title: string, status: TaskStatus, step: string?, result: string?, started: number, settled: number? }
+diff --git a/apps/zgx/ui/account/cards.luau b/apps/zgx/ui/account/cards.luau
+index 99d98d5d1834f96e564ec5dce3ecc774f0494936..55018596e4bf900a7a4c7b98cdaba824e452555a 100644
+--- a/apps/zgx/ui/account/cards.luau
++++ b/apps/zgx/ui/account/cards.luau
+@@ -48,6 +48,10 @@ export type Card = {
+ 	bot: Chip?,
+ 	error: string?,
+ 	undone: { string }?,
++	-- A Connect card's: the app's key and why the bot wants it.
++	app: string?,
++	reason: string?,
++	reconnect: boolean?,
+ }
+ 
+ export type Chip = { chatId: string, name: string, color: string?, shape: string? }
+diff --git a/apps/zgx/ui/account/mcp.luau b/apps/zgx/ui/account/mcp.luau
+index 03a80d07134c52ffa5d3c0530fa875b85f3d50f0..d49318d7e44bb53f64bd2fc2edf520a1117c532e 100644
+--- a/apps/zgx/ui/account/mcp.luau
++++ b/apps/zgx/ui/account/mcp.luau
+@@ -30,8 +30,12 @@ export type Preset = {
+ 	docsUrl: string,
+ 	icon: string,
+ 	headerName: string?,
++	capabilities: { string }?,
++	token: TokenWay?,
+ }
+ 
++export type TokenWay = { pageUrl: string, checkUrl: string, steps: { string } }
++
+ export type Server = {
+ 	id: string,
+ 	name: string,
+@@ -85,6 +89,8 @@ export type Snapshot = {
+ 	presets: { Preset },
+ 	servers: { Server },
+ 	requests: { Request }?,
++	-- A Composio key is kept on this device.
++	composio: boolean?,
+ }
+ 
+ export type AuthFlow = {
+@@ -166,4 +172,26 @@ function M.disconnect_auth(id: string): any
+ 	return ui.call("mcp.disconnect_auth", { id = id })
+ end
+ 
++export type ComposioApp = { slug: string, name: string, description: string, logo: string, categories: { string } }
++
++-- The person's Composio key, checked by the engine before it's kept; nil
++-- removes it.
++function M.composio_key(key: string?): any
++	return ui.call("mcp.composio_key", { key = key })
++end
++
++function M.composio_apps(search: string?): any
++	return ui.call("mcp.composio_apps", { search = search })
++end
++
++-- Starts a Composio sign-in in the browser: `{ flowId, url }`.
++function M.composio_connect(toolkit: string, label: string?): any
++	return ui.call("mcp.composio_connect", { toolkit = toolkit, label = label })
++end
++
++-- `{ status = "pending" | "failed" | "done", error?, serverId? }`.
++function M.composio_poll(flow_id: string): any
++	return ui.call("mcp.composio_poll", { flowId = flow_id })
++end
++
+ return M
+diff --git a/apps/zgx/ui/apps_card_fixture.luau b/apps/zgx/ui/apps_card_fixture.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..0ad1272bdaded087edc15b788c091d03db19e170
+--- /dev/null
++++ b/apps/zgx/ui/apps_card_fixture.luau
+@@ -0,0 +1,33 @@
++-- `apps.reconnect_card` adds a Reconnect card for Linear.
++ui.theme.strict("warn")
++local ds = require("@ds")
++ds.setup()
++require("./cards_stub")
++require("./apps_stub")
++local cards = require("@account/cards")
++local sessions = require("@account/sessions")
++local BotCard = require("@screens/bots/card")
++local catalog = require("@app/screens/apps/catalog")
++
++sessions.now:set({
++	state = "ready",
++	here = "pc",
++	devices = { { id = "pc", name = "PC", platform = "windows", here = true } },
++	projects = {},
++	chats = {},
++	archived = {},
++	places = { pinned = {}, sections = {} },
++} :: any)
++cards.now:set({
++	{ id = "c1", chatId = "b2", createdAt = 1, kind = "connect", app = "notion", name = "Notion", reason = "To read this week's meeting notes.", state = "open" },
++})
++ui.command {
++	id = "apps.reconnect_card",
++	run = function()
++		local all = table.clone(cards.now:peek())
++		table.insert(all, { id = "c2", chatId = "b2", createdAt = 2, kind = "connect", app = "linear", name = "Linear", reconnect = true, state = "open" })
++		cards.now:set(all)
++	end,
++}
++
++return ui.column { w = 480, p = "$space.4", BotCard.by_id("c1"), BotCard.by_id("c2"), catalog.view() }
+diff --git a/apps/zgx/ui/apps_fixture.luau b/apps/zgx/ui/apps_fixture.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..5397a779014f668c589c0c4b35f98ff14c7289f2
+--- /dev/null
++++ b/apps/zgx/ui/apps_fixture.luau
+@@ -0,0 +1,3 @@
++require("./apps_stub")
++
++return require("@app/shell_fixture")
+diff --git a/apps/zgx/ui/apps_stub.luau b/apps/zgx/ui/apps_stub.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..efe3c0dbfd8464b42f8d3704329f3ed8b81dc1ce
+--- /dev/null
++++ b/apps/zgx/ui/apps_stub.luau
+@@ -0,0 +1,224 @@
++-- Connect apps' engine calls (@account/mcp), answered as the engine would,
++-- each noted in the `apps_calls` state for tests/apps.test.luau.
++--
++--   apps.some       five apps to add, Linear connected
++--   apps.four       four connected: the sidebar's pill folds
++--   apps.two_linear Linear with a Work and a Personal account
++--   apps.signed_in  the browser sign-in under way finishes
++--   apps.expired    Linear's sign-in runs out
++--   apps.none       nothing connected
++
++local mcp = require("@account/mcp") :: any
++
++local calls = ui.state("apps_calls", "")
++local said: { string } = {}
++
++local function note(line: string)
++	table.insert(said, line)
++	calls:set(table.concat(said, ","))
++end
++
++local function answered(value: any): any
++	return {
++		after = function(_, ok: (any) -> (), _fail: ((any) -> ())?)
++			ui.after(0, function()
++				ok(value)
++			end)
++		end,
++	}
++end
++
++local function refused(message: string): any
++	return {
++		after = function(_, _ok: (any) -> (), fail: ((any) -> ())?)
++			ui.after(0, function()
++				if fail then
++					fail(message)
++				end
++			end)
++		end,
++	}
++end
++
++local function preset(id: string, name: string, category: string, auth: string, extra: { [string]: any }?): any
++	local p: { [string]: any } = {
++		id = id,
++		name = name,
++		description = `{name}'s work, for your bots.`,
++		category = category,
++		url = `https://mcp.{id}.example/mcp`,
++		transport = "http",
++		authKind = auth,
++		docsUrl = "",
++		icon = id,
++		capabilities = { `Read {name}`, `Change {name}` },
++	}
++	for k, v in extra or {} do
++		p[k] = v
++	end
++	return p
++end
++
++local PRESETS = {
++	preset("notion", "Notion", "Notes", "oauth"),
++	preset("linear", "Linear", "Work", "oauth"),
++	preset("stripe", "Stripe", "Money", "oauth"),
++	preset("context7", "Context7", "Dev", "none"),
++	preset("github", "GitHub", "Dev", "bearer", {
++		token = {
++			pageUrl = "https://github.com/settings/personal-access-tokens/new",
++			checkUrl = "https://api.github.com/user",
++			steps = { "Open GitHub's new token page.", "Pick the repos it may reach.", "Copy it and paste it here." },
++		},
++	}),
++}
++
++local function server(id: string, p: string, status: string, label: string?): any
++	local name = p
++	for _, it in PRESETS do
++		if it.id == p then
++			name = it.name
++		end
++	end
++	return {
++		id = id,
++		name = name,
++		preset = p,
++		transport = "http",
++		args = {},
++		envKeys = {},
++		authKind = if p == "context7" then "none" elseif p == "github" then "bearer" else "oauth",
++		headerKeys = {},
++		enabled = true,
++		storage = "local",
++		status = status,
++		accountLabel = label,
++		scopes = {},
++		updatedAt = 1,
++	}
++end
++
++local function show(servers: { any }, composio: boolean?)
++	mcp.now:set({ loaded = true, storage = "local", vaultAvailable = false, presets = PRESETS, servers = servers, composio = composio == true })
++end
++
++local function with(s: any)
++	local now = mcp.now:peek()
++	local servers = table.clone(now.servers)
++	table.insert(servers, s)
++	show(servers, now.composio)
++end
++
++local made = 0
++
++mcp.refresh = function(): any
++	return answered(mcp.now:peek())
++end
++mcp.upsert = function(req: any): any
++	note(`upsert:{req.preset}|{req.authKind}|{req.accountLabel or ""}|{req.bearerToken or ""}`)
++	if req.bearerToken == "not-a-token" then
++		return refused("GitHub didn't accept that token: 401 Unauthorized")
++	end
++	made += 1
++	with(server(`s{made}`, req.preset, if req.authKind == "oauth" then "needsAuth" else "connected", req.accountLabel))
++	return answered(mcp.now:peek())
++end
++mcp.start_auth = function(req: any): any
++	local id = if type(req) == "table" then req.id else req
++	note(`start_auth:{id}`)
++	local flows = table.clone(mcp.auth_flows:peek())
++	flows[id] = { phase = "authorizing", flowId = "flow-" .. id }
++	mcp.auth_flows:set(flows)
++	return answered({})
++end
++mcp.cancel_auth = function(id: string): any
++	note(`cancel_auth:{id}`)
++	local flows = table.clone(mcp.auth_flows:peek())
++	flows[id] = nil
++	mcp.auth_flows:set(flows)
++	return answered({})
++end
++mcp.composio_key = function(key: string?): any
++	note(`composio_key:{key or "-"}`)
++	if key == "not-a-key" then
++		return refused("Composio didn't accept that key")
++	end
++	show(mcp.now:peek().servers, key ~= nil)
++	return answered(mcp.now:peek())
++end
++mcp.composio_apps = function(): any
++	note("composio_apps")
++	return answered({
++		apps = {
++			{ slug = "gmail", name = "Gmail", description = "Mail in Gmail.", logo = "", categories = { "Email" } },
++			{ slug = "notion", name = "Notion", description = "Notion via Composio.", logo = "", categories = { "Productivity" } },
++		},
++	})
++end
++mcp.composio_connect = function(toolkit: string, label: string?): any
++	note(`composio_connect:{toolkit}|{label or ""}`)
++	return answered({ flowId = "ca_1", url = "https://connect.composio.dev/link/ca_1" })
++end
++mcp.composio_poll = function(flow: string): any
++	note(`composio_poll:{flow}`)
++	local s = server("c1", "composio:gmail", "connected")
++	s.name = "Gmail"
++	s.authKind = "headers"
++	with(s)
++	return answered({ status = "done", serverId = "c1" })
++end
++
++ui.command {
++	id = "apps.some",
++	run = function()
++		show({ server("linear", "linear", "connected") })
++	end,
++}
++ui.command {
++	id = "apps.four",
++	run = function()
++		show({
++			server("linear", "linear", "connected"),
++			server("notion", "notion", "connected"),
++			server("stripe", "stripe", "connected"),
++			server("context7", "context7", "connected"),
++		})
++	end,
++}
++ui.command {
++	id = "apps.two_linear",
++	run = function()
++		show({ server("linear", "linear", "connected", "Work"), server("linear-2", "linear", "connected", "Personal"), server("notion", "notion", "connected") })
++	end,
++}
++ui.command {
++	id = "apps.signed_in",
++	run = function()
++		local flows = table.clone(mcp.auth_flows:peek())
++		local servers = table.clone(mcp.now:peek().servers)
++		for i, s in servers do
++			if flows[s.id] then
++				local done = table.clone(s)
++				done.status = "connected"
++				servers[i] = done
++				flows[s.id] = { phase = "done", flowId = flows[s.id].flowId }
++			end
++		end
++		show(servers, mcp.now:peek().composio)
++		mcp.auth_flows:set(flows)
++	end,
++}
++ui.command {
++	id = "apps.none",
++	run = function()
++		show({})
++	end,
++}
++ui.command {
++	id = "apps.expired",
++	run = function()
++		show({ server("linear", "linear", "reauthRequired") })
++	end,
++}
++
++return nil
+diff --git a/apps/zgx/ui/bots_stub.luau b/apps/zgx/ui/bots_stub.luau
+index 2fe676ce7161f2849f93f51f639bc04569e0a436..0f632e9f6dc7742781fde7410fe9d15c96dbe518 100644
+--- a/apps/zgx/ui/bots_stub.luau
++++ b/apps/zgx/ui/bots_stub.luau
+@@ -131,6 +131,15 @@ bots.edit = function(chat_id: string, changes: { [string]: any }): any
+ 			table.insert(said_now, `{field}={if value == ui.null then "-" else tostring(value)}`)
+ 		end
+ 	end
++	local grants = changes.apps
++	if grants then
++		local chosen: { string } = {}
++		for app, grant in grants.apps or {} do
++			table.insert(chosen, `{app}={grant.access}` .. (if grant.account then `@{grant.account}` else ""))
++		end
++		table.sort(chosen)
++		table.insert(said_now, `apps={if grants.off then "off" elseif grants.onlyChosen then "chosen" else "all"}[{table.concat(chosen, " ")}]`)
++	end
+ 	note(`edit:{chat_id}:{table.concat(said_now, ";")}`)
+ 	local all = table.clone(bots.now:peek())
+ 	for i, bot in all do
+diff --git a/apps/zgx/ui/cards_stub.luau b/apps/zgx/ui/cards_stub.luau
+index dd80e822577763941aca202a621e8c0e3a7c1b4e..f7124bc7774f6df32db67584cda5d2bca5e2c764 100644
+--- a/apps/zgx/ui/cards_stub.luau
++++ b/apps/zgx/ui/cards_stub.luau
+@@ -30,6 +30,7 @@ local STATES: { [string]: string } = {
+ 	skip = "skipped",
+ 	apply = "applied",
+ 	cancel = "cancelled",
++	connected = "done",
+ }
+ 
+ cards.resolve = function(id: string, outcome: string, answer: string?, value: string?, draft: cards.Draft?): any
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 630c774034125c2b3fa5e9b8d5f92a74d1750fd7..cc5d0f77fbdd1848a6961e18472c92043f0fc002 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -4887,6 +4887,115 @@
+       "delete_title": "Delete",
+       "delete_detail": "Its chat and its memory notes are deleted. This can't be undone.",
+       "delete": "Delete"
++    },
++    "apps": {
++      "title": "Apps & tools",
++      "about": "The connected apps this bot may use. It can't see an app that's off, and can't change anything in one that's read only.",
++      "use": "Use connected apps",
++      "which": "Which apps",
++      "all": "All apps",
++      "all_hint": "Every app you connect, now and later.",
++      "chosen": "Only the ones I choose",
++      "chosen_hint": "Apps you connect later stay off until you turn them on.",
++      "apps": "Apps",
++      "off": "Off",
++      "read": "Read only",
++      "read_write": "Read and write",
++      "access_of": "What this bot may do in {name}",
++      "account": "Account",
++      "account_of": "The {name} account this bot uses",
++      "account_n": "Account {n}",
++      "all_accounts": "All accounts",
++      "add": "Connect another app",
++      "none": "No apps connected yet",
++      "none_body": "Connect an app, then choose what this bot may do with it.",
++      "summary_all": "All apps",
++      "summary_some": "{count, plural, one {# app} other {# apps}}",
++      "summary_custom": "Custom",
++      "summary_off": "Off"
++    }
++  },
++  "apps": {
++    "title": "Connect apps",
++    "body": "Apps your agents and bots can use. Each bot uses only the apps its Apps & tools allow.",
++    "done": "Done",
++    "search": "Search apps",
++    "back": "All apps",
++    "retry": "Try again",
++    "cancel": "Cancel",
++    "connected": "Connected",
++    "accounts": "{count, plural, one {# account} other {# accounts}}",
++    "expired": "Signed out",
++    "reconnect": "Reconnect",
++    "connect": "Connect {name}",
++    "add_account": "Add another account",
++    "label": "Account name",
++    "label_placeholder": "Work, Personal…",
++    "waiting": "Finish signing in in your browser.",
++    "other_ways": "Or connect with",
++    "manage": "Manage in Settings",
++    "custom": "Add a custom server",
++    "none": "No app called “{query}”",
++    "none_body": "Add it as a custom server if it has an MCP server of its own.",
++    "error": {
++      "generic": "That didn't work. Try again."
++    },
++    "toast": {
++      "connected": "{name} connected"
++    },
++    "chip": {
++      "label": "Category",
++      "all": "All",
++      "connected": "Connected"
++    },
++    "section": {
++      "connected": "Connected",
++      "more": "Apps"
++    },
++    "category": {
++      "work": "Work",
++      "dev": "Dev",
++      "money": "Money",
++      "notes": "Notes",
++      "meetings": "Meetings",
++      "data": "Data",
++      "design": "Design",
++      "marketing": "Marketing",
++      "search": "Search",
++      "more": "More"
++    },
++    "way": {
++      "open": "No sign-in",
++      "sign_in": "Sign in",
++      "composio": "Composio",
++      "token": "A token"
++    },
++    "token": {
++      "open": "Open {name}'s token page",
++      "label": "Token",
++      "placeholder": "Paste the token",
++      "empty": "Paste the token first."
++    },
++    "composio": {
++      "title": "Your Composio key",
++      "more": "More apps with Composio",
++      "body": "Composio signs you in to apps that have no MCP server of their own. Paste the API key from your Composio account; Zeron keeps it on this device and checks it first.",
++      "get": "Get a key from Composio",
++      "key": "API key",
++      "placeholder": "Paste your Composio API key",
++      "save": "Save key",
++      "remove": "Remove key",
++      "loading": "Loading your Composio apps…",
++      "couldnt_load": "Composio's apps didn't load."
++    },
++    "card": {
++      "connect": "Connect {name}",
++      "reconnect": "Reconnect {name}",
++      "connect_why": "This bot would like to use {name}.",
++      "reconnect_why": "{name} signed out. Sign in again so this bot can keep using it.",
++      "connect_button": "Connect",
++      "not_now": "Not now",
++      "not_connected": "Not connected"
+     }
+   }
+ }
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index a300005e6d140632f00508e9aaa67513edeea001..31e6bd0a8c3460d79ba5ef27127b7190536fdff1 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -4887,6 +4887,115 @@
+       "delete_title": "删除",
+       "delete_detail": "它的聊天和记忆笔记会被删除，且无法撤销。",
+       "delete": "删除"
++    },
++    "apps": {
++      "title": "应用与工具",
++      "about": "这个机器人可以使用的已连接应用。关闭的应用它看不到；只读的应用它无法更改任何内容。",
++      "use": "使用已连接的应用",
++      "which": "哪些应用",
++      "all": "全部应用",
++      "all_hint": "你连接的每个应用，包括以后连接的。",
++      "chosen": "仅我选择的应用",
++      "chosen_hint": "以后连接的应用在你开启前保持关闭。",
++      "apps": "应用",
++      "off": "关闭",
++      "read": "只读",
++      "read_write": "读写",
++      "access_of": "这个机器人在 {name} 中可以做什么",
++      "account": "账户",
++      "account_of": "这个机器人使用的 {name} 账户",
++      "account_n": "账户 {n}",
++      "all_accounts": "全部账户",
++      "add": "连接其他应用",
++      "none": "尚未连接任何应用",
++      "none_body": "先连接一个应用，再选择这个机器人可以用它做什么。",
++      "summary_all": "全部应用",
++      "summary_some": "{count, plural, other {# 个应用}}",
++      "summary_custom": "自定义",
++      "summary_off": "关闭"
++    }
++  },
++  "apps": {
++    "title": "连接应用",
++    "body": "你的智能体和机器人可以使用的应用。每个机器人只使用其“应用与工具”允许的应用。",
++    "done": "完成",
++    "search": "搜索应用",
++    "back": "全部应用",
++    "retry": "重试",
++    "cancel": "取消",
++    "connected": "已连接",
++    "accounts": "{count, plural, other {# 个账户}}",
++    "expired": "已退出登录",
++    "reconnect": "重新连接",
++    "connect": "连接 {name}",
++    "add_account": "再添加一个账户",
++    "label": "账户名称",
++    "label_placeholder": "工作、个人…",
++    "waiting": "请在浏览器中完成登录。",
++    "other_ways": "或通过以下方式连接",
++    "manage": "在设置中管理",
++    "custom": "添加自定义服务器",
++    "none": "没有名为“{query}”的应用",
++    "none_body": "如果它有自己的 MCP 服务器，可将其添加为自定义服务器。",
++    "error": {
++      "generic": "没有成功，请重试。"
++    },
++    "toast": {
++      "connected": "已连接 {name}"
++    },
++    "chip": {
++      "label": "类别",
++      "all": "全部",
++      "connected": "已连接"
++    },
++    "section": {
++      "connected": "已连接",
++      "more": "应用"
++    },
++    "category": {
++      "work": "工作",
++      "dev": "开发",
++      "money": "财务",
++      "notes": "笔记",
++      "meetings": "会议",
++      "data": "数据",
++      "design": "设计",
++      "marketing": "营销",
++      "search": "搜索",
++      "more": "更多"
++    },
++    "way": {
++      "open": "无需登录",
++      "sign_in": "登录",
++      "composio": "Composio",
++      "token": "令牌"
++    },
++    "token": {
++      "open": "打开 {name} 的令牌页面",
++      "label": "令牌",
++      "placeholder": "粘贴令牌",
++      "empty": "请先粘贴令牌。"
++    },
++    "composio": {
++      "title": "你的 Composio 密钥",
++      "more": "通过 Composio 使用更多应用",
++      "body": "Composio 可为没有自己 MCP 服务器的应用完成登录。粘贴你 Composio 账户中的 API 密钥；Zeron 会先检查它，并将其保存在此设备上。",
++      "get": "从 Composio 获取密钥",
++      "key": "API 密钥",
++      "placeholder": "粘贴你的 Composio API 密钥",
++      "save": "保存密钥",
++      "remove": "移除密钥",
++      "loading": "正在加载你的 Composio 应用…",
++      "couldnt_load": "Composio 的应用未能加载。"
++    },
++    "card": {
++      "connect": "连接 {name}",
++      "reconnect": "重新连接 {name}",
++      "connect_why": "这个机器人想使用 {name}。",
++      "reconnect_why": "{name} 已退出登录。请重新登录，以便这个机器人继续使用它。",
++      "connect_button": "连接",
++      "not_now": "暂不",
++      "not_connected": "未连接"
+     }
+   }
+ }
+diff --git a/apps/zgx/ui/screens/apps/catalog.luau b/apps/zgx/ui/screens/apps/catalog.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..d0069459f6eb01a20214b5ffde44eecdcffd9deb
+--- /dev/null
++++ b/apps/zgx/ui/screens/apps/catalog.luau
+@@ -0,0 +1,598 @@
++-- Connect apps: every app a person can connect, the connected ones first,
++-- found by a search or a category's chip; an app's page says what it is and
++-- what a bot can do with it, and connects it the cheapest way it has (its
++-- own sign-in, the person's Composio key, a pasted token), as one more
++-- account beside any it has.
++--
++--   catalog.open()         its list
++--   catalog.open(app_id)   an app's page
++
++local ds = require("@ds")
++local progress = require("@ds/progress")
++local skeleton = require("@ds/skeleton")
++local toast = require("@ds/toast")
++local mcp = require("@account/mcp")
++local apps = require("@account/apps")
++local Logo = require("@app/screens/apps/logo")
++local host = require("@app/screens/settings/host")
++local route = require("@app/screens/shell/route")
++
++local M = {}
++
++local COMPOSIO_PAGE = "composio"
++local COMPOSIO_KEYS = "https://platform.composio.dev"
++
++local open = ui.state("apps_catalog_open", false)
++local page = ui.state("apps_catalog_page", nil :: string?)
++local query = ui.state("apps_catalog_query", "")
++local chip = ui.state("apps_catalog_chip", "all")
++local way = ui.state("apps_catalog_way", nil :: apps.Way?)
++local label = ui.state("apps_catalog_label", "")
++local token = ui.state("apps_catalog_token", "")
++local key = ui.state("apps_catalog_key", "")
++local problem = ui.state("apps_catalog_problem", "")
++local busy = ui.state("apps_catalog_busy", false)
++
++local function trim(s: string): string
++	return (string.gsub(s, "^%s*(.-)%s*$", "%1"))
++end
++
++local function show(id: string?)
++	page:set(id)
++	way:set(nil)
++	label:set("")
++	token:set("")
++	key:set("")
++	problem:set("")
++	busy:set(false)
++end
++
++function M.open(app_id: string?)
++	query:set("")
++	chip:set("all")
++	show(app_id)
++	if mcp.now:peek().composio then
++		apps.load_composio()
++	end
++	open:set(true)
++end
++
++local function category_label(category: string): string
++	return ui.t(`apps.category.{string.lower(category)}`):get()
++end
++
++local function matches(app: apps.App): boolean
++	local c = chip:get()
++	if c == "connected" and #app.accounts == 0 then
++		return false
++	elseif c ~= "all" and c ~= "connected" and app.category ~= c then
++		return false
++	end
++	local q = string.lower(trim(query:get()))
++	return q == ""
++		or string.find(string.lower(app.name), q, 1, true) ~= nil
++		or string.find(string.lower(app.description), q, 1, true) ~= nil
++end
++
++local function state_line(app: apps.App): string?
++	if apps.connected(app) then
++		local n = #app.accounts
++		return if n > 1 then ui.t("apps.accounts", { count = n }):get() else ui.t("apps.connected"):get()
++	elseif apps.expired(app) then
++		return ui.t("apps.expired"):get()
++	end
++	return nil
++end
++
++local function app_row(app: apps.App): Node
++	return ds.Settings.Row {
++		label = app.name,
++		description = app.description,
++		lead = Logo(app.icon, app.name, 32),
++		value = state_line(app),
++		truncate = true,
++		on_click = function()
++			show(app.id)
++		end,
++	}
++end
++
++local function Chip(value: string, text: string): Node
++	local function on(): boolean
++		return chip:get() == value
++	end
++	return ui.button {
++		role = "radio",
++		checked = on,
++		label = text,
++		h = 26,
++		px = "$space.3",
++		shrink = 0,
++		items = "center",
++		rounded = "$radius.full",
++		border = 1,
++		border_color = "$border.subtle",
++		text_size = "$font.size.sm",
++		cursor = "pointer",
++		bg = function(): string
++			return if on() then "$zeron.selected.flat.bg" else "#00000000"
++		end,
++		color = function(): string
++			return if on() then "$text.primary" else "$text.secondary"
++		end,
++		hover = { bg = "$hover" },
++		on_click = function()
++			chip:set(value)
++		end,
++		ui.text { text },
++	}
++end
++
++local function chips(all: { apps.App }): Node
++	local seen: { [string]: boolean } = {}
++	local any_connected = false
++	for _, app in all do
++		seen[app.category] = true
++		any_connected = any_connected or #app.accounts > 0
++	end
++	local row: { Node } = { Chip("all", ui.t("apps.chip.all"):get()) }
++	if any_connected then
++		table.insert(row, Chip("connected", ui.t("apps.chip.connected"):get()))
++	end
++	for _, c in apps.CATEGORIES do
++		if seen[c] then
++			table.insert(row, Chip(c, category_label(c)))
++		end
++	end
++	return ui.row { id = "apps-chips", role = "radiogroup", label = ui.t("apps.chip.label"):get(), wrap = true, gap = "$space.1", table.unpack(row) }
++end
++
++local function composio_status(): Node
++	local c = apps.composio:peek()
++	if not mcp.now:peek().composio then
++		return ui.div {}
++	elseif c.phase == "loading" then
++		return ui.row {
++			id = "apps-composio-loading",
++			gap = "$space.2",
++			items = "center",
++			color = "$text.tertiary",
++			text_size = "$font.size.sm",
++			progress.ProgressRing { size = 12, tone = "neutral", label = ui.t("apps.composio.loading"):get() },
++			ui.text { ui.t("apps.composio.loading") },
++		}
++	elseif c.phase == "error" then
++		return ui.row {
++			id = "apps-composio-error",
++			gap = "$space.2",
++			items = "center",
++			ui.text { ui.t("apps.composio.couldnt_load"), grow = 1, color = "$text.secondary", text_size = "$font.size.sm", wrap = true },
++			ds.Button { ui.t("apps.retry"), tone = "ghost", size = "sm", on_click = apps.load_composio },
++		}
++	end
++	return ui.div {}
++end
++
++local function to_settings()
++	open:set(false)
++	route.settings("mcp")
++end
++
++local function home(): Node
++	return ui.column {
++		w_full = true,
++		gap = "$space.3",
++		ds.SearchField { value = query, name = ui.t("apps.search"), placeholder = ui.t("apps.search"), autofocus = true },
++		ui.presence(function(): string
++			local cats: { string } = {}
++			for _, app in apps.list() do
++				table.insert(cats, app.category .. (if #app.accounts > 0 then "+" else ""))
++			end
++			return table.concat(cats, ",")
++		end, function(): Node
++			return chips(apps.list())
++		end, { w_full = true }),
++		ui.scroll {
++			id = "apps-list",
++			w_full = true,
++			h = 340,
++			ui.presence(function(): string
++				local ids: { string } = {}
++				for _, app in apps.list() do
++					if matches(app) then
++						table.insert(ids, `{app.id}:{state_line(app) or ""}`)
++					end
++				end
++				return `{mcp.now:get().loaded}|{mcp.now:get().composio}|{apps.composio:get().phase}|{table.concat(ids, ",")}`
++			end, function(): Node
++				if not mcp.now:peek().loaded then
++					return ui.column {
++						id = "apps-loading",
++						w_full = true,
++						gap = "$space.3",
++						skeleton.Row { lead = 32 },
++						skeleton.Row { lead = 32 },
++						skeleton.Row { lead = 32 },
++					}
++				end
++				local connected, rest = {}, {}
++				for _, app in apps.list() do
++					if matches(app) then
++						table.insert(if #app.accounts > 0 then connected else rest, app_row(app))
++					end
++				end
++				local parts: { Node } = {}
++				if #connected > 0 then
++					table.insert(parts, ds.Settings.Section { title = ui.t("apps.section.connected"), ds.Settings.Group(connected) })
++				end
++				if #rest > 0 then
++					table.insert(parts, ds.Settings.Section { title = ui.t("apps.section.more"), ds.Settings.Group(rest) })
++				end
++				if #connected + #rest == 0 then
++					table.insert(
++						parts,
++						ds.EmptyState {
++							icon = "search",
++							size = "sm",
++							title = ui.t("apps.none", { query = trim(query:peek()) }),
++							body = ui.t("apps.none_body"),
++							action = { label = ui.t("apps.custom"), on_click = to_settings },
++						}
++					)
++				end
++				return ui.column { w_full = true, gap = "$space.4", table.unpack(parts) }
++			end, { w_full = true }),
++		},
++		ui.presence(function(): string
++			return `{mcp.now:get().composio}|{apps.composio:get().phase}`
++		end, function(): Node
++			return composio_status()
++		end, { w_full = true }),
++		ui.row {
++			id = "apps-more",
++			w_full = true,
++			gap = "$space.2",
++			items = "center",
++			ds.Button {
++				tone = "ghost",
++				size = "sm",
++				on_click = function()
++					show(COMPOSIO_PAGE)
++				end,
++				ds.Icon { name = "lock-keyhole", size = 14 },
++				ui.text {
++					function(): string
++						return ui.t(if mcp.now:get().composio then "apps.composio.title" else "apps.composio.more"):get()
++					end,
++				},
++			},
++			ds.Button {
++				tone = "ghost",
++				size = "sm",
++				on_click = to_settings,
++				ds.Icon { name = "plus", size = 14 },
++				ui.t("apps.custom"),
++			},
++		},
++	}
++end
++
++local function back(): Node
++	return ds.Button {
++		tone = "ghost",
++		size = "sm",
++		self = "start",
++		on_click = function()
++			show(nil)
++		end,
++		ds.Icon { name = "alt-arrow-left", size = 14 },
++		ui.t("apps.back"),
++	}
++end
++
++local function said(err: string?): string
++	if not err or err == "" then
++		return ui.t("apps.error.generic"):get()
++	end
++	local first = string.match(err, "^[^\n]*") or err
++	return if #first > 200 then string.sub(first, 1, 197) .. "…" else first
++end
++
++local function problem_line(): Node
++	return ui.show(function(): boolean
++		return problem:get() ~= ""
++	end, ui.text { id = "apps-problem", problem, color = "$danger", text_size = "$font.size.sm", wrap = true })
++end
++
++local function connect(app: apps.App, chosen: apps.Way, again: mcp.Server?)
++	problem:set("")
++	if chosen == "token" and not again and trim(token:peek()) == "" then
++		problem:set(ui.t("apps.token.empty"):get())
++		return
++	end
++	busy:set(true)
++	apps.connect(app, chosen, { label = trim(label:peek()), token = trim(token:peek()), again = again }, function(err: string?)
++		busy:set(false)
++		if err == "cancelled" then
++			return
++		elseif err then
++			problem:set(said(err))
++			return
++		end
++		label:set("")
++		token:set("")
++		toast.show { title = ui.t("apps.toast.connected", { name = app.name }), tone = "success" }
++	end)
++end
++
++local function account_row(app: apps.App, s: mcp.Server): Node
++	local ready = apps.ready(s)
++	local again: apps.Way = if s.authKind == "oauth" then "signIn" elseif string.sub(apps.app_of(s), 1, #apps.COMPOSIO) == apps.COMPOSIO then "composio" else "token"
++	return ds.Settings.Row {
++		label = if s.accountLabel and s.accountLabel ~= "" then s.accountLabel else app.name,
++		description = if ready then ui.t("apps.connected") else ui.t("apps.expired"),
++		control = if ready or again == "token"
++			then nil
++			else ds.Button {
++				ui.t("apps.reconnect"),
++				tone = "secondary",
++				size = "sm",
++				on_click = function()
++					connect(app, again, s)
++				end,
++			},
++	}
++end
++
++local function token_guide(app: apps.App): Node
++	local p = app.preset :: mcp.Preset
++	local guide = p.token :: mcp.TokenWay
++	local steps: { Node } = {}
++	for i, step in guide.steps do
++		table.insert(
++			steps,
++			ui.row {
++				gap = "$space.2",
++				items = "start",
++				ui.text { `{i}.`, w = 16, shrink = 0, color = "$text.tertiary", text_size = "$font.size.sm" },
++				ui.text { step, grow = 1, min_w = 0, wrap = true, text_size = "$font.size.sm" },
++			}
++		)
++	end
++	return ui.column {
++		id = "apps-token-guide",
++		w_full = true,
++		gap = "$space.2",
++		ui.column { role = "list", w_full = true, gap = "$space.1", table.unpack(steps) },
++		ds.Button {
++			tone = "ghost",
++			size = "sm",
++			self = "start",
++			on_click = function()
++				host.invoke("open_url", guide.pageUrl)
++			end,
++			ds.Icon { name = "arrow-up-right", size = 14 },
++			ui.t("apps.token.open", { name = app.name }),
++		},
++		ds.TextField { value = token, password = true, label = ui.t("apps.token.label"), placeholder = ui.t("apps.token.placeholder") },
++	}
++end
++
++local WAY_LABEL: { [string]: string } = {
++	open = "apps.way.open",
++	signIn = "apps.way.sign_in",
++	composio = "apps.way.composio",
++	token = "apps.way.token",
++}
++
++local function connect_part(app: apps.App): Node
++	local chosen = way:peek() or app.ways[1]
++	if chosen == nil or chosen == "custom" then
++		return ds.Button { ui.t("apps.manage"), tone = "secondary", self = "start", on_click = to_settings }
++	end
++	local others: { Node } = {}
++	for _, w in app.ways do
++		if w ~= chosen and WAY_LABEL[w] then
++			table.insert(
++				others,
++				ds.Button {
++					ui.t(WAY_LABEL[w]),
++					tone = "ghost",
++					size = "sm",
++					on_click = function()
++						problem:set("")
++						way:set(w)
++					end,
++				}
++			)
++		end
++	end
++	local waiting = apps.waiting:peek()[app.id] == true
++	return ui.column {
++		id = "apps-connect",
++		w_full = true,
++		gap = "$space.3",
++		if chosen == "token" then token_guide(app) else ui.div {},
++		if #app.accounts > 0 then ds.TextField { value = label, label = ui.t("apps.label"), placeholder = ui.t("apps.label_placeholder") } else ui.div {},
++		if waiting
++			then ui.row {
++				id = "apps-waiting",
++				w_full = true,
++				gap = "$space.3",
++				items = "center",
++				px = "$space.3",
++				py = "$space.2",
++				rounded = "$radius.lg",
++				bg = "$zeron.secondary.bg",
++				progress.ProgressRing { size = 14, tone = "neutral", label = ui.t("apps.waiting"):get() },
++				ui.text { ui.t("apps.waiting"), grow = 1, text_size = "$font.size.sm", wrap = true },
++				ds.Button {
++					ui.t("apps.cancel"),
++					tone = "ghost",
++					size = "sm",
++					on_click = function()
++						apps.cancel(app)
++						busy:set(false)
++					end,
++				},
++			}
++			else ds.Button {
++				if #app.accounts > 0 then ui.t("apps.add_account") else ui.t("apps.connect", { name = app.name }),
++				tone = "primary",
++				self = "start",
++				busy = busy,
++				on_click = function()
++					connect(app, chosen)
++				end,
++			},
++		problem_line(),
++		if #others > 0
++			then ui.row {
++				gap = "$space.1",
++				items = "center",
++				wrap = true,
++				ui.text { ui.t("apps.other_ways"), color = "$text.tertiary", text_size = "$font.size.sm" },
++				table.unpack(others),
++			}
++			else ui.div {},
++	}
++end
++
++local function app_page(app: apps.App): Node
++	local can: { Node } = {}
++	for _, line in app.capabilities do
++		table.insert(
++			can,
++			ui.row {
++				gap = "$space.2",
++				items = "center",
++				ds.Icon { name = "check", size = 14, color = "$text.tertiary" },
++				ui.text { line, text_size = "$font.size.sm" },
++			}
++		)
++	end
++	local accounts: { Node } = {}
++	for _, s in app.accounts do
++		table.insert(accounts, account_row(app, s))
++	end
++	return ui.column {
++		id = "apps-page",
++		w_full = true,
++		gap = "$space.4",
++		back(),
++		ui.row {
++			gap = "$space.3",
++			items = "center",
++			Logo(app.icon, app.name, 40),
++			ui.column {
++				grow = 1,
++				min_w = 0,
++				ui.text { app.name, role = "heading", weight = "$font.weight.semibold", text_size = "$font.size.lg" },
++				ui.text { app.description, color = "$text.secondary", text_size = "$font.size.sm", wrap = true },
++			},
++		},
++		if #can > 0 then ui.column { id = "apps-can", w_full = true, gap = "$space.1", table.unpack(can) } else ui.div {},
++		if #accounts > 0 then ds.Settings.Group(accounts) else ui.div {},
++		ui.presence(function(): string
++			return `{way:get() or ""}|{apps.waiting:get()[app.id] == true}|{#app.accounts}`
++		end, function(): Node
++			return connect_part(app)
++		end, { w_full = true }),
++	}
++end
++
++local function composio_page(): Node
++	local function save()
++		local value = trim(key:peek())
++		if value == "" or busy:peek() then
++			return
++		end
++		problem:set("")
++		busy:set(true)
++		apps.set_composio_key(value, function(err: string?)
++			busy:set(false)
++			if err then
++				problem:set(said(err))
++			else
++				show(nil)
++			end
++		end)
++	end
++	return ui.column {
++		id = "apps-composio",
++		w_full = true,
++		gap = "$space.3",
++		back(),
++		ui.text { ui.t("apps.composio.title"), role = "heading", weight = "$font.weight.semibold", text_size = "$font.size.lg" },
++		ui.text { ui.t("apps.composio.body"), color = "$text.secondary", text_size = "$font.size.sm", wrap = true },
++		ds.Button {
++			tone = "ghost",
++			size = "sm",
++			self = "start",
++			on_click = function()
++				host.invoke("open_url", COMPOSIO_KEYS)
++			end,
++			ds.Icon { name = "arrow-up-right", size = 14 },
++			ui.t("apps.composio.get"),
++		},
++		ds.TextField { value = key, password = true, label = ui.t("apps.composio.key"), placeholder = ui.t("apps.composio.placeholder"), on_commit = save },
++		ui.row {
++			gap = "$space.2",
++			ds.Button { ui.t("apps.composio.save"), tone = "primary", busy = busy, on_click = save },
++			ui.show(function(): boolean
++				return mcp.now:get().composio == true
++			end, ds.Button {
++				ui.t("apps.composio.remove"),
++				tone = "ghost",
++				on_click = function()
++					apps.set_composio_key(nil, function(err: string?)
++						if err then
++							problem:set(said(err))
++						end
++					end)
++				end,
++			}),
++		},
++		problem_line(),
++	}
++end
++
++function M.view(): Node
++	return ds.Dialog {
++		open = open,
++		size = "lg",
++		title = ui.t("apps.title"),
++		body = ui.t("apps.body"),
++		cancel = ui.t("apps.done"),
++		dismissable = true,
++		ui.column {
++			id = "apps-catalog",
++			w_full = true,
++			ui.presence(function(): string
++				return page:get() or ""
++			end, function(id: string): Node
++				if id == "" then
++					return home()
++				elseif id == COMPOSIO_PAGE then
++					return composio_page()
++				end
++				return ui.presence(function(): string
++					local app = apps.find(id)
++					if not app then
++						return "gone"
++					end
++					local states: { string } = {}
++					for _, s in app.accounts do
++						table.insert(states, `{s.id}:{s.status}:{s.enabled}`)
++					end
++					return table.concat(states, ",")
++				end, function(): Node
++					local app = apps.find(id)
++					return if app then app_page(app) else home()
++				end, { w_full = true })
++			end, { w_full = true }),
++		},
++	}
++end
++
++return M
+diff --git a/apps/zgx/ui/screens/apps/logo.luau b/apps/zgx/ui/screens/apps/logo.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..dc840540bb526ff50d70c31539b2adea27bbd32d
+--- /dev/null
++++ b/apps/zgx/ui/screens/apps/logo.luau
+@@ -0,0 +1,39 @@
++-- An app's mark: its brand's on the marks' tile, else its initial on a hue.
++
++local ds = require("@ds")
++
++local LOGOS: { [string]: boolean } = {
++	linear = true,
++	notion = true,
++	sentry = true,
++	atlassian = true,
++	stripe = true,
++	supabase = true,
++	vercel = true,
++	cloudflare = true,
++	posthog = true,
++}
++local HUES = { "violet", "blue", "teal", "amber", "rose", "indigo", "emerald", "orange" }
++
++return function(icon: string?, name: string, size: number): Node
++	if icon and LOGOS[icon] then
++		return ui.column {
++			w = size,
++			h = size,
++			shrink = 0,
++			rounded = ui.raw(size * 0.25, "a mark tile's radius scales with it"),
++			items = "center",
++			justify = "center",
++			bg = "$zeron.mark.bg",
++			border = 1,
++			border_color = "$zeron.mark.border",
++			aria_hidden = true,
++			ui.svg { src = `assets/icons/mcp/{icon}.svg`, w = size * 0.56, h = size * 0.56, shrink = 0 },
++		}
++	end
++	local sum = 0
++	for i = 1, #name do
++		sum += string.byte(name, i)
++	end
++	return ds.Tile { label = name, hue = HUES[sum % #HUES + 1], size = size }
++end
+diff --git a/apps/zgx/ui/screens/apps/pill.luau b/apps/zgx/ui/screens/apps/pill.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..dac5ef914a661dc774ae11f341b73b8e831e6ede
+--- /dev/null
++++ b/apps/zgx/ui/screens/apps/pill.luau
+@@ -0,0 +1,119 @@
++-- The sidebar foot's way into Connect apps: "Connect apps" beside three
++-- small marks of apps not connected yet, until a few are, when it folds to
++-- a round grid button that shows its words under the pointer.
++
++local ds = require("@ds")
++local mcp = require("@account/mcp")
++local apps = require("@account/apps")
++local Logo = require("@app/screens/apps/logo")
++local catalog = require("@app/screens/apps/catalog")
++
++local FOLD_AT = 4
++local MARK, STEP = 16, 10
++local H = 30
++
++local function state(): string
++	local connected, waiting = 0, {}
++	for _, app in apps.list() do
++		if apps.connected(app) then
++			connected += 1
++		elseif #waiting < 3 then
++			table.insert(waiting, app.id)
++		end
++	end
++	if connected >= FOLD_AT then
++		return "folded"
++	end
++	return table.concat(waiting, ",")
++end
++
++local function marks(ids: { string }): Node
++	local tiles: { Node } = {}
++	for i, id in ids do
++		local app = apps.find(id) :: apps.App
++		table.insert(
++			tiles,
++			ui.div {
++				class = "apps-pill-mark",
++				absolute = true,
++				left = (i - 1) * STEP,
++				top = 0,
++				rounded = "$radius.sm",
++				border = 1,
++				border_color = "$surface.raised",
++				Logo(app.icon, app.name, MARK),
++			}
++		)
++	end
++	return ui.div { shrink = 0, w = MARK + STEP * math.max(#ids - 1, 0) + 2, h = MARK + 2, aria_hidden = true, table.unpack(tiles) }
++end
++
++local function words(): Node
++	return ui.text { ui.t("apps.title"), class = "apps-pill-words", shrink = 0, text_size = "$font.size.xs", weight = "$font.weight.medium", color = "$text.secondary" }
++end
++
++local Folded = ui.component(function(): Node
++	local over = ui.use_state(false)
++	return ui.button {
++		id = "apps-pill",
++		label = ui.t("apps.title"),
++		h = H,
++		min_w = H,
++		self = "start",
++		px = ui.raw(7, "centres the 16 px glyph in the round button"),
++		gap = "$zeron.space.tight",
++		items = "center",
++		rounded = "$radius.full",
++		border = 1,
++		border_color = "$border.subtle",
++		hover = { bg = "$hover" },
++		cursor = "pointer",
++		on_hover = function(inside: boolean)
++			over:set(inside)
++		end,
++		on_click = function()
++			catalog.open()
++		end,
++		ds.Icon { name = "widget", size = 14, color = "$text.secondary" },
++		ui.show(function(): boolean
++			return over:get()
++		end, words()),
++	}
++end)
++
++return function(): Node
++	return ui.show(
++		function(): boolean
++			return mcp.now:get().loaded
++		end,
++		ui.column { w_full = true, pb = "$zeron.list.gap", ui.presence(state, function(key: string): Node
++			if key == "folded" then
++				return Folded {}
++			end
++			local ids: { string } = {}
++			for id in string.gmatch(key, "[^,]+") do
++				table.insert(ids, id)
++			end
++			return ui.button {
++				id = "apps-pill",
++				label = ui.t("apps.title"),
++				h = H,
++				self = "start",
++				pl = "$space.2",
++				pr = "$space.3",
++				gap = "$space.2",
++				items = "center",
++				rounded = "$radius.full",
++				border = 1,
++				border_color = "$border.subtle",
++				hover = { bg = "$hover" },
++				cursor = "pointer",
++				on_click = function()
++					catalog.open()
++				end,
++				if #ids > 0 then marks(ids) else ds.Icon { name = "widget", size = 14, color = "$text.secondary" },
++				words(),
++			}
++		end, { w_full = true }) }
++	)
++end
+diff --git a/apps/zgx/ui/screens/bots/apps_page.luau b/apps/zgx/ui/screens/bots/apps_page.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ad6c53db2aea07311146a5f4a82adbad03f6431
+--- /dev/null
++++ b/apps/zgx/ui/screens/bots/apps_page.luau
+@@ -0,0 +1,315 @@
++-- A bot's Apps & tools: which connected apps it may use, and how. A switch
++-- for them all; all apps or only the ones chosen; per app Off, Read only or
++-- Read and write; and, for an app with several accounts, which one. The
++-- engine holds the bot to it on every call (app_grants.rs).
++--
++--   apps_page.summary(bot)      "All apps", "3 apps", "Custom" or "Off"
++--   apps_page.open(chat)        pushed over the bot's panel
++--   apps_page.opened(chat), apps_page.back(chat)
++--   apps_page.Page { chat, … }  the page
++
++local ds = require("@ds")
++local locale = require("@ds/locale")
++local Select = require("@ds/select")
++local bots = require("@account/bots")
++local mcp = require("@account/mcp")
++local apps = require("@account/apps")
++local catalog = require("@app/screens/apps/catalog")
++
++local M = {}
++
++type Access = "off" | "read" | "readWrite"
++type Grant = bots.AppGrant
++type Grants = bots.Apps
++
++type Granted = { key: string, name: string, accounts: { mcp.Server } }
++
++local ALL_ACCOUNTS = ""
++
++local shown = ui.state("bot_apps_page", {} :: { [string]: boolean })
++
++function M.opened(chat: string): boolean
++	return shown:get()[chat] == true
++end
++
++function M.open(chat: string)
++	shown:set_key(chat, true)
++end
++
++function M.back(chat: string)
++	shown:set_key(chat, nil)
++end
++
++local function grants_of(bot: bots.Bot?): Grants
++	return if bot and bot.apps then bot.apps else {}
++end
++
++local function access_of(g: Grants, key: string): Access
++	local grant = (g.apps or {})[key]
++	if grant then
++		return grant.access
++	end
++	return if g.onlyChosen then "off" else "readWrite"
++end
++
++function M.summary(bot: bots.Bot?): string
++	local g = grants_of(bot)
++	if g.off then
++		return locale.s("bots.apps.summary_off")
++	end
++	local custom, chosen = false, 0
++	for _, grant in g.apps or {} do
++		if grant.access ~= "off" then
++			chosen += 1
++		end
++		if (grant.access ~= "off" and grant.access ~= "readWrite") or grant.account or (not g.onlyChosen and grant.access == "off") then
++			custom = true
++		end
++	end
++	if custom then
++		return locale.s("bots.apps.summary_custom")
++	elseif g.onlyChosen then
++		return locale.s("bots.apps.summary_some", { count = chosen })
++	end
++	return locale.s("bots.apps.summary_all")
++end
++
++local function granted(): { Granted }
++	local out: { Granted } = {}
++	local at: { [string]: Granted } = {}
++	for _, s in mcp.now:get().servers or {} do
++		local key = apps.app_of(s)
++		local g = at[key]
++		if not g then
++			local app = apps.find(key)
++			g = { key = key, name = if app then app.name else s.name, accounts = {} }
++			at[key] = g
++			table.insert(out, g :: Granted)
++		end
++		table.insert((g :: Granted).accounts, s)
++	end
++	table.sort(out, function(a: Granted, b: Granted): boolean
++		return string.lower(a.name) < string.lower(b.name)
++	end)
++	return out
++end
++
++local function changed(g: Grants, change: (Grants) -> ()): Grants
++	local next: Grants = { off = g.off == true, onlyChosen = g.onlyChosen == true, apps = ui.object(table.clone(g.apps or {})) }
++	change(next)
++	return next
++end
++
++type PageProps = {
++	chat: string,
++	card: (rows: { any }) -> Node,
++	row: (props: any) -> Node,
++	edit: (chat: string, changes: { [string]: any }, undo: (() -> ())?) -> any,
++	on: string,
++}
++
++local function bot_of(chat: string): bots.Bot?
++	for _, bot in bots.now:get() do
++		if bot.chatId == chat then
++			return bot
++		end
++	end
++	return nil
++end
++
++local function account_name(s: mcp.Server, i: number): string
++	if s.accountLabel and s.accountLabel ~= "" then
++		return s.accountLabel
++	end
++	return locale.s("bots.apps.account_n", { n = i })
++end
++
++local AppRow = ui.component(function(props: { page: PageProps, app: Granted }): Node
++	local page, app = props.page, props.app
++	local access = ui.use_state("readWrite" :: Access)
++	local account = ui.use_state(ALL_ACCOUNTS)
++	ui.effect(function()
++		local g = grants_of(bot_of(page.chat))
++		access:set(access_of(g, app.key))
++		local grant = (g.apps or {})[app.key]
++		account:set(if grant and grant.account then grant.account else ALL_ACCOUNTS)
++	end)
++	local function save(next_access: Access, next_account: string)
++		local before = grants_of(bot_of(page.chat))
++		local after = changed(before, function(g: Grants)
++			local apps_now = g.apps :: { [string]: Grant }
++			apps_now[app.key] = { access = next_access, account = if next_account ~= ALL_ACCOUNTS then next_account else nil }
++		end)
++		page.edit(page.chat, { apps = after }, function()
++			access:set(access_of(before, app.key))
++		end)
++	end
++	local accounts: { any } = { { value = ALL_ACCOUNTS, label = locale.s("bots.apps.all_accounts") } }
++	for i, s in app.accounts do
++		table.insert(accounts, { value = s.id, label = account_name(s, i) })
++	end
++	return ui.column {
++		class = "bot-app",
++		w_full = true,
++		page.row {
++			label = app.name,
++			control = ui.row {
++				gap = "$space.2",
++				items = "center",
++				Select {
++					value = access,
++					size = "sm",
++					name = locale.s("bots.apps.access_of", { name = app.name }),
++					options = {
++						{ value = "off", label = locale.s("bots.apps.off") },
++						{ value = "read", label = locale.s("bots.apps.read") },
++						{ value = "readWrite", label = locale.s("bots.apps.read_write") },
++					},
++					on_change = function(v: Access)
++						save(v, account:peek())
++					end,
++				},
++			},
++		},
++		if #app.accounts > 1
++			then ui.show(function(): boolean
++				return access:get() ~= "off"
++			end, page.row {
++				label = ui.t("bots.apps.account"),
++				control = Select {
++					value = account,
++					size = "sm",
++					name = locale.s("bots.apps.account_of", { name = app.name }),
++					options = accounts,
++					on_change = function(v: string)
++						save(access:peek(), v)
++					end,
++				},
++			})
++			else nil,
++	}
++end)
++
++M.Page = ui.component(function(props: PageProps): Node
++	local chat = props.chat
++	local on = ui.use_state(true)
++	local which = ui.use_state("all")
++	ui.effect(function()
++		local g = grants_of(bot_of(chat))
++		on:set(not g.off)
++		which:set(if g.onlyChosen then "chosen" else "all")
++	end)
++	local function save(change: (Grants) -> (), undo: () -> ())
++		props.edit(chat, { apps = changed(grants_of(bot_of(chat)), change) }, undo)
++	end
++	return ui.column {
++		id = "bot-apps",
++		w_full = true,
++		gap = "$zeron.bot.panel.gap",
++		ui.text { ui.t("bots.apps.about"), px = "$space.2", wrap = true, text_size = "$font.size.sm", color = "$text.secondary" },
++		props.card {
++			props.row {
++				label = ui.t("bots.apps.use"),
++				control = ds.Switch {
++					value = on,
++					label = locale.s("bots.apps.use"),
++					size = "sm",
++					on = props.on,
++					on_change = function(v: boolean)
++						save(function(g: Grants)
++							g.off = not v
++						end, function()
++							on:set(not v)
++						end)
++					end,
++				},
++			},
++		},
++		ui.show(function(): boolean
++			return on:get()
++		end, ui.column {
++			w_full = true,
++			gap = "$zeron.bot.panel.gap",
++			ui.column {
++				w_full = true,
++				gap = "$space.2",
++				ui.text { ui.t("bots.apps.which"), px = "$space.2", text_size = "$font.size.md", color = "$text.secondary" },
++				props.card {
++					ui.column {
++						w_full = true,
++						p = "$space.2",
++						ds.RadioGroup {
++							value = which,
++							label = locale.s("bots.apps.which"),
++							options = {
++								{ value = "all", label = ui.t("bots.apps.all"), description = ui.t("bots.apps.all_hint") },
++								{ value = "chosen", label = ui.t("bots.apps.chosen"), description = ui.t("bots.apps.chosen_hint") },
++							},
++							on_change = function(v: string)
++								save(function(g: Grants)
++									g.onlyChosen = v == "chosen"
++								end, function()
++									which:set(if v == "chosen" then "all" else "chosen")
++								end)
++							end,
++						},
++					},
++				},
++			},
++			ui.presence(function(): string
++				local keys: { string } = {}
++				for _, app in granted() do
++					table.insert(keys, `{app.key}:{#app.accounts}`)
++				end
++				return `{mcp.now:get().loaded}|{table.concat(keys, ",")}`
++			end, function(): Node
++				if not mcp.now:peek().loaded then
++					return ui.div { id = "bot-apps-loading", w_full = true, h = 120 }
++				end
++				local list = granted()
++				if #list == 0 then
++					return props.card {
++						ui.column {
++							id = "bot-apps-empty",
++							w_full = true,
++							py = "$space.4",
++							ds.EmptyState {
++								icon = "plug-circle",
++								size = "sm",
++								title = ui.t("bots.apps.none"),
++								body = ui.t("bots.apps.none_body"),
++								action = {
++									label = ui.t("apps.title"),
++									on_click = function()
++										catalog.open()
++									end,
++								},
++							},
++						},
++					}
++				end
++				local rows: { any } = {}
++				for _, app in list do
++					table.insert(rows, AppRow { page = props, app = app })
++				end
++				table.insert(
++					rows,
++					props.row {
++						label = ui.t("bots.apps.add"),
++						on_click = function()
++							catalog.open()
++						end,
++					}
++				)
++				return ui.column {
++					w_full = true,
++					gap = "$space.2",
++					ui.text { ui.t("bots.apps.apps"), px = "$space.2", text_size = "$font.size.md", color = "$text.secondary" },
++					props.card(rows),
++				}
++			end, { w_full = true }),
++		}),
++	}
++end)
++
++return M
+diff --git a/apps/zgx/ui/screens/bots/card.luau b/apps/zgx/ui/screens/bots/card.luau
+index 0d2b06e2f9bf26b227c727184317c61d1e44b996..99cc45d2dbe937aa39def78745fa606336e70fe6 100644
+--- a/apps/zgx/ui/screens/bots/card.luau
++++ b/apps/zgx/ui/screens/bots/card.luau
+@@ -15,6 +15,9 @@ local cards = require("@account/cards")
+ local sessions = require("@account/sessions")
+ local bots = require("@account/bots")
+ local route = require("@app/screens/shell/route")
++local apps = require("@account/apps")
++local Logo = require("@app/screens/apps/logo")
++local catalog = require("@app/screens/apps/catalog")
+ 
+ local M = {}
+ 
+@@ -731,6 +734,120 @@ local function team(card: cards.Card): Node
+ 	return if card.kind == "team" then open_plan(card) else open_deletion(card)
+ end
+ 
++local function app_for(card: cards.Card): apps.App
++	local id = card.app or ""
++	local found = apps.find(id)
++	if found then
++		return found
++	end
++	local slug = if string.sub(id, 1, #apps.COMPOSIO) == apps.COMPOSIO then string.sub(id, #apps.COMPOSIO + 1) else nil
++	return {
++		id = id,
++		name = card.name or id,
++		description = "",
++		category = "More",
++		capabilities = {},
++		ways = if slug then { "composio" } else {},
++		slug = slug,
++		accounts = {},
++	}
++end
++
++local OpenConnect = ui.component(function(props: { card: cards.Card }): Node
++	local card = props.card
++	local problem = ui.use_state("")
++	ui.effect(function()
++		local app = apps.find(card.app or "")
++		if app and apps.connected(app) then
++			resolve(card, "connected")
++		end
++	end)
++	local function go()
++		local app = app_for(card)
++		local way = app.ways[1]
++		if way ~= "signIn" and way ~= "open" and way ~= "composio" then
++			catalog.open(app.id)
++			return
++		end
++		local again: any = nil
++		for _, s in app.accounts do
++			if not apps.ready(s) and s.authKind == "oauth" then
++				again = s
++			end
++		end
++		problem:set("")
++		apps.connect(app, way, { again = again }, function(err: string?)
++			if err and err ~= "cancelled" then
++				problem:set(if err ~= "" then err else locale.s("apps.error.generic"))
++			end
++		end)
++	end
++	local name = card.name or card.app or ""
++	return ui.column {
++		w_full = true,
++		gap = "$space.3",
++		ui.row {
++			w_full = true,
++			gap = "$space.3",
++			items = "start",
++			Logo(app_for(card).icon, name, 32),
++			ui.column {
++				grow = 1,
++				min_w = 0,
++				gap = "$space.1",
++				title(locale.s(if card.reconnect then "apps.card.reconnect" else "apps.card.connect", { name = name })),
++				quiet(card.reason or locale.s(if card.reconnect then "apps.card.reconnect_why" else "apps.card.connect_why", { name = name })),
++			},
++		},
++		ui.show(function(): boolean
++			return problem:get() ~= ""
++		end, ui.text { problem, wrap = true, color = "$danger", text_size = "$font.size.sm" }),
++		ui.presence(function(): boolean
++			return apps.waiting:get()[card.app or ""] == true
++		end, function(waiting: boolean): Node
++			if waiting then
++				return ui.row {
++					w_full = true,
++					gap = "$space.2",
++					items = "center",
++					ds.Icon { name = "arrow-up-right", size = 14, color = "$text.secondary" },
++					ui.text { locale.s("apps.waiting"), grow = 1, wrap = true, color = "$text.secondary", text_size = "$font.size.sm" },
++					button("ghost", locale.s("apps.cancel"), function()
++						apps.cancel(app_for(card))
++					end),
++				}
++			end
++			return buttons(
++				button("ghost", locale.s("apps.card.not_now"), function()
++					resolve(card, "dismiss")
++				end),
++				button("primary", locale.s(if card.reconnect then "apps.reconnect" else "apps.card.connect_button"), go)
++			)
++		end, { w_full = true }),
++	}
++end)
++
++local function connect(card: cards.Card): Node
++	if card.state == "open" then
++		return OpenConnect { card = card }
++	end
++	local done = card.state == "done"
++	local name = card.name or card.app or ""
++	return ui.row {
++		w_full = true,
++		gap = "$space.3",
++		items = "center",
++		Logo(app_for(card).icon, name, 24),
++		ui.div { grow = 1, min_w = 0, title(name) },
++		ds.Badge {
++			locale.s(if done then "apps.connected" else "apps.card.not_connected"),
++			tone = if done then "success" else "neutral",
++			shape = "pill",
++			icon = if done then "check" else nil,
++		},
++	}
++end
++
+ local BODIES: { [string]: (cards.Card) -> Node } = {
+ 	question = question,
+ 	approval = approval,
+@@ -739,6 +856,7 @@ local BODIES: { [string]: (cards.Card) -> Node } = {
+ 	actionNeeded = action_needed,
+ 	team = team,
+ 	deleteBot = team,
++	connect = connect,
+ }
+ 
+ local TEAM = { team = true, deleteBot = true }
+diff --git a/apps/zgx/ui/screens/bots/panel.luau b/apps/zgx/ui/screens/bots/panel.luau
+index 7e2b3a0df2eb5614796ed4f0ebfb92da592c3e9b..8fd34aae537f16ee12184631098b7a0cd3ac2a30 100644
+--- a/apps/zgx/ui/screens/bots/panel.luau
++++ b/apps/zgx/ui/screens/bots/panel.luau
+@@ -26,6 +26,7 @@ local strip = require("@app/screens/scheduled/strip")
+ local actions = require("@app/screens/scheduled/actions")
+ local routine = require("@app/screens/bots/routine")
+ local ApprovalRules = require("@app/screens/bots/approval_rules")
++local AppsPage = require("@app/screens/bots/apps_page")
+ local Files = require("@app/screens/files")
+ 
+ local M = {}
+@@ -85,6 +86,9 @@ local function page_of(chat_id: string): string?
+ 	if routine.opened(chat_id) then
+ 		return "routine"
+ 	end
++	if AppsPage.opened(chat_id) then
++		return "apps"
++	end
+ 	local shown = workers.shown(chat_id)
+ 	if shown then
+ 		return `worker:{shown.chat}`
+@@ -104,6 +108,9 @@ local function page_title(chat_id: string): string
+ 	if routine.opened(chat_id) then
+ 		return routine.title()
+ 	end
++	if AppsPage.opened(chat_id) then
++		return locale.s("bots.apps.title")
++	end
+ 	local shown = workers.shown(chat_id)
+ 	if shown then
+ 		return shown.title
+@@ -119,6 +126,8 @@ end
+ local function go_back(chat_id: string)
+ 	if routine.opened(chat_id) then
+ 		routine.back()
++	elseif AppsPage.opened(chat_id) then
++		AppsPage.back(chat_id)
+ 	elseif workers.shown(chat_id) then
+ 		workers.back(chat_id)
+ 	elseif FILE_SHOWN:peek()[chat_id] then
+@@ -878,6 +887,16 @@ local Settings = ui.component(function(props: { chat: string }): Node
+ 				end,
+ 			},
+ 		},
++		Row {
++			label = ui.t("bots.apps.title"),
++			name = locale.s("bots.apps.title"),
++			value = function(): string
++				return AppsPage.summary(bot_of(chat_id))
++			end,
++			on_click = function()
++				AppsPage.open(chat_id)
++			end,
++		},
+ 	})
+ end)
+ 
+@@ -1065,6 +1084,9 @@ local function Page(chat_id: string, page: string?): Node
+ 	if page == "routine" then
+ 		return padded(routine.Page { chat = chat_id })
+ 	end
++	if page == "apps" then
++		return padded(AppsPage.Page { chat = chat_id, card = Card, row = Row, edit = edit, on = `$zeron.bot.{look_of(chat_id).color}` })
++	end
+ 	local shown = workers.shown(chat_id)
+ 	if page and string.sub(page, 1, 7) == "worker:" and shown then
+ 		return Worker(chat_id, shown)
+diff --git a/apps/zgx/ui/screens/settings/mcp.luau b/apps/zgx/ui/screens/settings/mcp.luau
+index 0e71097171301e41ed0f58e19a025f5eca4a7c8d..82efe12db7961cb38ae5528a398e52bf91330422 100644
+--- a/apps/zgx/ui/screens/settings/mcp.luau
++++ b/apps/zgx/ui/screens/settings/mcp.luau
+@@ -19,6 +19,7 @@ local Menu = require("@ds/menu")
+ local progress = require("@ds/progress")
+ local toast = require("@ds/toast")
+ local mcp = require("@account/mcp")
++local Logo = require("@app/screens/apps/logo")
+ local host = require("@app/screens/settings/host")
+ local search = require("@app/screens/settings/search")
+ local sessions = require("@account/sessions")
+@@ -41,20 +42,6 @@ local CLIENT_REQUIRED = "mcp_client_required"
+ -- (What engines before it said instead.)
+ local CLIENT_REQUIRED_OLD = "registration_endpoint"
+ 
+--- The servers with a mark of their own (assets/icons/mcp, Simple Icons'
+--- in each brand's colour); any other gets its initial on a hue.
+-local LOGOS: { [string]: boolean } = {
+-	linear = true,
+-	notion = true,
+-	sentry = true,
+-	atlassian = true,
+-	stripe = true,
+-	supabase = true,
+-	vercel = true,
+-	cloudflare = true,
+-	posthog = true,
+-}
+-local HUES = { "violet", "blue", "teal", "amber", "rose", "indigo", "emerald", "orange" }
+ 
+ local function trim(s: string): string
+ 	return (string.gsub(s, "^%s*(.-)%s*$", "%1"))
+@@ -293,30 +280,6 @@ local function agent_preview(s: mcp.Server, label: string): string
+ 	return if account == "" then service else `{service}_{account}`
+ end
+ 
+--- A server's mark: its brand's on the marks' tile, else its initial.
+-local function Logo(icon: string?, name: string, size: number): Node
+-	if icon and LOGOS[icon] then
+-		return ui.column {
+-			w = size,
+-			h = size,
+-			shrink = 0,
+-			rounded = ui.raw(size * 0.25, "a mark tile's radius scales with it"),
+-			items = "center",
+-			justify = "center",
+-			bg = "$zeron.mark.bg",
+-			border = 1,
+-			border_color = "$zeron.mark.border",
+-			aria_hidden = true,
+-			ui.svg { src = `assets/icons/mcp/{icon}.svg`, w = size * 0.56, h = size * 0.56, shrink = 0 },
+-		}
+-	end
+-	local sum = 0
+-	for i = 1, #name do
+-		sum += string.byte(name, i)
+-	end
+-	return ds.Tile { label = name, hue = HUES[sum % #HUES + 1], size = size }
+-end
+-
+ local function server_logo(s: mcp.Server, size: number): Node
+ 	local p = preset_by_id(s.preset)
+ 	return Logo(if p then p.icon else nil, s.name, size)
+diff --git a/apps/zgx/ui/screens/shell/sidebar.luau b/apps/zgx/ui/screens/shell/sidebar.luau
+index cf0fcb06dd8aa4b03d98d6db704627a94f29f9dd..2ba293b5e4449c97198e6f1c3e73e893a8979669 100644
+--- a/apps/zgx/ui/screens/shell/sidebar.luau
++++ b/apps/zgx/ui/screens/shell/sidebar.luau
+@@ -22,6 +22,8 @@ local cards = require("@account/cards")
+ local bot_thread = require("@app/screens/bots/thread")
+ local Rail = require("@app/screens/bots/rail")
+ local BotMenu = require("@app/screens/bots/menu")
++local AppsPill = require("@app/screens/apps/pill")
++local apps_catalog = require("@app/screens/apps/catalog")
+ local scheduled_dialog = require("@app/screens/scheduled/dialog")
+ local scheduled_actions = require("@app/screens/scheduled/actions")
+ local scheduled_strip = require("@app/screens/scheduled/strip")
+@@ -1161,6 +1163,7 @@ local function foot_notes(): Node
+ 		w_full = true,
+ 		shrink = 0,
+ 		BotMenu.Hidden { shown = on_tab("bots") },
++		AppsPill(),
+ 		connection_line(),
+ 		ui.div {
+ 			w_full = true,
+@@ -2409,6 +2412,7 @@ M.Sidebar = ui.component(function(props: Props): Node
+ 	table.insert(holder, bot_dialog.view())
+ 	table.insert(holder, bot_thread.view())
+ 	table.insert(holder, BotMenu.view())
++	table.insert(holder, apps_catalog.view())
+ 	return ui.div(holder)
+ end)
+ 
+diff --git a/apps/zgx/ui/tests/apps.test.luau b/apps/zgx/ui/tests/apps.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae0f04c749109cde04ff07e993886f425f4f42f0
+--- /dev/null
++++ b/apps/zgx/ui/tests/apps.test.luau
+@@ -0,0 +1,275 @@
++local CATALOG = "#apps-catalog"
++local PAGE = "#apps-page"
++
++local function shell(fixture: string?): any
++	local app = mount("apps_fixture.luau")
++	app:resize(1400, 900)
++	app:frames(30)
++	if fixture then
++		app:command(fixture)
++		app:frames(20)
++	end
++	return app
++end
++
++local function calls(app: any): string
++	return app:state("apps_calls") or ""
++end
++
++local function at(tree: string, text: string): number?
++	return string.find(tree, `"{text}"`, 1, true)
++end
++
++local function open_catalog(app: any)
++	app:click("#apps-pill")
++	expect(app:wait(CATALOG, { timeout_ms = 5000 })).to_be(true)
++	app:frames(30)
++end
++
++local function open_app(app: any, name: string)
++	app:click(`#apps-list >> "{name}"`)
++	expect(app:wait(PAGE, { timeout_ms = 5000 })).to_be(true)
++	app:frames(20)
++end
++
++test("connect apps: the sidebar's pill shows three apps not connected yet beside its words, and at four connected folds to a round button that says them on hover", function()
++	local app = shell()
++	expect(app:has("#apps-pill")).to_be(false)
++	app:command("apps.some")
++	app:frames(20)
++	expect(app:count("#apps-pill >> .apps-pill-mark")).to_be(3)
++	expect(app:count("#apps-pill >> .apps-pill-words")).to_be(1)
++
++	app:command("apps.four")
++	app:frames(20)
++	expect(app:count("#apps-pill >> .apps-pill-mark")).to_be(0)
++	expect(app:count("#apps-pill >> .apps-pill-words")).to_be(0)
++	app:hover("#apps-pill")
++	app:frames(20)
++	expect(app:count("#apps-pill >> .apps-pill-words")).to_be(1)
++	expect(app:error()).to_be(nil)
++end)
++
++test("connect apps: the window lists what's connected first, and a chip or a search narrows it", function()
++	local app = shell("apps.some")
++	open_catalog(app)
++	local list = app:tree("#apps-list")
++	expect(at(list, "Linear") < at(list, "Context7")).to_be(true)
++	expect(at(list, "Context7") < at(list, "Notion")).to_be(true)
++
++	app:click('#apps-chips >> role:radio "Money"')
++	app:frames(20)
++	list = app:tree("#apps-list")
++	expect(at(list, "Stripe") ~= nil).to_be(true)
++	expect(at(list, "Notion")).to_be_nil()
++
++	app:click('#apps-chips >> role:radio "All"')
++	app:fill('role:textbox "Search apps"', "zzz")
++	app:frames(20)
++	expect(app:tree("#apps-list")).to_contain("No app called “zzz”")
++	expect(app:error()).to_be(nil)
++end)
++
++test("connect apps: an app's page says what it is and what a bot can do with it, and Connect signs in in the browser until it's done", function()
++	local app = shell("apps.some")
++	open_catalog(app)
++	open_app(app, "Notion")
++	local page = app:tree(PAGE)
++	expect(page).to_contain("Notion's work, for your bots.")
++	expect(page).to_contain("Read Notion")
++	expect(page).to_contain("Change Notion")
++
++	app:click(`{PAGE} >> role:button "Connect Notion"`)
++	expect(app:wait("#apps-waiting", { timeout_ms = 5000 })).to_be(true)
++	expect(calls(app)).to_be("upsert:notion|oauth||,start_auth:s1")
++
++	app:command("apps.signed_in")
++	expect(app:wait('"Notion connected"', { timeout_ms = 5000 })).to_be(true)
++	app:frames(20)
++	expect(app:has("#apps-waiting")).to_be(false)
++	expect(app:tree(PAGE)).to_contain("Connected")
++	expect(app:has(`{PAGE} >> role:button "Add another account"`)).to_be(true)
++end)
++
++test("connect apps: another account of a connected app goes in under the name given it", function()
++	local app = shell("apps.some")
++	open_catalog(app)
++	open_app(app, "Linear")
++	app:fill('role:textbox "Account name"', "Work")
++	app:click(`{PAGE} >> role:button "Add another account"`)
++	app:frames(20)
++	expect(calls(app)).to_be("upsert:linear|oauth|Work|,start_auth:s1")
++end)
++
++test("connect apps: a token app walks through getting one, and keeps it only once the vendor takes it", function()
++	local app = shell("apps.some")
++	open_catalog(app)
++	open_app(app, "GitHub")
++	local guide = app:tree("#apps-token-guide")
++	expect(guide).to_contain("Open GitHub's new token page.")
++	expect(guide).to_contain("Copy it and paste it here.")
++
++	app:click(`{PAGE} >> role:button "Connect GitHub"`)
++	app:frames(10)
++	expect(app:tree("#apps-problem")).to_contain("Paste the token first.")
++	expect(calls(app)).to_be("")
++
++	app:fill('role:textbox "Token"', "not-a-token")
++	app:click(`{PAGE} >> role:button "Connect GitHub"`)
++	app:frames(20)
++	expect(app:tree("#apps-problem")).to_contain("GitHub didn't accept that token")
++
++	app:fill('role:textbox "Token"', "ghp_fake")
++	app:click(`{PAGE} >> role:button "Connect GitHub"`)
++	expect(app:wait('"GitHub connected"', { timeout_ms = 5000 })).to_be(true)
++	expect(calls(app)).to_be("upsert:github|bearer||not-a-token,upsert:github|bearer||ghp_fake")
++end)
++
++test("connect apps: a Composio key is checked before it's kept, brings its apps in, and connecting one waits for Composio's sign-in", function()
++	local app = shell("apps.some")
++	open_catalog(app)
++	app:click('#apps-more >> role:button "More apps with Composio"')
++	expect(app:wait("#apps-composio", { timeout_ms = 5000 })).to_be(true)
++	app:fill('role:textbox "API key"', "not-a-key")
++	app:click('#apps-composio >> role:button "Save key"')
++	app:frames(20)
++	expect(app:tree("#apps-problem")).to_contain("Composio didn't accept that key")
++
++	app:fill('role:textbox "API key"', "ck_fake")
++	app:click('#apps-composio >> role:button "Save key"')
++	expect(app:wait('#apps-list >> "Gmail"', { timeout_ms = 5000 })).to_be(true)
++	expect(calls(app)).to_be("composio_key:not-a-key,composio_key:ck_fake,composio_apps")
++
++	open_app(app, "Notion")
++	expect(app:has(`{PAGE} >> role:button "Composio"`)).to_be(true)
++	app:click(`{PAGE} >> role:button "All apps"`)
++	app:frames(20)
++
++	open_app(app, "Gmail")
++	app:click(`{PAGE} >> role:button "Connect Gmail"`)
++	expect(app:wait('"Gmail connected"', { timeout_ms = 8000 })).to_be(true)
++	expect(calls(app)).to_contain("composio_connect:gmail|,composio_poll:ca_1")
++end)
++
++test("connect apps: an app whose sign-in ran out says so and signs in again", function()
++	local app = shell("apps.expired")
++	open_catalog(app)
++	expect(app:tree("#apps-list")).to_contain("Signed out")
++	open_app(app, "Linear")
++	app:click(`{PAGE} >> role:button "Reconnect"`)
++	app:frames(20)
++	expect(calls(app)).to_be("start_auth:linear")
++end)
++
++local function card(fixture: string?): any
++	local app = mount("apps_card_fixture.luau")
++	app:frames(30)
++	if fixture then
++		app:command(fixture)
++		app:frames(20)
++	end
++	return app
++end
++
++test("connect card: a bot's Connect card says why, and Not now dismisses it", function()
++	local app = card("apps.none")
++	local tree = app:tree()
++	expect(at(tree, "Connect Notion") ~= nil).to_be(true)
++	expect(at(tree, "To read this week's meeting notes.") ~= nil).to_be(true)
++	app:click('role:button "Not now"')
++	app:frames(20)
++	expect(app:state("cards_calls")).to_be("c1:dismiss")
++	expect(at(app:tree(), "Not connected") ~= nil).to_be(true)
++end)
++
++test("connect card: Connect runs the app's sign-in, and the card settles as connected once it's done", function()
++	local app = card("apps.none")
++	app:click('role:button "Connect"')
++	app:frames(20)
++	expect(calls(app)).to_be("upsert:notion|oauth||,start_auth:s1")
++	expect(app:state("cards_calls") or "").to_be("")
++	app:command("apps.signed_in")
++	expect(app:wait('"Connected"', { timeout_ms = 5000 })).to_be(true)
++	expect(app:state("cards_calls")).to_be("c1:connected")
++end)
++
++test("connect card: an app whose sign-in ran out raises a Reconnect card that signs the same account in again", function()
++	local app = card("apps.expired")
++	app:command("apps.reconnect_card")
++	app:frames(20)
++	expect(at(app:tree(), "Reconnect Linear") ~= nil).to_be(true)
++	app:click('role:button "Reconnect"')
++	app:frames(20)
++	expect(calls(app)).to_be("start_auth:linear")
++end)
++
++local BOT_APPS = "#bot-apps"
++
++local function bot_apps(fixture: string): any
++	local app = shell()
++	app:command("fixture.bots")
++	app:command(fixture)
++	app:frames(20)
++	app:click('#sidebar-tabs >> role:radio "Bots"')
++	app:frames(30)
++	app:click('#shell-sidebar >> role:button "Scout"')
++	app:frames(20)
++	app:click('#titlebar >> role:button "Panel"')
++	expect(app:wait("#bot-details", { timeout_ms = 15000 })).to_be(true)
++	app:frames(30)
++	expect(app:tree('#bot-details >> role:button "Apps & tools"')).to_contain("All apps")
++	app:click('#bot-details >> role:button "Apps & tools"')
++	expect(app:wait(BOT_APPS, { timeout_ms = 5000 })).to_be(true)
++	app:frames(30)
++	return app
++end
++
++local function bots_calls(app: any): string
++	return app:state("bots_calls") or ""
++end
++
++test("apps & tools: the master switch takes every app from the bot and gives them back", function()
++	local app = bot_apps("apps.two_linear")
++	app:click(`{BOT_APPS} >> role:switch "Use connected apps"`)
++	app:frames(20)
++	expect(bots_calls(app)).to_contain("edit:b2:apps=off[]")
++	expect(app:has(`{BOT_APPS} >> "Which apps"`)).to_be(false)
++	app:click(`{BOT_APPS} >> role:switch "Use connected apps"`)
++	app:frames(20)
++	expect(bots_calls(app)).to_contain("edit:b2:apps=all[]")
++end)
++
++test("apps & tools: only the chosen apps, one of them read only, and which of an app's accounts", function()
++	local app = bot_apps("apps.two_linear")
++	app:click(`{BOT_APPS} >> role:radio "Only the ones I choose"`)
++	app:frames(20)
++	expect(bots_calls(app)).to_contain("edit:b2:apps=chosen[]")
++
++	app:click(`{BOT_APPS} >> role:button "What this bot may do in Notion"`)
++	app:frames(20)
++	app:click('role:menu >> "Read only"')
++	app:frames(20)
++	expect(bots_calls(app)).to_contain("edit:b2:apps=chosen[notion=read]")
++
++	app:click(`{BOT_APPS} >> role:button "What this bot may do in Linear"`)
++	app:frames(20)
++	app:click('role:menu >> "Read and write"')
++	app:frames(20)
++	app:click(`{BOT_APPS} >> role:button "The Linear account this bot uses"`)
++	app:frames(20)
++	app:click('role:menu >> "Personal"')
++	app:frames(20)
++	expect(bots_calls(app)).to_contain("edit:b2:apps=chosen[linear=readWrite@linear-2 notion=read]")
++
++	app:click('#bot-panel-head >> role:button "Back"')
++	expect(app:wait("#bot-details", { timeout_ms = 5000 })).to_be(true)
++	app:frames(30)
++	expect(app:tree('#bot-details >> role:button "Apps & tools"')).to_contain("Custom")
++end)
++
++test("apps & tools: with nothing connected, the page says so and opens Connect apps", function()
++	local app = bot_apps("apps.none")
++	expect(app:has("#bot-apps-empty")).to_be(true)
++	app:click('#bot-apps-empty >> role:button "Connect apps"')
++	expect(app:wait(CATALOG, { timeout_ms = 5000 })).to_be(true)
++end)
+-- 
+2.50.1
+

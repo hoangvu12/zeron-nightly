@@ -1,0 +1,2258 @@
+From 1cc054f3b6738512055141d1842685a5121b83df Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Tue, 15 Dec 2026 09:07:46 +0000
+Subject: [PATCH] Bots: connect apps, engine: per-bot app grants enforced at
+ the gateway, a connect_app card, Composio with the person's own key, pasted
+ tokens checked live, the verified sign-in apps (0151)
+
+---
+ crates/doc/src/registry.rs                |   2 +-
+ crates/doc/src/registry/bots.rs           |  49 ++
+ crates/engine/src/app_grants.rs           | 232 +++++++++
+ crates/engine/src/bots.rs                 |   5 +-
+ crates/engine/src/cards.rs                |  62 ++-
+ crates/engine/src/lib.rs                  |   2 +
+ crates/engine/src/mcp_servers/composio.rs | 216 +++++++++
+ crates/engine/src/mcp_servers/mod.rs      | 100 +++-
+ crates/engine/src/mcp_servers/presets.rs  | 374 ++++++++-------
+ crates/engine/src/sessions.rs             |  20 +-
+ crates/engine/src/warm_start.rs           |   2 +-
+ crates/engine/tests/bot_apps.rs           | 542 ++++++++++++++++++++++
+ crates/mcp/src/http.rs                    |  11 +-
+ crates/mcp/src/tools.rs                   |   1 +
+ crates/mcp/src/tools/cards.rs             |  26 +-
+ crates/proto/src/delegation.rs            |   3 +-
+ crates/proto/src/mcp.rs                   |  18 +
+ crates/rpc/src/lib.rs                     |  12 +
+ 18 files changed, 1481 insertions(+), 196 deletions(-)
+ create mode 100644 crates/engine/src/app_grants.rs
+ create mode 100644 crates/engine/src/mcp_servers/composio.rs
+ create mode 100644 crates/engine/tests/bot_apps.rs
+
+diff --git a/crates/doc/src/registry.rs b/crates/doc/src/registry.rs
+index 839d4dff1ccefcadca9da2e2fe8c53f567a99754..ad5c31fcdf6762b5555da7a6e38aea2fa79eff28 100644
+--- a/crates/doc/src/registry.rs
++++ b/crates/doc/src/registry.rs
+@@ -46,7 +46,7 @@ pub const KIND_SIDEBAR_PINS: &str = "sidebarPins";
+ /// A repository's name and icon, shared by its copies; see `repository_looks`.
+ pub const KIND_REPOSITORY_LOOKS: &str = "repositoryLooks";
+ mod bots;
+-pub use bots::{Bot, BotDefaults, BotEdit, BotSection, BotSetup, KIND_BOTS};
++pub use bots::{AppAccess, AppGrant, Bot, BotApps, BotDefaults, BotEdit, BotSection, BotSetup, KIND_BOTS};
+ mod bot_messages;
+ pub use bot_messages::{BotMessage, KIND_BOT_MESSAGES};
+ mod cloud_agents;
+diff --git a/crates/doc/src/registry/bots.rs b/crates/doc/src/registry/bots.rs
+index b9984601816a9505e2d8012105a1c57f423f9a45..6995630a8dc095852346dffc1d9c3ea3759806a7 100644
+--- a/crates/doc/src/registry/bots.rs
++++ b/crates/doc/src/registry/bots.rs
+@@ -26,6 +26,49 @@ const LAST_PROMPT: &str = "lastPrompt";
+ const SETUP: &str = "setup";
+ const SETUP_ANSWER: &str = "setupAnswer";
+ const MEMORY_ASK: &str = "memoryAsk";
++const APPS: &str = "apps";
++
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub enum AppAccess {
++    Off,
++    Read,
++    #[default]
++    ReadWrite,
++}
++
++#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(default, rename_all = "camelCase")]
++pub struct AppGrant {
++    pub access: AppAccess,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub account: Option<String>,
++}
++
++/// Which connected apps a bot may use. The default is every app, read and
++/// write.
++#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(default, rename_all = "camelCase")]
++pub struct BotApps {
++    pub off: bool,
++    pub only_chosen: bool,
++    pub apps: BTreeMap<String, AppGrant>,
++}
++
++impl BotApps {
++    /// What the bot may do with `server_id`, one account of the app `app`.
++    pub fn access(&self, app: &str, server_id: &str) -> AppAccess {
++        if self.off {
++            return AppAccess::Off;
++        }
++        match self.apps.get(app) {
++            None if self.only_chosen => AppAccess::Off,
++            None => AppAccess::ReadWrite,
++            Some(grant) if grant.account.as_deref().is_some_and(|account| account != server_id) => AppAccess::Off,
++            Some(grant) => grant.access,
++        }
++    }
++}
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(rename_all = "camelCase")]
+@@ -62,6 +105,8 @@ pub struct Bot {
+     pub hidden: bool,
+     #[serde(default)]
+     pub unread: bool,
++    #[serde(default)]
++    pub apps: BotApps,
+ }
+ 
+ #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+@@ -85,6 +130,7 @@ pub struct BotEdit<'a> {
+     pub hidden: Option<bool>,
+     pub unread: Option<bool>,
+     pub last_prompt: Option<&'a str>,
++    pub apps: Option<&'a BotApps>,
+ }
+ 
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+@@ -131,6 +177,7 @@ impl RegistryDoc {
+             memory_ask: row.fields.get(MEMORY_ASK).and_then(Value::as_bool).unwrap_or(false),
+             hidden: flag(row, HIDDEN),
+             unread: flag(row, UNREAD),
++            apps: row.fields.get(APPS).cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default(),
+         }
+     }
+ 
+@@ -274,6 +321,7 @@ impl RegistryDoc {
+             (HIDDEN, edit.hidden.map(|v| json!(v))),
+             (UNREAD, edit.unread.map(|v| json!(v))),
+             (LAST_PROMPT, edit.last_prompt.map(|v| json!(v))),
++            (APPS, edit.apps.map(|v| json!(v))),
+         ]
+         .into_iter()
+         .filter_map(|(field, value)| Some((field.to_owned(), value?)))
+@@ -357,6 +405,7 @@ mod tests {
+             memory_ask: false,
+             hidden: false,
+             unread: false,
++            apps: BotApps::default(),
+         }
+     }
+ 
+diff --git a/crates/engine/src/app_grants.rs b/crates/engine/src/app_grants.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..84ca51125a2e27cc272d48aebb3779ea9fda36c0
+--- /dev/null
++++ b/crates/engine/src/app_grants.rs
+@@ -0,0 +1,232 @@
++use std::collections::HashMap;
++use std::future::Future;
++use std::pin::Pin;
++use std::sync::{Arc, Mutex, PoisonError};
++
++use bytes::Bytes;
++use http_body_util::{BodyExt, Full};
++use hyper::StatusCode;
++use hyper::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
++use serde_json::{Value, json};
++use zeron_doc::{AppAccess, BotApps};
++use zeron_mcp::http::{ExternalMcpProxy, ExternalProxyRequest, ExternalProxyResponse};
++use zeron_proto::{McpAuthKind, McpServerStatus, McpServerView, McpServersSnapshot};
++
++use crate::mcp_servers::{COMPOSIO_PREFIX, McpServers};
++
++const READ_WORDS: [&str; 16] = [
++    "get", "list", "search", "read", "fetch", "find", "query", "describe", "view", "show", "lookup", "count",
++    "retrieve", "check", "whoami", "download",
++];
++const WRITE_WORDS: [&str; 30] = [
++    "send", "create", "update", "delete", "remove", "post", "write", "add", "set", "edit", "move", "archive",
++    "insert", "upsert", "patch", "put", "publish", "merge", "close", "cancel", "invite", "share", "upload", "run",
++    "execute", "trigger", "deploy", "reply", "assign", "comment",
++];
++
++pub fn app_of(view: &McpServerView) -> &str {
++    view.preset.as_deref().filter(|p| !p.is_empty()).unwrap_or(&view.id)
++}
++
++pub fn ready(view: &McpServerView) -> bool {
++    view.enabled && (view.status == McpServerStatus::Connected || view.auth_kind == McpAuthKind::None)
++}
++
++pub fn find_or_composio_app(snapshot: &McpServersSnapshot, asked: &str) -> Result<(String, String), String> {
++    let asked = asked.trim();
++    let named = |id: &str, name: &str| id.eq_ignore_ascii_case(asked) || name.eq_ignore_ascii_case(asked);
++    if let Some(preset) = snapshot.presets.iter().find(|p| named(&p.id, &p.name)) {
++        return Ok((preset.id.clone(), preset.name.clone()));
++    }
++    if let Some(server) = snapshot.servers.iter().find(|s| named(app_of(s), &s.name)) {
++        return Ok((app_of(server).to_owned(), server.name.clone()));
++    }
++    let lower = asked.to_ascii_lowercase();
++    let slug: String = lower
++        .strip_prefix(COMPOSIO_PREFIX)
++        .unwrap_or(&lower)
++        .chars()
++        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
++        .collect();
++    if snapshot.composio && !slug.is_empty() {
++        return Ok((format!("{COMPOSIO_PREFIX}{slug}"), asked.to_owned()));
++    }
++    let names: Vec<&str> = snapshot.presets.iter().map(|p| p.name.as_str()).collect();
++    Err(format!("There's no app called \"{asked}\" to connect. You can ask for: {}.", names.join(", ")))
++}
++
++pub fn allows(bot: Option<&BotApps>, view: &McpServerView) -> bool {
++    bot.is_none_or(|apps| apps.access(app_of(view), &view.id) != AppAccess::Off)
++}
++
++fn words(name: &str) -> Vec<String> {
++    let mut split = String::new();
++    let mut previous_lower = false;
++    for c in name.chars() {
++        if c.is_uppercase() && previous_lower {
++            split.push(' ');
++        }
++        previous_lower = c.is_lowercase();
++        split.push(if c.is_alphanumeric() { c.to_ascii_lowercase() } else { ' ' });
++    }
++    split.split_whitespace().map(str::to_owned).collect()
++}
++
++fn reads_only(tool: &Value) -> bool {
++    let hints = &tool["annotations"];
++    if hints["readOnlyHint"] == true {
++        return true;
++    }
++    if hints["readOnlyHint"] == false || hints["destructiveHint"] == true {
++        return false;
++    }
++    let words = words(tool["name"].as_str().unwrap_or_default());
++    let reads = words.iter().any(|w| READ_WORDS.contains(&w.as_str()));
++    let changes = words.iter().any(|w| WRITE_WORDS.contains(&w.as_str()));
++    reads && !changes
++}
++
++type BotsApps = Arc<dyn Fn(&str) -> Option<BotApps> + Send + Sync>;
++
++pub struct GrantedProxy {
++    gateway: Arc<dyn ExternalMcpProxy>,
++    servers: Arc<McpServers>,
++    bots_apps: BotsApps,
++    writes: Arc<Mutex<HashMap<(String, String), bool>>>,
++}
++
++impl GrantedProxy {
++    pub fn new(gateway: Arc<dyn ExternalMcpProxy>, servers: Arc<McpServers>, bots_apps: BotsApps) -> Self {
++        Self { gateway, servers, bots_apps, writes: Arc::default() }
++    }
++}
++
++fn reply(status: StatusCode, body: &Value) -> ExternalProxyResponse {
++    let mut headers = HeaderMap::new();
++    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
++    let body = Full::new(Bytes::from(body.to_string())).map_err(|never| match never {}).boxed_unsync();
++    ExternalProxyResponse { status, headers, body }
++}
++
++fn filtered(message: &mut Value, server_id: &str, writes: &Mutex<HashMap<(String, String), bool>>) {
++    let Some(tools) = message["result"]["tools"].as_array_mut() else { return };
++    let mut known = writes.lock().unwrap_or_else(PoisonError::into_inner);
++    tools.retain(|tool| {
++        let write = !reads_only(tool);
++        known.insert((server_id.to_owned(), tool["name"].as_str().unwrap_or_default().to_owned()), write);
++        !write
++    });
++}
++
++async fn read_only_listing(
++    response: ExternalProxyResponse,
++    server_id: &str,
++    writes: &Mutex<HashMap<(String, String), bool>>,
++) -> Result<ExternalProxyResponse, String> {
++    let ExternalProxyResponse { status, mut headers, body } = response;
++    let bytes = body.collect().await.unwrap_or_else(|never| match never {}).to_bytes();
++    let text = String::from_utf8_lossy(&bytes);
++    let event_stream = headers
++        .get(CONTENT_TYPE)
++        .and_then(|v| v.to_str().ok())
++        .is_some_and(|v| v.starts_with("text/event-stream"));
++    let rewritten = if event_stream {
++        text.lines()
++            .map(|line| match line.strip_prefix("data:").map(|d| serde_json::from_str::<Value>(d.trim())) {
++                Some(Ok(mut message)) => {
++                    filtered(&mut message, server_id, writes);
++                    format!("data: {message}")
++                }
++                _ => line.to_owned(),
++            })
++            .collect::<Vec<_>>()
++            .join("\n")
++            + "\n"
++    } else {
++        match serde_json::from_str::<Value>(&text) {
++            Ok(mut message) => {
++                filtered(&mut message, server_id, writes);
++                message.to_string()
++            }
++            Err(_) => text.into_owned(),
++        }
++    };
++    headers.remove(hyper::header::CONTENT_LENGTH);
++    let body = Full::new(Bytes::from(rewritten)).map_err(|never| match never {}).boxed_unsync();
++    Ok(ExternalProxyResponse { status, headers, body })
++}
++
++impl ExternalMcpProxy for GrantedProxy {
++    fn forward(
++        &self,
++        req: ExternalProxyRequest,
++    ) -> Pin<Box<dyn Future<Output = Result<ExternalProxyResponse, String>> + Send>> {
++        let apps = req.chat_id.as_deref().and_then(|chat| (self.bots_apps)(chat));
++        let view = self.servers.snapshot().servers.into_iter().find(|s| s.id == req.server_id);
++        let (Some(apps), Some(view)) = (apps, view) else {
++            return self.gateway.forward(req);
++        };
++        let chat = req.chat_id.clone().unwrap_or_default();
++        let access = apps.access(app_of(&view), &view.id);
++        if access == AppAccess::Off {
++            tracing::info!(chat = %chat, app = %app_of(&view), server = %view.id, "app grants: refused an app the bot isn't granted");
++            let message = format!(
++                "{} is not allowed for this bot. The person can grant it in the bot's panel, under Apps & tools.",
++                view.name
++            );
++            let refusal = json!({ "jsonrpc": "2.0", "id": Value::Null, "error": { "code": -32001, "message": message } });
++            return Box::pin(async move { Ok(reply(StatusCode::FORBIDDEN, &refusal)) });
++        }
++        if access == AppAccess::ReadWrite {
++            return self.gateway.forward(req);
++        }
++        let message: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
++        let server_id = req.server_id.clone();
++        let writes = self.writes.clone();
++        match message["method"].as_str() {
++            Some("tools/call") => {
++                let tool = message["params"]["name"].as_str().unwrap_or_default().to_owned();
++                let known = writes.lock().unwrap_or_else(PoisonError::into_inner).get(&(server_id.clone(), tool.clone())).copied();
++                let write = known.unwrap_or_else(|| !reads_only(&json!({ "name": tool })));
++                if !write {
++                    return self.gateway.forward(req);
++                }
++                tracing::info!(chat = %chat, app = %app_of(&view), tool = %tool, "app grants: refused a write tool in read only mode");
++                let text = format!(
++                    "{tool} changes things in {}, and this bot has {} read only. Don't try it again; if it's needed, \
++                     ask the person to allow read and write for {} in your panel's Apps & tools.",
++                    view.name, view.name, view.name
++                );
++                let refusal = json!({
++                    "jsonrpc": "2.0",
++                    "id": message["id"],
++                    "result": { "content": [{ "type": "text", "text": text }], "isError": true },
++                });
++                Box::pin(async move { Ok(reply(StatusCode::OK, &refusal)) })
++            }
++            Some("tools/list") => {
++                let listing = self.gateway.forward(req);
++                Box::pin(async move { read_only_listing(listing.await?, &server_id, &writes).await })
++            }
++            _ => self.gateway.forward(req),
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_tool_is_a_write_by_its_hints_and_failing_those_by_its_name() {
++        assert!(reads_only(&json!({ "name": "delete_all", "annotations": { "readOnlyHint": true } })));
++        assert!(!reads_only(&json!({ "name": "list_pages", "annotations": { "readOnlyHint": false } })));
++        assert!(!reads_only(&json!({ "name": "list_pages", "annotations": { "destructiveHint": true } })));
++        for read in ["search_pages", "GMAIL_FETCH_EMAILS", "getIssue", "list-repos", "whoami"] {
++            assert!(reads_only(&json!({ "name": read })), "{read}");
++        }
++        for write in ["GMAIL_SEND_EMAIL", "createIssue", "archive_page", "get_or_create_label", "do_thing"] {
++            assert!(!reads_only(&json!({ "name": write })), "{write}");
++        }
++    }
++}
+diff --git a/crates/engine/src/bots.rs b/crates/engine/src/bots.rs
+index e02d94797e1b4d0267dc606805d3becf20740563..477033d980877bc0e232658dc0f44b39816a9c4f 100644
+--- a/crates/engine/src/bots.rs
++++ b/crates/engine/src/bots.rs
+@@ -1,6 +1,6 @@
+ use serde::Deserialize;
+ use serde_json::{Value, json};
+-use zeron_doc::{Bot, BotDefaults, BotEdit, BotSetup};
++use zeron_doc::{Bot, BotApps, BotDefaults, BotEdit, BotSetup};
+ use zeron_proto::{AccessMode, ChatConfig, SandboxLevel};
+ use zeron_proto::scheduled::NOTHING_TO_REPORT;
+ use zeron_rpc::methods;
+@@ -63,6 +63,7 @@ struct Edit {
+     notifications: Option<bool>,
+     hidden: Option<bool>,
+     unread: Option<bool>,
++    apps: Option<BotApps>,
+     device_id: Option<String>,
+     #[serde(default, deserialize_with = "present")]
+     space_id: Option<Option<String>>,
+@@ -254,6 +255,7 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+                 hidden: edit.hidden,
+                 unread: edit.unread,
+                 last_prompt: None,
++                apps: edit.apps.as_ref(),
+             };
+             if let Some(device) = &edit.device_id {
+                 move_to(workspace, &edit.chat_id, device)?;
+@@ -307,6 +309,7 @@ pub(crate) fn create(workspace: &WorkspaceHost, new: NewBot) -> Result<Bot, Stri
+         setup: new.role.trim().is_empty().then_some(BotSetup::Ask),
+         setup_answer: String::new(),
+         memory_ask: false,
++        apps: Default::default(),
+     };
+     let defaults = workspace.bot_defaults();
+     let config = match new.config {
+diff --git a/crates/engine/src/cards.rs b/crates/engine/src/cards.rs
+index 1da008b0a0ab3159cbd1173860ca1af44f3672aa..f8272f3bc60eebc60d0b4f16582e8db06ef1dfba 100644
+--- a/crates/engine/src/cards.rs
++++ b/crates/engine/src/cards.rs
+@@ -60,6 +60,15 @@ pub enum Ask {
+     DeleteBot {
+         bot: Chip,
+     },
++    Connect {
++        app: String,
++        #[serde(default)]
++        name: String,
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        reason: Option<String>,
++        #[serde(default)]
++        reconnect: bool,
++    },
+ }
+ 
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+@@ -186,6 +195,12 @@ impl Card {
+                 "The person cancelled your team plan, so nothing changed. Don't propose it again unless they ask.".into()
+             }
+             (Ask::DeleteBot { bot }, _) => format!("The person kept {}: it wasn't deleted.", bot.name),
++            (Ask::Connect { name, .. }, CardState::Done) => format!(
++                "The person connected {name}. Its tools are yours from your next turn, if your Apps & tools allow it."
++            ),
++            (Ask::Connect { name, .. }, _) => format!(
++                "The person dismissed connecting {name}. Carry on without it, and don't ask again unless they bring it up."
++            ),
+         };
+         format!("[Zeron card {}] {said}", self.id)
+     }
+@@ -255,6 +270,7 @@ struct Inner {
+     catalogs: crate::team::Catalogs,
+     workspace: WorkspaceHost,
+     doc_host: DocHost,
++    mcp_servers: Arc<crate::mcp_servers::McpServers>,
+ }
+ 
+ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+@@ -297,6 +313,7 @@ enum Outcome {
+     TakeOver,
+     Done,
+     Skip,
++    Connected,
+ }
+ 
+ #[derive(Deserialize)]
+@@ -326,7 +343,14 @@ fn parsed<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, String> {
+ }
+ 
+ impl Cards {
+-    pub fn open(store_root: &Path, secrets: PathBuf, workspace: WorkspaceHost, doc_host: DocHost, poster: Poster) -> Self {
++    pub fn open(
++        store_root: &Path,
++        secrets: PathBuf,
++        workspace: WorkspaceHost,
++        doc_host: DocHost,
++        mcp_servers: Arc<crate::mcp_servers::McpServers>,
++        poster: Poster,
++    ) -> Self {
+         let path = store_root.join("bot-cards.json");
+         let saved = std::fs::read(&path)
+             .ok()
+@@ -351,6 +375,7 @@ impl Cards {
+                 catalogs: crate::team::Catalogs::default(),
+                 workspace,
+                 doc_host,
++                mcp_servers,
+             }),
+         }
+     }
+@@ -490,6 +515,32 @@ impl Cards {
+         if let Ask::Secret { name, .. } = &mut ask {
+             *name = crate::bot_secrets::checked_name(name)?.to_owned();
+         }
++        if let Ask::Connect { app, name, reconnect, .. } = &mut ask {
++            let snapshot = self.inner.mcp_servers.snapshot();
++            let (key, found) = crate::app_grants::find_or_composio_app(&snapshot, app)?;
++            let accounts: Vec<_> =
++                snapshot.servers.iter().filter(|s| crate::app_grants::app_of(s) == key).collect();
++            let ready = accounts.iter().find(|s| crate::app_grants::ready(s));
++            if let Some(server) = ready {
++                return Ok(if crate::app_grants::allows(Some(&bot.apps), server) {
++                    json!({
++                        "connected": true,
++                        "note": format!("{found} is connected and yours to use: its tools are mcp__{}__….", server.agent_name),
++                    })
++                } else {
++                    json!({
++                        "connected": true,
++                        "granted": false,
++                        "note": format!(
++                            "{found} is connected, but not for you. Ask the person to allow it in your panel's Apps & tools."
++                        ),
++                    })
++                });
++            }
++            *reconnect = !accounts.is_empty();
++            *app = key;
++            *name = found;
++        }
+         if let Some(key) = ask.rule_key() {
+             let rule = Rule { chat_id: bot.chat_id.clone(), key: key.to_owned() };
+             let saved = lock(&self.inner.saved);
+@@ -516,9 +567,10 @@ impl Cards {
+             delivered: false,
+         };
+         let asked = match &card.ask {
+-            Ask::Question { question, .. } => Some(question),
+-            Ask::Approval { action, .. } => Some(action),
+-            Ask::ActionNeeded { step, .. } => Some(step),
++            Ask::Question { question, .. } => Some(question.clone()),
++            Ask::Approval { action, .. } => Some(action.clone()),
++            Ask::ActionNeeded { step, .. } => Some(step.clone()),
++            Ask::Connect { name, .. } => Some(format!("connect {name}")),
+             Ask::Secret { .. } | Ask::Draft { .. } | Ask::Team { .. } | Ask::DeleteBot { .. } => None,
+         };
+         if let (true, Some(asked)) = (bot.notifications, asked) {
+@@ -575,6 +627,8 @@ impl Cards {
+                 (Ask::ActionNeeded { .. }, CardState::Open | CardState::TakenOver, Outcome::Skip) => {
+                     CardState::Skipped
+                 }
++                (Ask::Connect { .. }, CardState::Open, Outcome::Connected) => CardState::Done,
++                (Ask::Connect { .. }, CardState::Open, Outcome::Dismiss) => CardState::Dismissed,
+                 (Ask::Team { .. } | Ask::DeleteBot { .. }, _, _) => {
+                     return Err("That card can't be answered that way".to_owned());
+                 }
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index 20a9080880c4a42e438eb0c0cb127b292fe13b6b..7f275e379f7693a5b02173c3075572779aaee943 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -45,6 +45,7 @@ mod bot_messages;
+ pub mod pull_requests;
+ mod bot_secrets;
+ mod bots;
++mod app_grants;
+ mod memory_tidy;
+ pub mod cards;
+ mod reactions;
+@@ -588,6 +589,7 @@ impl EngineCore {
+                 data_dir.join(bot_secrets::DIR),
+                 workspace.clone(),
+                 doc_host.clone(),
++                mcp_servers.clone(),
+                 Box::new(move |title, body, chat| {
+                     desktop_notify::post_asked(&data_dir, &focus, title, body, chat);
+                 }),
+diff --git a/crates/engine/src/mcp_servers/composio.rs b/crates/engine/src/mcp_servers/composio.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a7fc5270da4705ce63a7d6adb8c60cf2ea1954e8
+--- /dev/null
++++ b/crates/engine/src/mcp_servers/composio.rs
+@@ -0,0 +1,216 @@
++//! The person's own Composio account (<https://docs.composio.dev/reference>,
++//! REST API v3.1): its apps listed in Connect apps, and each one connected
++//! through Composio's hosted sign-in becoming an MCP server of its own.
++
++use std::collections::HashMap;
++use std::io::Write;
++use std::path::PathBuf;
++use std::sync::{Mutex, MutexGuard, PoisonError};
++
++use serde::Serialize;
++use serde_json::{Value, json};
++
++pub const COMPOSIO_PREFIX: &str = "composio:";
++pub const KEY_HEADER: &str = "x-api-key";
++const API: &str = "https://backend.composio.dev";
++const API_ENV: &str = "ZERON_COMPOSIO_URL";
++const KEY_FILE: &str = "composio-key";
++const COMPOSIO_USER_ID: &str = "zeron";
++
++fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
++    mutex.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++fn api() -> String {
++    format!("{}/api/v3.1", std::env::var(API_ENV).unwrap_or_else(|_| API.to_owned()))
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize)]
++pub struct ComposioApp {
++    pub slug: String,
++    pub name: String,
++    pub description: String,
++    pub logo: String,
++    pub categories: Vec<String>,
++}
++
++struct Flow {
++    toolkit: String,
++    label: Option<String>,
++}
++
++/// A sign-in that finished: what its server is made of.
++pub struct Connected {
++    pub toolkit: String,
++    pub name: String,
++    pub label: Option<String>,
++    pub url: String,
++    pub key: String,
++}
++
++pub enum Poll {
++    Pending,
++    Failed(String),
++    Done(Connected),
++}
++
++pub struct Composio {
++    key_path: PathBuf,
++    http: reqwest::Client,
++    names: Mutex<HashMap<String, String>>,
++    flows: Mutex<HashMap<String, Flow>>,
++}
++
++impl Composio {
++    pub fn new(data_dir: &std::path::Path, http: reqwest::Client) -> Self {
++        Self { key_path: data_dir.join(KEY_FILE), http, names: Mutex::default(), flows: Mutex::default() }
++    }
++
++    fn key(&self) -> Option<String> {
++        std::fs::read_to_string(&self.key_path).ok().map(|k| k.trim().to_owned()).filter(|k| !k.is_empty())
++    }
++
++    pub fn has_key(&self) -> bool {
++        self.key().is_some()
++    }
++
++    fn saved_key(&self) -> Result<String, String> {
++        self.key().ok_or_else(|| "Add your Composio API key first".to_owned())
++    }
++
++    async fn call(&self, key: &str, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value, String> {
++        let mut request = self.http.request(method, format!("{}{path}", api())).header(KEY_HEADER, key);
++        if let Some(body) = body {
++            request = request.json(&body);
++        }
++        let response = request.send().await.map_err(|e| format!("Composio couldn't be reached: {}", e.without_url()))?;
++        match response.status().as_u16() {
++            401 | 403 => Err("Composio didn't accept that key".to_owned()),
++            status if !(200..300).contains(&status) => Err(format!("Composio answered {status}")),
++            _ => response.json().await.map_err(|e| format!("Composio's answer couldn't be read: {e}")),
++        }
++    }
++
++    /// Keeps `key` once Composio accepts it; `None` forgets the one kept.
++    pub async fn set_key(&self, key: Option<&str>) -> Result<(), String> {
++        let Some(key) = key.map(str::trim).filter(|k| !k.is_empty()) else {
++            return match std::fs::remove_file(&self.key_path) {
++                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
++                _ => Ok(()),
++            };
++        };
++        self.call(key, reqwest::Method::GET, "/toolkits?limit=1", None).await?;
++        let mut options = std::fs::OpenOptions::new();
++        options.write(true).create(true).truncate(true);
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::OpenOptionsExt;
++            options.mode(0o600);
++        }
++        let tmp = self.key_path.with_extension("tmp");
++        options.open(&tmp).and_then(|mut file| file.write_all(key.as_bytes())).map_err(|e| e.to_string())?;
++        std::fs::rename(&tmp, &self.key_path).map_err(|e| e.to_string())
++    }
++
++    pub async fn apps(&self, search: Option<&str>) -> Result<Vec<ComposioApp>, String> {
++        let key = self.saved_key()?;
++        let mut query = reqwest::Url::parse("http://composio/toolkits").map_err(|e| e.to_string())?;
++        query.query_pairs_mut().append_pair("sort_by", "usage").append_pair("limit", "1000");
++        if let Some(search) = search.map(str::trim).filter(|s| !s.is_empty()) {
++            query.query_pairs_mut().append_pair("search", search);
++        }
++        let path = format!("/toolkits?{}", query.query().unwrap_or_default());
++        let listed = self.call(&key, reqwest::Method::GET, &path, None).await?;
++        let apps: Vec<ComposioApp> = listed["items"]
++            .as_array()
++            .into_iter()
++            .flatten()
++            .map(|item| ComposioApp {
++                slug: item["slug"].as_str().unwrap_or_default().to_owned(),
++                name: item["name"].as_str().unwrap_or_default().to_owned(),
++                description: item["meta"]["description"].as_str().unwrap_or_default().to_owned(),
++                logo: item["meta"]["logo"].as_str().unwrap_or_default().to_owned(),
++                categories: item["meta"]["categories"]
++                    .as_array()
++                    .into_iter()
++                    .flatten()
++                    .filter_map(|c| c["name"].as_str().map(str::to_owned))
++                    .collect(),
++            })
++            .filter(|app| !app.slug.is_empty())
++            .collect();
++        lock(&self.names).extend(apps.iter().map(|app| (app.slug.clone(), app.name.clone())));
++        Ok(apps)
++    }
++
++    /// Starts Composio's hosted sign-in to `toolkit`: the link to open, and
++    /// the id [`Self::poll`] follows it by.
++    pub async fn connect(&self, toolkit: &str, label: Option<&str>) -> Result<Value, String> {
++        let key = self.saved_key()?;
++        let session = self
++            .call(&key, reqwest::Method::POST, "/tool_router/session", Some(json!({
++                "user_id": COMPOSIO_USER_ID,
++                "toolkits": { "enable": [toolkit] },
++                "manage_connections": { "enable": false },
++            })))
++            .await?;
++        let session_id = session["session_id"].as_str().ok_or("Composio didn't start a session")?;
++        let label = label.map(str::trim).filter(|l| !l.is_empty());
++        let mut body = json!({ "toolkit": toolkit });
++        if let Some(label) = label {
++            body["alias"] = json!(label);
++        }
++        let path = format!("/tool_router/session/{session_id}/link");
++        let link = self.call(&key, reqwest::Method::POST, &path, Some(body)).await?;
++        let (Some(url), Some(account)) = (link["redirect_url"].as_str(), link["connected_account_id"].as_str()) else {
++            return Err("Composio didn't give a sign-in link".to_owned());
++        };
++        let flow = Flow { toolkit: toolkit.to_owned(), label: label.map(str::to_owned) };
++        lock(&self.flows).insert(account.to_owned(), flow);
++        Ok(json!({ "flowId": account, "url": url }))
++    }
++
++    /// Whether the sign-in `flow_id` finished. Once it has, a session pinned
++    /// to that account gives the server's address.
++    pub async fn poll(&self, flow_id: &str) -> Result<Poll, String> {
++        let key = self.saved_key()?;
++        let (toolkit, label) = match lock(&self.flows).get(flow_id) {
++            Some(flow) => (flow.toolkit.clone(), flow.label.clone()),
++            None => return Err("No such sign-in".to_owned()),
++        };
++        let account = self.call(&key, reqwest::Method::GET, &format!("/connected_accounts/{flow_id}"), None).await?;
++        match account["status"].as_str().unwrap_or_default() {
++            "ACTIVE" => {}
++            "FAILED" | "EXPIRED" | "INACTIVE" => {
++                lock(&self.flows).remove(flow_id);
++                let why = account["status_reason"].as_str().unwrap_or("the sign-in didn't finish");
++                return Ok(Poll::Failed(why.to_owned()));
++            }
++            _ => return Ok(Poll::Pending),
++        }
++        let session = self
++            .call(&key, reqwest::Method::POST, "/tool_router/session", Some(json!({
++                "user_id": COMPOSIO_USER_ID,
++                "toolkits": { "enable": [toolkit] },
++                "connected_accounts": { toolkit.clone(): [flow_id] },
++                "manage_connections": { "enable": false },
++                "preload": { "tools": "all" },
++            })))
++            .await?;
++        let url = session["mcp"]["url"].as_str().ok_or("Composio didn't give the app's address")?.to_owned();
++        lock(&self.flows).remove(flow_id);
++        let name = lock(&self.names).get(&toolkit).cloned().unwrap_or_else(|| title(&toolkit));
++        Ok(Poll::Done(Connected { toolkit, name, label, url, key }))
++    }
++}
++
++fn title(slug: &str) -> String {
++    slug.split(['_', '-'])
++        .filter(|w| !w.is_empty())
++        .map(|w| {
++            let mut chars = w.chars();
++            chars.next().map(|c| c.to_uppercase().chain(chars).collect::<String>()).unwrap_or_default()
++        })
++        .collect::<Vec<_>>()
++        .join(" ")
++}
+diff --git a/crates/engine/src/mcp_servers/mod.rs b/crates/engine/src/mcp_servers/mod.rs
+index 25158f22c2a941709871df12924591eb2a7e59fc..eb2a4d63022b5125d0408656dcf079d49c3cc33f 100644
+--- a/crates/engine/src/mcp_servers/mod.rs
++++ b/crates/engine/src/mcp_servers/mod.rs
+@@ -12,6 +12,8 @@
+ //! - Agent run `extra_mcp` stamping (dual-transport HTTP + `mcp-proxy` fallback
+ //!   for remote servers, direct stdio for local stdio servers).
+ 
++pub mod composio;
++pub use composio::COMPOSIO_PREFIX;
+ pub mod gateway;
+ pub mod local_store;
+ pub mod oauth;
+@@ -25,7 +27,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+ use std::time::{Duration, Instant};
+ 
+ use futures::stream::BoxStream;
+-use serde_json::Value;
++use serde_json::{Value, json};
+ use tokio::sync::watch;
+ 
+ use zeron_proto::{
+@@ -78,6 +80,10 @@ pub fn handles(method: &str) -> bool {
+             | methods::REQUEST_MCP_CHANGE
+             | methods::GET_MCP_REQUEST
+             | methods::RESOLVE_MCP_REQUEST
++            | methods::SET_COMPOSIO_KEY
++            | methods::LIST_COMPOSIO_APPS
++            | methods::CONNECT_COMPOSIO_APP
++            | methods::POLL_COMPOSIO_APP
+     )
+ }
+ 
+@@ -147,6 +153,7 @@ pub struct McpServers {
+     answering: Mutex<std::collections::HashSet<String>>,
+     /// This device's windows following the servers: who a request can ask.
+     windows: Arc<std::sync::atomic::AtomicUsize>,
++    composio: composio::Composio,
+ }
+ 
+ impl McpServers {
+@@ -169,6 +176,7 @@ impl McpServers {
+         let http = build_http_client();
+         let local_store = LocalStore::open(local_store::store_path_for(profile, data_dir));
+         let presets = presets::default_presets();
++        let composio = composio::Composio::new(data_dir, http.clone());
+ 
+         let vault_client = if profile.scope() != WorkspaceScope::Local
+             && !crate::runner::is_cloud_platform()
+@@ -214,6 +222,7 @@ impl McpServers {
+             requests: Mutex::new(Vec::new()),
+             answering: Mutex::default(),
+             windows: Arc::default(),
++            composio,
+         });
+ 
+         manager.publish_snapshot();
+@@ -232,6 +241,7 @@ impl McpServers {
+         let http = build_http_client();
+         let local_store = LocalStore::open(local_store::store_path_for(profile, data_dir));
+         let presets = presets::default_presets();
++        let composio = composio::Composio::new(data_dir, http.clone());
+         let (snapshot_tx, _) = watch::channel(McpServersSnapshot::default());
+         let manager = Arc::new(Self {
+             scope: profile.scope(),
+@@ -256,6 +266,7 @@ impl McpServers {
+             requests: Mutex::new(Vec::new()),
+             answering: Mutex::default(),
+             windows: Arc::default(),
++            composio,
+         });
+         manager.publish_snapshot();
+         manager
+@@ -468,6 +479,7 @@ impl McpServers {
+             presets: self.presets.clone(),
+             servers,
+             client_redirect_uri: oauth::preregistered_redirect_uri(),
++            composio: self.composio.has_key(),
+             requests: lock(&self.requests).clone(),
+         }
+     }
+@@ -592,6 +604,7 @@ impl McpServers {
+         &self,
+         endpoint: Option<&zeron_mcp::http::McpHttpServer>,
+         grant_token: Option<&str>,
++        allowed: &dyn Fn(&McpServerView) -> bool,
+     ) -> Vec<McpServer> {
+         let mut out = Vec::new();
+         let mut seen = HashSet::new();
+@@ -630,7 +643,7 @@ impl McpServers {
+         };
+ 
+         for view in vault_views {
+-            if !view.enabled || !is_remote_ready(&view) {
++            if !view.enabled || !is_remote_ready(&view) || !allowed(&view) {
+                 continue;
+             }
+             if !seen.insert(view.id.clone()) {
+@@ -643,10 +656,10 @@ impl McpServers {
+ 
+         // 2. Local servers (both Stdio and local-only Http/Sse).
+         for server in self.local_store.list_raw() {
+-            if !server.enabled {
++            let view = server.to_view();
++            if !server.enabled || !allowed(&view) {
+                 continue;
+             }
+-            let view = server.to_view();
+             match server.transport {
+                 McpTransport::Stdio => {
+                     let Some(command) = server.command.filter(|c| !c.trim().is_empty()) else {
+@@ -749,6 +762,34 @@ impl McpServers {
+                     .map_err(RpcError::Failed)?;
+                 to_unary(&view)
+             }
++            methods::SET_COMPOSIO_KEY => {
++                let key = params.get("key").and_then(Value::as_str);
++                self.composio.set_key(key).await.map_err(RpcError::Failed)?;
++                to_unary(&self.publish_snapshot())
++            }
++            methods::LIST_COMPOSIO_APPS => {
++                let search = params.get("search").and_then(Value::as_str);
++                let apps = self.composio.apps(search).await.map_err(RpcError::Failed)?;
++                to_unary(&json!({ "apps": apps }))
++            }
++            methods::CONNECT_COMPOSIO_APP => {
++                let text = |key: &str| params.get(key).and_then(Value::as_str);
++                let toolkit = text("toolkit").ok_or_else(|| RpcError::Failed("Say which app".into()))?;
++                let started = self.composio.connect(toolkit, text("label")).await.map_err(RpcError::Failed)?;
++                to_unary(&started)
++            }
++            methods::POLL_COMPOSIO_APP => {
++                let flow = params.get("flowId").and_then(Value::as_str).unwrap_or_default();
++                let reply = match self.composio.poll(flow).await.map_err(RpcError::Failed)? {
++                    composio::Poll::Pending => json!({ "status": "pending" }),
++                    composio::Poll::Failed(error) => json!({ "status": "failed", "error": error }),
++                    composio::Poll::Done(connected) => {
++                        let server_id = self.add_composio_server(connected).await.map_err(RpcError::Failed)?;
++                        json!({ "status": "done", "serverId": server_id })
++                    }
++                };
++                to_unary(&reply)
++            }
+             methods::START_MCP_AUTH => {
+                 let req: StartMcpAuthRequest = parse_params(params)?;
+                 let resp = self
+@@ -803,6 +844,47 @@ impl McpServers {
+         ))
+     }
+ 
++    async fn check_token(&self, req: &UpsertMcpServerRequest) -> Result<(), String> {
++        let preset = self.presets.iter().find(|p| req.preset.as_deref() == Some(p.id.as_str()));
++        let (Some(preset), Some(token)) = (preset, req.bearer_token.as_deref().filter(|t| !t.trim().is_empty())) else {
++            return Ok(());
++        };
++        let Some(way) = &preset.token else { return Ok(()) };
++        let answer = self
++            .http
++            .get(&way.check_url)
++            .bearer_auth(token.trim())
++            .send()
++            .await
++            .map_err(|e| format!("{} couldn't be reached to check the token: {}", preset.name, e.without_url()))?;
++        match answer.status().as_u16() {
++            200..=299 => Ok(()),
++            401 | 403 => Err(format!("{} didn't accept that token", preset.name)),
++            status => Err(format!("{} couldn't check the token (it answered {status})", preset.name)),
++        }
++    }
++
++    async fn add_composio_server(&self, connected: composio::Connected) -> Result<String, String> {
++        let preset = format!("{}{}", composio::COMPOSIO_PREFIX, connected.toolkit);
++        let req = UpsertMcpServerRequest {
++            name: connected.name,
++            preset: Some(preset.clone()),
++            transport: McpTransport::Http,
++            url: Some(connected.url),
++            auth_kind: McpAuthKind::Headers,
++            headers: BTreeMap::from([(composio::KEY_HEADER.to_owned(), connected.key)]),
++            account_label: connected.label.clone(),
++            ..Default::default()
++        };
++        let snapshot = self.upsert_server(req).await?;
++        snapshot
++            .servers
++            .iter()
++            .find(|s| s.preset.as_deref() == Some(preset.as_str()) && s.account_label == connected.label)
++            .map(|s| s.id.clone())
++            .ok_or_else(|| "The app was connected but couldn't be saved".to_owned())
++    }
++
+     /// Create or update an MCP server in Vault or Local storage.
+     pub async fn upsert_server(
+         &self,
+@@ -815,6 +897,7 @@ impl McpServers {
+ 
+         let id = self.resolve_server_id(&req, &name)?;
+         let label = requested_account_label(&req)?;
++        self.check_token(&req).await?;
+ 
+         match req.transport {
+             McpTransport::Stdio => {
+@@ -1732,7 +1815,7 @@ mod tests {
+         let mut rx = mgr.watch_snapshot();
+         assert_eq!(rx.borrow().storage, McpStorage::Local);
+         assert!(!rx.borrow().vault_available);
+-        assert_eq!(rx.borrow().presets.len(), 10);
++        assert_eq!(rx.borrow().presets, presets::default_presets());
+ 
+         // Upsert bearer remote server via RPC
+         let reply = mgr
+@@ -1883,7 +1966,7 @@ mod tests {
+             .unwrap();
+         let grant = ep.grant(zeron_mcp::Origin::default()).unwrap();
+ 
+-        let extra = mgr.extra_mcp_servers(Some(&ep), Some(grant.token()));
++        let extra = mgr.extra_mcp_servers(Some(&ep), Some(grant.token()), &|_| true);
+         assert_eq!(extra.len(), 2);
+ 
+         let remote = extra.iter().find(|s| s.name == "context7").unwrap();
+@@ -1996,6 +2079,7 @@ mod tests {
+             mgr.gateway()
+                 .forward(zeron_mcp::http::ExternalProxyRequest {
+                     server_id: "keyed".into(),
++                    chat_id: None,
+                     method: hyper::Method::POST,
+                     headers: Default::default(),
+                     body: Default::default(),
+@@ -2130,6 +2214,7 @@ mod tests {
+         let resp = gateway
+             .forward(ExternalProxyRequest {
+                 server_id: "mock-oauth".into(),
++                    chat_id: None,
+                 method: Method::POST,
+                 headers,
+                 body: Bytes::from(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#),
+@@ -2152,6 +2237,7 @@ mod tests {
+         let sse_resp = gateway
+             .forward(ExternalProxyRequest {
+                 server_id: "mock-oauth".into(),
++                    chat_id: None,
+                 method: Method::GET,
+                 headers: sse_headers,
+                 body: Bytes::new(),
+@@ -2570,7 +2656,7 @@ mod tests {
+         let ep = McpHttpServer::bind_with_external(factory, Some(mgr.gateway())).await.unwrap();
+         let grant = ep.grant(zeron_mcp::Origin::default()).unwrap();
+         mgr.upsert_server(linear(Some("linear-2"), Some("Personal"))).await.unwrap();
+-        let extra = mgr.extra_mcp_servers(Some(&ep), Some(grant.token()));
++        let extra = mgr.extra_mcp_servers(Some(&ep), Some(grant.token()), &|_| true);
+         let route = |name: &str| {
+             extra.iter().find(|s| s.name == name).and_then(|s| s.http.as_ref()).map(|h| h.url.clone())
+         };
+diff --git a/crates/engine/src/mcp_servers/presets.rs b/crates/engine/src/mcp_servers/presets.rs
+index eda42a6a7a693548c5774ad42b7fce1bc724b830..dd43287ba15569668e18ad0b424ef12b1bca5487 100644
+--- a/crates/engine/src/mcp_servers/presets.rs
++++ b/crates/engine/src/mcp_servers/presets.rs
+@@ -1,156 +1,201 @@
+-//! Built-in catalog of official remote MCP server presets.
++//! Built-in catalog of the apps Connect apps offers: vendors' own remote MCP
++//! servers.
+ 
+-use zeron_proto::{McpAuthKind, McpPreset, McpTransport};
++use zeron_proto::{McpAuthKind, McpPreset, McpTokenWay, McpTransport};
++
++struct App {
++    id: &'static str,
++    name: &'static str,
++    category: &'static str,
++    url: &'static str,
++    docs: &'static str,
++    description: &'static str,
++    can: &'static [&'static str],
++}
++
++const fn app(
++    id: &'static str,
++    name: &'static str,
++    category: &'static str,
++    url: &'static str,
++    docs: &'static str,
++    description: &'static str,
++    can: &'static [&'static str],
++) -> App {
++    App { id, name, category, url, docs, description, can }
++}
++
++/// Sign in in the browser, no app of the person's own: each server's OAuth
++/// registers Zeron's client itself (RFC 7591). Each answered an
++/// unauthenticated MCP `initialize` with 401 and OAuth metadata, and
++/// registered a client as `oauth::register_dynamic_client` does, checked
++/// 2026-12-15. Left out: Asana (no registration), Figma (registration
++/// refused), MongoDB and Contentful (no OAuth metadata found).
++const SIGN_IN: &[App] = &[
++    app("notion", "Notion", "Notes", "https://mcp.notion.com/mcp", "https://developers.notion.com/docs/mcp",
++        "Your workspace's pages and databases.", &["Search and read pages", "Add and edit pages", "Update database rows"]),
++    app("linear", "Linear", "Work", "https://mcp.linear.app/mcp", "https://linear.app/docs/mcp",
++        "Issues, projects and cycles.", &["Find and read issues", "File and update issues", "Comment on issues"]),
++    app("atlassian", "Jira and Confluence", "Work", "https://mcp.atlassian.com/v1/mcp",
++        "https://support.atlassian.com/rovo/docs/setting-up-ides/", "Jira issues and Confluence pages.",
++        &["Search Jira and Confluence", "Create and update issues", "Write Confluence pages"]),
++    app("clickup", "ClickUp", "Work", "https://mcp.clickup.com/mcp", "https://help.clickup.com/hc/en-us/articles/33335772678423",
++        "Tasks, lists and docs.", &["Find and read tasks", "Create and update tasks"]),
++    app("monday", "monday.com", "Work", "https://mcp.monday.com/mcp", "https://developer.monday.com/apps/docs/mondaycom-mcp-integration",
++        "Boards and items.", &["Read boards and items", "Create and update items"]),
++    app("airtable", "Airtable", "Data", "https://mcp.airtable.com/mcp", "https://support.airtable.com/docs/using-the-airtable-mcp-server",
++        "Bases, tables and records.", &["Read records", "Add and update records"]),
++    app("attio", "Attio", "Work", "https://mcp.attio.com/mcp", "https://docs.attio.com/mcp/overview",
++        "Your CRM: people, companies and deals.", &["Look up people and companies", "Update records and add notes"]),
++    app("close", "Close", "Work", "https://mcp.close.com/mcp", "https://help.close.com/docs/mcp-server",
++        "Leads, contacts and calls in Close.", &["Look up leads", "Log activities and update leads"]),
++    app("intercom", "Intercom", "Work", "https://mcp.intercom.com/mcp", "https://developers.intercom.com/docs/guides/mcp",
++        "Customer conversations and contacts.", &["Search conversations", "Read contacts"]),
++    app("helpscout", "Help Scout", "Work", "https://mcp.helpscout.net/mcp", "https://docs.helpscout.com/",
++        "Support inbox and customers.", &["Search conversations", "Read customers"]),
++    app("plain", "Plain", "Work", "https://mcp.plain.com/mcp", "https://www.plain.com/docs/mcp",
++        "Support threads and customers.", &["Read threads", "Reply and update threads"]),
++    app("stripe", "Stripe", "Money", "https://mcp.stripe.com", "https://docs.stripe.com/mcp",
++        "Payments, customers and subscriptions.", &["Look up payments and customers", "Create invoices and refunds"]),
++    app("paypal", "PayPal", "Money", "https://mcp.paypal.com/mcp", "https://developer.paypal.com/tools/mcp-server/",
++        "Orders, invoices and payouts.", &["Read transactions", "Create invoices"]),
++    app("square", "Square", "Money", "https://mcp.squareup.com/mcp", "https://developer.squareup.com/docs/mcp",
++        "Payments, orders and catalog.", &["Read payments and orders", "Update the catalog"]),
++    app("mercury", "Mercury", "Money", "https://mcp.mercury.com/mcp", "https://docs.mercury.com/",
++        "Business bank accounts and transactions.", &["Read balances and transactions"]),
++    app("ramp", "Ramp", "Money", "https://mcp.ramp.com/mcp", "https://docs.ramp.com/",
++        "Cards, spend and bills.", &["Read spend and transactions", "Look up bills"]),
++    app("plaid", "Plaid", "Money", "https://api.dashboard.plaid.com/mcp/sse", "https://plaid.com/docs/resources/mcp/",
++        "Your Plaid integration's items and logs.", &["Read items and usage", "Look up errors"]),
++    app("sentry", "Sentry", "Dev", "https://mcp.sentry.dev/mcp", "https://docs.sentry.io/product/sentry-mcp/",
++        "Errors, releases and performance.", &["Read issues and stack traces", "Resolve and assign issues"]),
++    app("vercel", "Vercel", "Dev", "https://mcp.vercel.com", "https://vercel.com/docs/mcp/vercel-mcp",
++        "Deployments, logs and domains.", &["Read deployments and build logs", "Manage projects"]),
++    app("netlify", "Netlify", "Dev", "https://netlify-mcp.netlify.app/mcp", "https://docs.netlify.com/welcome/build-with-ai/netlify-mcp-server/",
++        "Sites, deploys and forms.", &["Read deploys", "Create and deploy sites"]),
++    app("cloudflare", "Cloudflare", "Dev", "https://mcp.cloudflare.com/mcp",
++        "https://developers.cloudflare.com/agents/model-context-protocol/mcp-servers-for-cloudflare/",
++        "Workers, KV, D1, R2 and logs.", &["Read Workers and logs", "Manage storage"]),
++    app("supabase", "Supabase", "Dev", "https://mcp.supabase.com/mcp", "https://supabase.com/docs/guides/getting-started/mcp",
++        "Projects, Postgres and Edge Functions.", &["Query the database", "Run migrations and deploy functions"]),
++    app("neon", "Neon", "Dev", "https://mcp.neon.tech/mcp", "https://neon.com/docs/ai/neon-mcp-server",
++        "Serverless Postgres projects and branches.", &["Query databases", "Create branches and run migrations"]),
++    app("prisma", "Prisma", "Dev", "https://mcp.prisma.io/mcp", "https://www.prisma.io/docs/postgres/integrations/mcp-server",
++        "Prisma Postgres databases.", &["Create databases", "Run queries and migrations"]),
++    app("upstash", "Upstash", "Dev", "https://mcp.upstash.com/mcp", "https://upstash.com/docs/common/help/mcp",
++        "Redis and QStash.", &["Read keys and usage", "Create databases"]),
++    app("railway", "Railway", "Dev", "https://mcp.railway.com/mcp", "https://docs.railway.com/reference/mcp-server",
++        "Projects, services and deploys.", &["Read deploys and logs", "Deploy and set variables"]),
++    app("grafana", "Grafana", "Dev", "https://mcp.grafana.com/mcp", "https://grafana.com/docs/grafana-cloud/",
++        "Dashboards, metrics and alerts.", &["Query metrics and logs", "Read dashboards and alerts"]),
++    app("honeycomb", "Honeycomb", "Dev", "https://mcp.honeycomb.io/mcp", "https://docs.honeycomb.io/integrations/mcp/",
++        "Traces and queries.", &["Query traces", "Read boards and SLOs"]),
++    app("axiom", "Axiom", "Dev", "https://mcp.axiom.co/mcp", "https://axiom.co/docs/console/intelligence/mcp-server",
++        "Logs and events.", &["Query datasets"]),
++    app("betterstack", "Better Stack", "Dev", "https://mcp.betterstack.com", "https://betterstack.com/docs/getting-started/integrations/mcp/",
++        "Uptime, incidents and logs.", &["Read monitors and incidents", "Query logs"]),
++    app("posthog", "PostHog", "Data", "https://mcp.posthog.com/mcp", "https://posthog.com/docs/model-context-protocol",
++        "Product analytics, flags and experiments.", &["Query insights", "Manage feature flags"]),
++    app("amplitude", "Amplitude", "Data", "https://mcp.amplitude.com/mcp", "https://amplitude.com/docs/amplitude-ai/amplitude-mcp",
++        "Product analytics and charts.", &["Query events and charts"]),
++    app("launchdarkly", "LaunchDarkly", "Dev", "https://mcp.launchdarkly.com/mcp", "https://launchdarkly.com/docs/home/getting-started/mcp",
++        "Feature flags.", &["Read flags", "Create and toggle flags"]),
++    app("buildkite", "Buildkite", "Dev", "https://mcp.buildkite.com/mcp", "https://buildkite.com/docs/apis/mcp-server",
++        "Pipelines and builds.", &["Read builds and logs", "Start builds"]),
++    app("postman", "Postman", "Dev", "https://mcp.postman.com/mcp", "https://learning.postman.com/docs/developer/postman-api/postman-mcp-server/",
++        "Collections, APIs and environments.", &["Read collections", "Create and update requests"]),
++    app("canva", "Canva", "Design", "https://mcp.canva.com/mcp", "https://www.canva.dev/docs/connect/canva-mcp-server-setup/",
++        "Designs and brand assets.", &["Find designs", "Create and export designs"]),
++    app("miro", "Miro", "Design", "https://mcp.miro.com/", "https://developers.miro.com/docs/miro-mcp",
++        "Boards and diagrams.", &["Read boards", "Add items and diagrams"]),
++    app("webflow", "Webflow", "Design", "https://mcp.webflow.com/mcp", "https://developers.webflow.com/mcp/reference/overview",
++        "Sites, pages and CMS.", &["Read pages and CMS items", "Publish changes"]),
++    app("wix", "Wix", "Design", "https://mcp.wix.com/mcp", "https://dev.wix.com/docs/sdk/articles/use-the-wix-mcp/about-the-wix-mcp",
++        "Sites, stores and bookings.", &["Read site data", "Update content"]),
++    app("sanity", "Sanity", "Notes", "https://mcp.sanity.io", "https://www.sanity.io/docs/compute-and-ai/mcp-server",
++        "Content and schemas.", &["Query documents", "Create and edit documents"]),
++    app("calcom", "Cal.com", "Meetings", "https://mcp.cal.com/mcp", "https://cal.com/docs",
++        "Bookings and availability.", &["Read bookings", "Book and cancel meetings"]),
++    app("granola", "Granola", "Meetings", "https://mcp.granola.ai/mcp", "https://docs.granola.ai/",
++        "Meeting notes.", &["Search and read meeting notes"]),
++    app("fireflies", "Fireflies", "Meetings", "https://api.fireflies.ai/mcp", "https://docs.fireflies.ai/",
++        "Meeting transcripts and summaries.", &["Search transcripts", "Read summaries"]),
++    app("otter", "Otter", "Meetings", "https://mcp.otter.ai/mcp", "https://help.otter.ai/",
++        "Meeting transcripts.", &["Search and read transcripts"]),
++    app("tldv", "tl;dv", "Meetings", "https://mcp.tldv.io/mcp", "https://tldv.io/",
++        "Meeting recordings and notes.", &["Search meetings", "Read notes and highlights"]),
++    app("krisp", "Krisp", "Meetings", "https://mcp.krisp.ai/mcp", "https://help.krisp.ai/",
++        "Meeting notes and transcripts.", &["Search and read meeting notes"]),
++    app("todoist", "Todoist", "Work", "https://ai.todoist.net/mcp", "https://www.todoist.com/help/articles/use-todoist-with-ai",
++        "Your tasks and projects.", &["Read tasks", "Add, complete and move tasks"]),
++    app("fastmail", "Fastmail", "Work", "https://api.fastmail.com/mcp", "https://www.fastmail.help/",
++        "Email, contacts and calendars.", &["Search and read email", "Draft and send email"]),
++    app("klaviyo", "Klaviyo", "Marketing", "https://mcp.klaviyo.com/mcp", "https://developers.klaviyo.com/en/docs/klaviyo_mcp_server",
++        "Email and SMS marketing.", &["Read campaigns and metrics", "Update lists and profiles"]),
++    app("semrush", "Semrush", "Marketing", "https://mcp.semrush.com/v1/mcp", "https://www.semrush.com/kb/",
++        "Search and traffic data.", &["Research keywords", "Read domain analytics"]),
++    app("zapier", "Zapier", "Work", "https://mcp.zapier.com/api/mcp/mcp", "https://zapier.com/mcp",
++        "Actions in thousands of apps through your Zapier account.", &["Run the actions you set up in Zapier"]),
++    app("apify", "Apify", "Search", "https://mcp.apify.com", "https://docs.apify.com/platform/integrations/mcp",
++        "Web scrapers and crawlers.", &["Run Actors", "Read scraped data"]),
++    app("tavily", "Tavily", "Search", "https://mcp.tavily.com/mcp", "https://docs.tavily.com/documentation/mcp",
++        "Web search made for agents.", &["Search the web", "Read pages"]),
++];
++
++const OPEN: &[App] = &[
++    app("context7", "Context7", "Dev", "https://mcp.context7.com/mcp", "https://context7.com",
++        "Up-to-date docs for code libraries.", &["Look up a library's docs and examples"]),
++    app("deepwiki", "DeepWiki", "Dev", "https://mcp.deepwiki.com/mcp", "https://docs.devin.ai/work-with-devin/deepwiki-mcp",
++        "Docs written for public GitHub repos.", &["Read a repo's wiki", "Ask about a repo"]),
++    app("exa", "Exa", "Search", "https://mcp.exa.ai/mcp", "https://docs.exa.ai/reference/exa-mcp",
++        "Web search.", &["Search the web", "Read pages"]),
++    app("huggingface", "Hugging Face", "Data", "https://huggingface.co/mcp", "https://huggingface.co/settings/mcp",
++        "Models, datasets and Spaces.", &["Search models and datasets", "Read model cards"]),
++];
++
++fn preset(app: &App, auth_kind: McpAuthKind) -> McpPreset {
++    McpPreset {
++        id: app.id.into(),
++        name: app.name.into(),
++        description: app.description.into(),
++        category: app.category.into(),
++        url: app.url.into(),
++        transport: if app.url.ends_with("/sse") { McpTransport::Sse } else { McpTransport::Http },
++        auth_kind,
++        docs_url: app.docs.into(),
++        icon: app.id.into(),
++        header_name: None,
++        client_required: false,
++        capabilities: app.can.iter().map(|c| (*c).into()).collect(),
++        token: None,
++    }
++}
+ 
+-/// Predefined catalog of popular official remote MCP servers.
+-///
+-/// Every one signs in with no app of the person's own: its OAuth server
+-/// registers Zeron's client itself (RFC 7591), each checked on 2026-11-23 by
+-/// registering a client as `oauth::register_dynamic_client` does. Servers
+-/// that need an app of your own (Slack, GitHub, Figma) are added as custom
+-/// servers with one.
+ pub fn default_presets() -> Vec<McpPreset> {
+-    vec![
+-        McpPreset {
+-            id: "linear".into(),
+-            name: "Linear".into(),
+-            description: "Inspect and manage Linear issues, cycles, projects, and team workflows."
+-                .into(),
+-            category: "Project Management".into(),
+-            url: "https://mcp.linear.app/mcp".into(),
+-            transport: McpTransport::Http,
+-            auth_kind: McpAuthKind::OAuth,
+-            docs_url: "https://linear.app/docs/mcp".into(),
+-            icon: "linear".into(),
+-            header_name: None,
+-            client_required: false,
+-        },
+-        McpPreset {
+-            id: "notion".into(),
+-            name: "Notion".into(),
+-            description: "Search, read, and update Notion pages, databases, and comments.".into(),
+-            category: "Docs & Knowledge".into(),
+-            url: "https://mcp.notion.com/mcp".into(),
+-            transport: McpTransport::Http,
+-            auth_kind: McpAuthKind::OAuth,
+-            docs_url: "https://developers.notion.com/docs/mcp".into(),
+-            icon: "notion".into(),
+-            header_name: None,
+-            client_required: false,
+-        },
+-        McpPreset {
+-            id: "sentry".into(),
+-            name: "Sentry".into(),
+-            description: "Investigate Sentry issues, stack traces, releases, and performance data."
+-                .into(),
+-            category: "Observability".into(),
+-            url: "https://mcp.sentry.dev/mcp".into(),
+-            transport: McpTransport::Http,
+-            auth_kind: McpAuthKind::OAuth,
+-            docs_url: "https://docs.sentry.io/product/sentry-mcp/".into(),
+-            icon: "sentry".into(),
+-            header_name: None,
+-            client_required: false,
+-        },
+-        McpPreset {
+-            id: "atlassian".into(),
+-            name: "Atlassian".into(),
+-            description: "Search and manage Jira issues and Confluence pages across Atlassian."
+-                .into(),
+-            category: "Project Management".into(),
+-            url: "https://mcp.atlassian.com/v1/mcp".into(),
+-            transport: McpTransport::Http,
+-            auth_kind: McpAuthKind::OAuth,
+-            docs_url: "https://support.atlassian.com/rovo/docs/setting-up-ides/".into(),
+-            icon: "atlassian".into(),
+-            header_name: None,
+-            client_required: false,
+-        },
+-        McpPreset {
+-            id: "stripe".into(),
+-            name: "Stripe".into(),
+-            description:
+-                "Inspect Stripe customers, payments, subscriptions, and API documentation.".into(),
+-            category: "Payments".into(),
+-            url: "https://mcp.stripe.com".into(),
+-            transport: McpTransport::Http,
+-            auth_kind: McpAuthKind::OAuth,
+-            docs_url: "https://docs.stripe.com/mcp".into(),
+-            icon: "stripe".into(),
+-            header_name: None,
+-            client_required: false,
+-        },
+-        McpPreset {
+-            id: "supabase".into(),
+-            name: "Supabase".into(),
+-            description:
+-                "Manage Supabase projects, Postgres schemas, Edge Functions, and logs.".into(),
+-            category: "Database".into(),
+-            url: "https://mcp.supabase.com/mcp".into(),
+-            transport: McpTransport::Http,
+-            auth_kind: McpAuthKind::OAuth,
+-            docs_url: "https://supabase.com/docs/guides/getting-started/mcp".into(),
+-            icon: "supabase".into(),
+-            header_name: None,
+-            client_required: false,
+-        },
+-        McpPreset {
+-            id: "vercel".into(),
+-            name: "Vercel".into(),
+-            description:
+-                "Inspect Vercel deployments, build logs, domains, and project settings.".into(),
+-            category: "Infrastructure".into(),
+-            url: "https://mcp.vercel.com".into(),
+-            transport: McpTransport::Http,
+-            auth_kind: McpAuthKind::OAuth,
+-            docs_url: "https://vercel.com/docs/mcp/vercel-mcp".into(),
+-            icon: "vercel".into(),
+-            header_name: None,
+-            client_required: false,
+-        },
+-        McpPreset {
+-            id: "cloudflare".into(),
+-            name: "Cloudflare".into(),
+-            description:
+-                "Manage Cloudflare Workers, KV, D1, R2, observability, and documentation.".into(),
+-            category: "Infrastructure".into(),
+-            url: "https://mcp.cloudflare.com/mcp".into(),
+-            transport: McpTransport::Http,
+-            auth_kind: McpAuthKind::OAuth,
+-            docs_url: "https://developers.cloudflare.com/agents/model-context-protocol/mcp-servers-for-cloudflare/".into(),
+-            icon: "cloudflare".into(),
+-            header_name: None,
+-            client_required: false,
+-        },
+-        McpPreset {
+-            id: "posthog".into(),
+-            name: "PostHog".into(),
+-            description:
+-                "Query PostHog analytics, feature flags, experiments, and error tracking.".into(),
+-            category: "Analytics".into(),
+-            url: "https://mcp.posthog.com/mcp".into(),
+-            transport: McpTransport::Http,
+-            auth_kind: McpAuthKind::OAuth,
+-            docs_url: "https://posthog.com/docs/model-context-protocol".into(),
+-            icon: "posthog".into(),
+-            header_name: None,
+-            client_required: false,
+-        },
+-        McpPreset {
+-            id: "context7".into(),
+-            name: "Context7".into(),
+-            description: "Fetch up-to-date library documentation and version-specific code examples."
+-                .into(),
+-            category: "Documentation".into(),
+-            url: "https://mcp.context7.com/mcp".into(),
+-            transport: McpTransport::Http,
+-            auth_kind: McpAuthKind::None,
+-            docs_url: "https://context7.com".into(),
+-            icon: "context7".into(),
+-            header_name: None,
+-            client_required: false,
+-        },
+-    ]
++    let mut presets: Vec<McpPreset> = SIGN_IN.iter().map(|app| preset(app, McpAuthKind::OAuth)).collect();
++    presets.extend(OPEN.iter().map(|app| preset(app, McpAuthKind::None)));
++    let github = app(
++        "github",
++        "GitHub",
++        "Dev",
++        "https://api.githubcopilot.com/mcp/",
++        "https://github.com/github/github-mcp-server",
++        "Repos, issues and pull requests.",
++        &["Read code, issues and pull requests", "Open issues and pull requests", "Comment and review"],
++    );
++    presets.push(McpPreset {
++        token: Some(McpTokenWay {
++            page_url: "https://github.com/settings/personal-access-tokens/new".into(),
++            check_url: "https://api.github.com/user".into(),
++            steps: vec![
++                "Open GitHub's new token page.".into(),
++                "Name it, pick the repos it may reach, and give it the permissions you want the bot to have.".into(),
++                "Generate it, copy it, and paste it here.".into(),
++            ],
++        }),
++        ..preset(&github, McpAuthKind::Bearer)
++    });
++    presets
+ }
+ 
+ #[cfg(test)]
+@@ -159,32 +204,21 @@ mod tests {
+     use std::collections::HashSet;
+ 
+     #[test]
+-    fn default_presets_have_unique_ids_and_valid_urls() {
++    fn every_app_has_a_unique_id_a_category_and_what_it_can_do() {
+         let presets = default_presets();
+-        assert_eq!(presets.len(), 10);
+         let mut ids = HashSet::new();
+         for p in &presets {
+             assert!(ids.insert(p.id.clone()), "duplicate preset id: {}", p.id);
+             assert_ne!(p.id, "zeron");
+-            assert!(!p.name.trim().is_empty());
+-            assert!(!p.category.trim().is_empty());
+-            assert!(p.url.starts_with("https://"), "bad url for {}: {}", p.id, p.url);
+-            assert!(
+-                p.docs_url.starts_with("https://"),
+-                "bad docs_url for {}: {}",
+-                p.id,
+-                p.docs_url
+-            );
+-            assert_eq!(p.transport, McpTransport::Http);
++            assert!(!p.category.trim().is_empty() && !p.description.trim().is_empty(), "{}", p.id);
++            assert!(!p.capabilities.is_empty(), "{} says what it can do", p.id);
++            assert!(p.url.starts_with("https://") && p.docs_url.starts_with("https://"), "{}", p.id);
+         }
+-        let context7 = presets.iter().find(|p| p.id == "context7").unwrap();
+-        assert_eq!(context7.auth_kind, McpAuthKind::None);
+-        // (Slack's MCP takes only a Marketplace-published or internal Slack
+-        // app's own client: not offered here, added as a custom server with
+-        // one's own app instead. Every preset signs in without one.)
+-        // Nor GitHub's (its OAuth has no client registration) or Figma's
+-        // (registration refused to all but its approved clients).
+-        for gone in ["slack", "github", "figma"] {
++        let github = presets.iter().find(|p| p.id == "github").unwrap();
++        assert_eq!(github.auth_kind, McpAuthKind::Bearer);
++        assert!(github.token.as_ref().is_some_and(|t| t.steps.len() == 3));
++        assert_eq!(presets.iter().find(|p| p.id == "context7").unwrap().auth_kind, McpAuthKind::None);
++        for gone in ["slack", "asana", "figma"] {
+             assert!(presets.iter().all(|p| p.id != gone), "{gone} needs its own app");
+         }
+         assert!(presets.iter().all(|p| !p.client_required));
+diff --git a/crates/engine/src/sessions.rs b/crates/engine/src/sessions.rs
+index 92738ef85ee6a3f3425af6e1db6d92a57a8d905e..129de81e3e926e5152cae225e3409fa100c35058 100644
+--- a/crates/engine/src/sessions.rs
++++ b/crates/engine/src/sessions.rs
+@@ -762,11 +762,14 @@ impl SessionsEngine {
+         &self,
+         service: Arc<dyn zeron_rpc::RpcService>,
+     ) -> std::io::Result<()> {
+-        let external = self
+-            .inner
+-            .mcp_servers
+-            .get()
+-            .map(crate::mcp_servers::McpServers::gateway);
++        let external = self.inner.mcp_servers.get().map(|servers| {
++            let inner = Arc::downgrade(&self.inner);
++            let bots_apps = Arc::new(move |chat: &str| {
++                inner.upgrade()?.workspace()?.bot(chat).map(|bot| bot.apps)
++            });
++            Arc::new(crate::app_grants::GrantedProxy::new(servers.gateway(), servers.clone(), bots_apps))
++                as Arc<dyn zeron_mcp::http::ExternalMcpProxy>
++        });
+         self.serve_mcp_endpoint_with_external(service, external)
+             .await
+     }
+@@ -4186,6 +4189,7 @@ impl Inner {
+     /// Names are deduplicated and `"zeron"` is always reserved.
+     pub(super) fn extra_mcp_servers(
+         &self,
++        chat_id: &str,
+         grant: Option<&zeron_mcp::http::Grant>,
+     ) -> Vec<zeron_proto::McpServer> {
+         let mut out = self
+@@ -4202,7 +4206,9 @@ impl Inner {
+         if let Some(mcp_servers) = self.mcp_servers.get() {
+             let endpoint = lock(&self.mcp_endpoint).clone();
+             let token = grant.map(zeron_mcp::http::Grant::token);
+-            for server in mcp_servers.extra_mcp_servers(endpoint.as_deref(), token) {
++            let apps = self.workspace().and_then(|ws| ws.bot(chat_id)).map(|bot| bot.apps);
++            let allowed = |view: &zeron_proto::McpServerView| crate::app_grants::allows(apps.as_ref(), view);
++            for server in mcp_servers.extra_mcp_servers(endpoint.as_deref(), token, &allowed) {
+                 if seen.insert(server.name.clone()) {
+                     out.push(server);
+                 }
+@@ -6088,7 +6094,7 @@ async fn drive_run(
+     // Plugins' native MCP servers and managed external MCP servers come from
+     // this host's own configuration — never from what a sender put here.
+     inner.refresh_mcp_servers_for_run().await;
+-    request.extra_mcp = inner.extra_mcp_servers(_mcp_grant.as_ref());
++    request.extra_mcp = inner.extra_mcp_servers(&chat_id, _mcp_grant.as_ref());
+     request.code_mode = code_mode;
+     request.zeron_mcp_only = zeron_mcp_only;
+     // The MCP servers the agent starts from this run's config: the only
+diff --git a/crates/engine/src/warm_start.rs b/crates/engine/src/warm_start.rs
+index bb443ec08215bbb60dede6cf6b17ca49998fb303..5235324cd3b227eaa81f50497e1ce0017e768cd7 100644
+--- a/crates/engine/src/warm_start.rs
++++ b/crates/engine/src/warm_start.rs
+@@ -346,7 +346,7 @@ impl SessionsEngine {
+                 };
+             request.mcp = mcp.clone();
+             self.inner.refresh_mcp_servers_for_run().await;
+-            request.extra_mcp = self.inner.extra_mcp_servers(grant.as_ref());
++            request.extra_mcp = self.inner.extra_mcp_servers(chat_id, grant.as_ref());
+             self.inner.run_env(chat_id, harness_id, &mut request.env);
+             self.inner
+                 .registry
+diff --git a/crates/engine/tests/bot_apps.rs b/crates/engine/tests/bot_apps.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d0cb6f77300d83bc9fc4705110c1912bcbbf897c
+--- /dev/null
++++ b/crates/engine/tests/bot_apps.rs
+@@ -0,0 +1,542 @@
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use async_trait::async_trait;
++use futures::StreamExt;
++use futures::stream::BoxStream;
++use serde_json::{Value, json};
++use tokio::io::{AsyncReadExt, AsyncWriteExt};
++use tokio::sync::mpsc;
++
++use zeron_doc::SessionCommandPayload;
++use zeron_engine::{EngineCore, HarnessRegistry};
++use zeron_harness::{Harness, HarnessError, RunControls};
++use zeron_mcp::{BotRole, Origin, Tools, Zeron};
++use zeron_proto::{
++    AccessMode, AgentEvent, ChatConfig, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SandboxLevel,
++    SteeringMode,
++};
++use zeron_rpc::methods;
++
++#[derive(Clone, Debug)]
++struct Received {
++    path: String,
++    headers: Vec<(String, String)>,
++    body: Value,
++}
++
++type Answer = Arc<dyn Fn(&str, &str, &Value) -> (u16, Value) + Send + Sync>;
++
++struct Stub {
++    url: String,
++    received: Arc<Mutex<Vec<Received>>>,
++}
++
++impl Stub {
++    async fn start(answer: Answer) -> Self {
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let url = format!("http://{}", listener.local_addr().unwrap());
++        let received = Arc::new(Mutex::new(Vec::new()));
++        let log = received.clone();
++        tokio::spawn(async move {
++            loop {
++                let Ok((mut socket, _)) = listener.accept().await else { return };
++                let (answer, log) = (answer.clone(), log.clone());
++                tokio::spawn(async move {
++                    let mut raw = Vec::new();
++                    let mut chunk = [0u8; 4096];
++                    let (head, mut body) = loop {
++                        let n = socket.read(&mut chunk).await.unwrap_or(0);
++                        if n == 0 {
++                            return;
++                        }
++                        raw.extend_from_slice(&chunk[..n]);
++                        if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
++                            break (String::from_utf8_lossy(&raw[..end]).into_owned(), raw[end + 4..].to_vec());
++                        }
++                    };
++                    let mut lines = head.lines();
++                    let first = lines.next().unwrap_or_default().to_owned();
++                    let mut parts = first.split(' ');
++                    let method = parts.next().unwrap_or_default().to_owned();
++                    let path = parts.next().unwrap_or_default().to_owned();
++                    let headers: Vec<(String, String)> = lines
++                        .filter_map(|l| l.split_once(':'))
++                        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))
++                        .collect();
++                    let length = headers
++                        .iter()
++                        .find(|(k, _)| k == "content-length")
++                        .and_then(|(_, v)| v.parse::<usize>().ok())
++                        .unwrap_or(0);
++                    while body.len() < length {
++                        let n = socket.read(&mut chunk).await.unwrap_or(0);
++                        if n == 0 {
++                            break;
++                        }
++                        body.extend_from_slice(&chunk[..n]);
++                    }
++                    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
++                    log.lock().unwrap().push(Received { path: path.clone(), headers, body: body.clone() });
++                    let (status, reply) = answer(&method, &path, &body);
++                    let reply = reply.to_string();
++                    let response = format!(
++                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
++                        reply.len()
++                    );
++                    let _ = socket.write_all(response.as_bytes()).await;
++                    let _ = socket.shutdown().await;
++                });
++            }
++        });
++        Self { url, received }
++    }
++
++    fn calls(&self) -> Vec<Received> {
++        self.received.lock().unwrap().clone()
++    }
++}
++
++fn tool(name: &str, annotations: Option<Value>) -> Value {
++    let mut tool = json!({ "name": name, "inputSchema": { "type": "object" } });
++    if let Some(annotations) = annotations {
++        tool["annotations"] = annotations;
++    }
++    tool
++}
++
++async fn app_server() -> Stub {
++    Stub::start(Arc::new(|_, _, body: &Value| {
++        let id = body["id"].clone();
++        let result = match body["method"].as_str().unwrap_or_default() {
++            "initialize" => json!({ "protocolVersion": "2025-06-18", "capabilities": { "tools": {} }, "serverInfo": { "name": "stub" } }),
++            "tools/list" => json!({ "tools": [
++                tool("search_pages", Some(json!({ "readOnlyHint": true }))),
++                tool("update_page", Some(json!({ "readOnlyHint": false }))),
++                tool("delete_page", Some(json!({ "destructiveHint": true }))),
++                tool("get_comments", None),
++                tool("archive_page", None),
++            ] }),
++            "tools/call" => json!({ "content": [{ "type": "text", "text": format!("did {}", body["params"]["name"].as_str().unwrap_or_default()) }] }),
++            _ => json!({}),
++        };
++        (200, json!({ "jsonrpc": "2.0", "id": id, "result": result }))
++    }))
++    .await
++}
++
++#[derive(Clone, Debug, Default)]
++struct Used {
++    servers: Vec<String>,
++    tools: Vec<(String, Vec<String>)>,
++    calls: Vec<(String, Value)>,
++}
++
++struct UsesApps {
++    prompts: Arc<Mutex<Vec<String>>>,
++    used: Arc<Mutex<Vec<(String, Used)>>>,
++}
++
++async fn post(url: &str, headers: &std::collections::BTreeMap<String, String>, body: Value) -> Value {
++    let mut request = reqwest::Client::new().post(url).header("accept", "application/json, text/event-stream").json(&body);
++    for (name, value) in headers {
++        request = request.header(name, value);
++    }
++    let response = request.send().await.unwrap();
++    let status = response.status().as_u16();
++    let text = response.text().await.unwrap();
++    serde_json::from_str(&text).unwrap_or_else(|_| json!({ "status": status, "text": text }))
++}
++
++async fn use_apps(request: &RunRequest) -> Used {
++    let mut used = Used::default();
++    let call = request.prompt.split_once("call ").map(|(_, rest)| rest.split_whitespace().next().unwrap_or_default().to_owned());
++    let probe = request.prompt.split_once("probe ").map(|(_, rest)| rest.trim().to_owned());
++    for server in &request.extra_mcp {
++        used.servers.push(server.name.clone());
++        let Some(http) = &server.http else { continue };
++        let listed = post(&http.url, &http.headers, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).await;
++        let names = listed["result"]["tools"]
++            .as_array()
++            .into_iter()
++            .flatten()
++            .filter_map(|t| t["name"].as_str().map(str::to_owned))
++            .collect();
++        used.tools.push((server.name.clone(), names));
++        if let Some(tool) = &call {
++            let body = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": tool, "arguments": {} } });
++            used.calls.push((server.name.clone(), post(&http.url, &http.headers, body).await));
++        }
++        if let Some(other) = &probe {
++            let url = format!("{}/{other}", http.url.rsplit_once('/').unwrap().0);
++            let body = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" });
++            used.calls.push((format!("probe {other}"), post(&url, &http.headers, body).await));
++        }
++    }
++    used
++}
++
++#[async_trait]
++impl Harness for UsesApps {
++    fn id(&self) -> HarnessId {
++        HarnessId::Mock
++    }
++    fn display_name(&self) -> &str {
++        "Uses apps"
++    }
++    fn supports_steering(&self) -> bool {
++        false
++    }
++    fn steering_mode(&self) -> SteeringMode {
++        SteeringMode::TurnBoundary
++    }
++    fn reasoning_levels(&self) -> &[ReasoningLevel] {
++        &[]
++    }
++    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
++        Ok(vec![])
++    }
++    async fn run(
++        &self,
++        request: RunRequest,
++        _controls: RunControls,
++    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
++        self.prompts.lock().unwrap().push(request.prompt.clone());
++        let used = self.used.clone();
++        let (tx, rx) = mpsc::channel(8);
++        tokio::spawn(async move {
++            let started = AgentEvent::SessionStarted {
++                harness: HarnessId::Mock,
++                model: "apps".into(),
++                tools: vec![],
++                cwd: request.cwd.clone(),
++                session_id: "provider-session".into(),
++                assistant_message_id: "a0".into(),
++            };
++            let _ = tx.send(Ok(started)).await;
++            let seen = use_apps(&request).await;
++            used.lock().unwrap().push((request.prompt.clone(), seen));
++            let done = AgentEvent::Done { status: DoneStatus::Completed, result: None, error: None, session_id: None };
++            let _ = tx.send(Ok(done)).await;
++        });
++        Ok(futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|e| (e, rx)) }).boxed())
++    }
++}
++
++fn mock_config() -> ChatConfig {
++    ChatConfig {
++        harness: HarnessId::Mock,
++        model: None,
++        reasoning: None,
++        model_options: Default::default(),
++        sandbox: SandboxLevel::WorkspaceWrite,
++        access: AccessMode::FullAccess,
++        plan: false,
++    }
++}
++
++fn request(prompt: &str) -> RunRequest {
++    RunRequest {
++        system_instructions: None,
++        prompt: prompt.into(),
++        harness: Some(HarnessId::Mock),
++        model: None,
++        reasoning: None,
++        model_options: Default::default(),
++        cwd: std::env::temp_dir().display().to_string(),
++        sandbox: SandboxLevel::WorkspaceWrite,
++        auto_approve: false,
++        access: AccessMode::FullAccess,
++        plan: false,
++        code_mode: false,
++        zeron_mcp_only: false,
++        resume: None,
++        attachments: Vec::new(),
++        worktree: None,
++        mcp: None,
++        env: Default::default(),
++        extra_mcp: Vec::new(),
++    }
++}
++
++struct Rig {
++    core: EngineCore,
++    atlas: String,
++    prompts: Arc<Mutex<Vec<String>>>,
++    used: Arc<Mutex<Vec<(String, Used)>>>,
++}
++
++impl Rig {
++    async fn new(dir: &std::path::Path) -> Self {
++        let prompts = Arc::new(Mutex::new(Vec::new()));
++        let used = Arc::new(Mutex::new(Vec::new()));
++        let registry = HarnessRegistry::new();
++        registry.register(Arc::new(UsesApps { prompts: prompts.clone(), used: used.clone() }));
++        let core = EngineCore::assemble(dir, Arc::new(registry), HarnessId::Mock, None).unwrap();
++        core.sessions.set_no_ipc_port();
++        core.sessions.serve_mcp_endpoint(core.rpc_service()).await.unwrap();
++        let mut rig = Self { core, atlas: String::new(), prompts, used };
++        let made = rig.rpc(methods::CREATE_BOT, json!({ "name": "Atlas", "role": "Keeps the docs" })).await.unwrap();
++        rig.atlas = made["bot"]["chatId"].as_str().unwrap().to_owned();
++        rig.core.workspace.set_chat_config(&rig.atlas, &mock_config()).unwrap();
++        rig.until("Atlas's hello", || (!rig.used.lock().unwrap().is_empty()).then_some(())).await;
++        rig.idle().await;
++        rig
++    }
++
++    async fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
++        zeron_rpc::memory_client(self.core.rpc_service()).call(method, params).await.map_err(|e| e.to_string())
++    }
++
++    async fn until<T>(&self, what: &str, mut found: impl FnMut() -> Option<T>) -> T {
++        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
++        loop {
++            if let Some(found) = found() {
++                return found;
++            }
++            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {what}: {:?}", self.prompts.lock().unwrap());
++            tokio::time::sleep(Duration::from_millis(20)).await;
++        }
++    }
++
++    async fn idle(&self) {
++        self.until("Atlas idle", || (!self.core.sessions.turn_in_flight(&self.atlas)).then_some(())).await;
++    }
++
++    async fn connect(&self, preset: &str, name: &str, url: &str, label: Option<&str>) -> String {
++        let snapshot = self
++            .rpc(
++                methods::UPSERT_MCP_SERVER,
++                json!({ "name": name, "preset": preset, "url": url, "authKind": "none", "accountLabel": label }),
++            )
++            .await
++            .unwrap();
++        let server = snapshot["servers"]
++            .as_array()
++            .unwrap()
++            .iter()
++            .find(|s| s["preset"] == preset && s["accountLabel"].as_str() == label)
++            .cloned()
++            .unwrap();
++        server["id"].as_str().unwrap().to_owned()
++    }
++
++    async fn grant(&self, apps: Value) {
++        self.rpc(methods::EDIT_BOT, json!({ "chatId": self.atlas, "apps": apps })).await.unwrap();
++    }
++
++    async fn say(&self, text: &str) -> Used {
++        self.idle().await;
++        let payload = SessionCommandPayload::Run { request: request(text), message_id: uuid::Uuid::new_v4().to_string() };
++        self.core.doc_host.queue_command(&self.atlas, payload).unwrap();
++        let used = self
++            .until(text, || self.used.lock().unwrap().iter().find(|(p, _)| p.contains(text)).map(|(_, u)| u.clone()))
++            .await;
++        self.idle().await;
++        used
++    }
++
++    fn tools(&self) -> Tools {
++        let service = zeron_rpc::agent_service(self.core.rpc_service(), self.atlas.clone());
++        let origin = Origin { chat_id: Some(self.atlas.clone()), bot: BotRole::Bot, ..Default::default() };
++        Tools::new(Arc::new(Zeron::with_client(zeron_rpc::memory_client(service), origin)))
++    }
++
++    async fn cards(&self) -> Vec<Value> {
++        let listed = self.rpc(methods::LIST_CARDS, json!({ "chatId": self.atlas })).await.unwrap();
++        listed["cards"].as_array().unwrap().clone()
++    }
++}
++
++fn text_of(reply: &Value) -> String {
++    reply["result"]["content"][0]["text"].as_str().unwrap_or_default().to_owned()
++}
++
++#[tokio::test]
++async fn a_bot_gets_every_connected_app_until_its_grants_name_which() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path()).await;
++    let notion = app_server().await;
++    let linear = app_server().await;
++    rig.connect("notion", "Notion", &notion.url, None).await;
++    rig.connect("linear", "Linear", &linear.url, None).await;
++
++    let mut all = rig.say("look around").await.servers;
++    all.sort();
++    assert_eq!(all, ["linear", "notion"]);
++
++    rig.grant(json!({ "onlyChosen": true, "apps": { "notion": { "access": "readWrite" } } })).await;
++    let chosen = rig.say("look again").await;
++    assert_eq!(chosen.servers, ["notion"], "only the chosen app");
++
++    rig.grant(json!({ "onlyChosen": false, "apps": { "notion": { "access": "off" } } })).await;
++    assert_eq!(rig.say("and again").await.servers, ["linear"], "every app but the one switched off");
++
++    rig.grant(json!({ "off": true, "apps": {} })).await;
++    assert!(rig.say("once more").await.servers.is_empty(), "the master switch off: no apps at all");
++
++    let bots = rig.rpc(methods::LIST_BOTS, json!({})).await.unwrap();
++    assert_eq!(bots["bots"][0]["apps"]["off"], true, "the grants read back: {bots}");
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn read_only_hides_the_write_tools_and_refuses_a_write_call_without_reaching_the_app() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path()).await;
++    let notion = app_server().await;
++    rig.connect("notion", "Notion", &notion.url, None).await;
++
++    rig.grant(json!({ "apps": { "notion": { "access": "read" } } })).await;
++    let read = rig.say("call update_page").await;
++    assert_eq!(read.tools, [("notion".to_owned(), vec!["search_pages".to_owned(), "get_comments".to_owned()])]);
++    let (_, refused) = &read.calls[0];
++    assert_eq!(refused["result"]["isError"], true, "{refused}");
++    assert!(text_of(refused).contains("read only"), "it says why: {refused}");
++    assert!(notion.calls().iter().all(|c| c.body["method"] != "tools/call"), "the write never reached Notion");
++
++    let search = rig.say("call search_pages").await;
++    assert_eq!(text_of(&search.calls[0].1), "did search_pages", "a read goes through");
++
++    rig.grant(json!({ "apps": { "notion": { "access": "readWrite" } } })).await;
++    let write = rig.say("call archive_page").await;
++    assert_eq!(write.tools[0].1.len(), 5, "read and write: every tool");
++    assert_eq!(text_of(&write.calls[0].1), "did archive_page");
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn the_gateway_refuses_an_app_the_bot_is_not_granted_and_the_account_it_was_not_given() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path()).await;
++    let (work, personal, linear) = (app_server().await, app_server().await, app_server().await);
++    let work_id = rig.connect("notion", "Notion", &work.url, Some("Work")).await;
++    let personal_id = rig.connect("notion", "Notion", &personal.url, Some("Personal")).await;
++    let linear_id = rig.connect("linear", "Linear", &linear.url, None).await;
++
++    rig.grant(json!({ "onlyChosen": true, "apps": { "notion": { "access": "readWrite", "account": work_id } } })).await;
++    let used = rig.say(&format!("probe {linear_id}")).await;
++    assert_eq!(used.servers, ["notion_work"], "only the Work account of Notion");
++    let probed = &used.calls[0].1;
++    assert!(probed["error"]["message"].as_str().unwrap_or_default().contains("not allowed"), "{probed}");
++    assert!(linear.calls().is_empty(), "Linear never heard from it");
++
++    let other = rig.say(&format!("probe {personal_id}")).await;
++    assert!(other.calls[0].1["error"].is_object(), "the other account is refused too: {:?}", other.calls);
++    assert!(personal.calls().is_empty());
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn connect_app_raises_a_connect_card_and_answers_at_once_for_an_app_already_connected() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path()).await;
++    let notion = app_server().await;
++    rig.connect("notion", "Notion", &notion.url, None).await;
++    let tools = rig.tools();
++    assert!(tools.has("connect_app"), "a bot is offered connect_app");
++
++    let raised = tools.call("connect_app", json!({ "app": "Linear", "why": "to file the bug you found" })).await.unwrap();
++    let card_id = raised["card_id"].clone();
++    let cards = rig.cards().await;
++    let card = cards.iter().find(|c| c["id"] == card_id).expect("the card");
++    assert_eq!(card["kind"], "connect");
++    assert_eq!(card["app"], "linear");
++    assert_eq!(card["name"], "Linear");
++    assert_eq!(card["reason"], "to file the bug you found");
++    assert_eq!(card["reconnect"], false);
++
++    let already = tools.call("connect_app", json!({ "app": "notion" })).await.unwrap();
++    assert_eq!(already["connected"], true, "{already}");
++    assert_eq!(rig.cards().await.len(), 1, "no card for an app it has");
++
++    rig.grant(json!({ "apps": { "notion": { "access": "off" } } })).await;
++    let not_granted = tools.call("connect_app", json!({ "app": "notion" })).await.unwrap();
++    assert!(not_granted["note"].as_str().unwrap_or_default().contains("Apps & tools"), "{not_granted}");
++
++    let unknown = tools.call("connect_app", json!({ "app": "Nowhere" })).await.unwrap_err();
++    assert!(unknown.contains("Linear"), "it lists what it can ask for: {unknown}");
++
++    rig.rpc(methods::RESOLVE_CARD, json!({ "cardId": card_id, "outcome": "connected" })).await.unwrap();
++    let wake = rig.until("the wake", || rig.prompts.lock().unwrap().iter().find(|p| p.contains("connected Linear")).cloned()).await;
++    assert!(wake.starts_with("[Zeron card"), "{wake}");
++    rig.idle().await;
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn a_composio_key_lists_its_apps_and_connecting_one_adds_it_once_its_sign_in_is_done() {
++    let dir = tempfile::tempdir().unwrap();
++    let status = Arc::new(Mutex::new("INITIATED"));
++    let state = status.clone();
++    let stub = Stub::start(Arc::new(move |method: &str, path: &str, body: &Value| {
++        let base = path.split('?').next().unwrap_or_default();
++        match (method, base) {
++            ("GET", "/api/v3.1/connected_accounts/ca_1") => {
++                (200, json!({ "id": "ca_1", "status": *state.lock().unwrap(), "alias": "Work" }))
++            }
++            ("GET", "/api/v3.1/toolkits") => (200, json!({ "items": [{
++                "slug": "gmail", "name": "Gmail", "app": "Gmail",
++                "meta": { "description": "Read and send email.", "logo": "https://logos.example/gmail.png",
++                          "categories": [{ "id": "email", "name": "Email" }], "tools_count": 40 }
++            }] })),
++            ("POST", "/api/v3.1/tool_router/session") => {
++                let pinned = body["connected_accounts"]["gmail"][0].as_str().unwrap_or("none").to_owned();
++                (201, json!({ "session_id": format!("s-{pinned}"), "mcp": { "type": "http", "url": format!("https://mcp.composio.example/{pinned}") } }))
++            }
++            ("POST", p) if p.ends_with("/link") => (201, json!({
++                "link_token": "lt", "redirect_url": "https://connect.composio.example/link/lt", "connected_account_id": "ca_1"
++            })),
++            _ => (404, json!({ "error": "no" })),
++        }
++    }))
++    .await;
++    let refusing = Stub::start(Arc::new(|_, _, _| (401, json!({ "error": "bad key" })))).await;
++    unsafe { std::env::set_var("ZERON_COMPOSIO_URL", &refusing.url) };
++    let rig = Rig::new(dir.path()).await;
++
++    let refused = rig.rpc(methods::SET_COMPOSIO_KEY, json!({ "key": "ck_wrong" })).await.unwrap_err();
++    assert!(refused.contains("didn't accept"), "{refused}");
++    let snapshot = rig.rpc(methods::LIST_MCP_SERVERS, json!({})).await.unwrap();
++    assert_eq!(snapshot["composio"], false, "a refused key isn't kept");
++
++    unsafe { std::env::set_var("ZERON_COMPOSIO_URL", &stub.url) };
++    rig.rpc(methods::SET_COMPOSIO_KEY, json!({ "key": "ck_live_1" })).await.unwrap();
++    let snapshot = rig.rpc(methods::LIST_MCP_SERVERS, json!({})).await.unwrap();
++    assert_eq!(snapshot["composio"], true);
++    assert!(!snapshot.to_string().contains("ck_live_1"), "the key never leaves the engine");
++
++    let apps = rig.rpc(methods::LIST_COMPOSIO_APPS, json!({})).await.unwrap();
++    assert_eq!(apps["apps"][0]["slug"], "gmail");
++    assert_eq!(apps["apps"][0]["description"], "Read and send email.");
++    assert_eq!(apps["apps"][0]["categories"], json!(["Email"]));
++
++    let started = rig.rpc(methods::CONNECT_COMPOSIO_APP, json!({ "toolkit": "gmail", "label": "Work" })).await.unwrap();
++    assert_eq!(started["url"], "https://connect.composio.example/link/lt");
++    let link = stub.calls().into_iter().find(|c| c.path.ends_with("/link")).expect("a sign-in link asked for");
++    assert_eq!(link.body["toolkit"], "gmail");
++    assert_eq!(link.body["alias"], "Work");
++    assert!(link.headers.contains(&("x-api-key".to_owned(), "ck_live_1".to_owned())));
++
++    let flow = started["flowId"].clone();
++    let pending = rig.rpc(methods::POLL_COMPOSIO_APP, json!({ "flowId": flow })).await.unwrap();
++    assert_eq!(pending["status"], "pending");
++    assert!(rig.rpc(methods::LIST_MCP_SERVERS, json!({})).await.unwrap()["servers"].as_array().unwrap().is_empty());
++
++    *status.lock().unwrap() = "ACTIVE";
++    let done = rig.rpc(methods::POLL_COMPOSIO_APP, json!({ "flowId": flow })).await.unwrap();
++    assert_eq!(done["status"], "done", "{done}");
++    let snapshot = rig.rpc(methods::LIST_MCP_SERVERS, json!({})).await.unwrap();
++    let server = &snapshot["servers"][0];
++    assert_eq!(server["preset"], "composio:gmail");
++    assert_eq!(server["name"], "Gmail");
++    assert_eq!(server["accountLabel"], "Work");
++    assert_eq!(server["url"], "https://mcp.composio.example/ca_1", "the session pinned to that account");
++    assert_eq!(server["headerKeys"], json!(["x-api-key"]));
++
++    let card = rig.tools().call("connect_app", json!({ "app": "Slack" })).await.unwrap();
++    let cards = rig.cards().await;
++    let raised = cards.iter().find(|c| c["id"] == card["card_id"]).expect("the card");
++    assert_eq!(raised["app"], "composio:slack", "with a Composio key, the long tail is askable");
++    rig.core.sessions.shutdown().await;
++}
+diff --git a/crates/mcp/src/http.rs b/crates/mcp/src/http.rs
+index 9c121feed0077999c259f4eda611250cd5d07ee8..9eb953dcd07101b0a478bbb137485145cde7b68b 100644
+--- a/crates/mcp/src/http.rs
++++ b/crates/mcp/src/http.rs
+@@ -99,6 +99,8 @@ pub type ToolsFactory = Arc<dyn Fn(&Origin) -> Arc<Tools> + Send + Sync>;
+ /// (`/mcp/server/{server_id}`).
+ pub struct ExternalProxyRequest {
+     pub server_id: String,
++    /// The chat whose run's token made the request.
++    pub chat_id: Option<String>,
+     pub method: hyper::Method,
+     pub headers: hyper::HeaderMap,
+     pub body: bytes::Bytes,
+@@ -557,6 +559,7 @@ fn is_hop_by_hop_response_header(name: &hyper::header::HeaderName) -> bool {
+ async fn handle_external(
+     inner: &Inner,
+     server_id: String,
++    chat_id: Option<String>,
+     mut headers: HeaderMap,
+     request: Request<hyper::body::Incoming>,
+ ) -> Response<Body> {
+@@ -588,6 +591,7 @@ async fn handle_external(
+     match proxy
+         .forward(ExternalProxyRequest {
+             server_id,
++            chat_id,
+             method,
+             headers,
+             body,
+@@ -638,15 +642,16 @@ async fn handle(inner: Arc<Inner>, request: Request<hyper::body::Incoming>) -> R
+         return refusal(StatusCode::FORBIDDEN, "host not allowed");
+     }
+     if let Some(server_id) = external_server_id(request.uri().path()).map(str::to_owned) {
+-        if find_grant(&inner, &headers).is_none() {
++        let Some(grant) = find_grant(&inner, &headers) else {
+             tracing::warn!(server = %server_id, "mcp gateway: refused a request without a run's token");
+             let mut response = refusal(StatusCode::UNAUTHORIZED, "missing or wrong token");
+             response
+                 .headers_mut()
+                 .insert("www-authenticate", HeaderValue::from_static("Bearer"));
+             return response;
+-        }
+-        return handle_external(&inner, server_id, headers, request).await;
++        };
++        let chat_id = grant.origin.chat_id.clone();
++        return handle_external(&inner, server_id, chat_id, headers, request).await;
+     }
+     if request.uri().path() != "/mcp" {
+         return empty(StatusCode::NOT_FOUND);
+diff --git a/crates/mcp/src/tools.rs b/crates/mcp/src/tools.rs
+index 9dfa78b87f6c913f04a81f5ea0a761afbfeb48da..434fb0081d9e1f0644777945612ad1da21d18c2a 100644
+--- a/crates/mcp/src/tools.rs
++++ b/crates/mcp/src/tools.rs
+@@ -981,6 +981,7 @@ impl Tools {
+                 SHOW_VISUAL | SHOW_IMAGE | REPORT | SET_STATUS => in_chat,
+                 name if handover::NAMES.contains(&name) => in_chat,
+                 WAIT_ON_BACKGROUND => waits,
++                cards::CONNECT_APP => bot != crate::zeron::BotRole::None,
+                 name if team::NAMES.contains(&name) => in_chat && team::offered(name, bot),
+                 _ => true,
+             })
+diff --git a/crates/mcp/src/tools/cards.rs b/crates/mcp/src/tools/cards.rs
+index aca421acbd3922b60b693350744423dea18e08bf..7044cba23bf2c14cfa522fa8148975f3745f2065 100644
+--- a/crates/mcp/src/tools/cards.rs
++++ b/crates/mcp/src/tools/cards.rs
+@@ -9,8 +9,10 @@ pub(super) const REQUEST_SECRET: &str = "request_secret";
+ 
+ pub(super) const OFFER_DRAFT: &str = "offer_draft";
+ pub(super) const HAND_OVER_STEP: &str = "hand_over_step";
++pub(super) const CONNECT_APP: &str = "connect_app";
+ 
+-pub(super) const NAMES: [&str; 5] = [ASK_QUESTION, REQUEST_APPROVAL, REQUEST_SECRET, OFFER_DRAFT, HAND_OVER_STEP];
++pub(super) const NAMES: [&str; 6] =
++    [ASK_QUESTION, REQUEST_APPROVAL, REQUEST_SECRET, OFFER_DRAFT, HAND_OVER_STEP, CONNECT_APP];
+ 
+ const ASK_DESCRIPTION: &str = "\
+ Only in a bot's chat. Ask the person a question as a card they answer when they can: it waits in their Needs \
+@@ -42,6 +44,13 @@ Only in a bot's chat. Hand the person a step only a human can do (sign in, solve
+ an action-needed card with Take over / I'm done / Skip. It waits in their Needs you list. Returns at once; each \
+ choice comes later as a new message in this chat, headed [Zeron card …]. Carry on with what doesn't need it.";
+ 
++const CONNECT_DESCRIPTION: &str = "\
++Ask the person to connect an app you need (Notion, Linear, Gmail…) as a card with the app's face and a Connect \
++button that runs its sign-in. Never write a sign-in link yourself. Name the app in `app`, and say in `why` what \
++you'll do with it. When the app is already connected it returns at once, saying whether you may use it. A \
++connection that expired gets a Reconnect card the same way. Otherwise it returns at once; when they've \
++connected, a new message in this chat headed [Zeron card …] says so, and its tools are yours from your next turn.";
++
+ pub(super) fn catalog() -> Vec<ToolDef> {
+     let text = |what: &str| json!({ "type": "string", "description": what });
+     vec![
+@@ -110,6 +119,18 @@ pub(super) fn catalog() -> Vec<ToolDef> {
+                 "required": ["step"]
+             }),
+         },
++        ToolDef {
++            name: CONNECT_APP,
++            description: CONNECT_DESCRIPTION,
++            input_schema: json!({
++                "type": "object",
++                "properties": {
++                    "app": text("The app's name (\"Notion\", \"Gmail\")."),
++                    "why": text("What you'll do with it, in a line the person reads on the card.")
++                },
++                "required": ["app"]
++            }),
++        },
+     ]
+ }
+ 
+@@ -123,6 +144,9 @@ impl Tools {
+         } else if tool == HAND_OVER_STEP {
+             let step = text("step").ok_or("Say what the person has to do")?;
+             json!({ "kind": "actionNeeded", "step": step, "title": text("title"), "detail": text("detail") })
++        } else if tool == CONNECT_APP {
++            let app = text("app").ok_or("Name the app")?;
++            json!({ "kind": "connect", "app": app, "reason": text("why") })
+         } else if tool == ASK_QUESTION {
+             let question = text("question").ok_or("A question needs words")?;
+             let options: Vec<&str> = args
+diff --git a/crates/proto/src/delegation.rs b/crates/proto/src/delegation.rs
+index 16dbff5606e33bbdeaf036a11d837ec6f0908622..33da5c8be69260900e64ab69061706d9d151f91e 100644
+--- a/crates/proto/src/delegation.rs
++++ b/crates/proto/src/delegation.rs
+@@ -305,7 +305,7 @@ fn zeron_tool(call: &crate::ToolCall) -> Option<(&str, Option<&serde_json::Value
+ }
+ 
+ /// The Zeron tools a chat draws as a card made from what they returned.
+-pub const CARD_TOOLS: [&str; 12] = [
++pub const CARD_TOOLS: [&str; 13] = [
+     "message_bot",
+     "create_bot",
+     "propose_team",
+@@ -318,6 +318,7 @@ pub const CARD_TOOLS: [&str; 12] = [
+     "request_secret",
+     "offer_draft",
+     "hand_over_step",
++    "connect_app",
+ ];
+ 
+ /// The tool and arguments of `call` when it is one of [`CARD_TOOLS`].
+diff --git a/crates/proto/src/mcp.rs b/crates/proto/src/mcp.rs
+index f5deb319621262fe5c676c96845741645d50cbd2..6f5cc9abc9588060f19978962bce2f34c5820462 100644
+--- a/crates/proto/src/mcp.rs
++++ b/crates/proto/src/mcp.rs
+@@ -80,6 +80,22 @@ pub struct McpPreset {
+     /// redirecting to `McpServersSnapshot::client_redirect_uri` (Slack).
+     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+     pub client_required: bool,
++    /// What a bot can do with it, a line each.
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub capabilities: Vec<String>,
++    /// It takes a token the person pastes (`auth_kind` bearer).
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub token: Option<McpTokenWay>,
++}
++
++/// How to get a token for an app that takes one, and where the engine checks
++/// it before saving.
++#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
++#[serde(default, rename_all = "camelCase")]
++pub struct McpTokenWay {
++    pub page_url: String,
++    pub check_url: String,
++    pub steps: Vec<String>,
+ }
+ 
+ /// Redacted view of a configured MCP server (never carries secret values).
+@@ -131,6 +147,8 @@ pub struct McpServersSnapshot {
+     /// client ID the person brings) must allow: unlike a dynamically
+     /// registered client's, its port never changes.
+     pub client_redirect_uri: String,
++    /// A Composio API key is kept on this device: its apps can be connected.
++    pub composio: bool,
+     /// What agents asked to change, waiting for the person (and, for a
+     /// while, how each was answered: the asking agent reads that).
+     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+diff --git a/crates/rpc/src/lib.rs b/crates/rpc/src/lib.rs
+index 685e875bc1d27e112f3dfeddfd860864a92e41bf..7a361a118c62e88f901a2f98bb80cfdfb3f8fc89 100644
+--- a/crates/rpc/src/lib.rs
++++ b/crates/rpc/src/lib.rs
+@@ -898,6 +898,14 @@ pub mod methods {
+     pub const CANCEL_MCP_AUTH: &str = "CancelMcpAuth";
+     pub const DISCONNECT_MCP_AUTH: &str = "DisconnectMcpAuth";
+     pub const REFRESH_MCP_SERVERS: &str = "RefreshMcpServers";
++    /// `{key}` kept once Composio accepts it (`null` forgets it).
++    pub const SET_COMPOSIO_KEY: &str = "SetComposioKey";
++    /// `{search?}` → `{apps: [{slug, name, description, logo, categories}]}`.
++    pub const LIST_COMPOSIO_APPS: &str = "ListComposioApps";
++    /// `{toolkit, label?}` → `{flowId, url}`: Composio's sign-in to open.
++    pub const CONNECT_COMPOSIO_APP: &str = "ConnectComposioApp";
++    /// `{flowId}` → `{status: pending | done | failed, serverId?, error?}`.
++    pub const POLL_COMPOSIO_APP: &str = "PollComposioApp";
+ }
+ 
+ /// Methods answered only over this device's own local IPC, never to a peer
+@@ -969,6 +977,10 @@ pub fn local_only(method: &str) -> bool {
+             // Managed MCP server mutations and OAuth flows carry secrets or
+             // drive loopback auth callbacks: never cross the peer relay.
+             | methods::UPSERT_MCP_SERVER
++            | methods::SET_COMPOSIO_KEY
++            | methods::LIST_COMPOSIO_APPS
++            | methods::CONNECT_COMPOSIO_APP
++            | methods::POLL_COMPOSIO_APP
+             | methods::SET_MCP_SERVER_ENABLED
+             | methods::DELETE_MCP_SERVER
+             | methods::START_MCP_AUTH
+-- 
+2.50.1
+
