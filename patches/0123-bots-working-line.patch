@@ -1,0 +1,951 @@
+From 8e89ed59400b7df109ede1e29ff002e6c78c42e4 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Mon, 14 Dec 2026 15:52:23 +0000
+Subject: [PATCH] zgx: a bot's working line says what kind of step it is on,
+ always beside its face
+
+---
+ apps/zgx/src/chat.rs                     |  18 +++
+ apps/zgx/src/main.rs                     |   2 +
+ apps/zgx/src/sessions.rs                 |  24 +++-
+ apps/zgx/src/working_line_tests.rs       |  48 ++++++++
+ apps/zgx/ui/chat_fixture.luau            |  46 +++++++-
+ apps/zgx/ui/ds/activity.luau             |   2 +
+ apps/zgx/ui/ds/bot_chat.luau             |  59 +++++++---
+ apps/zgx/ui/ds/locale.luau               |   2 +-
+ apps/zgx/ui/ds/locale_en.luau            |  22 ++++
+ apps/zgx/ui/ds/transcript.luau           |  21 ++--
+ apps/zgx/ui/ds/working_line.luau         | 144 +++++++++++++++++++++++
+ apps/zgx/ui/locales/en.json              |  26 +++-
+ apps/zgx/ui/locales/zh-Hans.json         |  26 +++-
+ apps/zgx/ui/screens/chat/session.luau    |   2 +-
+ apps/zgx/ui/tests/bot_chat.test.luau     |  75 +++++++++---
+ apps/zgx/ui/tests/working_line.test.luau | 107 +++++++++++++++++
+ 16 files changed, 579 insertions(+), 45 deletions(-)
+ create mode 100644 apps/zgx/src/working_line_tests.rs
+ create mode 100644 apps/zgx/ui/ds/working_line.luau
+ create mode 100644 apps/zgx/ui/tests/working_line.test.luau
+
+diff --git a/apps/zgx/src/chat.rs b/apps/zgx/src/chat.rs
+index 644a12e7132ceb8b94fd5a8f396f510bbb753d63..bbae5cdf3b42a12c2d40f1bde44796d8c3db163d 100644
+--- a/apps/zgx/src/chat.rs
++++ b/apps/zgx/src/chat.rs
+@@ -7088,6 +7088,10 @@ pub(crate) fn tool_row(part: &Json, live: bool) -> Option<Value> {
+     if let Some(handed) = handed_value(part) {
+         fields.push(("handed", handed));
+     }
++    if let Some((service, name)) = named_call(&part["call"]) {
++        fields.extend(service.map(|s| ("service", Value::from(s))));
++        fields.push(("name", Value::from(name)));
++    }
+     push_step_times(&mut fields, part);
+     // Auto's reviewer on it: reviewing, approved, denied or timed-out, its
+     // risk and why (as the agent's reviewer said). A status this build
+@@ -7139,6 +7143,20 @@ pub(crate) fn tool_row(part: &Json, live: bool) -> Option<Value> {
+     Some(Value::record(fields))
+ }
+ 
++fn named_call(call: &Json) -> Option<(Option<&str>, &str)> {
++    match call["kind"].as_str()? {
++        "mcp" => Some((call["server"].as_str(), call["tool"].as_str()?)),
++        "unknown" => {
++            let name = call["name"].as_str()?;
++            Some(match name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) {
++                Some((server, tool)) => (Some(server), tool),
++                None => (None, name),
++            })
++        }
++        _ => None,
++    }
++}
++
+ fn with_input_preview(head: String, call: &Json) -> String {
+     zeron_proto::input_preview(&call["input"])
+         .into_iter()
+diff --git a/apps/zgx/src/main.rs b/apps/zgx/src/main.rs
+index b249571869b39f09537156442a753b787d8a5bde..6a34f79a71e425593c237d57157885468416b877 100644
+--- a/apps/zgx/src/main.rs
++++ b/apps/zgx/src/main.rs
+@@ -87,6 +87,8 @@ mod shell_tests;
+ #[cfg(test)]
+ mod label_fade_tests;
+ #[cfg(test)]
++mod working_line_tests;
++#[cfg(test)]
+ mod waiting_toast_tests;
+ #[cfg(test)]
+ mod split_tests;
+diff --git a/apps/zgx/src/sessions.rs b/apps/zgx/src/sessions.rs
+index 6f5017c3e752f0eac994c500a09e15fba464d1bd..4590cef51daa2dfd5c5dae5491b2c32b4da061f7 100644
+--- a/apps/zgx/src/sessions.rs
++++ b/apps/zgx/src/sessions.rs
+@@ -2032,10 +2032,13 @@ fn step_value(step: &zeron_proto::SessionStep, since: i64) -> Value {
+             ("kind", Value::from("thought")),
+             ("verb", Value::from("Thought process")),
+             ("live", Value::Bool(true)),
++            ("started_at_ms", Value::from(step.started_at.timestamp_millis() as f64)),
+         ]),
+-        zeron_proto::StepDoing::Tool { call } => {
+-            crate::chat::tool_row(&json!({ "kind": "tool", "id": "step", "call": call }), true).unwrap_or(Value::Nil)
+-        }
++        zeron_proto::StepDoing::Tool { call } => crate::chat::tool_row(
++            &json!({ "kind": "tool", "id": "step", "call": call, "startedAt": step.started_at.timestamp_millis() }),
++            true,
++        )
++        .unwrap_or(Value::Nil),
+     };
+     Value::record([("tool", tool), ("since", Value::from(since as f64))])
+ }
+@@ -2638,12 +2641,27 @@ mod tests {
+         assert_eq!(tool.field("kind").map(crate::auth::text).as_deref(), Some("exec"));
+         assert_eq!(tool.field("target").map(crate::auth::text).as_deref(), Some("npm test"));
+         assert_eq!(tool.field("tests"), Some(&zgx_script::Value::Bool(true)));
++        let ms = |at: &str| chrono::DateTime::parse_from_rfc3339(at).unwrap().timestamp_millis() as f64;
++        assert_eq!(tool.field("started_at_ms").and_then(|n| n.as_f64()), Some(ms("2099-01-01T00:00:30Z")));
+ 
+         s.heard(super::Slot::Live, live(serde_json::json!({ "startedAt": "2099-01-01T00:00:31Z", "doing": { "kind": "thinking" } })));
+         let v = s.value();
+         let tool = chat(&v, "p").field("step").unwrap().field("tool").unwrap().clone();
+         assert_eq!(tool.field("kind").map(crate::auth::text).as_deref(), Some("thought"));
+         assert_eq!(tool.field("live"), Some(&zgx_script::Value::Bool(true)));
++        assert_eq!(tool.field("started_at_ms").and_then(|n| n.as_f64()), Some(ms("2099-01-01T00:00:31Z")));
++
++        for (call, service, name) in [
++            (serde_json::json!({ "kind": "mcp", "server": "github", "tool": "search_issues" }), Some("github"), "search_issues"),
++            (serde_json::json!({ "kind": "unknown", "name": "mcp__linear__create_issue" }), Some("linear"), "create_issue"),
++            (serde_json::json!({ "kind": "unknown", "name": "AskUserQuestion" }), None, "AskUserQuestion"),
++        ] {
++            s.heard(super::Slot::Live, live(serde_json::json!({ "startedAt": "2099-01-01T00:00:32Z", "doing": { "kind": "tool", "call": call } })));
++            let v = s.value();
++            let tool = chat(&v, "p").field("step").unwrap().field("tool").unwrap().clone();
++            assert_eq!(tool.field("service").map(crate::auth::text).as_deref(), service, "{call}");
++            assert_eq!(tool.field("name").map(crate::auth::text).as_deref(), Some(name), "{call}");
++        }
+ 
+         s.heard(
+             super::Slot::Live,
+diff --git a/apps/zgx/src/working_line_tests.rs b/apps/zgx/src/working_line_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..768912495653adbbca93f4e183b2ec3bd5ea5551
+--- /dev/null
++++ b/apps/zgx/src/working_line_tests.rs
+@@ -0,0 +1,48 @@
++use zgx_script::{ScriptHost, testing::TestApp};
++
++fn bot_turn() -> TestApp {
++    let ui = std::env::var_os("ZERON_ZGX_TEST_UI")
++        .map(std::path::PathBuf::from)
++        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui"));
++    let path = ui.join("chat_fixture.luau");
++    let app = TestApp::new(|runtime| ScriptHost::new(runtime, path));
++    app.ui.scene.borrow_mut().resize(1200., 900.);
++    app.frames(30);
++    assert!(app.host.run_command("bot_turn"));
++    app.frames(60);
++    app
++}
++
++#[test]
++fn the_working_line_s_shimmer_sweeps_across_its_words() {
++    let mut app = bot_turn();
++    let words = app.bounds(".bot-working-step");
++    let mut xs = Vec::new();
++    for _ in 0..40 {
++        app.frames(2);
++        xs.push(app.bounds(".bot-working-shimmer").x - words.x);
++    }
++    let (low, high) = xs.iter().fold((f32::MAX, f32::MIN), |(l, h), &x| (l.min(x), h.max(x)));
++    assert!(high - low > words.width / 2., "the band moves across the words: {xs:?}");
++    let forward = xs.windows(2).filter(|w| w[1] > w[0]).count();
++    assert!(forward >= xs.len() / 2, "it sweeps one way, wrapping: {xs:?}");
++}
++
++#[test]
++fn a_new_phrase_fades_in() {
++    let mut app = bot_turn();
++    app.frames(60);
++    assert!(app.host.run_command("bot_step_read"));
++    let mut seen = Vec::new();
++    for _ in 0..30 {
++        app.frame();
++        if app.shown(".bot-working-step") {
++            let step = app.find(".bot-working-step").expect("the line");
++            let scene = app.ui.scene.borrow();
++            let alpha = std::iter::once(step).chain(scene.ancestors(step)).map(|n| scene.effects(n).opacity).product::<f32>();
++            seen.push(alpha);
++        }
++    }
++    assert!(seen.iter().any(|&a| a > 0.05 && a < 0.95), "it passes through partial opacity: {seen:?}");
++    assert!(seen.last().is_some_and(|&a| a > 0.99), "and ends fully shown: {seen:?}");
++}
+diff --git a/apps/zgx/ui/chat_fixture.luau b/apps/zgx/ui/chat_fixture.luau
+index 66a544f53cc8b8de81a821b6a00dd9cdb4f909d7..b21dc77b518dfa248db9ae19d28620c85c8400fd 100644
+--- a/apps/zgx/ui/chat_fixture.luau
++++ b/apps/zgx/ui/chat_fixture.luau
+@@ -2970,6 +2970,11 @@ local function publish_row(id: string, status: string?, step: any)
+ 	now.chats = chats
+ 	sessions.now:set(now)
+ end
++local function live_step(tool: any, seconds_ago: number): any
++	local t = table.clone(tool)
++	t.started_at_ms = ui.now() - seconds_ago * 1000
++	return { tool = t, since = os.time() - seconds_ago }
++end
+ local function bot_turn(bot: boolean)
+ 	if bot then
+ 		local bots = require("@account/bots") :: any
+@@ -2979,7 +2984,7 @@ local function bot_turn(bot: boolean)
+ 		})
+ 	end
+ 	publish("s1", { running = true })
+-	publish_row("s1", "working", { tool = TEST_RUN, since = os.time() - 42 })
++	publish_row("s1", "working", live_step(TEST_RUN, 42))
+ 	local now = ui.now() / 1000
+ 	local thought = { id = "bc-r", kind = "thought", verb = "Thought for 2s", call = "Saving happens after the read.", prose = true, started_at_ms = 1, ended_at_ms = 2 }
+ 	local edit = { id = "bc-x1", kind = "edit", verb = "Edited", target = "refresh.ts", added = 12, removed = 4, started_at_ms = 1, ended_at_ms = 2 }
+@@ -3018,7 +3023,7 @@ ui.command {
+ 		local bots = require("@account/bots") :: any
+ 		bots.now:set({ { chatId = "s1", name = "Atlas", role = "", createdAt = 1, color = "violet" } })
+ 		publish("s1", { running = true })
+-		publish_row("s1", "working", { tool = TEST_RUN, since = os.time() })
++		publish_row("s1", "working", live_step(TEST_RUN, 0))
+ 		store.messages:set({
+ 			{ id = "bs-q", role = "user", text = "Is logout broken too?", copy = "Is logout broken too?", sent = os.time() },
+ 			{ id = "bs-a", role = "assistant", model = "Opus", streaming = true, started = ui.now() / 1000, text = "" },
+@@ -3067,7 +3072,42 @@ ui.command {
+ 	id = "bot_step_read",
+ 	title = "The bot's session moves on to reading a file",
+ 	run = function()
+-		publish_row("s1", "working", { tool = { id = "bc-x3", kind = "read", verb = "Read", target = "session.ts", started_at_ms = 3 }, since = os.time() })
++		publish_row("s1", "working", live_step({ id = "bc-x3", kind = "read", verb = "Read", target = "session.ts" }, 0))
++	end,
++}
++ui.command {
++	id = "bot_step_long_build",
++	title = "The bot's session has run one build for a minute",
++	run = function()
++		publish_row("s1", "working", live_step({ id = "bc-x4", kind = "exec", verb = "Ran", target = "cargo build --release" }, 61))
++	end,
++}
++ui.command {
++	id = "bot_step_asks_lint",
++	title = "The bot's session messages Lint",
++	run = function()
++		local n = store.messages:len()
++		local blocks = table.clone(store.messages:peek()[n].blocks or {})
++		table.insert(blocks, { id = "b:bc-m", kind = "bots", bots = { { dir = "to", name = "Lint", chat = "lint1", n = 1 } } })
++		store.messages:set_key({ n, "blocks" }, blocks)
++		publish_row("s1", "working", live_step({ id = "bc-m", kind = "exec", verb = "Used", target = "zeron.message_bot", service = "zeron", name = "message_bot" }, 0))
++	end,
++}
++ui.command {
++	id = "bot_needs_you",
++	title = "The bot's session waits on the person",
++	run = function()
++		publish_row("s1", "input", nil)
++	end,
++}
++ui.command {
++	id = "bot_reply_typing",
++	title = "Atlas writes its reply's words",
++	run = function()
++		local n = store.messages:len()
++		store.messages:set_key({ n, "text" }, "Checking logout now.")
++		store.messages:set_key({ n, "blocks" }, { { id = "bs-t1", kind = "text", text = "Checking logout now." } })
++		publish_row("s1", "working", nil)
+ 	end,
+ }
+ ui.command {
+diff --git a/apps/zgx/ui/ds/activity.luau b/apps/zgx/ui/ds/activity.luau
+index c67224b42bc507e8a9be86878d41381318766907..dde2dfa299a70accf400bcff239b953276af9890 100644
+--- a/apps/zgx/ui/ds/activity.luau
++++ b/apps/zgx/ui/ds/activity.luau
+@@ -74,6 +74,8 @@ export type Tool = {
+ 	-- engine keeps them: copies on the chat's host, which the row opens to
+ 	-- (Zeron's chip previews, crates/ui tool_images.rs).
+ 	pictures: { { path: string, name: string? } }?,
++	service: string?,
++	name: string?,
+ 	started_at_ms: number?,
+ 	ended_at_ms: number?,
+ }
+diff --git a/apps/zgx/ui/ds/bot_chat.luau b/apps/zgx/ui/ds/bot_chat.luau
+index b438ed5b8428b2f08f842f7f7a36c4216ab9100c..5158690cb415b8efbfbbcfa2396b239b895952ec 100644
+--- a/apps/zgx/ui/ds/bot_chat.luau
++++ b/apps/zgx/ui/ds/bot_chat.luau
+@@ -3,6 +3,8 @@ local Character = require("@self/character")
+ local CharacterView = require("@self/character_view")
+ local Icon = require("@self/icon")
+ local Mark = require("@self/mark")
++local Motion = require("@self/motion")
++local WorkingLine = require("@self/working_line")
+ local locale = require("@self/locale")
+ 
+ export type Bot = { name: string, look: Character.Look }
+@@ -76,15 +78,16 @@ local function face(look: () -> Character.Look, seed: string, size: number, stat
+ 	}
+ end
+ 
+-local FACE, BAND, SWEEP = 42, 48, 1.6
++local FACE, BAND, SWEEP, TICK_MS, SHIMMER_MS = 42, 48, 1.6, 100, 33
+ 
+ local function shimmer(text: () -> string): Node
+ 	local words = ui.ref()
+ 	local at = ui.use_state(0)
+-	local began = ui.now()
+-	ui.every(33, function()
++	local swept = 0
++	ui.every(SHIMMER_MS, function()
++		swept = (swept + SHIMMER_MS / 1000) % SWEEP
+ 		local w = words.width or 0
+-		local u = ((ui.now() - began) / 1000 % SWEEP) / SWEEP
++		local u = swept / SWEEP
+ 		at:set(-BAND + u * (w + 2 * BAND))
+ 	end)
+ 	local style = { text, literal = true, truncate = true, min_w = 0, text_size = "$font.size.md" }
+@@ -97,13 +100,19 @@ local function shimmer(text: () -> string): Node
+ 	lit.left = function(): number
+ 		return -at:get()
+ 	end
++	lit.w = function(): number
++		return words.width or 0
++	end
+ 	lit.color = "$text.primary"
+ 	return ui.div {
+ 		class = "bot-working-step",
+ 		relative = true,
+ 		min_w = 0,
+ 		ui.text(base),
+-		ui.div {
++		ui.show(function(): boolean
++			return not Motion.reduced()
++		end, ui.div {
++			class = "bot-working-shimmer",
+ 			absolute = true,
+ 			top = 0,
+ 			bottom = 0,
+@@ -114,14 +123,35 @@ local function shimmer(text: () -> string): Node
+ 			overflow = "hidden",
+ 			aria_hidden = true,
+ 			ui.text(lit),
+-		},
++		}),
+ 	}
+ end
+ 
+-export type WorkingFaceProps = { bot: () -> Bot?, seed: string, step: () -> string, busy: () -> boolean }
++export type WorkingFaceProps = { bot: () -> Bot?, seed: string, doing: () -> WorkingLine.Doing, busy: () -> boolean }
+ 
+ M.WorkingFace = ui.component(function(props: WorkingFaceProps): Node
+-	local hovered = ui.use_state(false)
++	local clock = ui.use_state(ui.now() / 1000)
++	local ticks = ui.use_state(0)
++	ui.every(TICK_MS, function()
++		clock:set(ui.now() / 1000)
++		ticks:set(ticks:peek() + 1)
++	end)
++	local seed = Character.seed_of(props.seed)
++	local seen = { key = "", at = 0 }
++	local shown: WorkingLine.Shown? = nil
++	local function current(): WorkingLine.Shown
++		local now = clock:get()
++		local timer_now = ticks:get() * TICK_MS / 1000
++		local d = props.doing()
++		local key = `{d.kind}:{d.name or ""}:{d.since or ""}`
++		if key ~= seen.key then
++			seen = { key = key, at = now }
++		end
++		local since = d.since or seen.at
++		local next = WorkingLine.hold(shown, WorkingLine.phrase(d, since, now, seed), since, timer_now)
++		shown = next
++		return next
++	end
+ 	return ui.row {
+ 		class = "bot-working-face",
+ 		h = FACE,
+@@ -137,9 +167,6 @@ M.WorkingFace = ui.component(function(props: WorkingFaceProps): Node
+ 		ui.div {
+ 			class = "bot-face",
+ 			ml = ui.raw(-(FACE - 28) / 2, "the face's body, not its box, lines up with the bubbles"),
+-			on_hover = function(inside: boolean)
+-				hovered:set(inside)
+-			end,
+ 			CharacterView.Working {
+ 				look = function(): Character.Look
+ 					local b = props.bot()
+@@ -150,9 +177,13 @@ M.WorkingFace = ui.component(function(props: WorkingFaceProps): Node
+ 				seed = Character.seed_of(props.seed),
+ 			},
+ 		},
+-		ui.show(hovered, function(): Node
+-			return shimmer(props.step)
+-		end),
++		ui.presence(function(): string
++			return current().phrase
++		end, function(phrase: string): Node
++			return shimmer(function(): string
++				return WorkingLine.line(phrase, current().since, clock:get())
++			end)
++		end, { min_w = 0, enter = { opacity = { 0, 1 }, duration = 140 }, exit = { opacity = 0, duration = 100 }, mode = "wait" }),
+ 	}
+ end)
+ 
+diff --git a/apps/zgx/ui/ds/locale.luau b/apps/zgx/ui/ds/locale.luau
+index 6588e92032959645349dbc3e94de07230086c41f..b37bdc39693024e9bbfed70ce4d69db943bcd892 100644
+--- a/apps/zgx/ui/ds/locale.luau
++++ b/apps/zgx/ui/ds/locale.luau
+@@ -158,7 +158,7 @@ local function format(msg: string, args: { [string]: any }, count: number?): str
+ end
+ local function english_of(key: string, args: { [string]: any }?): string
+ 	if not english then
+-		local ok, words = pcall(require, "@self/locale_en")
++		local ok, words = pcall(require, "./locale_en")
+ 		english = if ok then words else {}
+ 	end
+ 	local msg = (english :: { [string]: string })[key]
+diff --git a/apps/zgx/ui/ds/locale_en.luau b/apps/zgx/ui/ds/locale_en.luau
+index d15ff7c67a9921091891217e5a3025f078681c85..6c162dc161fc9660e79c7eafe3f02dd0a281b193 100644
+--- a/apps/zgx/ui/ds/locale_en.luau
++++ b/apps/zgx/ui/ds/locale_en.luau
+@@ -634,6 +634,28 @@ return {
+ 	["ds.bot_chat.tests_of"] = "{passed} of {total}",
+ 	["ds.bot_chat.tests_failed_of"] = "{failed} of {total} failed",
+ 	["ds.bot_chat.more_files"] = "{n} more files",
++	["ds.bot_chat.line.thinking"] = "Thinking…",
++	["ds.bot_chat.line.mulling"] = "Mulling it over…",
++	["ds.bot_chat.line.working_out"] = "Working it out…",
++	["ds.bot_chat.line.piecing"] = "Piecing it together…",
++	["ds.bot_chat.line.typing"] = "Typing…",
++	["ds.bot_chat.line.web_search"] = "Searching the web…",
++	["ds.bot_chat.line.web_page"] = "Reading a web page…",
++	["ds.bot_chat.line.reading"] = "Reading files…",
++	["ds.bot_chat.line.looking"] = "Looking through files…",
++	["ds.bot_chat.line.editing"] = "Editing files…",
++	["ds.bot_chat.line.running"] = "Running a command…",
++	["ds.bot_chat.line.testing"] = "Running the tests…",
++	["ds.bot_chat.line.planning"] = "Planning next steps…",
++	["ds.bot_chat.line.handing_off"] = "Handing off work…",
++	["ds.bot_chat.line.asking"] = "Asking {bot}…",
++	["ds.bot_chat.line.asking_bot"] = "Asking another bot…",
++	["ds.bot_chat.line.using"] = "Using {service}…",
++	["ds.bot_chat.line.service"] = "Using a connected app…",
++	["ds.bot_chat.line.needs_you"] = "Needs you…",
++	["ds.bot_chat.line.setting_up"] = "Setting up the machine…",
++	["ds.bot_chat.line.other"] = "Working on it…",
++	["ds.bot_chat.line.elapsed"] = "{phrase} · {time}",
+ 	["ds.handover.open_file"] = "Open {name}",
+ 	["ds.handover.page"] = "Page: {title}",
+ 	["ds.handover.bytes"] = "{n} B",
+diff --git a/apps/zgx/ui/ds/transcript.luau b/apps/zgx/ui/ds/transcript.luau
+index 51b4077e7eb1b2d8512c96a9289be50abbdba5dc..87295eb0b62c8942f563b8b878f4005c1fe719ba 100644
+--- a/apps/zgx/ui/ds/transcript.luau
++++ b/apps/zgx/ui/ds/transcript.luau
+@@ -54,6 +54,7 @@ local Activity = require("@self/activity")
+ local Delegation = require("@self/delegation")
+ local WorkerCards = require("@self/worker_cards")
+ local BotChat = require("@self/bot_chat")
++local WorkingLine = require("@self/working_line")
+ local tree_line = require("@self/tree_line")
+ local status = require("@self/status")
+ local Working = require("@self/working")
+@@ -283,7 +284,7 @@ export type Props = {
+ 	on_open_subagent: ((sub: { ref: string, title: string?, status: string? }) -> ())?,
+ }
+ export type Anchor = { id: string, dy: number }
+-export type BotStep = { tool: Tool, since: number }
++export type BotStep = WorkingLine.Step
+ export type TranscriptFind = {
+ 	query: () -> string,
+ 	current: () -> { key: string, block: number, k: number, row: number }?,
+@@ -924,19 +925,25 @@ local function seed_of(id: string): number
+ 	return n
+ end
+ 
+-local function working_face(bot: () -> BotChat.Bot?, seed: string, bot_step: (() -> BotStep?)?): Node
++local function working_face(bot: () -> BotChat.Bot?, seed: string, bot_step: (() -> BotStep?)?, reply: (() -> Message)?): Node
+ 	local function step(): BotStep?
+ 		return if bot_step then bot_step() else nil
+ 	end
+ 	return BotChat.WorkingFace {
+ 		bot = bot,
+ 		seed = seed,
+-		step = function(): string
+-			local s = step()
+-			return BotChat.step_of(if s then { s.tool } else nil)
++		doing = function(): WorkingLine.Doing
++			local m = if reply then reply() else nil
++			local blocks = if m then m.blocks or {} else {}
++			local last = blocks[#blocks]
++			local typing = last ~= nil and last.kind == "text" and (last.text or "") ~= ""
++			local bots = if last and last.kind == "bots" then last.bots else nil
++			local asked = if bots and #bots > 0 then bots[#bots].name else nil
++			return WorkingLine.doing_of(step(), typing, asked)
+ 		end,
+ 		busy = function(): boolean
+-			return step() ~= nil
++			local s = step()
++			return s ~= nil and s.tool ~= nil
+ 		end,
+ 	}
+ end
+@@ -1867,7 +1874,7 @@ local function reply(
+ 				return ui.column {
+ 					mt = if bot then 0 else ui.raw(8, "the block gap less the indicator's own line spacing"),
+ 					if bot
+-						then working_face(bot, m.id, view and view.bot_step)
++						then working_face(bot, m.id, view and view.bot_step, now)
+ 						else Working { since = since, seed = seed_of(m.id) },
+ 				}
+ 			end, { exit = { opacity = 0, duration = 160 } }),
+diff --git a/apps/zgx/ui/ds/working_line.luau b/apps/zgx/ui/ds/working_line.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..66e618175ee86cd3c8c4bbb4c0d4a3d04a47cf21
+--- /dev/null
++++ b/apps/zgx/ui/ds/working_line.luau
+@@ -0,0 +1,144 @@
++local locale = require("./locale")
++
++export type Tool = {
++	kind: string,
++	verb: string,
++	name: string?,
++	service: string?,
++	started_at_ms: number?,
++	tests: boolean?,
++	handed: any?,
++}
++
++local M = {}
++
++export type Step = { tool: Tool?, needs_you: boolean? }
++export type DoingKind =
++	"thinking"
++	| "typing"
++	| "web_search"
++	| "web_page"
++	| "reading"
++	| "looking"
++	| "editing"
++	| "running"
++	| "testing"
++	| "planning"
++	| "handing_off"
++	| "asking_bot"
++	| "service"
++	| "needs_you"
++	| "setting_up"
++	| "other"
++export type Doing = { kind: DoingKind, name: string?, since: number? }
++export type Shown = { phrase: string, since: number, at: number }
++
++local OWNER_TOOLS = {
++	ask_question = true,
++	request_approval = true,
++	request_secret = true,
++	offer_draft = true,
++	hand_over_step = true,
++	AskUserQuestion = true,
++	ExitPlanMode = true,
++}
++local HANDOFF_TOOLS = { create_chat = true, create_chats = true, send_message = true, send_messages = true }
++local KIND_DOING: { [string]: DoingKind } = {
++	read = "reading",
++	search = "looking",
++	glob = "looking",
++	edit = "editing",
++	write = "editing",
++	exec = "running",
++	todo = "planning",
++	cloud = "setting_up",
++	git = "setting_up",
++}
++
++function M.doing_of(step: Step?, typing: boolean, bot_asked: string?): Doing
++	if step and step.needs_you then
++		return { kind = "needs_you" }
++	end
++	local t = if step then step.tool else nil
++	if t == nil then
++		return { kind = if typing then "typing" else "thinking" }
++	end
++	local since = if t.started_at_ms then t.started_at_ms / 1000 else nil
++	local function d(kind: DoingKind, name: string?): Doing
++		return { kind = kind, name = name, since = since }
++	end
++	local name = t.name
++	if name and OWNER_TOOLS[name] then
++		return d("needs_you")
++	elseif name == "message_bot" then
++		return d("asking_bot", bot_asked)
++	elseif t.kind == "agent" or t.handed or (name and HANDOFF_TOOLS[name] and (t.service or "zeron") == "zeron") then
++		return d("handing_off")
++	elseif t.service and t.service ~= "zeron" then
++		return d("service", t.service)
++	elseif name then
++		return d("other")
++	elseif t.kind == "thought" then
++		return d("thinking")
++	elseif t.tests then
++		return d("testing")
++	elseif t.kind == "web" then
++		return d(if t.verb == "Searched the web" then "web_search" else "web_page")
++	end
++	return d(KIND_DOING[t.kind] or "other")
++end
++
++local THINKING = { "ds.bot_chat.line.thinking", "ds.bot_chat.line.mulling", "ds.bot_chat.line.working_out", "ds.bot_chat.line.piecing" }
++local THINK_TURN, HOLD, LONG, MAX = 8, 0.8, 60, 60
++
++local function service_name(id: string): string
++	local words = string.gsub(id, "[_%-]+", " ")
++	return string.upper(string.sub(words, 1, 1)) .. string.sub(words, 2)
++end
++
++function M.phrase(d: Doing, since: number, now: number, seed: number): string
++	if d.kind == "thinking" then
++		local turn = math.floor(math.max(0, now - since) / THINK_TURN)
++		return locale.s(THINKING[(seed + turn) % #THINKING + 1])
++	elseif d.kind == "asking_bot" and d.name then
++		return locale.s("ds.bot_chat.line.asking", { bot = d.name })
++	elseif d.kind == "service" and d.name then
++		return locale.s("ds.bot_chat.line.using", { service = service_name(d.name) })
++	end
++	return locale.s(`ds.bot_chat.line.{d.kind}`)
++end
++
++local function chars(s: string): number
++	return utf8.len(s) or #s
++end
++
++local function capped(phrase: string): string
++	if chars(phrase) <= MAX then
++		return phrase
++	end
++	local cut = string.sub(phrase, 1, (utf8.offset(phrase, MAX) :: number) - 1)
++	return (string.gsub(cut, "[%s…]+$", "")) .. "…"
++end
++
++function M.line(phrase: string, since: number, now: number): string
++	local took = math.max(0, now - since)
++	if took < LONG then
++		return capped(phrase)
++	end
++	local m = math.floor(took / 60)
++	local time = if m < 60 then locale.s("time.short.minutes", { n = m }) else locale.s("time.short.hours", { n = m // 60 })
++	return locale.s("ds.bot_chat.line.elapsed", { phrase = capped(phrase), time = time })
++end
++
++function M.hold(shown: Shown?, phrase: string, since: number, now: number): Shown
++	if shown == nil then
++		return { phrase = phrase, since = since, at = now }
++	elseif phrase == shown.phrase then
++		return if since == shown.since then shown else { phrase = phrase, since = since, at = shown.at }
++	elseif now - shown.at < HOLD then
++		return shown
++	end
++	return { phrase = phrase, since = since, at = now }
++end
++
++return M
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 99391c88b786631314d8dacfbca67faf1cc37a0b..ddaa0a95cde34cb3802ed4d377503b920e3bae1d 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -849,7 +849,31 @@
+       "tests_failed": "Tests failed",
+       "tests_of": "{passed} of {total}",
+       "tests_failed_of": "{failed} of {total} failed",
+-      "more_files": "{n} more files"
++      "more_files": "{n} more files",
++      "line": {
++        "thinking": "Thinking…",
++        "mulling": "Mulling it over…",
++        "working_out": "Working it out…",
++        "piecing": "Piecing it together…",
++        "typing": "Typing…",
++        "web_search": "Searching the web…",
++        "web_page": "Reading a web page…",
++        "reading": "Reading files…",
++        "looking": "Looking through files…",
++        "editing": "Editing files…",
++        "running": "Running a command…",
++        "testing": "Running the tests…",
++        "planning": "Planning next steps…",
++        "handing_off": "Handing off work…",
++        "asking": "Asking {bot}…",
++        "asking_bot": "Asking another bot…",
++        "using": "Using {service}…",
++        "service": "Using a connected app…",
++        "needs_you": "Needs you…",
++        "setting_up": "Setting up the machine…",
++        "other": "Working on it…",
++        "elapsed": "{phrase} · {time}"
++      }
+     },
+     "reply": {
+       "reply": "Reply",
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index cb75ecb587a72210af0ce74099e879c517bbdf36..ff5c1c0bb9449fa026a6dae3b2720900665aa2fd 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -849,7 +849,31 @@
+       "tests_failed": "测试失败",
+       "tests_of": "{passed} / {total}",
+       "tests_failed_of": "{total} 个中 {failed} 个失败",
+-      "more_files": "另外 {n} 个文件"
++      "more_files": "另外 {n} 个文件",
++      "line": {
++        "thinking": "思考中…",
++        "mulling": "反复琢磨中…",
++        "working_out": "正在理清思路…",
++        "piecing": "正在拼凑线索…",
++        "typing": "正在输入…",
++        "web_search": "正在搜索网络…",
++        "web_page": "正在阅读网页…",
++        "reading": "正在读取文件…",
++        "looking": "正在查找文件…",
++        "editing": "正在编辑文件…",
++        "running": "正在运行命令…",
++        "testing": "正在运行测试…",
++        "planning": "正在规划下一步…",
++        "handing_off": "正在交接工作…",
++        "asking": "正在询问 {bot}…",
++        "asking_bot": "正在询问另一个机器人…",
++        "using": "正在使用 {service}…",
++        "service": "正在使用已连接的应用…",
++        "needs_you": "需要你…",
++        "setting_up": "正在准备机器…",
++        "other": "正在处理…",
++        "elapsed": "{phrase} · {time}"
++      }
+     },
+     "reply": {
+       "reply": "回复",
+diff --git a/apps/zgx/ui/screens/chat/session.luau b/apps/zgx/ui/screens/chat/session.luau
+index 0e4ca917ccf1cf7960027886f2defc1e71414d5f..b6a22a9c2823f7bdd220f386df70d254c932d90a 100644
+--- a/apps/zgx/ui/screens/chat/session.luau
++++ b/apps/zgx/ui/screens/chat/session.luau
+@@ -349,7 +349,7 @@ local function Session(id: Id?): Node
+ 							local s = which()
+ 							for _, c in sessions.now:get().chats or {} do
+ 								if c.id == s then
+-									return c.step
++									return if c.status == "input" then { needs_you = true } else c.step
+ 								end
+ 							end
+ 							return nil
+diff --git a/apps/zgx/ui/tests/bot_chat.test.luau b/apps/zgx/ui/tests/bot_chat.test.luau
+index 2952ac21292412f7f49d5d43b2a9dcfc2f8a6afa..44431bb122b44804f3bbe4cf37714c919805fe49 100644
+--- a/apps/zgx/ui/tests/bot_chat.test.luau
++++ b/apps/zgx/ui/tests/bot_chat.test.luau
+@@ -7,7 +7,7 @@ local function chat(command: string): any
+ 	return app
+ end
+ 
+-test("a bot's turn shows only what it said, and its face alone under the last message", function()
++test("a bot's turn shows only what it said, and its face with the kind of step it's on under the last message", function()
+ 	local app = chat("bot_turn")
+ 	local transcript = app:tree("#transcript")
+ 	expect(transcript).to_contain("The refresh token is read before the new one is saved")
+@@ -17,25 +17,72 @@ test("a bot's turn shows only what it said, and its face alone under the last me
+ 	expect(app:count(".bot-working-face")).to_be(1)
+ 	local face = app:tree(".bot-working-face")
+ 	expect(face).to_contain("Atlas is working")
+-	expect(face).never.to_contain("Running the tests")
++	expect(face).to_contain("Running the tests…")
+ 	expect(face).never.to_contain("0:4")
+-	expect(transcript).never.to_contain("· Running the tests")
+ end)
+ 
+-test("hovering the bot's face shows the step its session publishes, as that step changes", function()
++local THINKING = { "Thinking…", "Mulling it over…", "Working it out…", "Piecing it together…" }
++
++local function one_of_thinking(text: string): boolean
++	for _, p in THINKING do
++		if string.find(text, p, 1, true) then
++			return true
++		end
++	end
++	return false
++end
++
++local function line(app: any): string
++	return app:tree(".bot-working-step")
++end
++
++test("the line beside the face says what kind of step it is on, never the step's file", function()
+ 	local app = chat("bot_turn")
+-	app:hover(".bot-face")
+-	app:frames(20)
+-	expect(app:tree(".bot-working-step")).to_contain("Running the tests")
++	expect(line(app)).to_contain("Running the tests…")
+ 	app:command("bot_step_read")
+-	app:frames(20)
+-	expect(app:tree(".bot-working-step")).to_contain("Reading session.ts")
++	app:frames(60)
++	expect(line(app)).to_contain("Reading files…")
++	expect(line(app)).never.to_contain("session.ts")
+ 	app:command("bot_between_steps")
+-	app:frames(20)
+-	expect(app:tree(".bot-working-step")).to_contain("Working")
+-	app:hover("#transcript")
+-	app:frames(20)
+-	expect(app:has(".bot-working-step")).to_be(false)
++	app:frames(60)
++	expect(one_of_thinking(line(app))).to_be(true)
++end)
++
++test("a step that ends within 0.8 s doesn't replace the line early", function()
++	local app = chat("bot_turn")
++	app:command("bot_step_long_build")
++	app:frames(6)
++	expect(line(app)).to_contain("Running a command…")
++	app:command("bot_step_read")
++	app:frames(30)
++	expect(line(app)).to_contain("Running a command…")
++	app:frames(30)
++	expect(line(app)).to_contain("Reading files…")
++end)
++
++test("a step running a minute says so after its phrase", function()
++	local app = chat("bot_turn")
++	app:command("bot_step_long_build")
++	app:frames(60)
++	expect(line(app)).to_contain("Running a command… · 1m")
++	expect(line(app)).never.to_contain("cargo")
++end)
++
++test("messaging another bot names it, and waiting on the person says it needs you", function()
++	local app = chat("bot_turn")
++	app:command("bot_step_asks_lint")
++	app:frames(60)
++	expect(line(app)).to_contain("Asking Lint…")
++	app:command("bot_needs_you")
++	app:frames(60)
++	expect(line(app)).to_contain("Needs you…")
++end)
++
++test("while the reply's words come, the line says Typing…", function()
++	local app = chat("bot_reply_starts")
++	app:command("bot_reply_typing")
++	app:frames(60)
++	expect(line(app)).to_contain("Typing…")
+ end)
+ 
+ test("a bot's composer says Message Atlas, has no line under it, and its stop button stops the turn", function()
+diff --git a/apps/zgx/ui/tests/working_line.test.luau b/apps/zgx/ui/tests/working_line.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..8b8183e3d0cbd6d03ac66e6376fcd403a3b1c9ea
+--- /dev/null
++++ b/apps/zgx/ui/tests/working_line.test.luau
+@@ -0,0 +1,107 @@
++local WorkingLine = require("@ds/working_line")
++
++local NOW = 0
++
++local function said(tool: any?, typing: boolean?, asked: string?): string
++	local d = WorkingLine.doing_of(if tool then { tool = tool } else nil, typing == true, asked)
++	return WorkingLine.phrase(d, NOW, NOW, 0)
++end
++
++local function chars(s: string): number
++	return utf8.len(s) :: number
++end
++
++test("each kind of step says its own phrase, with no path, query or command in it", function()
++	local cases = {
++		{ { kind = "web", verb = "Searched the web", target = "rust async traits" }, "Searching the web…" },
++		{ { kind = "web", verb = "Fetched", target = "https://example.com/a" }, "Reading a web page…" },
++		{ { kind = "read", verb = "Read", target = "src/secret.rs" }, "Reading files…" },
++		{ { kind = "search", verb = "Searched", target = "TODO" }, "Looking through files…" },
++		{ { kind = "glob", verb = "Listed", target = "**/*.rs" }, "Looking through files…" },
++		{ { kind = "edit", verb = "Edited", target = "auth.ts" }, "Editing files…" },
++		{ { kind = "write", verb = "Wrote", target = "notes.md" }, "Editing files…" },
++		{ { kind = "exec", verb = "Ran", target = "rm -rf build" }, "Running a command…" },
++		{ { kind = "exec", verb = "Ran", target = "npm test", tests = true }, "Running the tests…" },
++		{ { kind = "todo", verb = "Updated the plan" }, "Planning next steps…" },
++		{ { kind = "agent", verb = "Ran a subagent", target = "Explore" }, "Handing off work…" },
++		{ { kind = "exec", verb = "Used", target = "zeron.create_chat", service = "zeron", name = "create_chat" }, "Handing off work…" },
++		{ { kind = "exec", verb = "Used", target = "zeron.send_message", service = "zeron", name = "send_message" }, "Handing off work…" },
++		{ { kind = "exec", verb = "Used", target = "zeron.request_approval", service = "zeron", name = "request_approval" }, "Needs you…" },
++		{ { kind = "exec", verb = "Used", target = "AskUserQuestion", name = "AskUserQuestion" }, "Needs you…" },
++		{ { kind = "exec", verb = "Used", target = "google_drive.search · q", service = "google_drive", name = "search" }, "Using Google drive…" },
++		{ { kind = "exec", verb = "Used", target = "Frobnicate", name = "Frobnicate" }, "Working on it…" },
++		{ { kind = "cloud", verb = "Woke the machine" }, "Setting up the machine…" },
++	}
++	for _, c in cases do
++		local tool, want = c[1], c[2]
++		local got = said(tool)
++		expect(if got == want then nil else `{tool.kind}/{tool.name or tool.verb}: {got}`).to_be_nil()
++		if tool.target then
++			expect(got).never.to_contain(tool.target)
++		end
++	end
++end)
++
++test("messaging another bot names it, or says another bot before the name is known", function()
++	local tool = { kind = "exec", verb = "Used", target = "zeron.message_bot", service = "zeron", name = "message_bot" }
++	expect(said(tool, false, "Lint")).to_be("Asking Lint…")
++	expect(said(tool)).to_be("Asking another bot…")
++end)
++
++test("waiting on the person needs you; with no step, words coming are typing, else thinking", function()
++	expect(WorkingLine.phrase(WorkingLine.doing_of({ needs_you = true }, true, nil), NOW, NOW, 0)).to_be("Needs you…")
++	expect(said(nil, true)).to_be("Typing…")
++	expect(said(nil, false)).to_be("Thinking…")
++	expect(said({ kind = "thought", verb = "Thought process", live = true })).to_be("Thinking…")
++end)
++
++test("thinking turns through its phrases every 8 seconds", function()
++	local d = WorkingLine.doing_of(nil, false, nil)
++	local seen = {}
++	for s = 0, 32, 8 do
++		seen[WorkingLine.phrase(d, NOW, NOW + s, 0)] = true
++	end
++	local n = 0
++	for _ in seen do
++		n += 1
++	end
++	expect(n).to_be(4)
++	expect(WorkingLine.phrase(d, NOW, NOW + 7.9, 0)).to_be(WorkingLine.phrase(d, NOW, NOW, 0))
++end)
++
++test("a new phrase waits until the shown one has had 0.8 s", function()
++	local shown = WorkingLine.hold(nil, "Running a command…", NOW, NOW)
++	expect(WorkingLine.hold(shown, "Reading files…", NOW + 0.5, NOW + 0.5).phrase).to_be("Running a command…")
++	expect(WorkingLine.hold(shown, "Reading files…", NOW + 0.5, NOW + 0.79).phrase).to_be("Running a command…")
++	local next = WorkingLine.hold(shown, "Reading files…", NOW + 0.5, NOW + 0.8)
++	expect(next.phrase).to_be("Reading files…")
++	expect(next.at).to_be(NOW + 0.8)
++	expect(next.since).to_be(NOW + 0.5)
++end)
++
++test("the same phrase for a new step keeps its place but counts from the new step", function()
++	local shown = WorkingLine.hold(nil, "Reading files…", NOW, NOW)
++	local again = WorkingLine.hold(shown, "Reading files…", NOW + 0.2, NOW + 0.2)
++	expect(again.at).to_be(NOW)
++	expect(again.since).to_be(NOW + 0.2)
++end)
++
++test("a step's minute shows after its phrase from 60 s, counted from that step", function()
++	expect(WorkingLine.line("Running a command…", NOW, NOW + 59.9)).to_be("Running a command…")
++	expect(WorkingLine.line("Running a command…", NOW, NOW + 60)).to_be("Running a command… · 1m")
++	expect(WorkingLine.line("Running a command…", NOW, NOW + 185)).to_be("Running a command… · 3m")
++	expect(WorkingLine.line("Running a command…", NOW, NOW + 3720)).to_be("Running a command… · 1h")
++end)
++
++test("a phrase never runs past 60 characters and ends in an ellipsis, the minute after it", function()
++	local name = string.rep("Quartermaster", 8)
++	local tool = { kind = "exec", verb = "Used", target = "zeron.message_bot", service = "zeron", name = "message_bot" }
++	local phrase = said(tool, false, name)
++	local short = WorkingLine.line(phrase, NOW, NOW)
++	expect(chars(short)).to_be(60)
++	expect(string.sub(short, -3)).to_be("…")
++	expect(string.sub(short, 1, 7)).to_be("Asking ")
++	local long = WorkingLine.line(phrase, NOW, NOW + 61)
++	expect(long).to_be(short .. " · 1m")
++	expect(WorkingLine.line("Reading files…", NOW, NOW)).to_be("Reading files…")
++end)
+-- 
+2.50.1
+

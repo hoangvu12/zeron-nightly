@@ -1,0 +1,709 @@
+From 8f6916fb8b3d939642a7876e760e65015ed5d230 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Mon, 14 Dec 2026 16:28:59 +0000
+Subject: [PATCH] Bots: set_status for every bot, shown in place of the step's
+ phrase, and progress-message rules
+
+---
+ apps/zgx/src/sessions.rs                 | 13 +++-
+ apps/zgx/ui/account/sessions.luau        |  2 +-
+ apps/zgx/ui/chat_fixture.luau            | 18 +++++
+ apps/zgx/ui/ds/working_line.luau         | 26 ++++++-
+ apps/zgx/ui/screens/shell/sidebar.luau   |  7 +-
+ apps/zgx/ui/shell_fixture.luau           |  8 ++
+ apps/zgx/ui/tests/bot_chat.test.luau     | 23 ++++++
+ apps/zgx/ui/tests/bots_sidebar.test.luau | 11 +++
+ apps/zgx/ui/tests/working_line.test.luau | 21 +++++
+ crates/engine/src/bots.rs                | 11 ++-
+ crates/engine/src/sessions.rs            | 46 +++++++++++
+ crates/engine/tests/bots.rs              | 15 +++-
+ crates/engine/tests/session_step.rs      | 97 ++++++++++++++++++++++--
+ crates/mcp/src/tools.rs                  | 43 ++++++++++-
+ crates/proto/src/delegation.rs           | 13 ++++
+ crates/proto/src/entities.rs             |  4 +
+ 16 files changed, 338 insertions(+), 20 deletions(-)
+
+diff --git a/apps/zgx/src/sessions.rs b/apps/zgx/src/sessions.rs
+index 4590cef51daa2dfd5c5dae5491b2c32b4da061f7..de4496837289a911e1606c213b9afa55be887974 100644
+--- a/apps/zgx/src/sessions.rs
++++ b/apps/zgx/src/sessions.rs
+@@ -2040,7 +2040,11 @@ fn step_value(step: &zeron_proto::SessionStep, since: i64) -> Value {
+         )
+         .unwrap_or(Value::Nil),
+     };
+-    Value::record([("tool", tool), ("since", Value::from(since as f64))])
++    Value::record([
++        ("tool", tool),
++        ("since", Value::from(since as f64)),
++        ("status", step.status.as_deref().map_or(Value::Nil, Value::from)),
++    ])
+ }
+ 
+ fn places_of_json(value: &Json) -> Places {
+@@ -2662,6 +2666,13 @@ mod tests {
+             assert_eq!(tool.field("service").map(crate::auth::text).as_deref(), service, "{call}");
+             assert_eq!(tool.field("name").map(crate::auth::text).as_deref(), Some(name), "{call}");
+         }
++        let status = |s: &super::Sessions| chat(&s.value(), "p").field("step").unwrap().field("status").filter(|v| !matches!(v, zgx_script::Value::Nil)).map(crate::auth::text);
++        assert_eq!(status(&s), None, "no status until the agent sets one");
++        s.heard(
++            super::Slot::Live,
++            live(serde_json::json!({ "startedAt": "2099-01-01T00:00:33Z", "doing": { "kind": "thinking" }, "status": "is chasing the login bug" })),
++        );
++        assert_eq!(status(&s).as_deref(), Some("is chasing the login bug"));
+ 
+         s.heard(
+             super::Slot::Live,
+diff --git a/apps/zgx/ui/account/sessions.luau b/apps/zgx/ui/account/sessions.luau
+index 5de58216ad97cff5c9ad2bf733827f5a105a237f..0c53084e0932643e298f3ce0738d7699994e6367 100644
+--- a/apps/zgx/ui/account/sessions.luau
++++ b/apps/zgx/ui/account/sessions.luau
+@@ -90,7 +90,7 @@ export type Chat = {
+ 	turn_fresh: boolean?,
+ 	-- What its running turn does now (a transcript tool row, ds/activity's
+ 	-- Tool) and since when that turn runs (Unix seconds).
+-	step: { tool: any, since: number }?,
++	step: { tool: any, since: number, status: string? }?,
+ }
+ -- ("agent" and "process": its own runtime's; "chat": a child chat it
+ -- delegated to, with which, where, on what agent, and since when.)
+diff --git a/apps/zgx/ui/chat_fixture.luau b/apps/zgx/ui/chat_fixture.luau
+index b21dc77b518dfa248db9ae19d28620c85c8400fd..88b078260fe819ff604e5c30b51f37761e9d8947 100644
+--- a/apps/zgx/ui/chat_fixture.luau
++++ b/apps/zgx/ui/chat_fixture.luau
+@@ -3093,6 +3093,24 @@ ui.command {
+ 		publish_row("s1", "working", live_step({ id = "bc-m", kind = "exec", verb = "Used", target = "zeron.message_bot", service = "zeron", name = "message_bot" }, 0))
+ 	end,
+ }
++ui.command {
++	id = "bot_sets_status",
++	title = "The bot says its status while it reads",
++	run = function()
++		local step = live_step({ id = "bc-x5", kind = "read", verb = "Read", target = "session.ts" }, 0)
++		step.status = "is   tracing where the refresh token goes stale"
++		publish_row("s1", "working", step)
++	end,
++}
++ui.command {
++	id = "bot_long_status",
++	title = "The bot says a status longer than the line",
++	run = function()
++		local step = live_step({ id = "bc-x6", kind = "read", verb = "Read", target = "session.ts" }, 0)
++		step.status = "reading every refresh path in the auth module, the session store and the token cache to find the stale one"
++		publish_row("s1", "working", step)
++	end,
++}
+ ui.command {
+ 	id = "bot_needs_you",
+ 	title = "The bot's session waits on the person",
+diff --git a/apps/zgx/ui/ds/working_line.luau b/apps/zgx/ui/ds/working_line.luau
+index 66e618175ee86cd3c8c4bbb4c0d4a3d04a47cf21..c7ffd341df6f42bbce29baaa061a576c65f516d4 100644
+--- a/apps/zgx/ui/ds/working_line.luau
++++ b/apps/zgx/ui/ds/working_line.luau
+@@ -12,7 +12,7 @@ export type Tool = {
+ 
+ local M = {}
+ 
+-export type Step = { tool: Tool?, needs_you: boolean? }
++export type Step = { tool: Tool?, needs_you: boolean?, status: string? }
+ export type DoingKind =
+ 	"thinking"
+ 	| "typing"
+@@ -29,6 +29,7 @@ export type DoingKind =
+ 	| "service"
+ 	| "needs_you"
+ 	| "setting_up"
++	| "status"
+ 	| "other"
+ export type Doing = { kind: DoingKind, name: string?, since: number? }
+ export type Shown = { phrase: string, since: number, at: number }
+@@ -60,10 +61,13 @@ function M.doing_of(step: Step?, typing: boolean, bot_asked: string?): Doing
+ 		return { kind = "needs_you" }
+ 	end
+ 	local t = if step then step.tool else nil
+-	if t == nil then
++	local since = if t and t.started_at_ms then t.started_at_ms / 1000 else nil
++	local said = M.status_text(if step then step.status else nil)
++	if said then
++		return { kind = "status", name = said, since = since }
++	elseif t == nil then
+ 		return { kind = if typing then "typing" else "thinking" }
+ 	end
+-	local since = if t.started_at_ms then t.started_at_ms / 1000 else nil
+ 	local function d(kind: DoingKind, name: string?): Doing
+ 		return { kind = kind, name = name, since = since }
+ 	end
+@@ -102,6 +106,8 @@ function M.phrase(d: Doing, since: number, now: number, seed: number): string
+ 		return locale.s(THINKING[(seed + turn) % #THINKING + 1])
+ 	elseif d.kind == "asking_bot" and d.name then
+ 		return locale.s("ds.bot_chat.line.asking", { bot = d.name })
++	elseif d.kind == "status" and d.name then
++		return d.name
+ 	elseif d.kind == "service" and d.name then
+ 		return locale.s("ds.bot_chat.line.using", { service = service_name(d.name) })
+ 	end
+@@ -120,6 +126,20 @@ local function capped(phrase: string): string
+ 	return (string.gsub(cut, "[%s…]+$", "")) .. "…"
+ end
+ 
++function M.status_text(raw: string?): string?
++	if raw == nil then
++		return nil
++	end
++	local text = (string.gsub(raw, "%s+", " "))
++	text = (string.gsub(text, "^ ", ""))
++	text = (string.gsub(text, " $", ""))
++	text = (string.gsub(text, "^[Ii][Ss] ", ""))
++	if text == "" then
++		return nil
++	end
++	return capped(string.upper(string.sub(text, 1, 1)) .. string.sub(text, 2))
++end
++
+ function M.line(phrase: string, since: number, now: number): string
+ 	local took = math.max(0, now - since)
+ 	if took < LONG then
+diff --git a/apps/zgx/ui/screens/shell/sidebar.luau b/apps/zgx/ui/screens/shell/sidebar.luau
+index 93b3c88c5f0c4542e730348f389aa4a88192c842..3971a83a0e381eec813a2a36c80de2bea619d662 100644
+--- a/apps/zgx/ui/screens/shell/sidebar.luau
++++ b/apps/zgx/ui/screens/shell/sidebar.luau
+@@ -40,6 +40,7 @@ local route = require("@app/screens/shell/route")
+ local view = require("@app/screens/shell/view")
+ local fit = require("@app/screens/shell/fit")
+ local motion = require("@ds/motion")
++local WorkingLine = require("@ds/working_line")
+ local boundary = require("@app/screens/shell/boundary")
+ local control = require("@ds/control")
+ local Segmented = require("@ds/segmented")
+@@ -542,6 +543,10 @@ local shelf = ui.computed(function(): { any }
+ 	return out
+ end)
+ 
++local function said_status(c: sessions.Chat): string?
++	return WorkingLine.status_text(if c.step then c.step.status else nil)
++end
++
+ local function row_of(c: sessions.Chat, title: string?, star: string?, asked: { [string]: string }, names: { [string]: string }, character: Character.Look?, waiting: string?, pill: string?, last_prompt: string?): ds.Session?
+ 	local status = ASKED[asked[c.id] or ""] or c.status
+ 	local held = held_below(c, asked)
+@@ -574,7 +579,7 @@ local function row_of(c: sessions.Chat, title: string?, star: string?, asked: {
+ 		character = character,
+ 		waiting = waiting,
+ 		pill = pill,
+-		preview = if not character then nil elseif status == "working" and last_prompt and last_prompt ~= "" then last_prompt else c.preview,
++		preview = if not character then nil elseif status == "working" then said_status(c) or (if last_prompt and last_prompt ~= "" then last_prompt else c.preview) else c.preview,
+ 	}) :: any
+ end
+ 
+diff --git a/apps/zgx/ui/shell_fixture.luau b/apps/zgx/ui/shell_fixture.luau
+index 93b64e24dd753720bd957cef6cce8641d3d39bbb..3503a8b9d896d60daba0f0e7df80e16c2936eb7d 100644
+--- a/apps/zgx/ui/shell_fixture.luau
++++ b/apps/zgx/ui/shell_fixture.luau
+@@ -1918,6 +1918,14 @@ ui.command { id = "fixture.bot_sidebar", title = "Fixture: the Bots side, tiles
+ 	})
+ 	publish()
+ end }
++ui.command { id = "fixture.bot_status", title = "Fixture: Relay says its status", menu = "Fixture", run = function()
++	for _, c in model.chats do
++		if c.id == "c6" then
++			c.step = { tool = { id = "st", kind = "exec", verb = "Ran", target = "./deploy.sh" }, since = os.time(), status = "is rolling out the staging fix" }
++		end
++	end
++	publish()
++end }
+ ui.command { id = "fixture.bot_sidebar_answered", title = "Fixture: Patchy's approval answered", menu = "Fixture", run = function()
+ 	local cards = require("@account/cards") :: any
+ 	cards.now:set({
+diff --git a/apps/zgx/ui/tests/bot_chat.test.luau b/apps/zgx/ui/tests/bot_chat.test.luau
+index 44431bb122b44804f3bbe4cf37714c919805fe49..3cc0b5c0520179713572bab6100c05800335eff2 100644
+--- a/apps/zgx/ui/tests/bot_chat.test.luau
++++ b/apps/zgx/ui/tests/bot_chat.test.luau
+@@ -78,6 +78,29 @@ test("messaging another bot names it, and waiting on the person says it needs yo
+ 	expect(line(app)).to_contain("Needs you…")
+ end)
+ 
++test("a status the bot sets replaces the step's phrase, tidied, until its step comes without one", function()
++	local app = chat("bot_turn")
++	app:command("bot_sets_status")
++	app:frames(60)
++	expect(line(app)).to_contain("Tracing where the refresh token goes stale")
++	expect(line(app)).never.to_contain("Reading files…")
++	expect(line(app)).never.to_contain("is ")
++	app:command("bot_step_read")
++	app:frames(60)
++	expect(line(app)).to_contain("Reading files…")
++end)
++
++test("a status longer than the line is cut to 60 characters with an ellipsis", function()
++	local app = chat("bot_turn")
++	app:command("bot_long_status")
++	app:frames(60)
++	local said = string.match(line(app), 'text "([^"]*)"') :: string
++	expect((utf8.len(said) :: number) <= 60).to_be(true)
++	expect((utf8.len(said) :: number) >= 55).to_be(true)
++	expect(string.sub(said, -3)).to_be("…")
++	expect(string.sub(said, 1, 8)).to_be("Reading ")
++end)
++
+ test("while the reply's words come, the line says Typing…", function()
+ 	local app = chat("bot_reply_starts")
+ 	app:command("bot_reply_typing")
+diff --git a/apps/zgx/ui/tests/bots_sidebar.test.luau b/apps/zgx/ui/tests/bots_sidebar.test.luau
+index b88e16b68e563268f70c1172a6c3abc5ad009139..4a129dc88ed66e6f54244eead1264c69eddc290e 100644
+--- a/apps/zgx/ui/tests/bots_sidebar.test.luau
++++ b/apps/zgx/ui/tests/bots_sidebar.test.luau
+@@ -132,6 +132,17 @@ test("a working bot has a green dot on its face and reads what you last told it"
+ 	expect(app:has(`{row("Docs")} >> .working-dot`)).to_be(false)
+ end)
+ 
++test("a working bot that set its status reads that status, tidied, in place of what you last told it", function()
++	local app = open()
++	side(app, "Bots")
++	app:command("fixture.bot_status")
++	app:frames(30)
++	local relay = shown(app:tree(row("Relay")))
++	expect(at(relay, "Rolling out the staging fix") ~= nil).to_be(true)
++	expect(at(relay, "Deploy the staging fix and tell me")).to_be_nil()
++	expect(relay).never.to_contain("deploy.sh")
++end)
++
+ test("a bot with no title shows its name alone, with no pill, in its row and its tile", function()
+ 	local app = open()
+ 	side(app, "Bots")
+diff --git a/apps/zgx/ui/tests/working_line.test.luau b/apps/zgx/ui/tests/working_line.test.luau
+index 8b8183e3d0cbd6d03ac66e6376fcd403a3b1c9ea..d007863d785cfabe2302c41d20f6bd5c5c401872 100644
+--- a/apps/zgx/ui/tests/working_line.test.luau
++++ b/apps/zgx/ui/tests/working_line.test.luau
+@@ -105,3 +105,24 @@ test("a phrase never runs past 60 characters and ends in an ellipsis, the minute
+ 	expect(long).to_be(short .. " · 1m")
+ 	expect(WorkingLine.line("Reading files…", NOW, NOW)).to_be("Reading files…")
+ end)
++
++test("a status is tidied: one space, no leading is, a capital first, 60 characters at most", function()
++	expect(WorkingLine.status_text("is chasing the login bug")).to_be("Chasing the login bug")
++	expect(WorkingLine.status_text("  Is   reviewing  the PR ")).to_be("Reviewing the PR")
++	expect(WorkingLine.status_text("island hopping")).to_be("Island hopping")
++	expect(WorkingLine.status_text("   ")).to_be_nil()
++	expect(WorkingLine.status_text(nil)).to_be_nil()
++	local long = WorkingLine.status_text(string.rep("tracing ", 12)) :: string
++	expect(utf8.len(long)).to_be(60)
++	expect(string.sub(long, -3)).to_be("…")
++end)
++
++test("a status the bot set stands in for the step's phrase, but waiting on you still says so", function()
++	local read = { kind = "read", verb = "Read", target = "session.ts" }
++	local d = WorkingLine.doing_of({ tool = read, status = "is tracing the bug" }, false, nil)
++	expect(WorkingLine.phrase(d, NOW, NOW, 0)).to_be("Tracing the bug")
++	local between = WorkingLine.doing_of({ status = "is tracing the bug" }, true, nil)
++	expect(WorkingLine.phrase(between, NOW, NOW, 0)).to_be("Tracing the bug")
++	local waiting = WorkingLine.doing_of({ needs_you = true, status = "is tracing the bug" }, false, nil)
++	expect(WorkingLine.phrase(waiting, NOW, NOW, 0)).to_be("Needs you…")
++end)
+diff --git a/crates/engine/src/bots.rs b/crates/engine/src/bots.rs
+index a5468212bec40bc6694c9176bd42551a719b7330..986ca07cff18a3aa5d02bfe4fb9a5feb7710224f 100644
+--- a/crates/engine/src/bots.rs
++++ b/crates/engine/src/bots.rs
+@@ -381,9 +381,14 @@ pub fn instructions(workspace: &WorkspaceHost, chat_id: &str) -> Option<String>
+          what you found, and the person is notified. A routine can also run when other chats finish a turn, fail \
+          one or wait for the person (schedule type chatEvent, on chosen chats or projects): its run message names \
+          the chat.\n\n\
+-         Progress: while you work, post short progress messages in this chat at the points that matter, a \
+-         sentence or two each, such as \"Fix is in. Running the tests, then I'll ask Lint to review.\" \
+-         Don't narrate each tool call, file read or command.",
++         Progress: the person reads your words as they arrive, so keep them posted without noise. With your \
++         first tool call, send a one-line acknowledgement of what you're taking on. After about 15 seconds of \
++         work, say in one line what they'll get and in what form (a fix and a pull request, a short report, a \
++         table). Then one short line per milestone, a real piece done and what's next, such as \"Fix is in. \
++         Running the tests, then I'll ask Lint to review.\", and finally the result. Call set_status with a few \
++         words on what you're doing when you start and at each change of phase, in the same step as that \
++         phase's first tool call: your status line shows the work, so never narrate individual tool calls, \
++         file reads, commands or bookkeeping.",
+         bot.name
+     );
+     if !bot.role.is_empty() {
+diff --git a/crates/engine/src/sessions.rs b/crates/engine/src/sessions.rs
+index 87bd55ad7758f829d14c1d1e97d3e77657336312..0afabafa96896b7a696471420beb3f423f8835ca 100644
+--- a/crates/engine/src/sessions.rs
++++ b/crates/engine/src/sessions.rs
+@@ -5524,6 +5524,7 @@ fn failed_spawn_done(
+ }
+ 
+ fn open_step(parts: &[MessagePart]) -> Option<zeron_proto::SessionStep> {
++    let status = standing_status(parts);
+     let (started_at, doing) = match parts
+         .iter()
+         .rev()
+@@ -5540,14 +5541,59 @@ fn open_step(parts: &[MessagePart]) -> Option<zeron_proto::SessionStep> {
+             ended_at: None,
+             ..
+         } => (*at, zeron_proto::StepDoing::Thinking),
++        MessagePart::Tool { ended_at: Some(at), .. } | MessagePart::Reasoning { ended_at: Some(at), .. }
++            if status.is_some() =>
++        {
++            (*at, zeron_proto::StepDoing::Thinking)
++        }
+         _ => return None,
+     };
+     Some(zeron_proto::SessionStep {
+         started_at: chrono::DateTime::from_timestamp_millis(started_at)?,
+         doing,
++        status,
+     })
+ }
+ 
++fn standing_status(parts: &[MessagePart]) -> Option<String> {
++    let mut status: Option<String> = None;
++    let mut kind: Option<String> = None;
++    for part in parts {
++        let MessagePart::Tool { call, .. } = part else { continue };
++        if zeron_proto::delegation::sets_status(call) {
++            if let Some(text) = zeron_proto::delegation::status_set(call) {
++                status = Some(text.to_owned());
++                kind = None;
++            }
++            continue;
++        }
++        let this = work_kind(call);
++        match &kind {
++            None => kind = Some(this),
++            Some(first) if *first != this => status = None,
++            Some(_) => {}
++        }
++    }
++    status
++}
++
++fn work_kind(call: &zeron_proto::ToolCall) -> String {
++    use zeron_proto::ToolCall as C;
++    let named = |server: &str, tool: &str| if server == "zeron" { tool.to_owned() } else { server.to_owned() };
++    match call {
++        C::Exec { .. } => "exec".into(),
++        C::ReadFile { .. } | C::Search { .. } | C::Glob { .. } => "read".into(),
++        C::WriteFile { .. } | C::EditFile { .. } | C::ApplyPatch { .. } => "edit".into(),
++        C::WebFetch { .. } | C::WebSearch { .. } => "web".into(),
++        C::Todo { .. } => "todo".into(),
++        C::Mcp { server, tool, .. } => named(server, tool),
++        C::Unknown { name, .. } => match name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) {
++            Some((server, tool)) => named(server, tool),
++            None => name.clone(),
++        },
++    }
++}
++
+ fn chat_work(
+     doc: &SessionDoc,
+     live_entry: &str,
+diff --git a/crates/engine/tests/bots.rs b/crates/engine/tests/bots.rs
+index 958a7a9bb22bdb165a2746f5caaa55ef8fd86b82..cf5f4946b4a67500ce95f42d8ad84ddc08dd783f 100644
+--- a/crates/engine/tests/bots.rs
++++ b/crates/engine/tests/bots.rs
+@@ -222,14 +222,21 @@ async fn a_bot_chats_every_turn_carries_its_role_and_a_normal_chats_carries_none
+ }
+ 
+ #[tokio::test]
+-async fn a_bots_turn_asks_it_to_post_short_progress_messages_without_narrating_each_tool_call() {
++async fn a_bots_turn_carries_the_progress_rules_and_asks_it_to_keep_its_status_set() {
+     let dir = tempfile::tempdir().unwrap();
+     let rig = Rig::new(dir.path());
+     let atlas = rig.create_bot("Atlas", "Fix what breaks.").await;
+     let instructions = rig.turn(&atlas, "login fails after the token refresh").await.unwrap();
+-    assert!(instructions.contains("short progress messages"), "{instructions}");
+-    assert!(instructions.contains("Fix is in. Running the tests, then I'll ask Lint to review."), "{instructions}");
+-    assert!(instructions.contains("Don't narrate each tool call"), "{instructions}");
++    for rule in [
++        "With your first tool call, send a one-line acknowledgement",
++        "After about 15 seconds of work, say in one line what they'll get and in what form",
++        "one short line per milestone",
++        "and finally the result",
++        "Call set_status with a few words on what you're doing when you start and at each change of phase",
++        "never narrate individual tool calls, file reads, commands or bookkeeping",
++    ] {
++        assert!(instructions.contains(rule), "missing {rule:?} in {instructions}");
++    }
+     rig.core.sessions.shutdown().await;
+ }
+ 
+diff --git a/crates/engine/tests/session_step.rs b/crates/engine/tests/session_step.rs
+index 4e46d11b4058fffbafcdee37afd8e9b9d27f9131..530a449bdb36416552c32a5df9adaea1ca22bc1c 100644
+--- a/crates/engine/tests/session_step.rs
++++ b/crates/engine/tests/session_step.rs
+@@ -21,9 +21,16 @@ enum Beat {
+     Hold,
+ }
+ 
++#[derive(Clone, Copy, PartialEq)]
++enum Script {
++    Steps,
++    EndsMidStep,
++    Status,
++}
++
+ struct Held {
+     released: Arc<Semaphore>,
+-    ends_mid_step: bool,
++    script: Script,
+ }
+ 
+ #[async_trait]
+@@ -76,7 +83,45 @@ impl Harness for Held {
+                 session_id: Some("hs-step".into()),
+             })
+         };
+-        let script = if self.ends_mid_step {
++        let call = |id: &str, call: ToolCall| {
++            Beat::Emit(AgentEvent::ToolCall {
++                id: id.into(),
++                call,
++            })
++        };
++        let set_status = |text: &str| ToolCall::Mcp {
++            server: "zeron".into(),
++            tool: "set_status".into(),
++            input: Some(serde_json::json!({ "text": text })),
++        };
++        let read = |path: &str| ToolCall::ReadFile { path: path.into() };
++        let script = if self.script == Script::Status {
++            vec![
++                started,
++                call("s-1", set_status("is chasing the login bug")),
++                Beat::Hold,
++                Beat::Emit(result("s-1")),
++                call("r-1", read("src/auth/refresh.ts")),
++                Beat::Hold,
++                Beat::Emit(result("r-1")),
++                Beat::Hold,
++                call("r-2", read("src/auth/session.ts")),
++                Beat::Hold,
++                Beat::Emit(result("r-2")),
++                call(
++                    "x-1",
++                    ToolCall::Exec {
++                        command: "npm test".into(),
++                    },
++                ),
++                Beat::Hold,
++                Beat::Emit(result("x-1")),
++                call("s-2", set_status("Shipping the fix")),
++                Beat::Hold,
++                Beat::Emit(result("s-2")),
++                done(DoneStatus::Completed),
++            ]
++        } else if self.script == Script::EndsMidStep {
+             vec![
+                 started,
+                 Beat::Emit(AgentEvent::ToolCall {
+@@ -201,12 +246,12 @@ fn tool_of(row: &Row) -> Option<&ToolCall> {
+     }
+ }
+ 
+-fn started(tmp: &tempfile::TempDir, ends_mid_step: bool) -> (EngineCore, Arc<Semaphore>) {
++fn started(tmp: &tempfile::TempDir, script: Script) -> (EngineCore, Arc<Semaphore>) {
+     let released = Arc::new(Semaphore::new(0));
+     let registry = HarnessRegistry::new();
+     registry.register(Arc::new(Held {
+         released: released.clone(),
+-        ends_mid_step,
++        script,
+     }));
+     let core = EngineCore::assemble(
+         &tmp.path().join("data"),
+@@ -235,7 +280,7 @@ fn started(tmp: &tempfile::TempDir, ends_mid_step: bool) -> (EngineCore, Arc<Sem
+ async fn a_running_turn_s_synced_row_says_what_it_does_now_and_nothing_once_it_ends() {
+     let tmp = tempfile::tempdir().unwrap();
+     let asked_at = chrono::Utc::now();
+-    let (core, released) = started(&tmp, false);
++    let (core, released) = started(&tmp, Script::Steps);
+ 
+     let thinking = row_where(&core, "thinking", |r| {
+         matches!(r.step.as_ref().map(|s| &s.doing), Some(StepDoing::Thinking))
+@@ -291,7 +336,7 @@ async fn a_running_turn_s_synced_row_says_what_it_does_now_and_nothing_once_it_e
+ #[tokio::test]
+ async fn a_turn_that_ends_in_the_middle_of_a_step_leaves_no_step_behind() {
+     let tmp = tempfile::tempdir().unwrap();
+-    let (core, released) = started(&tmp, true);
++    let (core, released) = started(&tmp, Script::EndsMidStep);
+     row_where(&core, "running the tests", |r| {
+         matches!(tool_of(r), Some(ToolCall::Exec { .. }))
+     })
+@@ -306,3 +351,43 @@ async fn a_turn_that_ends_in_the_middle_of_a_step_leaves_no_step_behind() {
+     );
+     core.shutdown().await;
+ }
++
++fn status_of(row: &Row) -> Option<&str> {
++    row.step.as_ref().and_then(|s| s.status.as_deref())
++}
++
++#[tokio::test]
++async fn a_status_the_agent_sets_rides_its_step_while_its_work_stays_one_kind() {
++    let tmp = tempfile::tempdir().unwrap();
++    let (core, released) = started(&tmp, Script::Status);
++
++    row_where(&core, "saying its status", |r| status_of(r) == Some("is chasing the login bug")).await;
++
++    released.add_permits(1);
++    let reading = row_where(&core, "reading the first file", |r| matches!(tool_of(r), Some(ToolCall::ReadFile { .. }))).await;
++    assert_eq!(status_of(&reading), Some("is chasing the login bug"), "work of one kind keeps it");
++
++    released.add_permits(1);
++    let between = row_where(&core, "between the reads", |r| tool_of(r).is_none()).await;
++    assert_eq!(status_of(&between), Some("is chasing the login bug"), "it stands between steps");
++    assert_eq!(between.status, SessionStatus::Working);
++
++    released.add_permits(1);
++    let again = row_where(&core, "reading the second file", |r| {
++        matches!(tool_of(r), Some(ToolCall::ReadFile { path }) if path.ends_with("session.ts"))
++    })
++    .await;
++    assert_eq!(status_of(&again), Some("is chasing the login bug"));
++
++    released.add_permits(1);
++    let testing = row_where(&core, "running the tests", |r| matches!(tool_of(r), Some(ToolCall::Exec { .. }))).await;
++    assert_eq!(status_of(&testing), None, "another kind of work brings the automatic phrase back");
++
++    released.add_permits(1);
++    row_where(&core, "saying its next status", |r| status_of(r) == Some("Shipping the fix")).await;
++
++    released.add_permits(1);
++    let ended = row_where(&core, "settled", |r| r.status == SessionStatus::Idle).await;
++    assert!(ended.step.is_none(), "the turn's end takes the status with its step");
++    core.shutdown().await;
++}
+diff --git a/crates/mcp/src/tools.rs b/crates/mcp/src/tools.rs
+index 7ea2d6d4e0328aaa101988befb188546d2cb391a..ee63c49e4e294b3b1f3f3a3ea5b896f949376fe6 100644
+--- a/crates/mcp/src/tools.rs
++++ b/crates/mcp/src/tools.rs
+@@ -347,6 +347,17 @@ fn catalog() -> Vec<ToolDef> {
+             "required": ["kind", "text"]
+         }),
+     });
++    tools.push(ToolDef {
++        name: SET_STATUS,
++        description: SET_STATUS_DESCRIPTION,
++        input_schema: json!({
++            "type": "object",
++            "properties": {
++                "text": { "type": "string", "description": "A few words on what you're doing now." }
++            },
++            "required": ["text"]
++        }),
++    });
+     tools.extend(plugins::catalog());
+     tools.extend(scheduled::catalog());
+     tools.extend(cards::catalog());
+@@ -379,6 +390,14 @@ blocked: you can't go on without help; say exactly what you need. message: somet
+ done or failed: the work is finished, or can't be; say the outcome. Every kind but progress wakes it with \
+ your text. Only a chat another chat handed work to has someone to report to.";
+ 
++const SET_STATUS: &str = "set_status";
++
++const SET_STATUS_DESCRIPTION: &str = "\
++Set the status line the person sees beside you while you work: 2 to 6 words on what you're doing, as \
++\"Tracing the login bug\" or \"Writing the release notes\". Call it when you start working and at each \
++change of phase, in the same step as that phase's first tool call. It stands until you set another, until \
++your tool calls move to a different kind of work, or until your turn ends. Never mention it to the person.";
++
+ const WAIT_ON_BACKGROUND_DESCRIPTION: &str = "\
+ Say that you'll wait on background work you started, so this chat reads as waiting (not finished) \
+ after your turn ends, until that work ends and you're woken to carry on. Pass the ids your tools \
+@@ -641,6 +660,11 @@ struct ReportArgs {
+     text: String,
+ }
+ 
++#[derive(Deserialize)]
++struct SetStatusArgs {
++    text: String,
++}
++
+ #[derive(Deserialize)]
+ struct WaitOnBackgroundArgs {
+     task_ids: Vec<String>,
+@@ -950,7 +974,7 @@ impl Tools {
+         tools
+             .into_iter()
+             .filter(|tool| match tool.name {
+-                SHOW_VISUAL | SHOW_IMAGE | REPORT => in_chat,
++                SHOW_VISUAL | SHOW_IMAGE | REPORT | SET_STATUS => in_chat,
+                 name if handover::NAMES.contains(&name) => in_chat,
+                 WAIT_ON_BACKGROUND => waits,
+                 _ => true,
+@@ -1003,6 +1027,7 @@ impl Tools {
+             SHOW_IMAGE => self.show_image(parse(args)?).await,
+             WAIT_ON_BACKGROUND => self.wait_on_background(parse(args)?).await,
+             REPORT => self.report(parse(args)?).await,
++            SET_STATUS => self.set_status(parse(args)?),
+             plugins::CREATE_PLUGIN => return self.create_plugin(args).await,
+             plugins::LIST_PLUGINS => return self.list_plugins().await,
+             plugins::DESCRIBE_ELEMENTS => return self.describe_elements().await,
+@@ -1895,6 +1920,12 @@ impl Tools {
+         Ok(json!({ "message": message }))
+     }
+ 
++    fn set_status(&self, args: SetStatusArgs) -> anyhow::Result<Value> {
++        self.zeron.origin().chat_id.as_ref().context("Only a chat's agent has a status")?;
++        anyhow::ensure!(!args.text.trim().is_empty(), "Say what you're doing in a few words");
++        Ok(json!({ "message": "Shown as your status." }))
++    }
++
+     async fn wait_on_background(&self, args: WaitOnBackgroundArgs) -> anyhow::Result<Value> {
+         let chat_id = self
+             .zeron
+@@ -3368,6 +3399,16 @@ mod tests {
+         assert!(!tools(world, Origin::default()).has("report"), "only an agent in a chat has a parent");
+     }
+ 
++    #[tokio::test]
++    async fn a_bot_s_agent_is_offered_set_status_and_an_empty_status_is_refused() {
++        let world = Arc::new(World::default());
++        let bot = tools_from(&world, "chat-beta-2");
++        assert!(bot.has("set_status"), "an agent in a chat sets its own status");
++        assert!(!tools(world.clone(), Origin::default()).has("set_status"), "outside a chat there's no line to set");
++        bot.call("set_status", json!({ "text": "Tracing the login bug" })).await.unwrap();
++        assert!(bot.call("set_status", json!({ "text": "   " })).await.is_err());
++    }
++
+     #[tokio::test]
+     async fn a_chat_creates_chats_with_no_more_access_than_its_own() {
+         let supervised = json!({
+diff --git a/crates/proto/src/delegation.rs b/crates/proto/src/delegation.rs
+index 16b0d47a6a67dd56e56818a69fde940b9a1e5cbf..2bcaef021f7e59dfb68d0c3a8106dbf6107d6a83 100644
+--- a/crates/proto/src/delegation.rs
++++ b/crates/proto/src/delegation.rs
+@@ -322,6 +322,19 @@ pub fn card_tool(call: &crate::ToolCall) -> Option<(&str, Option<&serde_json::Va
+     zeron_tool(call).filter(|(tool, _)| CARD_TOOLS.contains(tool))
+ }
+ 
++/// Whether `call` is the agent setting its own status (`set_status`).
++pub fn sets_status(call: &crate::ToolCall) -> bool {
++    matches!(zeron_tool(call), Some(("set_status", _)))
++}
++
++/// The status a `set_status` call sets, once its arguments name one.
++pub fn status_set(call: &crate::ToolCall) -> Option<&str> {
++    match zeron_tool(call)? {
++        ("set_status", Some(input)) => input.get("text")?.as_str().map(str::trim).filter(|t| !t.is_empty()),
++        _ => None,
++    }
++}
++
+ /// Whether `call` hands the person a file or a page (`share_file`, `share_page`).
+ pub fn hands_over(call: &crate::ToolCall) -> bool {
+     matches!(zeron_tool(call), Some(("share_file" | "share_page", _)))
+diff --git a/crates/proto/src/entities.rs b/crates/proto/src/entities.rs
+index 449cfd6ac316a26557c8224a7ea645c0e6384086..b226af73da304b10f2f3740050ed973e99ead348 100644
+--- a/crates/proto/src/entities.rs
++++ b/crates/proto/src/entities.rs
+@@ -730,6 +730,10 @@ pub enum PrReview {
+ pub struct SessionStep {
+     pub started_at: DateTime<Utc>,
+     pub doing: StepDoing,
++    /// What the agent last said it's doing (`set_status`), while the tool
++    /// calls after it stay one kind of work. Missing on older peers.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub status: Option<String>,
+ }
+ 
+ /// A step's tool call keeps only what names it: no file contents, edits,
+-- 
+2.50.1
+
