@@ -1,4 +1,4 @@
-From 3282134b90b0687efbfe519955af88d97b4aa572 Mon Sep 17 00:00:00 2001
+From 516fc41ed34412f6e0a1c0cbdee6d0ace3ceae20 Mon Sep 17 00:00:00 2001
 From: hoangvu12 <hggaming91@gmail.com>
 Date: Tue, 15 Dec 2026 06:48:23 +0000
 Subject: [PATCH] Bots: memory without a GitHub repo: notes kept on each bot's
@@ -16,7 +16,7 @@ Subject: [PATCH] Bots: memory without a GitHub repo: notes kept on each bot's
  crates/engine/src/bots.rs                 |   9 +-
  crates/engine/src/lib.rs                  |  13 +-
  crates/engine/src/memory_tidy.rs          |  97 ---
- crates/engine/src/rpc.rs                  |  91 ++-
+ crates/engine/src/rpc.rs                  | 110 ++-
  crates/engine/src/scheduled.rs            |  33 +-
  crates/engine/src/sessions.rs             |  28 +-
  crates/engine/src/source_control.rs       |  23 -
@@ -33,7 +33,7 @@ Subject: [PATCH] Bots: memory without a GitHub repo: notes kept on each bot's
  crates/mcp/src/tools.rs                   |   4 +
  crates/mcp/src/tools/memory.rs            |  84 ++
  crates/rpc/src/lib.rs                     |  23 +-
- 26 files changed, 1274 insertions(+), 1692 deletions(-)
+ 26 files changed, 1284 insertions(+), 1701 deletions(-)
  delete mode 100644 crates/engine/src/bot_guard/secrets.sh
  delete mode 100644 crates/engine/src/bot_memory_tab.rs
  delete mode 100644 crates/engine/src/memory_tidy.rs
@@ -42,31 +42,33 @@ Subject: [PATCH] Bots: memory without a GitHub repo: notes kept on each bot's
  create mode 100644 crates/mcp/src/tools/memory.rs
 
 diff --git a/crates/doc/src/registry/bots.rs b/crates/doc/src/registry/bots.rs
-index b9984601816a9505e2d8012105a1c57f423f9a45..7410fe7dc8727c16e8e7df163c981d4dc9d63153 100644
+index c490d6866252b786e7cdce701b44b6afc5b4c8c4..ac01e6c1002bdb78abbae3936fca46e2f203b525 100644
 --- a/crates/doc/src/registry/bots.rs
 +++ b/crates/doc/src/registry/bots.rs
-@@ -2,11 +2,6 @@ use super::*;
+@@ -2,13 +2,8 @@ use super::*;
  
  pub const KIND_BOTS: &str = "bots";
  const KIND_BOT_SECTIONS: &str = "botSections";
 -pub const KIND_BOT_MEMORY: &str = "botMemory";
--
+ pub const KIND_BOT_PICTURES: &str = "botPictures";
+ 
 -const MEMORY_REPO: &str = "repo";
 -const REMOTE: &str = "remote";
 -const DECLINED: &str = "declined";
- 
+-
  const NAME: &str = "name";
  const ROLE: &str = "role";
-@@ -25,7 +20,7 @@ const MEMORY_FOLDER: &str = "memoryFolder";
+ const SECTION: &str = "section";
+@@ -29,7 +24,7 @@ const MEMORY_FOLDER: &str = "memoryFolder";
  const LAST_PROMPT: &str = "lastPrompt";
  const SETUP: &str = "setup";
  const SETUP_ANSWER: &str = "setupAnswer";
 -const MEMORY_ASK: &str = "memoryAsk";
 +const MEMORY: &str = "memory";
- 
- #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
- #[serde(rename_all = "camelCase")]
-@@ -57,7 +52,7 @@ pub struct Bot {
+ const BACKUPS: &str = "backups";
+ const AT_LIMIT: &str = "atLimit";
+ const APPS: &str = "apps";
+@@ -127,7 +122,7 @@ pub struct Bot {
      pub last_prompt: String,
      pub setup: Option<BotSetup>,
      pub setup_answer: String,
@@ -75,15 +77,15 @@ index b9984601816a9505e2d8012105a1c57f423f9a45..7410fe7dc8727c16e8e7df163c981d4d
      #[serde(default)]
      pub hidden: bool,
      #[serde(default)]
-@@ -84,6 +79,7 @@ pub struct BotEdit<'a> {
+@@ -181,6 +176,7 @@ pub struct BotEdit<'a> {
      pub notifications: Option<bool>,
      pub hidden: Option<bool>,
      pub unread: Option<bool>,
 +    pub memory: Option<bool>,
      pub last_prompt: Option<&'a str>,
- }
- 
-@@ -128,7 +124,7 @@ impl RegistryDoc {
+     pub backups: Option<&'a [BotModel]>,
+     pub at_limit: Option<AtLimit>,
+@@ -234,7 +230,7 @@ impl RegistryDoc {
              last_prompt: text(row, LAST_PROMPT),
              setup: row.fields.get(SETUP).cloned().and_then(|v| serde_json::from_value(v).ok()),
              setup_answer: text(row, SETUP_ANSWER),
@@ -91,8 +93,8 @@ index b9984601816a9505e2d8012105a1c57f423f9a45..7410fe7dc8727c16e8e7df163c981d4d
 +            memory: row.fields.get(MEMORY).and_then(Value::as_bool).unwrap_or(true),
              hidden: flag(row, HIDDEN),
              unread: flag(row, UNREAD),
-         }
-@@ -207,49 +203,16 @@ impl RegistryDoc {
+             backups: row.fields.get(BACKUPS).cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default(),
+@@ -322,49 +318,16 @@ impl RegistryDoc {
          self.write_bot(&bot.chat_id, OpKind::Upsert, set)
      }
  
@@ -142,15 +144,15 @@ index b9984601816a9505e2d8012105a1c57f423f9a45..7410fe7dc8727c16e8e7df163c981d4d
          ]);
          if let Some(title) = title {
              set.insert(TITLE.to_owned(), json!(title));
-@@ -273,6 +236,7 @@ impl RegistryDoc {
+@@ -390,6 +353,7 @@ impl RegistryDoc {
              (NOTIFICATIONS, edit.notifications.map(|v| json!(v))),
              (HIDDEN, edit.hidden.map(|v| json!(v))),
              (UNREAD, edit.unread.map(|v| json!(v))),
 +            (MEMORY, edit.memory.map(|v| json!(v))),
              (LAST_PROMPT, edit.last_prompt.map(|v| json!(v))),
-         ]
-         .into_iter()
-@@ -354,7 +318,7 @@ mod tests {
+             (BACKUPS, edit.backups.map(|v| json!(v))),
+             (AT_LIMIT, edit.at_limit.map(|v| json!(v))),
+@@ -523,7 +487,7 @@ mod tests {
              last_prompt: String::new(),
              setup: None,
              setup_answer: String::new(),
@@ -158,7 +160,7 @@ index b9984601816a9505e2d8012105a1c57f423f9a45..7410fe7dc8727c16e8e7df163c981d4d
 +            memory: true,
              hidden: false,
              unread: false,
-         }
+             backups: Vec::new(),
 diff --git a/crates/engine/src/bot_guard.rs b/crates/engine/src/bot_guard.rs
 index e8e37f52f4156e2480b40d31288a5ac3faa12e25..0995c4f7e903bf206ed1ae5d95afd24436f1141f 100644
 --- a/crates/engine/src/bot_guard.rs
@@ -1448,18 +1450,18 @@ index b38a86e31ca37fda108f598b9d8451bef69f4773..00000000000000000000000000000000
 -    Some(json!({ "text": text, "source": source, "added": added, "links": links }))
 -}
 diff --git a/crates/engine/src/bots.rs b/crates/engine/src/bots.rs
-index e02d94797e1b4d0267dc606805d3becf20740563..158d80da785be6078c870393674afda6a9aa659b 100644
+index c18655a1f0d9295864eb9bf815970942a1bbbbdd..92dd6e6b58d3b887ac31ad906feba8216e751086 100644
 --- a/crates/engine/src/bots.rs
 +++ b/crates/engine/src/bots.rs
-@@ -63,6 +63,7 @@ struct Edit {
-     notifications: Option<bool>,
-     hidden: Option<bool>,
-     unread: Option<bool>,
+@@ -74,6 +74,7 @@ struct Edit {
+     backups: Option<Vec<BotModel>>,
+     at_limit: Option<AtLimit>,
+     apps: Option<BotApps>,
 +    memory: Option<bool>,
      device_id: Option<String>,
      #[serde(default, deserialize_with = "present")]
      space_id: Option<Option<String>>,
-@@ -158,8 +159,6 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+@@ -183,8 +184,6 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
          methods::LIST_BOTS => Ok(json!({
              "bots": workspace.bots(),
              "sections": workspace.bot_sections(),
@@ -1468,7 +1470,7 @@ index e02d94797e1b4d0267dc606805d3becf20740563..158d80da785be6078c870393674afda6
              "defaults": workspace.bot_defaults(),
          })),
          methods::CREATE_BOT => {
-@@ -204,9 +203,8 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+@@ -229,9 +228,8 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
              if text.is_empty() {
                  return Err("Say what the bot should mainly do".into());
              }
@@ -1479,41 +1481,42 @@ index e02d94797e1b4d0267dc606805d3becf20740563..158d80da785be6078c870393674afda6
              Ok(json!({ "bot": workspace.bot(&answer.chat_id) }))
          }
          methods::FILE_BOT => {
-@@ -253,6 +251,7 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+@@ -302,6 +300,7 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
                  notifications: edit.notifications,
                  hidden: edit.hidden,
                  unread: edit.unread,
 +                memory: edit.memory,
                  last_prompt: None,
-             };
-             if let Some(device) = &edit.device_id {
-@@ -306,7 +305,7 @@ pub(crate) fn create(workspace: &WorkspaceHost, new: NewBot) -> Result<Bot, Stri
+                 backups: edit.backups.as_deref(),
+                 at_limit: edit.at_limit,
+@@ -368,7 +367,7 @@ pub(crate) fn create(workspace: &WorkspaceHost, new: NewBot) -> Result<Bot, Stri
          last_prompt: String::new(),
          setup: new.role.trim().is_empty().then_some(BotSetup::Ask),
          setup_answer: String::new(),
 -        memory_ask: false,
 +        memory: true,
+         apps: Default::default(),
      };
      let defaults = workspace.bot_defaults();
-     let config = match new.config {
 diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
-index 20a9080880c4a42e438eb0c0cb127b292fe13b6b..cf0fe10396db63074b07ae95a9e4698ddbf387bc 100644
+index 696e24b6ae0f3264e6d5e9b2bd4c212f2016403c..7f8dd7b208e79b5003574ff67e24b627813955be 100644
 --- a/crates/engine/src/lib.rs
 +++ b/crates/engine/src/lib.rs
-@@ -40,12 +40,10 @@ mod change_request_store;
- mod bot_guard;
- mod bot_memory;
+@@ -42,13 +42,11 @@ mod bot_memory;
+ mod bot_picture;
+ mod bot_models;
  mod bot_library;
 -mod bot_memory_tab;
  mod bot_messages;
  pub mod pull_requests;
  mod bot_secrets;
  mod bots;
+ mod app_grants;
 -mod memory_tidy;
  pub mod cards;
  mod reactions;
  pub mod team;
-@@ -238,7 +236,7 @@ pub struct EngineCore {
+@@ -241,7 +239,7 @@ pub struct EngineCore {
      /// Managed external MCP servers (Vault + local store + OAuth + loopback gateway).
      pub mcp_servers: Arc<mcp_servers::McpServers>,
      workspace_scope: WorkspaceScope,
@@ -1522,7 +1525,7 @@ index 20a9080880c4a42e438eb0c0cb127b292fe13b6b..cf0fe10396db63074b07ae95a9e4698d
      /// Auth service (attached by [`Engine::run`]; a lazy dev-mode instance otherwise).
      auth: std::sync::Mutex<Option<Auth>>,
      /// Peer link cache for `targetDeviceId` routing (attached when edge+auth are ready).
-@@ -440,7 +438,8 @@ impl EngineCore {
+@@ -443,7 +441,8 @@ impl EngineCore {
          doc_host.spawn_transcript_salvage(profile.store_root().join("journals"));
          let repos = Repos::new(data_dir, &device_id);
          sessions.set_scratch_root(repos.scratch_root());
@@ -1532,7 +1535,7 @@ index 20a9080880c4a42e438eb0c0cb127b292fe13b6b..cf0fe10396db63074b07ae95a9e4698d
          doc_host.set_repos(repos.clone());
          let change_requests = CheckoutChangeRequests::start(repos.clone(), &device_id);
          let workspace_files = WorkspaceFiles::with_cloud_checkout(
-@@ -578,7 +577,6 @@ impl EngineCore {
+@@ -581,7 +580,6 @@ impl EngineCore {
              registry.clone(),
              default_harness,
              commands.clone(),
@@ -1540,7 +1543,7 @@ index 20a9080880c4a42e438eb0c0cb127b292fe13b6b..cf0fe10396db63074b07ae95a9e4698d
          );
          scheduler.clone().spawn();
          let cards = {
-@@ -624,7 +622,7 @@ impl EngineCore {
+@@ -632,7 +630,7 @@ impl EngineCore {
              plugins,
              mcp_servers,
              workspace_scope: profile.scope(),
@@ -1549,7 +1552,7 @@ index 20a9080880c4a42e438eb0c0cb127b292fe13b6b..cf0fe10396db63074b07ae95a9e4698d
              auth: std::sync::Mutex::new(None),
              links: std::sync::Mutex::new(None),
              direct: std::sync::Mutex::new(direct),
-@@ -747,6 +745,7 @@ impl EngineCore {
+@@ -755,6 +753,7 @@ impl EngineCore {
          let roads = self.with_tailnet_road(roads);
          self.doc_host.set_roads(roads.clone());
          self.plugins.set_roads(roads.clone());
@@ -1557,7 +1560,7 @@ index 20a9080880c4a42e438eb0c0cb127b292fe13b6b..cf0fe10396db63074b07ae95a9e4698d
          // Who may call or be reached directly is checked against the
          // account's keys here too (direct_peer).
          self.workspace.check_peer_keys_with(self.plugins.account_key_copy());
-@@ -884,7 +883,7 @@ impl EngineCore {
+@@ -892,7 +891,7 @@ impl EngineCore {
          .with_mcp_servers(self.mcp_servers.clone())
          .with_scheduler(self.scheduler.clone())
          .with_cards(self.cards.clone())
@@ -1670,7 +1673,7 @@ index 3e710c80cd933838cd984773c61ee228f10172ca..00000000000000000000000000000000
 -    Ok(lengths)
 -}
 diff --git a/crates/engine/src/rpc.rs b/crates/engine/src/rpc.rs
-index bd736cd8e47295c9b853ac43ebd95cec68f99b71..a49e79c9c365955a8379b9518ec1e05d9a75806a 100644
+index dbd80ac140cc3b7765f7e01596d3e6c705a143ad..7ee328f1ef3cd4b5c79d99cdbfa09fd3a3a21310 100644
 --- a/crates/engine/src/rpc.rs
 +++ b/crates/engine/src/rpc.rs
 @@ -1000,7 +1000,7 @@ pub struct EngineRpc {
@@ -1691,7 +1694,7 @@ index bd736cd8e47295c9b853ac43ebd95cec68f99b71..a49e79c9c365955a8379b9518ec1e05d
              diff_sync,
              uploads,
              agent_accounts,
-@@ -1110,6 +1110,45 @@ impl EngineRpc {
+@@ -1110,6 +1110,53 @@ impl EngineRpc {
          self
      }
  
@@ -1717,7 +1720,15 @@ index bd736cd8e47295c9b853ac43ebd95cec68f99b71..a49e79c9c365955a8379b9518ec1e05d
 +            (Some(memory), Some((chat_id, to))) => Some(memory.carry(&chat_id, &to).await.map_err(RpcError::Failed)?),
 +            _ => None,
 +        };
-+        let reply = crate::bots::call(&self.workspace, method, params).map_err(RpcError::Failed)?;
++        let reply = if params["picture"]["path"].is_string() {
++            let workspace = self.workspace.clone();
++            tokio::task::spawn_blocking(move || crate::bots::call(&workspace, methods::EDIT_BOT, params))
++                .await
++                .map_err(|e| RpcError::Failed(e.to_string()))?
++        } else {
++            crate::bots::call(&self.workspace, method, params)
++        }
++        .map_err(RpcError::Failed)?;
 +        if let (Some(memory), Some(carried)) = (&self.bot_memory, carried) {
 +            memory.drop_carried(carried).await;
 +        }
@@ -1737,19 +1748,24 @@ index bd736cd8e47295c9b853ac43ebd95cec68f99b71..a49e79c9c365955a8379b9518ec1e05d
      async fn delete_bot(&self, params: serde_json::Value) -> Result<serde_json::Value, RpcError> {
          #[derive(serde::Deserialize)]
          #[serde(rename_all = "camelCase")]
-@@ -1118,7 +1157,7 @@ impl EngineRpc {
+@@ -1118,7 +1165,8 @@ impl EngineRpc {
          }
          let Named { chat_id } = parse_params(params)?;
          crate::bots::refuse_delete(&self.workspace, &chat_id).map_err(RpcError::Failed)?;
 -        let bot = self.workspace.bot(&chat_id).ok_or_else(|| RpcError::Failed("No such bot".into()))?;
 +        let home = self.workspace.chat(&chat_id).ok().flatten().map(|chat| chat.device_id);
++        let picture = self.workspace.bot(&chat_id).and_then(|bot| bot.picture);
          let chats = self.workspace.read_chats().map_err(|e| RpcError::Failed(e.to_string()))?;
          let workers = chats.into_iter().filter(|chat| {
              chat.parent_chat_id.as_deref() == Some(chat_id.as_str()) && chat.child_kind == Some(zeron_proto::ChildKind::Subagent)
-@@ -1127,13 +1166,9 @@ impl EngineRpc {
+@@ -1127,16 +1175,12 @@ impl EngineRpc {
              self.workspace.detach_chat(&worker.id).map_err(|e| RpcError::Failed(e.to_string()))?;
          }
          self.mutate(MutateParams::DeleteChat { chat_id: chat_id.clone() })?;
+-        if let Some(picture) = &bot.picture {
++        if let Some(picture) = &picture {
+             self.workspace.drop_bot_picture(&chat_id, picture);
+         }
 -        let workspace = self.workspace.clone();
 -        let root = self.repos.data_dir().join(crate::bot_memory::CHECKOUTS);
 -        tokio::spawn(async move {
@@ -1763,7 +1779,7 @@ index bd736cd8e47295c9b853ac43ebd95cec68f99b71..a49e79c9c365955a8379b9518ec1e05d
          Ok(serde_json::json!({}))
      }
  
-@@ -1177,8 +1212,8 @@ impl EngineRpc {
+@@ -1180,8 +1224,8 @@ impl EngineRpc {
          self
      }
  
@@ -1774,7 +1790,7 @@ index bd736cd8e47295c9b853ac43ebd95cec68f99b71..a49e79c9c365955a8379b9518ec1e05d
          self
      }
  
-@@ -3193,9 +3228,6 @@ fn forwardable(method: &str) -> bool {
+@@ -3196,9 +3240,6 @@ fn forwardable(method: &str) -> bool {
              | methods::LIST_MCP_SERVERS
              | methods::WATCH_MCP_SERVERS
              | methods::REFRESH_MCP_SERVERS
@@ -1784,7 +1800,7 @@ index bd736cd8e47295c9b853ac43ebd95cec68f99b71..a49e79c9c365955a8379b9518ec1e05d
              | methods::BOT_LIBRARY
              | methods::CHECK_PULL_REQUEST
              | methods::DUPLICATE_BOT
-@@ -4045,24 +4077,14 @@ impl RpcService for EngineRpc {
+@@ -4048,24 +4089,14 @@ impl RpcService for EngineRpc {
          if crate::scheduled::handles(method) {
              return self.scheduled_rpc(method, params).await;
          }
@@ -1812,7 +1828,7 @@ index bd736cd8e47295c9b853ac43ebd95cec68f99b71..a49e79c9c365955a8379b9518ec1e05d
          }
          if method == methods::BOT_LIBRARY {
              let reply = crate::bot_library::call(&self.workspace, &self.doc_host, params).map_err(RpcError::Failed)?;
-@@ -4074,7 +4096,13 @@ impl RpcService for EngineRpc {
+@@ -4077,7 +4108,13 @@ impl RpcService for EngineRpc {
          if method == methods::RESOLVE_CARD
              && let Some((cards, card)) = self.team_card(&params)
          {
@@ -1827,11 +1843,19 @@ index bd736cd8e47295c9b853ac43ebd95cec68f99b71..a49e79c9c365955a8379b9518ec1e05d
          }
          if crate::cards::handles(method) {
              let cards = self.cards.as_ref().ok_or_else(|| RpcError::Failed("Bot cards aren't kept here".into()))?;
-@@ -4100,10 +4128,7 @@ impl RpcService for EngineRpc {
+@@ -4103,18 +4140,7 @@ impl RpcService for EngineRpc {
              return self.delete_bot(params).await.map(RpcReply::Value);
          }
          if crate::bots::handles(method) {
--            let mut reply = crate::bots::call(&self.workspace, method, params).map_err(RpcError::Failed)?;
+-            let mut reply = if params["picture"]["path"].is_string() {
+-                let workspace = self.workspace.clone();
+-                tokio::task::spawn_blocking(move || crate::bots::call(&workspace, methods::EDIT_BOT, params))
+-                    .await
+-                    .map_err(|e| RpcError::Failed(e.to_string()))?
+-            } else {
+-                crate::bots::call(&self.workspace, method, params)
+-            }
+-            .map_err(RpcError::Failed)?;
 -            if method == methods::LIST_BOTS {
 -                reply["memoryStatus"] = self.memory_set_up.describe(&self.workspace);
 -            }
@@ -1840,7 +1864,7 @@ index bd736cd8e47295c9b853ac43ebd95cec68f99b71..a49e79c9c365955a8379b9518ec1e05d
                  && let Some(chat_id) = reply["bot"]["chatId"].as_str()
              {
 diff --git a/crates/engine/src/scheduled.rs b/crates/engine/src/scheduled.rs
-index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..2c29b7a85990f810e24871a74be694ea32c36ac9 100644
+index 549eee2a65f748d37fef09b67229e7c1c542aee8..5be1f315092c52e2da6cf8b7e429e4757f3471df 100644
 --- a/crates/engine/src/scheduled.rs
 +++ b/crates/engine/src/scheduled.rs
 @@ -16,7 +16,6 @@ use zeron_proto::{AccessMode, ChatConfig, DoneStatus, HarnessId, SandboxLevel, S
@@ -1940,7 +1964,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..2c29b7a85990f810e24871a74be694ea
          };
          let mut prompt = match trigger {
 diff --git a/crates/engine/src/sessions.rs b/crates/engine/src/sessions.rs
-index 92738ef85ee6a3f3425af6e1db6d92a57a8d905e..754431ee36e7293fd8301620f51d6ff69a3adf2e 100644
+index 18775abddfbde178b86c0445fb6623b003efa4a2..aaa540e66ed03f3bba916e32f71a4775449595f0 100644
 --- a/crates/engine/src/sessions.rs
 +++ b/crates/engine/src/sessions.rs
 @@ -368,7 +368,7 @@ struct Inner {
@@ -1950,18 +1974,18 @@ index 92738ef85ee6a3f3425af6e1db6d92a57a8d905e..754431ee36e7293fd8301620f51d6ff6
 -    bot_memory_root: OnceLock<std::path::PathBuf>,
 +    bot_memory: OnceLock<std::sync::Arc<crate::bot_memory::BotMemory>>,
      cards: OnceLock<crate::cards::Cards>,
+     limit_resets: OnceLock<crate::bot_models::LimitResets>,
      wakes: Mutex<std::collections::HashSet<String>>,
-     /// Fired with `(chat_id, cwd)` when a user prompt starts a turn (fresh
-@@ -628,7 +628,7 @@ impl SessionsEngine {
+@@ -629,7 +629,7 @@ impl SessionsEngine {
                  titles: OnceLock::new(),
                  generated_images: OnceLock::new(),
                  scratch_root: OnceLock::new(),
 -                bot_memory_root: OnceLock::new(),
 +                bot_memory: OnceLock::new(),
                  cards: OnceLock::new(),
+                 limit_resets: OnceLock::new(),
                  wakes: Mutex::default(),
-                 turn_listener: OnceLock::new(),
-@@ -869,8 +869,8 @@ impl SessionsEngine {
+@@ -874,8 +874,8 @@ impl SessionsEngine {
          let _ = self.inner.scratch_root.set(root);
      }
  
@@ -1972,7 +1996,7 @@ index 92738ef85ee6a3f3425af6e1db6d92a57a8d905e..754431ee36e7293fd8301620f51d6ff6
      }
  
      pub(crate) fn set_cards(&self, cards: crate::cards::Cards) {
-@@ -1587,16 +1587,13 @@ impl SessionsEngine {
+@@ -1665,16 +1665,13 @@ impl SessionsEngine {
          // guards go through `code_mode_changed`.
          request.code_mode = false;
          request.zeron_mcp_only = false;
@@ -1994,7 +2018,7 @@ index 92738ef85ee6a3f3425af6e1db6d92a57a8d905e..754431ee36e7293fd8301620f51d6ff6
                  match (text, workspace.bot(chat_id)) {
                      (Some(text), Some(bot)) => {
                          let models = match self.inner.cards.get() {
-@@ -1623,6 +1620,9 @@ impl SessionsEngine {
+@@ -1701,6 +1698,9 @@ impl SessionsEngine {
              && !message_id.as_deref().is_some_and(|id| self.inner.reviving(chat_id, id));
          if first_send {
              self.message_mentioned_bots(chat_id, &request.prompt);
@@ -2004,7 +2028,7 @@ index 92738ef85ee6a3f3425af6e1db6d92a57a8d905e..754431ee36e7293fd8301620f51d6ff6
              let wake = message_id.as_deref().is_some_and(|id| lock(&self.inner.wakes).remove(id));
              if let Some(told) =
                  self.inner.cards.get().and_then(|cards| cards.turn_started(chat_id, &request.prompt, wake))
-@@ -3981,8 +3981,8 @@ impl Inner {
+@@ -4059,8 +4059,8 @@ impl Inner {
  
      pub(super) fn run_env(&self, chat_id: &str, harness_id: HarnessId, env: &mut std::collections::BTreeMap<String, String>) {
          env.insert(zeron_proto::ORIGIN_ENV.into(), zeron_proto::chat_origin(chat_id));
@@ -2050,10 +2074,10 @@ index ac309b2e71ef87f8e97651c4ff9d5b29a3b478df..f4f0129e2d132cdd188d4ccedce65ec0
      /// share one provider call; distinct reads run side by side. The read runs
      /// detached, so it completes and is cached even when every caller has gone
 diff --git a/crates/engine/src/workspace_host.rs b/crates/engine/src/workspace_host.rs
-index add44cf52827ecb28b782b60bab1863925d7be78..810f483d8ce449b336b32c133c53106c49fdc7cd 100644
+index f579701a2ab7ca88946762eb45b89339efbad55d..6262f1e78aa02c7894887f1f9e2a0cf6a161f1b6 100644
 --- a/crates/engine/src/workspace_host.rs
 +++ b/crates/engine/src/workspace_host.rs
-@@ -974,14 +974,6 @@ impl WorkspaceHost {
+@@ -986,14 +986,6 @@ impl WorkspaceHost {
          self.mutate(|doc| doc.delete_bot_section(id))
      }
  
@@ -2068,7 +2092,7 @@ index add44cf52827ecb28b782b60bab1863925d7be78..810f483d8ce449b336b32c133c53106c
      pub fn bot_thread(&self, a: &str, b: &str) -> Vec<zeron_doc::BotMessage> {
          self.read(|doc| doc.bot_thread(a, b))
      }
-@@ -1002,22 +994,13 @@ impl WorkspaceHost {
+@@ -1014,22 +1006,13 @@ impl WorkspaceHost {
          })
      }
  
@@ -3817,7 +3841,7 @@ index 9e6c8e1ab9fa37e3ed53d5a1cccf355b49ea367b..1578a5e8d562cff2e7ed3ab004f1b640
      }
  
 diff --git a/crates/mcp/src/tools.rs b/crates/mcp/src/tools.rs
-index 9dfa78b87f6c913f04a81f5ea0a761afbfeb48da..874836fa66653aba6ca3d5544c1f2819b21bb54d 100644
+index 669e4faac83b26cdde17d6b43ae371af29402aee..489d030151984df4d570a3e7ae19de4cc44cbdef 100644
 --- a/crates/mcp/src/tools.rs
 +++ b/crates/mcp/src/tools.rs
 @@ -30,6 +30,7 @@ mod commands;
@@ -3836,15 +3860,15 @@ index 9dfa78b87f6c913f04a81f5ea0a761afbfeb48da..874836fa66653aba6ca3d5544c1f2819
      tools.extend(team::catalog());
      tools.push(search::catalog());
      tools.extend(themes::catalog());
-@@ -982,6 +984,7 @@ impl Tools {
-                 name if handover::NAMES.contains(&name) => in_chat,
+@@ -983,6 +985,7 @@ impl Tools {
                  WAIT_ON_BACKGROUND => waits,
+                 cards::CONNECT_APP => bot != crate::zeron::BotRole::None,
                  name if team::NAMES.contains(&name) => in_chat && team::offered(name, bot),
 +                name if memory::NAMES.contains(&name) => in_chat && bot != crate::zeron::BotRole::None,
                  _ => true,
              })
              .collect()
-@@ -1057,6 +1060,7 @@ impl Tools {
+@@ -1058,6 +1061,7 @@ impl Tools {
              search::SEARCH_CHATS => return self.search_chats(args).await,
              bots::MESSAGE_BOT => return self.message_bot(args).await,
              bots::REACT => return self.react(args).await,
@@ -3943,11 +3967,11 @@ index 0000000000000000000000000000000000000000..36e9b48a2e7acd44d8ee63aa077dbbf0
 +    }
 +}
 diff --git a/crates/rpc/src/lib.rs b/crates/rpc/src/lib.rs
-index 685e875bc1d27e112f3dfeddfd860864a92e41bf..014a0495a600e99125fd29244e92c8baeba6d7fc 100644
+index 3a92ff721fa4ba6e54b10befd426241c21fdb59d..e0a61fba2fe6e77e0604bc34675b75a73dacd39e 100644
 --- a/crates/rpc/src/lib.rs
 +++ b/crates/rpc/src/lib.rs
-@@ -344,10 +344,26 @@ pub mod methods {
-     pub const SET_BOT_DEFAULTS: &str = "SetBotDefaults";
+@@ -346,10 +346,26 @@ pub mod methods {
+     pub const PROPOSE_BOT_INSTRUCTIONS: &str = "ProposeBotInstructions";
      pub const DUPLICATE_BOT: &str = "DuplicateBot";
      pub const DELETE_BOT: &str = "DeleteBot";
 -    pub const SET_UP_BOT_MEMORY: &str = "SetUpBotMemory";
@@ -3976,7 +4000,7 @@ index 685e875bc1d27e112f3dfeddfd860864a92e41bf..014a0495a600e99125fd29244e92c8ba
      pub const BOT_LIBRARY: &str = "BotLibrary";
      pub const CHECK_PULL_REQUEST: &str = "CheckPullRequest";
      pub const RAISE_CARD: &str = "RaiseCard";
-@@ -1099,6 +1115,7 @@ pub fn agent_allowed(method: &str) -> bool {
+@@ -1113,6 +1129,7 @@ pub fn agent_allowed(method: &str) -> bool {
              | methods::LIST_SCHEDULED_TASKS
              | methods::MESSAGE_BOT
              | methods::BOT_REACT

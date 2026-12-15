@@ -1,4 +1,4 @@
-From 1cc054f3b6738512055141d1842685a5121b83df Mon Sep 17 00:00:00 2001
+From 28ae8aff665b614c816e175d8c27673d13c67385 Mon Sep 17 00:00:00 2001
 From: hoangvu12 <hggaming91@gmail.com>
 Date: Tue, 15 Dec 2026 09:07:46 +0000
 Subject: [PATCH] Bots: connect apps, engine: per-bot app grants enforced at
@@ -30,26 +30,26 @@ Subject: [PATCH] Bots: connect apps, engine: per-bot app grants enforced at
  create mode 100644 crates/engine/tests/bot_apps.rs
 
 diff --git a/crates/doc/src/registry.rs b/crates/doc/src/registry.rs
-index 839d4dff1ccefcadca9da2e2fe8c53f567a99754..ad5c31fcdf6762b5555da7a6e38aea2fa79eff28 100644
+index f6d8dfe9accf1a904ef1582610171d859a706983..0cfd1318816b29ee8bc4d489f6b8c688dcd0e1d3 100644
 --- a/crates/doc/src/registry.rs
 +++ b/crates/doc/src/registry.rs
 @@ -46,7 +46,7 @@ pub const KIND_SIDEBAR_PINS: &str = "sidebarPins";
  /// A repository's name and icon, shared by its copies; see `repository_looks`.
  pub const KIND_REPOSITORY_LOOKS: &str = "repositoryLooks";
  mod bots;
--pub use bots::{Bot, BotDefaults, BotEdit, BotSection, BotSetup, KIND_BOTS};
-+pub use bots::{AppAccess, AppGrant, Bot, BotApps, BotDefaults, BotEdit, BotSection, BotSetup, KIND_BOTS};
+-pub use bots::{AtLimit, Bot, BotDefaults, BotEdit, BotModel, BotPicture, BotSection, BotSetup, KIND_BOTS, PictureCrop};
++pub use bots::{AppAccess, AppGrant, AtLimit, Bot, BotApps, BotDefaults, BotEdit, BotModel, BotPicture, BotSection, BotSetup, KIND_BOTS, PictureCrop};
  mod bot_messages;
  pub use bot_messages::{BotMessage, KIND_BOT_MESSAGES};
  mod cloud_agents;
 diff --git a/crates/doc/src/registry/bots.rs b/crates/doc/src/registry/bots.rs
-index b9984601816a9505e2d8012105a1c57f423f9a45..6995630a8dc095852346dffc1d9c3ea3759806a7 100644
+index e9d7b7149ed1e29baa756ade1baea0cf206e07ed..c490d6866252b786e7cdce701b44b6afc5b4c8c4 100644
 --- a/crates/doc/src/registry/bots.rs
 +++ b/crates/doc/src/registry/bots.rs
-@@ -26,6 +26,49 @@ const LAST_PROMPT: &str = "lastPrompt";
- const SETUP: &str = "setup";
- const SETUP_ANSWER: &str = "setupAnswer";
+@@ -32,6 +32,49 @@ const SETUP_ANSWER: &str = "setupAnswer";
  const MEMORY_ASK: &str = "memoryAsk";
+ const BACKUPS: &str = "backups";
+ const AT_LIMIT: &str = "atLimit";
 +const APPS: &str = "apps";
 +
 +#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,43 +96,43 @@ index b9984601816a9505e2d8012105a1c57f423f9a45..6995630a8dc095852346dffc1d9c3ea3
  
  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
  #[serde(rename_all = "camelCase")]
-@@ -62,6 +105,8 @@ pub struct Bot {
-     pub hidden: bool,
+@@ -93,6 +136,8 @@ pub struct Bot {
+     pub backups: Vec<BotModel>,
      #[serde(default)]
-     pub unread: bool,
+     pub at_limit: AtLimit,
 +    #[serde(default)]
 +    pub apps: BotApps,
  }
  
- #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-@@ -85,6 +130,7 @@ pub struct BotEdit<'a> {
-     pub hidden: Option<bool>,
-     pub unread: Option<bool>,
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+@@ -139,6 +184,7 @@ pub struct BotEdit<'a> {
      pub last_prompt: Option<&'a str>,
+     pub backups: Option<&'a [BotModel]>,
+     pub at_limit: Option<AtLimit>,
 +    pub apps: Option<&'a BotApps>,
  }
  
  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-@@ -131,6 +177,7 @@ impl RegistryDoc {
-             memory_ask: row.fields.get(MEMORY_ASK).and_then(Value::as_bool).unwrap_or(false),
-             hidden: flag(row, HIDDEN),
+@@ -193,6 +239,7 @@ impl RegistryDoc {
              unread: flag(row, UNREAD),
+             backups: row.fields.get(BACKUPS).cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default(),
+             at_limit: row.fields.get(AT_LIMIT).cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default(),
 +            apps: row.fields.get(APPS).cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default(),
          }
      }
  
-@@ -274,6 +321,7 @@ impl RegistryDoc {
-             (HIDDEN, edit.hidden.map(|v| json!(v))),
-             (UNREAD, edit.unread.map(|v| json!(v))),
+@@ -346,6 +393,7 @@ impl RegistryDoc {
              (LAST_PROMPT, edit.last_prompt.map(|v| json!(v))),
+             (BACKUPS, edit.backups.map(|v| json!(v))),
+             (AT_LIMIT, edit.at_limit.map(|v| json!(v))),
 +            (APPS, edit.apps.map(|v| json!(v))),
          ]
          .into_iter()
          .filter_map(|(field, value)| Some((field.to_owned(), value?)))
-@@ -357,6 +405,7 @@ mod tests {
-             memory_ask: false,
-             hidden: false,
+@@ -480,6 +528,7 @@ mod tests {
              unread: false,
+             backups: Vec::new(),
+             at_limit: AtLimit::Wait,
 +            apps: BotApps::default(),
          }
      }
@@ -376,34 +376,34 @@ index 0000000000000000000000000000000000000000..84ca51125a2e27cc272d48aebb3779ea
 +    }
 +}
 diff --git a/crates/engine/src/bots.rs b/crates/engine/src/bots.rs
-index e02d94797e1b4d0267dc606805d3becf20740563..477033d980877bc0e232658dc0f44b39816a9c4f 100644
+index 189c837f278048dbf485fe293191caa8c0ce0b2e..c18655a1f0d9295864eb9bf815970942a1bbbbdd 100644
 --- a/crates/engine/src/bots.rs
 +++ b/crates/engine/src/bots.rs
 @@ -1,6 +1,6 @@
  use serde::Deserialize;
  use serde_json::{Value, json};
--use zeron_doc::{Bot, BotDefaults, BotEdit, BotSetup};
-+use zeron_doc::{Bot, BotApps, BotDefaults, BotEdit, BotSetup};
+-use zeron_doc::{AtLimit, Bot, BotDefaults, BotEdit, BotModel, BotSetup, PictureCrop};
++use zeron_doc::{AtLimit, Bot, BotApps, BotDefaults, BotEdit, BotModel, BotSetup, PictureCrop};
  use zeron_proto::{AccessMode, ChatConfig, SandboxLevel};
  use zeron_proto::scheduled::NOTHING_TO_REPORT;
  use zeron_rpc::methods;
-@@ -63,6 +63,7 @@ struct Edit {
-     notifications: Option<bool>,
-     hidden: Option<bool>,
+@@ -73,6 +73,7 @@ struct Edit {
      unread: Option<bool>,
+     backups: Option<Vec<BotModel>>,
+     at_limit: Option<AtLimit>,
 +    apps: Option<BotApps>,
      device_id: Option<String>,
      #[serde(default, deserialize_with = "present")]
      space_id: Option<Option<String>>,
-@@ -254,6 +255,7 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
-                 hidden: edit.hidden,
-                 unread: edit.unread,
+@@ -304,6 +305,7 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
                  last_prompt: None,
+                 backups: edit.backups.as_deref(),
+                 at_limit: edit.at_limit,
 +                apps: edit.apps.as_ref(),
              };
              if let Some(device) = &edit.device_id {
                  move_to(workspace, &edit.chat_id, device)?;
-@@ -307,6 +309,7 @@ pub(crate) fn create(workspace: &WorkspaceHost, new: NewBot) -> Result<Bot, Stri
+@@ -367,6 +369,7 @@ pub(crate) fn create(workspace: &WorkspaceHost, new: NewBot) -> Result<Bot, Stri
          setup: new.role.trim().is_empty().then_some(BotSetup::Ask),
          setup_answer: String::new(),
          memory_ask: false,
@@ -412,12 +412,12 @@ index e02d94797e1b4d0267dc606805d3becf20740563..477033d980877bc0e232658dc0f44b39
      let defaults = workspace.bot_defaults();
      let config = match new.config {
 diff --git a/crates/engine/src/cards.rs b/crates/engine/src/cards.rs
-index 1da008b0a0ab3159cbd1173860ca1af44f3672aa..f8272f3bc60eebc60d0b4f16582e8db06ef1dfba 100644
+index 354680ffae33325941b9b16057f5b466f27fc528..52d362fef006f0f4b119e3eb572c836236de8ca8 100644
 --- a/crates/engine/src/cards.rs
 +++ b/crates/engine/src/cards.rs
-@@ -60,6 +60,15 @@ pub enum Ask {
-     DeleteBot {
-         bot: Chip,
+@@ -65,6 +65,15 @@ pub enum Ask {
+         before: String,
+         after: String,
      },
 +    Connect {
 +        app: String,
@@ -431,7 +431,7 @@ index 1da008b0a0ab3159cbd1173860ca1af44f3672aa..f8272f3bc60eebc60d0b4f16582e8db0
  }
  
  #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-@@ -186,6 +195,12 @@ impl Card {
+@@ -200,6 +209,12 @@ impl Card {
                  "The person cancelled your team plan, so nothing changed. Don't propose it again unless they ask.".into()
              }
              (Ask::DeleteBot { bot }, _) => format!("The person kept {}: it wasn't deleted.", bot.name),
@@ -444,7 +444,7 @@ index 1da008b0a0ab3159cbd1173860ca1af44f3672aa..f8272f3bc60eebc60d0b4f16582e8db0
          };
          format!("[Zeron card {}] {said}", self.id)
      }
-@@ -255,6 +270,7 @@ struct Inner {
+@@ -289,6 +304,7 @@ struct Inner {
      catalogs: crate::team::Catalogs,
      workspace: WorkspaceHost,
      doc_host: DocHost,
@@ -452,7 +452,7 @@ index 1da008b0a0ab3159cbd1173860ca1af44f3672aa..f8272f3bc60eebc60d0b4f16582e8db0
  }
  
  fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-@@ -297,6 +313,7 @@ enum Outcome {
+@@ -331,6 +347,7 @@ enum Outcome {
      TakeOver,
      Done,
      Skip,
@@ -460,7 +460,7 @@ index 1da008b0a0ab3159cbd1173860ca1af44f3672aa..f8272f3bc60eebc60d0b4f16582e8db0
  }
  
  #[derive(Deserialize)]
-@@ -326,7 +343,14 @@ fn parsed<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, String> {
+@@ -360,7 +377,14 @@ fn parsed<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, String> {
  }
  
  impl Cards {
@@ -476,7 +476,7 @@ index 1da008b0a0ab3159cbd1173860ca1af44f3672aa..f8272f3bc60eebc60d0b4f16582e8db0
          let path = store_root.join("bot-cards.json");
          let saved = std::fs::read(&path)
              .ok()
-@@ -351,6 +375,7 @@ impl Cards {
+@@ -385,6 +409,7 @@ impl Cards {
                  catalogs: crate::team::Catalogs::default(),
                  workspace,
                  doc_host,
@@ -484,7 +484,7 @@ index 1da008b0a0ab3159cbd1173860ca1af44f3672aa..f8272f3bc60eebc60d0b4f16582e8db0
              }),
          }
      }
-@@ -490,6 +515,32 @@ impl Cards {
+@@ -525,6 +550,32 @@ impl Cards {
          if let Ask::Secret { name, .. } = &mut ask {
              *name = crate::bot_secrets::checked_name(name)?.to_owned();
          }
@@ -517,7 +517,7 @@ index 1da008b0a0ab3159cbd1173860ca1af44f3672aa..f8272f3bc60eebc60d0b4f16582e8db0
          if let Some(key) = ask.rule_key() {
              let rule = Rule { chat_id: bot.chat_id.clone(), key: key.to_owned() };
              let saved = lock(&self.inner.saved);
-@@ -516,9 +567,10 @@ impl Cards {
+@@ -551,9 +602,10 @@ impl Cards {
              delivered: false,
          };
          let asked = match &card.ask {
@@ -528,23 +528,23 @@ index 1da008b0a0ab3159cbd1173860ca1af44f3672aa..f8272f3bc60eebc60d0b4f16582e8db0
 +            Ask::Approval { action, .. } => Some(action.clone()),
 +            Ask::ActionNeeded { step, .. } => Some(step.clone()),
 +            Ask::Connect { name, .. } => Some(format!("connect {name}")),
-             Ask::Secret { .. } | Ask::Draft { .. } | Ask::Team { .. } | Ask::DeleteBot { .. } => None,
-         };
-         if let (true, Some(asked)) = (bot.notifications, asked) {
-@@ -575,6 +627,8 @@ impl Cards {
+             Ask::Secret { .. } | Ask::Draft { .. } | Ask::Team { .. } | Ask::DeleteBot { .. } | Ask::Instructions { .. } => {
+                 None
+             }
+@@ -612,6 +664,8 @@ impl Cards {
                  (Ask::ActionNeeded { .. }, CardState::Open | CardState::TakenOver, Outcome::Skip) => {
                      CardState::Skipped
                  }
 +                (Ask::Connect { .. }, CardState::Open, Outcome::Connected) => CardState::Done,
 +                (Ask::Connect { .. }, CardState::Open, Outcome::Dismiss) => CardState::Dismissed,
-                 (Ask::Team { .. } | Ask::DeleteBot { .. }, _, _) => {
+                 (Ask::Team { .. } | Ask::DeleteBot { .. } | Ask::Instructions { .. }, _, _) => {
                      return Err("That card can't be answered that way".to_owned());
                  }
 diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
-index 20a9080880c4a42e438eb0c0cb127b292fe13b6b..7f275e379f7693a5b02173c3075572779aaee943 100644
+index f8d2de8755e3336b7f7a2382d43adc9bb2da956a..696e24b6ae0f3264e6d5e9b2bd4c212f2016403c 100644
 --- a/crates/engine/src/lib.rs
 +++ b/crates/engine/src/lib.rs
-@@ -45,6 +45,7 @@ mod bot_messages;
+@@ -47,6 +47,7 @@ mod bot_messages;
  pub mod pull_requests;
  mod bot_secrets;
  mod bots;
@@ -552,7 +552,7 @@ index 20a9080880c4a42e438eb0c0cb127b292fe13b6b..7f275e379f7693a5b02173c307557277
  mod memory_tidy;
  pub mod cards;
  mod reactions;
-@@ -588,6 +589,7 @@ impl EngineCore {
+@@ -590,6 +591,7 @@ impl EngineCore {
                  data_dir.join(bot_secrets::DIR),
                  workspace.clone(),
                  doc_host.clone(),
@@ -1434,10 +1434,10 @@ index eda42a6a7a693548c5774ad42b7fce1bc724b830..dd43287ba15569668e18ad0b424ef12b
          }
          assert!(presets.iter().all(|p| !p.client_required));
 diff --git a/crates/engine/src/sessions.rs b/crates/engine/src/sessions.rs
-index 92738ef85ee6a3f3425af6e1db6d92a57a8d905e..129de81e3e926e5152cae225e3409fa100c35058 100644
+index b1a2669c58bb6e75dbd466c1755a3f771f8d0053..18775abddfbde178b86c0445fb6623b003efa4a2 100644
 --- a/crates/engine/src/sessions.rs
 +++ b/crates/engine/src/sessions.rs
-@@ -762,11 +762,14 @@ impl SessionsEngine {
+@@ -764,11 +764,14 @@ impl SessionsEngine {
          &self,
          service: Arc<dyn zeron_rpc::RpcService>,
      ) -> std::io::Result<()> {
@@ -1457,7 +1457,7 @@ index 92738ef85ee6a3f3425af6e1db6d92a57a8d905e..129de81e3e926e5152cae225e3409fa1
          self.serve_mcp_endpoint_with_external(service, external)
              .await
      }
-@@ -4186,6 +4189,7 @@ impl Inner {
+@@ -4261,6 +4264,7 @@ impl Inner {
      /// Names are deduplicated and `"zeron"` is always reserved.
      pub(super) fn extra_mcp_servers(
          &self,
@@ -1465,7 +1465,7 @@ index 92738ef85ee6a3f3425af6e1db6d92a57a8d905e..129de81e3e926e5152cae225e3409fa1
          grant: Option<&zeron_mcp::http::Grant>,
      ) -> Vec<zeron_proto::McpServer> {
          let mut out = self
-@@ -4202,7 +4206,9 @@ impl Inner {
+@@ -4277,7 +4281,9 @@ impl Inner {
          if let Some(mcp_servers) = self.mcp_servers.get() {
              let endpoint = lock(&self.mcp_endpoint).clone();
              let token = grant.map(zeron_mcp::http::Grant::token);
@@ -1476,7 +1476,7 @@ index 92738ef85ee6a3f3425af6e1db6d92a57a8d905e..129de81e3e926e5152cae225e3409fa1
                  if seen.insert(server.name.clone()) {
                      out.push(server);
                  }
-@@ -6088,7 +6094,7 @@ async fn drive_run(
+@@ -6163,7 +6169,7 @@ async fn drive_run(
      // Plugins' native MCP servers and managed external MCP servers come from
      // this host's own configuration — never from what a sender put here.
      inner.refresh_mcp_servers_for_run().await;
@@ -2096,7 +2096,7 @@ index 9c121feed0077999c259f4eda611250cd5d07ee8..9eb953dcd07101b0a478bbb137485145
      if request.uri().path() != "/mcp" {
          return empty(StatusCode::NOT_FOUND);
 diff --git a/crates/mcp/src/tools.rs b/crates/mcp/src/tools.rs
-index 9dfa78b87f6c913f04a81f5ea0a761afbfeb48da..434fb0081d9e1f0644777945612ad1da21d18c2a 100644
+index 8fdd27fa95543ae02169a42fd2366fb1046fec15..669e4faac83b26cdde17d6b43ae371af29402aee 100644
 --- a/crates/mcp/src/tools.rs
 +++ b/crates/mcp/src/tools.rs
 @@ -981,6 +981,7 @@ impl Tools {
@@ -2167,19 +2167,19 @@ index aca421acbd3922b60b693350744423dea18e08bf..7044cba23bf2c14cfa522fa8148975f3
              let question = text("question").ok_or("A question needs words")?;
              let options: Vec<&str> = args
 diff --git a/crates/proto/src/delegation.rs b/crates/proto/src/delegation.rs
-index 16dbff5606e33bbdeaf036a11d837ec6f0908622..33da5c8be69260900e64ab69061706d9d151f91e 100644
+index a653c726e681a0c1f941aba74368740e3b45c2c2..cc51be8dbc0525a7d916673ffba6ad8f646a114a 100644
 --- a/crates/proto/src/delegation.rs
 +++ b/crates/proto/src/delegation.rs
 @@ -305,7 +305,7 @@ fn zeron_tool(call: &crate::ToolCall) -> Option<(&str, Option<&serde_json::Value
  }
  
  /// The Zeron tools a chat draws as a card made from what they returned.
--pub const CARD_TOOLS: [&str; 12] = [
-+pub const CARD_TOOLS: [&str; 13] = [
+-pub const CARD_TOOLS: [&str; 13] = [
++pub const CARD_TOOLS: [&str; 14] = [
      "message_bot",
      "create_bot",
      "propose_team",
-@@ -318,6 +318,7 @@ pub const CARD_TOOLS: [&str; 12] = [
+@@ -319,6 +319,7 @@ pub const CARD_TOOLS: [&str; 13] = [
      "request_secret",
      "offer_draft",
      "hand_over_step",
@@ -2224,10 +2224,10 @@ index f5deb319621262fe5c676c96845741645d50cbd2..6f5cc9abc9588060f19978962bce2f34
      /// while, how each was answered: the asking agent reads that).
      #[serde(default, skip_serializing_if = "Vec::is_empty")]
 diff --git a/crates/rpc/src/lib.rs b/crates/rpc/src/lib.rs
-index 685e875bc1d27e112f3dfeddfd860864a92e41bf..7a361a118c62e88f901a2f98bb80cfdfb3f8fc89 100644
+index 1d5b62ea9ca6be1ebe1ab3eba66f6a58eb37fc0f..3a92ff721fa4ba6e54b10befd426241c21fdb59d 100644
 --- a/crates/rpc/src/lib.rs
 +++ b/crates/rpc/src/lib.rs
-@@ -898,6 +898,14 @@ pub mod methods {
+@@ -900,6 +900,14 @@ pub mod methods {
      pub const CANCEL_MCP_AUTH: &str = "CancelMcpAuth";
      pub const DISCONNECT_MCP_AUTH: &str = "DisconnectMcpAuth";
      pub const REFRESH_MCP_SERVERS: &str = "RefreshMcpServers";
@@ -2242,7 +2242,7 @@ index 685e875bc1d27e112f3dfeddfd860864a92e41bf..7a361a118c62e88f901a2f98bb80cfdf
  }
  
  /// Methods answered only over this device's own local IPC, never to a peer
-@@ -969,6 +977,10 @@ pub fn local_only(method: &str) -> bool {
+@@ -971,6 +979,10 @@ pub fn local_only(method: &str) -> bool {
              // Managed MCP server mutations and OAuth flows carry secrets or
              // drive loopback auth callbacks: never cross the peer relay.
              | methods::UPSERT_MCP_SERVER

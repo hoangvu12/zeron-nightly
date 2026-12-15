@@ -1,18 +1,21 @@
-From f31189415b1f05b728e424505fdc789d190cb02a Mon Sep 17 00:00:00 2001
+From 7f661167532144fae601b67ed5f8f6d68dee4d98 Mon Sep 17 00:00:00 2001
 From: hoangvu12 <hggaming91@gmail.com>
 Date: Tue, 15 Dec 2026 03:41:16 +0000
 Subject: [PATCH] Bots: a bot made with a role skips the setup quiz and says
  hello in a hidden first turn (0144)
 
 ---
- crates/engine/src/bots.rs         | 14 +++++++++++++-
- crates/engine/src/rpc.rs          |  5 +++++
- crates/engine/src/rpc/team.rs     | 26 ++++++++++++++++++++++++++
- crates/engine/tests/bot_memory.rs | 12 +++++++++++-
- crates/engine/tests/bot_setup.rs  | 31 ++++++++++++++++++++++++++++---
- crates/engine/tests/bots.rs       |  9 +++++++--
- crates/engine/tests/bots_move.rs  | 14 +++++++++++---
- 7 files changed, 101 insertions(+), 10 deletions(-)
+ crates/engine/src/bots.rs             | 14 +++++++++++-
+ crates/engine/src/rpc.rs              |  5 +++++
+ crates/engine/src/rpc/team.rs         | 26 ++++++++++++++++++++++
+ crates/engine/tests/bot_memory.rs     | 12 ++++++++++-
+ crates/engine/tests/bot_setup.rs      | 31 ++++++++++++++++++++++++---
+ crates/engine/tests/bots.rs           |  9 ++++++--
+ crates/engine/tests/bots_move.rs      | 14 +++++++++---
+ crates/engine/tests/pr_status.rs      |  6 ++++++
+ crates/engine/tests/script_watch.rs   |  7 +++++-
+ crates/engine/tests/worker_reports.rs | 14 ++++++++++++
+ 10 files changed, 127 insertions(+), 11 deletions(-)
 
 diff --git a/crates/engine/src/bots.rs b/crates/engine/src/bots.rs
 index de2241ea716732ed950f0fb2f9a14ceb94ebb78f..e02d94797e1b4d0267dc606805d3becf20740563 100644
@@ -281,6 +284,81 @@ index 4d296a9e415166bd814314308d935d9fa0ce1128..643e4a935d619435d0bb2941f6011fb6
  
      send(a, &atlas, "and after that?", "msg-3").await;
      let third = text_of(&answer_on(b, &atlas, "and after that?").await);
+diff --git a/crates/engine/tests/pr_status.rs b/crates/engine/tests/pr_status.rs
+index 0401b4f1d497225b7fe22e16609857985fe17fa9..f0b2a8d485b57820e1fe2836a59e5e4f483dab41 100644
+--- a/crates/engine/tests/pr_status.rs
++++ b/crates/engine/tests/pr_status.rs
+@@ -155,6 +155,12 @@ impl Rig {
+         let mut rig = Self { core, prompts, bot: String::new(), folder, _tmp: tmp };
+         let created = rig.rpc(methods::CREATE_BOT, json!({ "name": "Atlas", "role": "Ship fixes." })).await.unwrap();
+         rig.bot = created["bot"]["chatId"].as_str().unwrap().to_owned();
++        rig.until("the new bot's hello ends", |r| {
++            r.prompts.lock().unwrap().iter().any(|p| p.contains("Introduce yourself"))
++                && r.core.sessions.session_status(&r.bot).is_some_and(|s| s.status == SessionStatus::Idle)
++        })
++        .await;
++        rig.prompts.lock().unwrap().clear();
+         rig.worker(WORKER, &rig.folder);
+         rig
+     }
+diff --git a/crates/engine/tests/script_watch.rs b/crates/engine/tests/script_watch.rs
+index 08b052da7385583aeec8269bb3cd414514e0cc51..beb8cd33961ac4adccc7a0704b84624164e27a48 100644
+--- a/crates/engine/tests/script_watch.rs
++++ b/crates/engine/tests/script_watch.rs
+@@ -81,7 +81,12 @@ impl Rig {
+             .await
+             .unwrap();
+         let atlas = made["bot"]["chatId"].as_str().unwrap().to_owned();
+-        Self { core, ledger, atlas }
++        let rig = Self { core, ledger, atlas };
++        rig.until("the new bot's hello", |r| r.ledger.prompts.lock().unwrap().iter().any(|p| p.contains("Introduce yourself")))
++            .await;
++        rig.until("the bot idle", Rig::idle).await;
++        rig.ledger.prompts.lock().unwrap().clear();
++        rig
+     }
+ 
+     async fn routine(&self, args: Value) -> ScheduledTask {
+diff --git a/crates/engine/tests/worker_reports.rs b/crates/engine/tests/worker_reports.rs
+index 86f732f65f6e8d553e8bab82bd82adfa802dcefa..fd094c0e0b5fa02f5b62d0c3a317c3a0259b1a9e 100644
+--- a/crates/engine/tests/worker_reports.rs
++++ b/crates/engine/tests/worker_reports.rs
+@@ -183,6 +183,8 @@ fn run_request(harness: HarnessId, prompt: &str) -> RunRequest {
+     }
+ }
+ 
++const HELLO: &str = "Introduce yourself";
++
+ struct Rig {
+     core: EngineCore,
+     stage: Arc<Stage>,
+@@ -205,6 +207,10 @@ impl Rig {
+             .await
+             .unwrap();
+         rig.bot = created["bot"]["chatId"].as_str().unwrap().to_owned();
++        rig.until("the new bot's hello ends", |r| {
++            r.hello().is_some() && r.row().is_some_and(|row| row.status == SessionStatus::Idle)
++        })
++        .await;
+         rig
+     }
+ 
+@@ -274,7 +280,15 @@ impl Rig {
+         self.core.sessions.session_status(&self.bot)
+     }
+ 
++    fn hello(&self) -> Option<(WakeNotice, String)> {
++        self.all_wakes().into_iter().find(|(_, body)| body.contains(HELLO))
++    }
++
+     fn wakes(&self) -> Vec<(WakeNotice, String)> {
++        self.all_wakes().into_iter().filter(|(_, body)| !body.contains(HELLO)).collect()
++    }
++
++    fn all_wakes(&self) -> Vec<(WakeNotice, String)> {
+         self.core
+             .doc_host
+             .open(&self.bot)
 -- 
 2.50.1
 

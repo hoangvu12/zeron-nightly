@@ -1,4 +1,4 @@
-From 9072e478161b979d1ca48321fad509e64110dd31 Mon Sep 17 00:00:00 2001
+From 08fa5174a5a9fee5407e9e171e69dd7367c95c1c Mon Sep 17 00:00:00 2001
 From: hoangvu12 <hggaming91@gmail.com>
 Date: Tue, 15 Dec 2026 07:03:04 +0000
 Subject: [PATCH] Bots: group chats (rooms): several bots in one chat, fan-out,
@@ -30,13 +30,13 @@ Subject: [PATCH] Bots: group chats (rooms): several bots in one chat, fan-out,
  create mode 100644 crates/proto/src/room.rs
 
 diff --git a/crates/doc/src/registry.rs b/crates/doc/src/registry.rs
-index 839d4dff1ccefcadca9da2e2fe8c53f567a99754..1d6721200fc8c249053d02599c69e5528a9301aa 100644
+index 0cfd1318816b29ee8bc4d489f6b8c688dcd0e1d3..a16d34d46753c6367e6605f6cb59611fc573a0fd 100644
 --- a/crates/doc/src/registry.rs
 +++ b/crates/doc/src/registry.rs
 @@ -47,6 +47,8 @@ pub const KIND_SIDEBAR_PINS: &str = "sidebarPins";
  pub const KIND_REPOSITORY_LOOKS: &str = "repositoryLooks";
  mod bots;
- pub use bots::{Bot, BotDefaults, BotEdit, BotSection, BotSetup, KIND_BOTS};
+ pub use bots::{AppAccess, AppGrant, AtLimit, Bot, BotApps, BotDefaults, BotEdit, BotModel, BotPicture, BotSection, BotSetup, KIND_BOTS, PictureCrop};
 +mod rooms;
 +pub use rooms::{KIND_ROOMS, Room, RoomEdit};
  mod bot_messages;
@@ -166,10 +166,20 @@ index cef2ca4ed23ad95ffa2547c718cb7060bb12d281..9664af6884eade7815153b8674655f77
      let mut items = Vec::new();
      for entry in entries.iter().rev() {
 diff --git a/crates/engine/src/bot_memory.rs b/crates/engine/src/bot_memory.rs
-index 0dc0106e98536a705dc51fc8f2fcb8003f4c88f8..4b398f708eb56d0a8d74d2713370254c1f28a3c6 100644
+index e5859cb23d5aff2e4eb364443e4a009f0232fa85..874c5c4b00b7d726f9278240f9d4807df53e3bfb 100644
 --- a/crates/engine/src/bot_memory.rs
 +++ b/crates/engine/src/bot_memory.rs
-@@ -167,12 +167,18 @@ fn bot_chat(workspace: &WorkspaceHost, chat_id: &str) -> Option<BotChat> {
+@@ -447,6 +447,9 @@ impl BotMemory {
+     }
+ 
+     pub async fn turn_instructions(&self, chat_id: &str) -> Option<String> {
++        if self.workspace.room_of_seat(chat_id).is_some() {
++            return crate::bots::instructions(&self.workspace, chat_id);
++        }
+         let (mut text, bot, worker) = match bot_chat(&self.workspace, chat_id)? {
+             BotChat::Own(bot) => {
+                 self.import_once(&bot);
+@@ -732,6 +735,9 @@ fn bot_chat(workspace: &WorkspaceHost, chat_id: &str) -> Option<BotChat> {
  }
  
  pub fn bot_of(workspace: &WorkspaceHost, chat_id: &str) -> Option<Bot> {
@@ -179,15 +189,6 @@ index 0dc0106e98536a705dc51fc8f2fcb8003f4c88f8..4b398f708eb56d0a8d74d2713370254c
      match bot_chat(workspace, chat_id)? {
          BotChat::Own(bot) | BotChat::WorkerOf(bot) => Some(bot),
      }
- }
- 
- pub async fn instructions(workspace: &WorkspaceHost, chat_id: &str, root: &Path, turn_running: bool) -> Option<String> {
-+    if workspace.room_of_seat(chat_id).is_some() {
-+        return crate::bots::instructions(workspace, chat_id);
-+    }
-     let (bot, worker) = match bot_chat(workspace, chat_id)? {
-         BotChat::Own(bot) => (bot, false),
-         BotChat::WorkerOf(bot) => (bot, true),
 diff --git a/crates/engine/src/bot_messages.rs b/crates/engine/src/bot_messages.rs
 index a2a47610f16d0fa9f86629361d68109cebdc8470..596482b91f53a0fcbed3fb36ff249ca44608eb75 100644
 --- a/crates/engine/src/bot_messages.rs
@@ -202,10 +203,10 @@ index a2a47610f16d0fa9f86629361d68109cebdc8470..596482b91f53a0fcbed3fb36ff249ca4
      }
      let bots = workspace.bots();
 diff --git a/crates/engine/src/bots.rs b/crates/engine/src/bots.rs
-index e02d94797e1b4d0267dc606805d3becf20740563..d68ced555c1bb2f65ee674cac6db41565a02daaa 100644
+index 92dd6e6b58d3b887ac31ad906feba8216e751086..5de802f2866a3588d6d2bd061ac4e4a5e4e3eca7 100644
 --- a/crates/engine/src/bots.rs
 +++ b/crates/engine/src/bots.rs
-@@ -429,7 +429,19 @@ pub(crate) fn hello_prompt(set_up_by: Option<&str>) -> String {
+@@ -491,7 +491,19 @@ pub(crate) fn hello_prompt(set_up_by: Option<&str>) -> String {
  }
  
  pub fn instructions(workspace: &WorkspaceHost, chat_id: &str) -> Option<String> {
@@ -226,15 +227,15 @@ index e02d94797e1b4d0267dc606805d3becf20740563..d68ced555c1bb2f65ee674cac6db4156
      let mut text = format!(
          "You are {}, a bot in Zeron: a teammate the person talks to in this chat.\n\n\
           Routines: when the person asks for something on a schedule (\"every weekday at 9, ...\"), make it a \
-@@ -453,5 +465,5 @@ pub fn instructions(workspace: &WorkspaceHost, chat_id: &str) -> Option<String>
-         text.push_str("\n\nYour role, as the person wrote it:\n\n");
-         text.push_str(&bot.role);
+@@ -519,5 +531,5 @@ pub fn instructions(workspace: &WorkspaceHost, chat_id: &str) -> Option<String>
+         text.push_str("\n\nYour standing instructions from the person. Follow them in every turn, routine runs included:\n\n");
+         text.push_str(&bot.instructions);
      }
 -    Some(text)
 +    text
  }
 diff --git a/crates/engine/src/cards.rs b/crates/engine/src/cards.rs
-index 1da008b0a0ab3159cbd1173860ca1af44f3672aa..cfaf8c42df49a7b572eb5615b720af2ae49000d9 100644
+index 52d362fef006f0f4b119e3eb572c836236de8ca8..5fb5af2cb3a2fe59c7df16b9555e21bf31f0e691 100644
 --- a/crates/engine/src/cards.rs
 +++ b/crates/engine/src/cards.rs
 @@ -5,6 +5,7 @@ use std::time::Duration;
@@ -245,7 +246,7 @@ index 1da008b0a0ab3159cbd1173860ca1af44f3672aa..cfaf8c42df49a7b572eb5615b720af2a
  use zeron_rpc::methods;
  
  use crate::doc_host::DocHost;
-@@ -110,12 +111,18 @@ pub struct Card {
+@@ -124,12 +125,18 @@ pub struct Card {
      #[serde(flatten)]
      pub state: CardState,
      #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -264,7 +265,7 @@ index 1da008b0a0ab3159cbd1173860ca1af44f3672aa..cfaf8c42df49a7b572eb5615b720af2a
      fn wake_id(&self) -> String {
          let state = match self.state {
              CardState::Dismissed => "dismissed",
-@@ -392,6 +399,7 @@ impl Cards {
+@@ -451,6 +458,7 @@ impl Cards {
              created_at: now_ms(),
              ask,
              state,
@@ -272,7 +273,7 @@ index 1da008b0a0ab3159cbd1173860ca1af44f3672aa..cfaf8c42df49a7b572eb5615b720af2a
              expires_at: None,
              delivered: !open,
          };
-@@ -482,11 +490,14 @@ impl Cards {
+@@ -542,11 +550,14 @@ impl Cards {
      fn raise(&self, raise: Raise) -> Result<Value, String> {
          let Raise { chat_id, mut ask } = raise;
          let from_background = lock(&self.inner.background).contains(&chat_id);
@@ -292,7 +293,7 @@ index 1da008b0a0ab3159cbd1173860ca1af44f3672aa..cfaf8c42df49a7b572eb5615b720af2a
          if let Ask::Secret { name, .. } = &mut ask {
              *name = crate::bot_secrets::checked_name(name)?.to_owned();
          }
-@@ -512,6 +523,7 @@ impl Cards {
+@@ -598,6 +609,7 @@ impl Cards {
              created_at: now_ms(),
              ask,
              state: CardState::Open,
@@ -300,7 +301,7 @@ index 1da008b0a0ab3159cbd1173860ca1af44f3672aa..cfaf8c42df49a7b572eb5615b720af2a
              expires_at,
              delivered: false,
          };
-@@ -526,6 +538,9 @@ impl Cards {
+@@ -615,6 +627,9 @@ impl Cards {
          }
          let id = card.id.clone();
          self.change(|saved| saved.cards.push(card));
@@ -310,7 +311,7 @@ index 1da008b0a0ab3159cbd1173860ca1af44f3672aa..cfaf8c42df49a7b572eb5615b720af2a
          Ok(json!({
              "card_id": id,
              "state": "open",
-@@ -534,6 +549,25 @@ impl Cards {
+@@ -623,6 +638,25 @@ impl Cards {
          }))
      }
  
@@ -336,7 +337,7 @@ index 1da008b0a0ab3159cbd1173860ca1af44f3672aa..cfaf8c42df49a7b572eb5615b720af2a
      fn resolve(&self, resolve: Resolve) -> Result<Value, String> {
          self.change(|saved| {
              let card = saved.cards.iter_mut().find(|c| c.id == resolve.card_id).ok_or("No such card")?;
-@@ -637,12 +671,12 @@ impl Cards {
+@@ -745,12 +779,12 @@ impl Cards {
              let present: HashSet<String> = chats.borrow_and_update().iter().map(|c| c.id.clone()).collect();
              let gone = {
                  let saved = lock(&self.inner.saved);
@@ -352,7 +353,7 @@ index 1da008b0a0ab3159cbd1173860ca1af44f3672aa..cfaf8c42df49a7b572eb5615b720af2a
                      saved.always_allowed.retain(|a| present.contains(&a.chat_id));
                      saved.denied.retain(|a| present.contains(&a.chat_id));
                  });
-@@ -726,8 +760,8 @@ impl Cards {
+@@ -849,8 +883,8 @@ impl Cards {
          let mut held = false;
          for card in due {
              let id = card.wake_id();
@@ -364,7 +365,7 @@ index 1da008b0a0ab3159cbd1173860ca1af44f3672aa..cfaf8c42df49a7b572eb5615b720af2a
                      Err(error) => {
                          tracing::warn!(%error, card = %card.id, "a card's answer couldn't reach its bot");
 diff --git a/crates/engine/src/doc_host.rs b/crates/engine/src/doc_host.rs
-index 9ff5db7f6ae73b060a4a59ca9c399bb1858df1ac..09462da36a0b19be3735cce374b9fc867ce4363b 100644
+index f60820716cbed45670e013d0352f1230542f64b1..573b1d51f8a36e6c7ab0ec5c4d2d22058208e4b7 100644
 --- a/crates/engine/src/doc_host.rs
 +++ b/crates/engine/src/doc_host.rs
 @@ -347,6 +347,7 @@ struct DocHostInner {
@@ -435,17 +436,17 @@ index 9ff5db7f6ae73b060a4a59ca9c399bb1858df1ac..09462da36a0b19be3735cce374b9fc86
                  request,
                  message_id,
 diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
-index 20a9080880c4a42e438eb0c0cb127b292fe13b6b..8bb317f0d91e5f8fa1d859f86794748209ce4344 100644
+index a162bff58334ccb4d0c014fca126e0fa597ec560..5634181076ce23c697ce283771981fb33e9a6dfa 100644
 --- a/crates/engine/src/lib.rs
 +++ b/crates/engine/src/lib.rs
-@@ -45,6 +45,7 @@ mod bot_messages;
- pub mod pull_requests;
+@@ -47,6 +47,7 @@ pub mod pull_requests;
  mod bot_secrets;
  mod bots;
+ mod app_grants;
 +mod rooms;
- mod memory_tidy;
  pub mod cards;
  mod reactions;
+ pub mod team;
 diff --git a/crates/engine/src/rooms.rs b/crates/engine/src/rooms.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..1ee86c16be8c2ff63105249e623a450b07c16ed1
@@ -1032,10 +1033,10 @@ index 0000000000000000000000000000000000000000..1ee86c16be8c2ff63105249e623a450b
 +    out
 +}
 diff --git a/crates/engine/src/rpc.rs b/crates/engine/src/rpc.rs
-index bd736cd8e47295c9b853ac43ebd95cec68f99b71..1d60f38dfaef94d0afa759aaa0522c0e88f650ca 100644
+index 7ee328f1ef3cd4b5c79d99cdbfa09fd3a3a21310..4c419f4b1c156cf5219f4269b7eb6317c06451cc 100644
 --- a/crates/engine/src/rpc.rs
 +++ b/crates/engine/src/rpc.rs
-@@ -4086,6 +4086,15 @@ impl RpcService for EngineRpc {
+@@ -4126,6 +4126,15 @@ impl RpcService for EngineRpc {
                  .map(RpcReply::Value)
                  .map_err(RpcError::Failed);
          }
@@ -1052,10 +1053,10 @@ index bd736cd8e47295c9b853ac43ebd95cec68f99b71..1d60f38dfaef94d0afa759aaa0522c0e
              let reply = crate::bot_messages::call(&self.workspace, method, params).map_err(RpcError::Failed)?;
              return Ok(RpcReply::Value(reply));
 diff --git a/crates/engine/src/sessions.rs b/crates/engine/src/sessions.rs
-index 92738ef85ee6a3f3425af6e1db6d92a57a8d905e..a7d7509cddaaa323af9152e11874b7618d120547 100644
+index 281fc3fbde728e3c19ab43189fb79fd6def4e35e..0f96f85f9eae8410bb6bf09365ec0b84f563d8f5 100644
 --- a/crates/engine/src/sessions.rs
 +++ b/crates/engine/src/sessions.rs
-@@ -970,6 +970,13 @@ impl SessionsEngine {
+@@ -1050,6 +1050,13 @@ impl SessionsEngine {
          self.inner.set_status(chat_id, status, true);
      }
  
@@ -1070,10 +1071,10 @@ index 92738ef85ee6a3f3425af6e1db6d92a57a8d905e..a7d7509cddaaa323af9152e11874b761
          lock(&self.inner.statuses).get(chat_id).cloned()
      }
 diff --git a/crates/engine/src/workspace_host.rs b/crates/engine/src/workspace_host.rs
-index add44cf52827ecb28b782b60bab1863925d7be78..94d3dd48db28181812c8be8ec216f640d041de35 100644
+index 6262f1e78aa02c7894887f1f9e2a0cf6a161f1b6..5c7095f4cd3fb2635599bde67173fd8a177d57e7 100644
 --- a/crates/engine/src/workspace_host.rs
 +++ b/crates/engine/src/workspace_host.rs
-@@ -970,6 +970,34 @@ impl WorkspaceHost {
+@@ -982,6 +982,34 @@ impl WorkspaceHost {
          self.mutate(|doc| doc.rename_bot_section(id, name))
      }
  
@@ -1792,19 +1793,19 @@ index 0000000000000000000000000000000000000000..b11979d3e1f44279bc73677e1aef58c9
 +    id.strip_prefix("roomcard.")
 +}
 diff --git a/crates/rpc/src/lib.rs b/crates/rpc/src/lib.rs
-index 685e875bc1d27e112f3dfeddfd860864a92e41bf..ddcd8453aa32375aaf4bfeec3058f2d0d0a37bb8 100644
+index e0a61fba2fe6e77e0604bc34675b75a73dacd39e..086cfbbbb967505f60aaac5c4a176b1dd2e3abf5 100644
 --- a/crates/rpc/src/lib.rs
 +++ b/crates/rpc/src/lib.rs
-@@ -342,6 +342,9 @@ pub mod methods {
-     pub const SET_PRIMARY_BOT: &str = "SetPrimaryBot";
-     pub const ANSWER_BOT_SETUP: &str = "AnswerBotSetup";
+@@ -344,6 +344,9 @@ pub mod methods {
      pub const SET_BOT_DEFAULTS: &str = "SetBotDefaults";
+     pub const BOT_PICTURE: &str = "BotPicture";
+     pub const PROPOSE_BOT_INSTRUCTIONS: &str = "ProposeBotInstructions";
 +    pub const CREATE_ROOM: &str = "CreateRoom";
 +    pub const EDIT_ROOM: &str = "EditRoom";
 +    pub const LIST_ROOMS: &str = "ListRooms";
      pub const DUPLICATE_BOT: &str = "DuplicateBot";
      pub const DELETE_BOT: &str = "DeleteBot";
-     pub const SET_UP_BOT_MEMORY: &str = "SetUpBotMemory";
+     /// A bot's notes, journal and memory switch, `{chatId}` → `{on, notes, core: {chars, cap}, changes}`, answered
 -- 
 2.50.1
 

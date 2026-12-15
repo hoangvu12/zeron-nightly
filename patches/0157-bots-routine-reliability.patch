@@ -1,4 +1,4 @@
-From 4a13181faf07d5c34a24a290d37bc12d26204b52 Mon Sep 17 00:00:00 2001
+From 14a8b6e3b4e413e974b87049f54fc3deb4ce7496 Mon Sep 17 00:00:00 2001
 From: hoangvu12 <hggaming91@gmail.com>
 Date: Tue, 15 Dec 2026 09:45:55 +0000
 Subject: [PATCH] Bots: routines that keep going: a missed run catches up once,
@@ -13,24 +13,22 @@ Subject: [PATCH] Bots: routines that keep going: a missed run catches up once,
  crates/engine/src/cron.rs              | 181 +++++++
  crates/engine/src/hooks.rs             | 102 ++++
  crates/engine/src/lib.rs               |   2 +
- crates/engine/src/memory_tidy.rs       |   9 +-
- crates/engine/src/scheduled.rs         | 627 ++++++++++++++++++++++---
+ crates/engine/src/scheduled.rs         | 654 ++++++++++++++++++++++---
  crates/engine/src/sessions.rs          |  10 +
  crates/engine/tests/bots_menu.rs       |   2 +-
- crates/engine/tests/memory_tidy.rs     |   2 +-
  crates/engine/tests/routine_events.rs  |   2 +-
  crates/engine/tests/routines.rs        |   2 +-
- crates/engine/tests/scheduled_tasks.rs | 271 +++++++++++
+ crates/engine/tests/scheduled_tasks.rs | 271 ++++++++++
  crates/engine/tests/script_watch.rs    |   2 +-
  crates/mcp/src/tools/scheduled.rs      |  82 +++-
- crates/proto/src/run_errors.rs         |  53 +++
+ crates/proto/src/run_errors.rs         |  53 ++
  crates/proto/src/scheduled.rs          |  98 ++++
- 18 files changed, 1401 insertions(+), 91 deletions(-)
+ 16 files changed, 1419 insertions(+), 89 deletions(-)
  create mode 100644 crates/engine/src/cron.rs
  create mode 100644 crates/engine/src/hooks.rs
 
 diff --git a/Cargo.lock b/Cargo.lock
-index f45eaa3d56554e85dbe03aafdef1a1c38f061a2d..93f33304879703f0d309d408709426a3735eee19 100644
+index 4817617c6e74b2e9da23a9c688ff51b30398547b..58618b2afb36fc5de7c092d4b9834f199d9a6ef2 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -809,6 +809,16 @@ dependencies = [
@@ -138,7 +136,7 @@ index f45eaa3d56554e85dbe03aafdef1a1c38f061a2d..93f33304879703f0d309d408709426a3
   "image",
   "libc",
 diff --git a/Cargo.toml b/Cargo.toml
-index 13d9ed8a5958dc8aa20d0a76424a2e5c7773caaf..7d09b93373a7765e7677cc09062c5b76eea3a370 100644
+index d317c92a92cd263e9b9c92cb0fc0b474d28b0602..518405cb130a1f3b08b61529faf0d936810c817e 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -124,6 +124,7 @@ tracing = "0.1"
@@ -468,10 +466,10 @@ index 0000000000000000000000000000000000000000..2606567309231043e345adb852c643ec
 +    }
 +}
 diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
-index 20a9080880c4a42e438eb0c0cb127b292fe13b6b..aed53465ed159cb704db04cb4aa8ed79dca6d5b0 100644
+index 7f8dd7b208e79b5003574ff67e24b627813955be..a162bff58334ccb4d0c014fca126e0fa597ec560 100644
 --- a/crates/engine/src/lib.rs
 +++ b/crates/engine/src/lib.rs
-@@ -58,6 +58,8 @@ mod cloud_accounts;
+@@ -59,6 +59,8 @@ mod cloud_accounts;
  pub mod cloud_client;
  pub mod cloud_disk;
  pub mod commands;
@@ -480,35 +478,8 @@ index 20a9080880c4a42e438eb0c0cb127b292fe13b6b..aed53465ed159cb704db04cb4aa8ed79
  pub mod commit_credit;
  pub mod delegation;
  pub mod orchestration;
-diff --git a/crates/engine/src/memory_tidy.rs b/crates/engine/src/memory_tidy.rs
-index 3e710c80cd933838cd984773c61ee228f10172ca..f9020bb51ce3fe6ec137d0e6302c162b3daca2a8 100644
---- a/crates/engine/src/memory_tidy.rs
-+++ b/crates/engine/src/memory_tidy.rs
-@@ -1,7 +1,7 @@
- use std::path::Path;
- 
- use chrono::Local;
--use zeron_proto::scheduled::{NOTHING_TO_REPORT, Schedule, ScheduledTask, Target};
-+use zeron_proto::scheduled::{NOTHING_TO_REPORT, Overlap, Schedule, ScheduledTask, Target};
- 
- use crate::bot_memory::{INDEX, INDEX_CAP, git, path_arg};
- use crate::workspace_host::WorkspaceHost;
-@@ -55,6 +55,13 @@ pub fn task(chat_id: &str, device_id: &str, now: i64) -> ScheduledTask {
-         blocked_until: None,
-         watch: None,
-         work_in: None,
-+        active_hours: None,
-+        ends: None,
-+        run_count: 0,
-+        overlap: Overlap::Skip,
-+        hook_secret: None,
-+        retry_at: None,
-+        auto_paused: None,
-     }
- }
- 
 diff --git a/crates/engine/src/scheduled.rs b/crates/engine/src/scheduled.rs
-index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3cee6cf8d 100644
+index 5be1f315092c52e2da6cf8b7e429e4757f3471df..b1f019097fe448bf856f6b364c08f37a38877bb4 100644
 --- a/crates/engine/src/scheduled.rs
 +++ b/crates/engine/src/scheduled.rs
 @@ -7,15 +7,17 @@ use chrono::{Datelike, Local, LocalResult, NaiveTime, TimeZone};
@@ -529,10 +500,10 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
  use crate::agent_accounts::AgentAccounts;
  use crate::commands::Commands;
 +use crate::cron::{self, Cron};
- use crate::memory_tidy;
  use crate::registry::HarnessRegistry;
  use crate::sessions::SessionsEngine;
-@@ -35,11 +37,13 @@ pub struct Timing {
+ use crate::workspace_host::WorkspaceHost;
+@@ -34,11 +36,13 @@ pub struct Timing {
      /// How long after the engine starts a run it finds running gets to show
      /// its turn again.
      pub reattach_ms: i64,
@@ -547,7 +518,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
      }
  }
  
-@@ -60,12 +64,14 @@ fn earliest_valid_wall_time<Tz: TimeZone>(tz: &Tz, date: chrono::NaiveDate, time
+@@ -59,12 +63,14 @@ fn earliest_valid_wall_time<Tz: TimeZone>(tz: &Tz, date: chrono::NaiveDate, time
      }
  }
  
@@ -564,7 +535,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
          Schedule::Daily { time, weekdays } => {
              let time = time_of_day(time)?;
              let start = tz.timestamp_millis_opt(from).single()?.date_naive();
-@@ -81,17 +87,102 @@ pub fn next_run<Tz: TimeZone>(schedule: &Schedule, tz: &Tz, from: i64) -> Option
+@@ -80,17 +86,102 @@ pub fn next_run<Tz: TimeZone>(schedule: &Schedule, tz: &Tz, from: i64) -> Option
      }
  }
  
@@ -669,7 +640,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
      /// The slot at `missed` passed; `then` is a later one still on time.
      Missed { missed: i64, then: Option<i64> },
  }
-@@ -100,7 +191,21 @@ pub fn due<Tz: TimeZone>(schedule: &Schedule, tz: &Tz, due: i64, now: i64) -> Du
+@@ -99,7 +190,21 @@ pub fn due<Tz: TimeZone>(schedule: &Schedule, tz: &Tz, due: i64, now: i64) -> Du
      if matches!(schedule, Schedule::Every { .. }) || now - due <= MISSED_GRACE_MS {
          return Due::Run(due);
      }
@@ -692,7 +663,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
  }
  
  fn clock(at: i64) -> String {
-@@ -120,6 +225,7 @@ struct Store {
+@@ -119,6 +224,7 @@ struct Store {
      tasks: Mutex<Vec<ScheduledTask>>,
      changed: tokio::sync::watch::Sender<u64>,
      timing: Mutex<Timing>,
@@ -700,7 +671,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
  }
  
  fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-@@ -148,6 +254,7 @@ impl ScheduledTaskStore {
+@@ -147,6 +253,7 @@ impl ScheduledTaskStore {
                  tasks: Mutex::new(tasks),
                  changed: tokio::sync::watch::channel(0).0,
                  timing: Mutex::new(Timing::default()),
@@ -708,7 +679,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
              }),
          }
      }
-@@ -162,6 +269,15 @@ impl ScheduledTaskStore {
+@@ -161,6 +268,15 @@ impl ScheduledTaskStore {
          *lock(&self.inner.timing)
      }
  
@@ -724,7 +695,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
      #[doc(hidden)]
      pub fn set_next_run(&self, id: &str, at: i64) {
          self.update_task(id, |t| t.next_run_at = Some(at));
-@@ -180,8 +296,12 @@ impl ScheduledTaskStore {
+@@ -179,8 +295,12 @@ impl ScheduledTaskStore {
              let mut tasks = lock(&self.inner.tasks);
              let out = change(&mut tasks);
              for task in tasks.iter_mut() {
@@ -739,7 +710,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
              }
              let written = serde_json::to_vec(&*tasks).map_err(std::io::Error::other).and_then(|bytes| {
                  let tmp = self.inner.path.with_extension("json.tmp");
-@@ -212,7 +332,13 @@ impl ScheduledTaskStore {
+@@ -211,7 +331,13 @@ impl ScheduledTaskStore {
      pub fn listing(&self, chat: Option<&str>) -> ScheduledTasks {
          let offset = Local::now().offset().local_minus_utc() / 60;
          let tasks = self.tasks().into_iter().filter(|t| chat.is_none_or(|c| t.bound_chat() == Some(c))).collect();
@@ -754,7 +725,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
      }
  
      pub fn delete(&self, id: &str) -> Result<(), String> {
-@@ -248,6 +374,10 @@ impl ScheduledTaskStore {
+@@ -247,6 +373,10 @@ impl ScheduledTaskStore {
                      runs: Vec::new(),
                      last_chat_id: None,
                      blocked_until: None,
@@ -765,7 +736,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
                      ..t.clone()
                  })
                  .collect();
-@@ -298,6 +428,16 @@ pub struct Upsert {
+@@ -297,6 +427,16 @@ pub struct Upsert {
      /// A project's id; `""` or `null` clears it.
      #[serde(default, deserialize_with = "present")]
      pub work_in: Option<Value>,
@@ -782,7 +753,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
      /// Work it out and answer, saving nothing.
      #[serde(default)]
      pub dry_run: bool,
-@@ -321,17 +461,7 @@ pub fn parse_schedule(value: &Value, now: i64) -> Result<Schedule, String> {
+@@ -320,17 +460,7 @@ pub fn parse_schedule(value: &Value, now: i64) -> Result<Schedule, String> {
          }
          "daily" => {
              let time = value.get("time").and_then(Value::as_str).ok_or("A daily schedule needs a time, HH:MM")?;
@@ -801,7 +772,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
          }
          "once" => {
              let at = match value.get("at") {
-@@ -360,7 +490,75 @@ pub fn parse_schedule(value: &Value, now: i64) -> Result<Schedule, String> {
+@@ -359,7 +489,75 @@ pub fn parse_schedule(value: &Value, now: i64) -> Result<Schedule, String> {
              }
              Ok(Schedule::ChatEvent { events, chats, projects })
          }
@@ -878,7 +849,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
      }
  }
  
-@@ -434,6 +632,7 @@ fn default_title(prompt: &str) -> String {
+@@ -433,6 +631,7 @@ fn default_title(prompt: &str) -> String {
  
  pub struct Saved {
      pub task: ScheduledTask,
@@ -886,7 +857,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
      /// Why its access is lower than asked.
      pub capped: Option<String>,
  }
-@@ -441,7 +640,11 @@ pub struct Saved {
+@@ -440,7 +639,11 @@ pub struct Saved {
  impl Saved {
      pub fn reply(self) -> Value {
          let offset = Local::now().offset().local_minus_utc() / 60;
@@ -899,7 +870,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
          if let Some(capped) = self.capped {
              reply["accessCapped"] = json!(capped);
          }
-@@ -467,10 +670,69 @@ pub fn handles(method: &str) -> bool {
+@@ -466,10 +669,69 @@ pub fn handles(method: &str) -> bool {
  #[derive(Clone, Copy, PartialEq, Eq)]
  pub enum Fired {
      Due,
@@ -970,15 +941,15 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
      "This is a test run the person started: nothing set it off, so there's no event or output to look at.";
  
 @@ -530,6 +792,7 @@ pub struct Scheduler {
-     memory_root: PathBuf,
+     commands: Commands,
      sending: Arc<Mutex<HashSet<String>>>,
      checking: Arc<Mutex<HashSet<String>>>,
 +    hook_calls: Arc<Mutex<HashMap<String, Vec<i64>>>>,
  }
  
  impl Scheduler {
-@@ -556,11 +819,13 @@ impl Scheduler {
-             memory_root,
+@@ -554,11 +817,13 @@ impl Scheduler {
+             commands,
              sending: Arc::default(),
              checking: Arc::default(),
 +            hook_calls: Arc::default(),
@@ -991,7 +962,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
          host.spawn_worker(self.run());
      }
  
-@@ -626,12 +891,20 @@ impl Scheduler {
+@@ -610,12 +875,20 @@ impl Scheduler {
                  self.store.pause(&task.id, ARCHIVED);
                  continue;
              }
@@ -1013,7 +984,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
              let Some(at) = task.next_run_at.filter(|_| task.enabled) else { continue };
              if at > now {
                  next = next.min(at);
-@@ -643,6 +916,14 @@ impl Scheduler {
+@@ -627,6 +900,14 @@ impl Scheduler {
              }
              let started = match due(&task.schedule, &Local, at, now) {
                  Due::Run(slot) => self.fire(&task.id, slot, Fired::Due, None).await,
@@ -1028,7 +999,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
                  Due::Missed { missed, then } => {
                      self.miss(&task.id, missed, now);
                      match then {
-@@ -658,11 +939,73 @@ impl Scheduler {
+@@ -642,11 +923,73 @@ impl Scheduler {
          Duration::from_millis((next - now).max(20).min(tick) as u64)
      }
  
@@ -1103,7 +1074,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
          let scheduler = self.clone();
          let id = id.to_owned();
          tokio::spawn(async move {
-@@ -733,9 +1076,12 @@ impl Scheduler {
+@@ -717,9 +1060,12 @@ impl Scheduler {
                  test: false,
                  trigger: None,
                  answer: None,
@@ -1118,7 +1089,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
                  t.finished = true;
              }
          });
-@@ -755,22 +1101,23 @@ impl Scheduler {
+@@ -739,22 +1085,23 @@ impl Scheduler {
          self.registry.resolve(harness).map(|h| h.display_name().to_owned()).unwrap_or_else(|_| harness.as_str().to_owned())
      }
  
@@ -1146,7 +1117,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
      }
  
      async fn on_chat_event(&self, chat_id: &str, event: ChatEvent) {
-@@ -800,18 +1147,34 @@ impl Scheduler {
+@@ -784,18 +1131,34 @@ impl Scheduler {
      pub async fn fire(&self, id: &str, slot: i64, fired: Fired, trigger: Option<String>) -> Result<TaskRun, String> {
          let now = now_ms();
          let task = self.store.task(id).ok_or("There's no such scheduled task here")?;
@@ -1186,7 +1157,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
          };
          let chat_id = match (&task.target, &skip) {
              (_, Some(_)) => None,
-@@ -830,21 +1193,28 @@ impl Scheduler {
+@@ -814,21 +1177,28 @@ impl Scheduler {
              test,
              trigger,
              answer: None,
@@ -1220,7 +1191,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
                      t.finished = true;
                      t.next_run_at = None;
                  }
-@@ -866,18 +1236,21 @@ impl Scheduler {
+@@ -850,18 +1220,21 @@ impl Scheduler {
                  r.started_at = Some(sent_at);
              }),
              Ok(false) => {}
@@ -1248,7 +1219,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
              return Ok(false);
          }
          let chat = run.chat_id.clone().ok_or("The run has no chat")?;
-@@ -997,25 +1370,32 @@ impl Scheduler {
+@@ -980,25 +1353,32 @@ impl Scheduler {
              .filter(|o| o.finished_at.timestamp_millis() > started && !o.resumes);
          let timing = self.store.timing();
          let booted = self.store.inner.started_at;
@@ -1290,7 +1261,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
              }
              None => return,
          };
-@@ -1025,7 +1405,15 @@ impl Scheduler {
+@@ -1008,7 +1388,15 @@ impl Scheduler {
              r.reason = reason;
              r.ended_at = Some(now);
              r.answer = answer;
@@ -1306,7 +1277,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
      }
  
      fn blocked_until(&self, task: &ScheduledTask, now: i64) -> i64 {
-@@ -1078,6 +1466,13 @@ impl Scheduler {
+@@ -1052,6 +1440,13 @@ impl Scheduler {
              blocked_until: None,
              watch: None,
              work_in: None,
@@ -1320,7 +1291,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
          });
          if let Some(prompt) = &p.prompt {
              task.prompt = prompt.trim().to_owned();
-@@ -1131,9 +1526,29 @@ impl Scheduler {
+@@ -1105,9 +1500,29 @@ impl Scheduler {
                  self.workspace.space(id).map_err(|e| e.to_string())?.ok_or("No such project")?;
              }
          }
@@ -1331,7 +1302,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
 +        }
 +        if let Some(hours) = &p.active_hours {
 +            task.active_hours = parse_hours(hours)?;
-         }
++        }
 +        let ends_changed = match &p.ends {
 +            Some(ends) => {
 +                let ends = parse_ends(ends, now)?;
@@ -1343,7 +1314,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
 +        };
 +        if let Some(overlap) = p.overlap {
 +            task.overlap = overlap;
-+        }
+         }
 +        task.hook_secret = match &task.schedule {
 +            Schedule::Webhook if p.new_hook_secret || task.hook_secret.is_none() => Some(hook_secret()),
 +            Schedule::Webhook => task.hook_secret.take(),
@@ -1352,7 +1323,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
          let capped = p.access_ceiling.and_then(|ceiling| {
              let chosen = task.access;
              let asked = chosen.unwrap_or(match &task.target {
-@@ -1152,39 +1567,49 @@ impl Scheduler {
+@@ -1126,39 +1541,49 @@ impl Scheduler {
          if let Some(enabled) = p.enabled {
              task.enabled = enabled;
          }
@@ -1411,7 +1382,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
                  stored.finished = finished;
                  if let Some(next) = kept_next {
                      stored.next_run_at = next;
-@@ -1193,7 +1618,7 @@ impl Scheduler {
+@@ -1167,7 +1592,7 @@ impl Scheduler {
              None => tasks.push(saved),
          });
          let task = self.store.task(&task.id).unwrap_or(task);
@@ -1420,7 +1391,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
      }
  
      fn check_watched(&self, schedule: &Schedule) -> Result<(), String> {
-@@ -1270,19 +1695,67 @@ mod tests {
+@@ -1244,19 +1669,94 @@ mod tests {
      }
  
      #[test]
@@ -1446,9 +1417,36 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
      }
  
 +    fn task(schedule: Schedule) -> ScheduledTask {
-+        let mut task = memory_tidy::task("c", "d", 0);
-+        task.schedule = schedule;
-+        task
++        ScheduledTask {
++            id: "t".into(),
++            title: "t".into(),
++            prompt: "p".into(),
++            schedule,
++            target: Target::Chat { chat_id: "c".into() },
++            device_id: "d".into(),
++            model: None,
++            access: None,
++            enabled: true,
++            paused_reason: None,
++            finished: false,
++            created_by_chat: None,
++            created_at: 0,
++            updated_at: 0,
++            revision: 1,
++            next_run_at: None,
++            runs: Vec::new(),
++            last_chat_id: None,
++            blocked_until: None,
++            watch: None,
++            work_in: None,
++            active_hours: None,
++            ends: None,
++            run_count: 0,
++            overlap: Overlap::Skip,
++            hook_secret: None,
++            retry_at: None,
++            auto_paused: None,
++        }
 +    }
 +
 +    fn hours(from: &str, to: &str, weekdays: &[u8]) -> Option<ActiveHours> {
@@ -1491,7 +1489,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
      #[test]
      fn schedules_parse_as_agents_write_them() {
          assert_eq!(
-@@ -1297,5 +1770,13 @@ mod tests {
+@@ -1271,5 +1771,13 @@ mod tests {
              Ok(Schedule::Once { at: 1_893_553_440_000 })
          );
          assert!(parse_schedule(&json!({"type":"once","at":"2020-01-02T03:04:00Z"}), now_ms()).is_err());
@@ -1506,7 +1504,7 @@ index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..1e9f6029b8cfc736c09d7d49dbdbddb3
      }
  }
 diff --git a/crates/engine/src/sessions.rs b/crates/engine/src/sessions.rs
-index 92738ef85ee6a3f3425af6e1db6d92a57a8d905e..f8f792d447e95c700e0378336783bffe9cc1dc27 100644
+index aaa540e66ed03f3bba916e32f71a4775449595f0..281fc3fbde728e3c19ab43189fb79fd6def4e35e 100644
 --- a/crates/engine/src/sessions.rs
 +++ b/crates/engine/src/sessions.rs
 @@ -341,6 +341,7 @@ struct Inner {
@@ -1517,7 +1515,7 @@ index 92738ef85ee6a3f3425af6e1db6d92a57a8d905e..f8f792d447e95c700e0378336783bffe
      sessions_tx: watch::Sender<Vec<Session>>,
      /// View-only projection. Native control and completion receipts continue
      /// to read `statuses`; terminal activity is merged at this boundary.
-@@ -618,6 +619,7 @@ impl SessionsEngine {
+@@ -619,6 +620,7 @@ impl SessionsEngine {
                  statuses: Mutex::new(HashMap::new()),
                  pull_requests: Default::default(),
                  problems: Mutex::default(),
@@ -1525,7 +1523,7 @@ index 92738ef85ee6a3f3425af6e1db6d92a57a8d905e..f8f792d447e95c700e0378336783bffe
                  sessions_tx,
                  activity_tx: OnceLock::new(),
                  activity_task: Mutex::new(None),
-@@ -1052,6 +1054,11 @@ impl SessionsEngine {
+@@ -1130,6 +1132,11 @@ impl SessionsEngine {
          lock(&self.inner.problems).get(chat_id).filter(|r| r.reported_at >= since).map(|r| r.problem)
      }
  
@@ -1537,7 +1535,7 @@ index 92738ef85ee6a3f3425af6e1db6d92a57a8d905e..f8f792d447e95c700e0378336783bffe
      pub fn turn_in_flight(&self, chat_id: &str) -> bool {
          lock(&self.inner.statuses)
              .get(chat_id)
-@@ -3458,6 +3465,9 @@ impl Inner {
+@@ -3536,6 +3543,9 @@ impl Inner {
              AgentEvent::Done { error: Some(error), .. } => Some(error.as_str()),
              _ => None,
          };
@@ -1548,29 +1546,16 @@ index 92738ef85ee6a3f3425af6e1db6d92a57a8d905e..f8f792d447e95c700e0378336783bffe
              lock(&self.problems).insert(chat_id.to_owned(), ReportedProblem { problem: found, reported_at: crate::now_ms() });
          }
 diff --git a/crates/engine/tests/bots_menu.rs b/crates/engine/tests/bots_menu.rs
-index 8cf1fb09e84cbf071a720ccd4fe74248ff2e53c0..d15edf96ffdeb917a4fb48470f8e68387873174d 100644
+index fb23afc760c7c0934b9a627b114a622a9ebfde16..5ce492b3d64e0bfdda622d51958cd5a2c4dbc50b 100644
 --- a/crates/engine/tests/bots_menu.rs
 +++ b/crates/engine/tests/bots_menu.rs
-@@ -113,7 +113,7 @@ impl Rig {
+@@ -112,7 +112,7 @@ impl Rig {
          registry.register(Arc::new(Recorder(prompts.clone())));
          let core = EngineCore::assemble(dir, Arc::new(registry), HarnessId::Mock, None).unwrap();
          core.sessions.set_no_ipc_port();
 -        core.scheduler.store.set_timing(Timing { tick: Duration::from_millis(100), settle_ms: 300, reattach_ms: 300 });
 +        core.scheduler.store.set_timing(Timing { tick: Duration::from_millis(100), settle_ms: 300, reattach_ms: 300, retry_ms: 300 });
          Self { core, prompts }
-     }
- 
-diff --git a/crates/engine/tests/memory_tidy.rs b/crates/engine/tests/memory_tidy.rs
-index f5a1eecf6df959b8a28cb89c22011f63941c678a..a6ba63b815e81a0879d7794c871d471b4d9d2422 100644
---- a/crates/engine/tests/memory_tidy.rs
-+++ b/crates/engine/tests/memory_tidy.rs
-@@ -110,7 +110,7 @@ impl Rig {
-         registry.register(Arc::new(TidyingAgent(ledger.clone())));
-         let core = EngineCore::assemble(dir, Arc::new(registry), HarnessId::Mock, None).unwrap();
-         core.sessions.set_no_ipc_port();
--        core.scheduler.store.set_timing(Timing { tick: Duration::from_millis(100), settle_ms: 300, reattach_ms: 300 });
-+        core.scheduler.store.set_timing(Timing { tick: Duration::from_millis(100), settle_ms: 300, reattach_ms: 300, retry_ms: 300 });
-         Self { core, ledger }
      }
  
 diff --git a/crates/engine/tests/routine_events.rs b/crates/engine/tests/routine_events.rs
@@ -1900,7 +1885,7 @@ index f334fec12509c65a53d9c420f1fa23f88b79eeb5..eec82fb5404c00161b88e0954ff8bfb5
 +    rig.core.sessions.shutdown().await;
 +}
 diff --git a/crates/engine/tests/script_watch.rs b/crates/engine/tests/script_watch.rs
-index 08b052da7385583aeec8269bb3cd414514e0cc51..b50f57fb690e5626a92fde47392249cc541afac4 100644
+index beb8cd33961ac4adccc7a0704b84624164e27a48..d78a99ddaa2efd43ccb507e09563cd51d5c1460d 100644
 --- a/crates/engine/tests/script_watch.rs
 +++ b/crates/engine/tests/script_watch.rs
 @@ -75,7 +75,7 @@ impl Rig {
@@ -2072,10 +2057,10 @@ index 6aef4bb76be50fd9d191286a7d7e8f2b295c2e8f..f21f54013fc4017c9b45a8446031c910
      }
  }
 diff --git a/crates/proto/src/run_errors.rs b/crates/proto/src/run_errors.rs
-index 9be8f723805b3a24f681fad7ccf91f8418972f12..5f4ed1168c03491a2e8dfe140e916c6ae0a25be4 100644
+index bb1922c42cc1020bc00b1a652ae661c6c67e2073..7069ea9d36490b59cac234dccca2b78689f8a350 100644
 --- a/crates/proto/src/run_errors.rs
 +++ b/crates/proto/src/run_errors.rs
-@@ -77,6 +77,38 @@ pub fn provider_problem(message: &str) -> Option<ProviderProblem> {
+@@ -81,6 +81,38 @@ pub fn provider_problem(message: &str) -> Option<ProviderProblem> {
      None
  }
  
@@ -2114,7 +2099,7 @@ index 9be8f723805b3a24f681fad7ccf91f8418972f12..5f4ed1168c03491a2e8dfe140e916c6a
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -119,4 +151,25 @@ mod tests {
+@@ -123,4 +155,25 @@ mod tests {
              assert_eq!(provider_problem(other), None, "{other}");
          }
      }
