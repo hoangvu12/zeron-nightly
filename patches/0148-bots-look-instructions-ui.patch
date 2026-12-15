@@ -1,0 +1,1252 @@
+From ee62a6e4f868c553afc23ce1bc7a0deb8f40daa1 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Tue, 15 Dec 2026 06:01:08 +0000
+Subject: [PATCH] Bots: the look editor over a bot's face, picture faces
+ everywhere, and an Instructions row and dialog (0148)
+
+---
+ apps/zgx/src/bots.rs                   |   8 +-
+ apps/zgx/ui/account/bots.luau          |  49 ++-
+ apps/zgx/ui/account/cards.luau         |   2 +
+ apps/zgx/ui/bots_stub.luau             |  30 +-
+ apps/zgx/ui/ds/character.luau          |  57 +++-
+ apps/zgx/ui/ds/character_view.luau     |  43 ++-
+ apps/zgx/ui/locales/en.json            |  31 +-
+ apps/zgx/ui/locales/zh-Hans.json       |  31 +-
+ apps/zgx/ui/screens/bots/card.luau     |  21 +-
+ apps/zgx/ui/screens/bots/dialog.luau   |  54 ++--
+ apps/zgx/ui/screens/bots/panel.luau    | 399 ++++++++++++++++++++++++-
+ apps/zgx/ui/tests/bots_panel.test.luau |  99 ++++++
+ apps/zgx/ui/tests/character.test.luau  |  35 +++
+ 13 files changed, 826 insertions(+), 33 deletions(-)
+
+diff --git a/apps/zgx/src/bots.rs b/apps/zgx/src/bots.rs
+index 87a7c4f690efe55444856bf419e531157e8bfcef..5d682e0416069b1139714498e7a92dff0ea29df7 100644
+--- a/apps/zgx/src/bots.rs
++++ b/apps/zgx/src/bots.rs
+@@ -15,7 +15,12 @@
+ //!                                           work to, from its host's delegated tasks
+ //!   bots.check_pr { chatId, targetDeviceId? }  `{ pr }`: the chat's host asks GitHub now
+ //!   bots.set_primary { chatId }             `{ bot }`
+-//!   bots.edit { chatId, name?, title?, role?, notifications?, hidden?, unread?, deviceId? }
++//!   bots.edit { chatId, name?, title?, role?, instructions?, shape?, color?, picture?, crop?,
++//!               notifications?, hidden?, unread?, deviceId? }
++//!                                           picture: `{ path, crop }` (a file here, kept at most
++//!                                           512 px) or null; crop alone re-crops the picture
++//!   bots.picture { chatId }                 `{ src }`: its picture as a data URL, null until
++//!                                           every part has synced here
+ //!   bots.duplicate { chatId, color?, targetDeviceId? }  `{ bot }`, made on its host with its
+ //!                                           routines paused
+ //!   bots.delete { chatId }                  its chats, routines and memory folder erased;
+@@ -102,6 +107,7 @@ pub fn install(host: &ScriptHost) {
+     use crate::plugins::preview::refuse;
+     host.async_action("bots.list", |arg| on("ListBots", arg));
+     host.async_action("bots.thread", |arg| on("BotThread", arg));
++    host.async_action("bots.picture", |arg| on("BotPicture", arg));
+     host.async_action("bots.workers", |arg| async move {
+         let tasks = engine::get().call("ListDelegatedTasks", value_json(&arg)).await?;
+         Ok(json_value(&workers_of(&tasks)))
+diff --git a/apps/zgx/ui/account/bots.luau b/apps/zgx/ui/account/bots.luau
+index fbba3d4625ca15eb28996597d28cf803cdd04576..2e4ccde24ebdf009c5451bbcadb41df6c498e079 100644
+--- a/apps/zgx/ui/account/bots.luau
++++ b/apps/zgx/ui/account/bots.luau
+@@ -15,8 +15,14 @@
+ --                                      title, when it has none and the answer fits)
+ --   bots.set_primary(chatId)           a promise of { bot }
+ --   bots.edit(chatId, changes)         a promise; changes: any of name, title,
+---                                      role, notifications, hidden, unread,
++--                                      role, instructions, shape, color,
++--                                      picture ({ path, crop } or ui.null),
++--                                      crop, notifications, hidden, unread,
+ --                                      deviceId (moves its chat)
++--   bots.read_picture(chatId, id)      fetch bot chatId's picture `id` into
++--                                      bots.picture_srcs
++--   bots.pictures:get()                { [chatId] = { src, crop } }: the bots'
++--                                      pictures fetched so far, what faces draw
+ --   bots.duplicate(chatId, look)       a promise of { bot }: a copy made on its
+ --                                      host; look: color, targetDeviceId
+ --   bots.delete(chatId)                a promise: its chats, routines and memory
+@@ -56,10 +62,13 @@
+ --   bots.defaults:get()                Defaults: what new bots start with
+ --   bots.set_defaults(defaults)        a promise
+ 
++local Character = require("@ds/character")
++
+ local M = {}
+ 
+ export type Setup = "ask" | "done"
+-export type Bot = { chatId: string, name: string, title: string?, role: string, sectionId: string?, createdAt: number, shape: string?, color: string?, notifications: boolean, memoryFolder: string, primary: boolean?, lastPrompt: string?, setup: Setup?, setupAnswer: string?, memoryAsk: boolean?, hidden: boolean?, unread: boolean? }
++export type PictureRef = { id: string, crop: string }
++export type Bot = { chatId: string, name: string, title: string?, role: string, instructions: string?, picture: PictureRef?, sectionId: string?, createdAt: number, shape: string?, color: string?, notifications: boolean, memoryFolder: string, primary: boolean?, lastPrompt: string?, setup: Setup?, setupAnswer: string?, memoryAsk: boolean?, hidden: boolean?, unread: boolean? }
+ export type Section = { id: string, name: string }
+ export type TaskStatus = "queued" | "running" | "awaitingInput" | "completed" | "failed" | "cancelled"
+ export type Worker = { chat: string, title: string, status: TaskStatus, step: string?, result: string?, started: number, settled: number? }
+@@ -75,6 +84,42 @@ M.memory_declined = ui.state("bots_memory_declined", false)
+ M.listed = ui.state("bots_listed", false)
+ M.memory_status = ui.state("bots_memory_status", { state = "off" } :: MemoryStatus)
+ M.defaults = ui.state("bots_defaults", {} :: Defaults)
++M.picture_srcs = ui.state("bot_picture_srcs", {} :: { [string]: string })
++M.pictures = ui.state("bot_pictures", {} :: { [string]: Character.Picture })
++Character.picture_of = function(id: string): Character.Picture?
++	return M.pictures:get()[id]
++end
++
++local fetching: { [string]: boolean } = {}
++
++function M.read_picture(chat_id: string, id: string)
++	ui.call("bots.picture", { chatId = chat_id }):after(function(reply: any)
++		fetching[id] = nil
++		if type(reply) == "table" and type(reply.src) == "string" then
++			M.picture_srcs:set_key(id, reply.src)
++		end
++	end, function()
++		fetching[id] = nil
++	end)
++end
++
++ui.effect(function()
++	local srcs = M.picture_srcs:get()
++	local shown: { [string]: Character.Picture } = {}
++	for _, bot in M.now:get() do
++		local picture = bot.picture
++		if picture then
++			local src = srcs[picture.id]
++			if src then
++				shown[bot.chatId] = { src = src, crop = picture.crop :: Character.Crop }
++			elseif not fetching[picture.id] then
++				fetching[picture.id] = true
++				M.read_picture(bot.chatId, picture.id)
++			end
++		end
++	end
++	M.pictures:set(shown)
++end)
+ 
+ function M.refresh()
+ 	ui.call("bots.list", {}):after(function(listing: any)
+diff --git a/apps/zgx/ui/account/cards.luau b/apps/zgx/ui/account/cards.luau
+index 99d98d5d1834f96e564ec5dce3ecc774f0494936..5ac866bb5183b9809207f81566c879e53918f5b8 100644
+--- a/apps/zgx/ui/account/cards.luau
++++ b/apps/zgx/ui/account/cards.luau
+@@ -46,6 +46,8 @@ export type Card = {
+ 	steps: { Step }?,
+ 	sections: { Section }?,
+ 	bot: Chip?,
++	before: string?,
++	after: string?,
+ 	error: string?,
+ 	undone: { string }?,
+ }
+diff --git a/apps/zgx/ui/bots_stub.luau b/apps/zgx/ui/bots_stub.luau
+index 2fe676ce7161f2849f93f51f639bc04569e0a436..a8bf2ccdb7c00ae0508cfba899a9ebdc6b1bdb7e 100644
+--- a/apps/zgx/ui/bots_stub.luau
++++ b/apps/zgx/ui/bots_stub.luau
+@@ -125,8 +125,11 @@ end
+ 
+ bots.edit = function(chat_id: string, changes: { [string]: any }): any
+ 	local said_now: { string } = {}
+-	for _, field in { "name", "title", "role", "notifications", "hidden", "unread", "deviceId", "spaceId" } do
++	for _, field in { "name", "title", "role", "instructions", "shape", "color", "picture", "crop", "notifications", "hidden", "unread", "deviceId", "spaceId" } do
+ 		local value = changes[field]
++		if type(value) == "table" and value.path then
++			value = `{string.match(value.path, "[^/\\]+$")}:{value.crop}`
++		end
+ 		if value ~= nil then
+ 			table.insert(said_now, `{field}={if value == ui.null then "-" else tostring(value)}`)
+ 		end
+@@ -137,7 +140,11 @@ bots.edit = function(chat_id: string, changes: { [string]: any }): any
+ 		if bot.chatId == chat_id then
+ 			local edited = table.clone(bot)
+ 			for field, value in changes do
+-				if field ~= "deviceId" and field ~= "spaceId" then
++				if field == "picture" then
++					edited.picture = if value == ui.null then nil else { id = `pic:{value.path}`, crop = value.crop }
++				elseif field == "crop" then
++					edited.picture = { id = edited.picture.id, crop = value }
++				elseif field ~= "deviceId" and field ~= "spaceId" then
+ 					edited[field] = value
+ 				end
+ 			end
+@@ -308,6 +315,25 @@ for _, colour in require("@ds/character").COLORS do
+ 	}
+ end
+ 
++bots.read_picture = function(_chat_id: string, id: string)
++	bots.picture_srcs:set_key(id, `data:image/png;base64,{id}`)
++end
++
++ui.command {
++	id = "fixture.bot_picture",
++	run = function()
++		local all = table.clone(bots.now:peek())
++		for i, bot in all do
++			if bot.chatId == "b2" then
++				local pictured = table.clone(bot)
++				pictured.picture = { id = "pic1", crop = "rounded" }
++				all[i] = pictured
++			end
++		end
++		bots.now:set(all)
++	end,
++}
++
+ ui.command {
+ 	id = "fixture.primary_bot",
+ 	run = function()
+diff --git a/apps/zgx/ui/ds/character.luau b/apps/zgx/ui/ds/character.luau
+index 303dfcbd780e68488559635398d0c7f0ce998b05..25032ff95016cdeea2ac0e7372c172e0de7b95fe 100644
+--- a/apps/zgx/ui/ds/character.luau
++++ b/apps/zgx/ui/ds/character.luau
+@@ -1,6 +1,8 @@
+ local rad, sin, cos, abs, max, min, sqrt, pi, floor = math.rad, math.sin, math.cos, math.abs, math.max, math.min, math.sqrt, math.pi, math.floor
+ 
+-export type Look = { shape: string, color: string }
++export type Crop = "circle" | "rounded" | "square"
++export type Picture = { src: string, crop: Crop }
++export type Look = { shape: string, color: string, picture: Picture? }
+ export type State = "idle" | "thinking" | "working" | "waiting" | "needs_you" | "done" | "failed"
+ export type Mode = "still" | "live"
+ export type Pose = { yaw: number, pitch: number, roll: number, px: number, py: number, scale: number, sqx: number, sqy: number }
+@@ -26,9 +28,17 @@ export type Mark =
+ 	| { kind: "ring", x: number, y: number, r: number, width: number, color: string }
+ 	| { kind: "clip", pts: { { number } } }
+ 	| { kind: "restore" }
++	| { kind: "image", src: string, x: number, y: number, w: number, h: number, radius: number }
+ 
+ local M = {}
+ 
++M.picture_of = function(_id: string): Picture?
++	return nil
++end
++
++M.CROPS = { "circle", "rounded", "square" } :: { Crop }
++local CROP_RADIUS: { [Crop]: number } = { circle = 0.5, rounded = 0.22, square = 0 }
++
+ M.STATES = { "idle", "thinking", "working", "waiting", "needs_you", "done", "failed" } :: { State }
+ 
+ M.COLORS = { "ink", "brown", "red", "orange", "amber", "green", "teal", "blue", "violet", "pink", "grey" }
+@@ -47,6 +57,7 @@ M.MOTION = {
+ 	blink = { every = 2.8, jitter = 3.7, length = 0.26, closed_at = 0.45, hold = 2 / 60 },
+ 	row_blink = { every = 4, most = 9 },
+ 	morph = { length = 0.28, overshoot = 1.06, lid = 0.35 },
++	reshape = { length = 0.5, fade_from = 0.35, fade_to = 0.65 },
+ 	look_around = { every = 6, jitter = 6, blink_chance = 0.6, glance = 1.3, head = 22, turn = 0.3, back = 0.4, notice = 0.4 },
+ 	rest_turn = { yaw = 22, pitch = 12, roll = -8, spread = { yaw = 10, pitch = 6, roll = 5 } },
+ 	gaze = { reach = 240, most = 0.75, ignore = 4, catch_up = 0.14, hold = 2.5, yaw = 26, pitch = 19 },
+@@ -1106,7 +1117,25 @@ end
+ 
+ -- What a frame of a face draws, in its box's points (`box(size, mode)`
+ -- square), back to front; `badge` (still faces) cut into its bottom right.
++local function picture_marks(picture: Picture, size: number, mode: Mode, badge: Badge?): { Mark }
++	local at = (M.box(size, mode) - size) / 2
++	local out: { Mark } = {}
++	if badge then
++		local g = M.badge_geometry(badge, size)
++		table.insert(out, { kind = "clip", pts = notched(size, g) })
++	end
++	table.insert(out, { kind = "image", src = picture.src, x = at, y = at, w = size, h = size, radius = size * CROP_RADIUS[picture.crop] })
++	if badge then
++		table.insert(out, { kind = "restore" })
++		badge_marks(out, badge, size)
++	end
++	return out
++end
++
+ function M.marks(look: Look, f: Frame, size: number, mode: Mode, badge: Badge?): { Mark }
++	if look.picture then
++		return picture_marks(look.picture, size, mode, badge)
++	end
+ 	local body = BODIES[look.shape] or BODIES.ball
+ 	local hue = M.hue(look.color)
+ 	local alpha = f.alpha or 1
+@@ -1218,6 +1247,8 @@ function M.paint_into(c: any, marks: { Mark })
+ 			c:stroke(ui.path():ellipse(m.x - m.r, m.y - m.r, m.r * 2, m.r * 2), m.color, m.width)
+ 		elseif m.kind == "clip" then
+ 			c:clip(polygon(m.pts))
++		elseif m.kind == "image" then
++			c:image(m.src, m.x, m.y, m.w, m.h, { fit = "cover", radius = m.radius })
+ 		else
+ 			c:restore()
+ 		end
+@@ -1233,6 +1264,29 @@ local function hash(s: string): number
+ 	return h
+ end
+ 
++local function turned(f: Frame, yaw: number, alpha: number): Frame
++	local out = table.clone(f)
++	out.pose = table.clone(f.pose)
++	out.pose.yaw += yaw
++	out.alpha = (f.alpha or 1) * alpha
++	return out
++end
++
++-- A face changing body `k` (0 to 1) of the way through: a half turn, the
++-- old body going edge on and fading as the new one comes round from the
++-- other side.
++function M.reshaped(from: Look, to: Look, f: Frame, k: number, size: number, mode: Mode, badge: Badge?): { Mark }
++	local r = M.MOTION.reshape
++	local t = min(1, max(0, (k - r.fade_from) / (r.fade_to - r.fade_from)))
++	local fade = t * t * (3 - 2 * t)
++	local turn = 180 * (1 - (1 - k) ^ 2)
++	local out = M.marks(from, turned(f, turn, 1 - fade), size, mode, badge)
++	for _, m in M.marks(to, turned(f, turn - 180, fade), size, mode, badge) do
++		table.insert(out, m)
++	end
++	return out
++end
++
+ function M.seed_of(id: string): number
+ 	return hash(id) % 1000
+ end
+@@ -1244,6 +1298,7 @@ function M.look(id: string, shape: string?, color: string?): Look
+ 	local h = hash(id)
+ 	local given = if shape then M.FORMER_SHAPES[shape] or shape else nil
+ 	return {
++		picture = M.picture_of(id),
+ 		shape = if given and BODIES[given] then given else STARTERS[h % #STARTERS + 1],
+ 		color = if color and table.find(M.COLORS, FORMER_COLORS[color] or color) then FORMER_COLORS[color] or color else STARTER_COLORS[floor(rand(h % 1000003, 3) * #STARTER_COLORS) + 1],
+ 	}
+diff --git a/apps/zgx/ui/ds/character_view.luau b/apps/zgx/ui/ds/character_view.luau
+index 2a0a50b3175f20cacc1854aec4e8ed143f1f1410..87aab8c1d436fa43d0772661cb2657aeef47f3bc 100644
+--- a/apps/zgx/ui/ds/character_view.luau
++++ b/apps/zgx/ui/ds/character_view.luau
+@@ -111,6 +111,40 @@ local function shifted(marks: { Character.Mark }, by: number): { Character.Mark
+ end
+ 
+ local G = MOTION.gaze
++local R = MOTION.reshape
++
++type Painter = (f: Character.Frame, size: number, mode: Character.Mode, badge: Character.Badge?) -> { Character.Mark }
++
++type Reshape = { turning: () -> boolean, paint: Painter }
++
++local function use_reshape(look: () -> Look): Reshape
++	local turning = ui.use_state(false)
++	local from: Look? = nil
++	local at = -math.huge
++	local shown: Look? = nil
++	ui.effect(function()
++		local now = look()
++		if shown and shown.shape ~= now.shape and not shown.picture and not now.picture and not reduced_motion() then
++			from, at = shown, seconds()
++			turning:set(true)
++			ui.after(R.length * 1000 + 50, function()
++				turning:set(false)
++			end)
++		end
++		shown = now
++	end)
++	local function turning_now(): boolean
++		return turning:get()
++	end
++	local function paint(f: Character.Frame, size: number, mode: Character.Mode, badge: Character.Badge?): { Character.Mark }
++		local k = (seconds() - at) / R.length
++		if from and k < 1 then
++			return Character.reshaped(from, look(), f, k, size, mode, badge)
++		end
++		return Character.marks(look(), f, size, mode, badge)
++	end
++	return { turning = turning_now, paint = paint }
++end
+ 
+ M.Live = ui.component(function(props: Props): Node
+ 	local size = props.size
+@@ -127,6 +161,7 @@ M.Live = ui.component(function(props: Props): Node
+ 	local look_at = { yaw = 0, pitch = 0 }
+ 	local drawn_at = born
+ 	local hovered_at: number? = nil
++	local paint = use_reshape(props.look).paint
+ 	return ui.div {
+ 		w = size,
+ 		h = size,
+@@ -182,7 +217,7 @@ M.Live = ui.component(function(props: Props): Node
+ 				if hovered_at then
+ 					f = Character.triggered(f, "hover", now - hovered_at)
+ 				end
+-				Character.paint_into(c, Character.marks(props.look(), poked(seed, f, now), size, "live"))
++				Character.paint_into(c, paint(poked(seed, f, now), size, "live"))
+ 			end,
+ 		},
+ 	}
+@@ -243,8 +278,10 @@ M.Still = ui.component(function(props: Props): Node
+ 		end))
+ 	end)
+ 	local morphing = ui.use_state(false)
++	local reshape = use_reshape(props.look)
++	local paint = reshape.paint
+ 	local function animating(): boolean
+-		return (props.alive or tile or awake:get() or poking:get() or morphing:get() or blinking:get()) and not reduced_motion()
++		return (props.alive or tile or awake:get() or poking:get() or morphing:get() or blinking:get() or reshape.turning()) and not reduced_motion()
+ 	end
+ 	local tick = frame_clock(MOTION.fps.still, animating)
+ 	return ui.canvas {
+@@ -278,7 +315,7 @@ M.Still = ui.component(function(props: Props): Node
+ 			if h then
+ 				f = Character.triggered(f, "hover", now - h)
+ 			end
+-			Character.paint_into(c, Character.marks(props.look(), poked(seed, f, now), size, "still", badge))
++			Character.paint_into(c, paint(poked(seed, f, now), size, "still", badge))
+ 		end,
+ 	}
+ end)
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 630c774034125c2b3fa5e9b8d5f92a74d1750fd7..72ade3c7ceabe7bd9b5c5abbb11687e50134cea2 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -4769,7 +4769,8 @@
+       "actions": "Actions",
+       "share": "Share",
+       "copy_markdown": "Copy chat as Markdown",
+-      "copied": "Chat copied"
++      "copied": "Chat copied",
++      "instructions": "Instructions"
+     },
+     "first_bot": "Create your first bot",
+     "setup": {
+@@ -4887,6 +4888,34 @@
+       "delete_title": "Delete",
+       "delete_detail": "Its chat and its memory notes are deleted. This can't be undone.",
+       "delete": "Delete"
++    },
++    "instructions": {
++      "title": "{name}'s instructions",
++      "body": "Standing instructions {name} follows in every chat and routine run, after its role.",
++      "placeholder": "For example: always link the pull request when you finish.",
++      "save": "Save",
++      "count": "{n} / {max}",
++      "asked": "Update {name}'s instructions to this?",
++      "replaces": "This replaces its current instructions.",
++      "saved_for": "New instructions saved for",
++      "kept_for": "Instructions kept as they were for"
++    },
++    "look_editor": {
++      "open": "Change look",
++      "title": "Look",
++      "picture": "Picture",
++      "choose": "Choose a picture",
++      "choose_title": "Choose a picture",
++      "pictures": "Pictures",
++      "crop": "Crop",
++      "circle": "Circle",
++      "rounded": "Rounded",
++      "square": "Square",
++      "replace": "Replace",
++      "remove": "Remove picture",
++      "picture_hint": "PNG, JPEG, GIF or WebP, up to 25 MB. Drop one here or choose one. Picking a shape or colour goes back to the drawn face.",
++      "reset": "Reset",
++      "done": "Done"
+     }
+   }
+ }
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index a300005e6d140632f00508e9aaa67513edeea001..96cc1b7dcd38e403f41e9718e1248fe432500d7b 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -4769,7 +4769,8 @@
+       "actions": "操作",
+       "share": "分享",
+       "copy_markdown": "将聊天复制为 Markdown",
+-      "copied": "已复制聊天"
++      "copied": "已复制聊天",
++      "instructions": "指令"
+     },
+     "first_bot": "创建你的第一个机器人",
+     "setup": {
+@@ -4887,6 +4888,34 @@
+       "delete_title": "删除",
+       "delete_detail": "它的聊天和记忆笔记会被删除，且无法撤销。",
+       "delete": "删除"
++    },
++    "instructions": {
++      "title": "{name} 的指令",
++      "body": "{name} 在每次对话和例行任务中都会遵循的长期指令，排在它的角色之后。",
++      "placeholder": "例如：完成后总是附上拉取请求的链接。",
++      "save": "保存",
++      "count": "{n} / {max}",
++      "asked": "把 {name} 的指令更新为以下内容？",
++      "replaces": "这会替换它当前的指令。",
++      "saved_for": "已保存新指令：",
++      "kept_for": "指令保持不变："
++    },
++    "look_editor": {
++      "open": "更改外观",
++      "title": "外观",
++      "picture": "图片",
++      "choose": "选择图片",
++      "choose_title": "选择图片",
++      "pictures": "图片",
++      "crop": "裁剪",
++      "circle": "圆形",
++      "rounded": "圆角",
++      "square": "方形",
++      "replace": "更换",
++      "remove": "移除图片",
++      "picture_hint": "PNG、JPEG、GIF 或 WebP，最大 25 MB。拖放到这里或选择一张。选择形状或颜色会改回绘制的头像。",
++      "reset": "重置",
++      "done": "完成"
+     }
+   }
+ }
+diff --git a/apps/zgx/ui/screens/bots/card.luau b/apps/zgx/ui/screens/bots/card.luau
+index 0d2b06e2f9bf26b227c727184317c61d1e44b996..8288ee10edc6e9445aba973029024897aad51df2 100644
+--- a/apps/zgx/ui/screens/bots/card.luau
++++ b/apps/zgx/ui/screens/bots/card.luau
+@@ -707,6 +707,9 @@ local function settled_line(card: cards.Card): Node?
+ 		return if card.state == "applied" then applied_lines(card) else line({ BotChat.EventWords(locale.s("bots.team.cancelled")) })
+ 	end
+ 	local bot = card.bot :: cards.Chip
++	if card.kind == "instructions" then
++		return event(locale.s(if card.state == "applied" then "bots.instructions.saved_for" else "bots.instructions.kept_for"), { bot })
++	end
+ 	return event(locale.s(if card.state == "applied" then "bots.team.deleted" else "bots.team.kept"), { bot })
+ end
+ 
+@@ -727,7 +730,22 @@ local function open_deletion(card: cards.Card): Node
+ 	}
+ end
+ 
++local function open_instructions(card: cards.Card): Node
++	local bot = card.bot :: cards.Chip
++	return ui.column {
++		w_full = true,
++		gap = "$space.3",
++		title(locale.s("bots.instructions.asked", { name = bot.name })),
++		inset { p = "$space.3", words(card.after or "") },
++		if card.before and card.before ~= "" then quiet(locale.s("bots.instructions.replaces")) else nil,
++		decide(card, locale.s("bots.instructions.save"), "primary"),
++	}
++end
++
+ local function team(card: cards.Card): Node
++	if card.kind == "instructions" then
++		return open_instructions(card)
++	end
+ 	return if card.kind == "team" then open_plan(card) else open_deletion(card)
+ end
+ 
+@@ -739,9 +757,10 @@ local BODIES: { [string]: (cards.Card) -> Node } = {
+ 	actionNeeded = action_needed,
+ 	team = team,
+ 	deleteBot = team,
++	instructions = team,
+ }
+ 
+-local TEAM = { team = true, deleteBot = true }
++local TEAM = { team = true, deleteBot = true, instructions = true }
+ 
+ function M.Frame(body: Node): Node
+ 	local column = ui.ref()
+diff --git a/apps/zgx/ui/screens/bots/dialog.luau b/apps/zgx/ui/screens/bots/dialog.luau
+index c5a70840071f875658780b4a5259ca63188fea5c..b9c8fa65868927708536182d755a262592cd78be 100644
+--- a/apps/zgx/ui/screens/bots/dialog.luau
++++ b/apps/zgx/ui/screens/bots/dialog.luau
+@@ -113,43 +113,46 @@ local function swatch(props: Swatch): Node
+ 	}
+ end
+ 
+-local function shape_choice(each: string): Node
++export type Choice = { get: (self: any) -> string, set: (self: any, value: string) -> () }
++export type Picker = { shape: Choice, color: Choice, cell: number, face: number, per_row: number, swatch: number, ring: number, gap: string }
++
++local function shape_choice(p: Picker, each: string): Node
+ 	return swatch {
+ 		label = function(): string
+ 			return locale.s(`bots.shapes.{each}`)
+ 		end,
+ 		on = function(): boolean
+-			return shape:get() == each
++			return p.shape:get() == each
+ 		end,
+ 		choose = function()
+-			shape:set(each)
++			p.shape:set(each)
+ 		end,
+-		size = SHAPE_CELL,
++		size = p.cell,
+ 		rounded = "$radius.lg",
+ 		child = CharacterView.Still {
+ 			look = function(): Character.Look
+-				return Character.look("new-bot", each, color:get())
++				return Character.look("new-bot", each, p.color:get())
+ 			end,
+ 			state = idle,
+-			size = SHAPE_FACE,
++			size = p.face,
+ 		},
+ 	}
+ end
+ 
+-local function colour_choice(each: string): Node
++local function colour_choice(p: Picker, each: string): Node
+ 	return swatch {
+ 		label = function(): string
+ 			return locale.s(`bots.colors.{each}`)
+ 		end,
+ 		on = function(): boolean
+-			return color:get() == each
++			return p.color:get() == each
+ 		end,
+ 		choose = function()
+-			color:set(each)
++			p.color:set(each)
+ 		end,
+-		size = SWATCH_RING,
++		size = p.ring,
+ 		rounded = "$radius.full",
+-		child = ui.div { w = SWATCH, h = SWATCH, rounded = "$radius.full", bg = `$zeron.bot.{each}` },
++		child = ui.div { w = p.swatch, h = p.swatch, rounded = "$radius.full", bg = `$zeron.bot.{each}` },
+ 	}
+ end
+ 
+@@ -206,6 +209,24 @@ local function rows_of(cells: { Node }, per_row: number, gap: string): Node
+ 	return ui.column(rows)
+ end
+ 
++function M.ShapeGrid(p: Picker): Node
++	local cells = {}
++	for _, each in Character.SHAPES do
++		table.insert(cells, shape_choice(p, each))
++	end
++	return ui.column { role = "radiogroup", label = locale.s("bots.shape"), rows_of(cells, p.per_row, p.gap) }
++end
++
++function M.ColourRow(p: Picker, per_row: number?): Node
++	local cells = {}
++	for _, each in Character.COLORS do
++		table.insert(cells, colour_choice(p, each))
++	end
++	return ui.column { role = "radiogroup", label = locale.s("bots.colour"), rows_of(cells, per_row or #cells, p.gap) }
++end
++
++local CREATING: Picker = { shape = shape, color = color, cell = SHAPE_CELL, face = SHAPE_FACE, per_row = SHAPES_PER_ROW, swatch = SWATCH, ring = SWATCH_RING, gap = "$space.2" }
++
+ local function create()
+ 	busy:set(true)
+ 	bots
+@@ -234,13 +255,6 @@ local function create()
+ end
+ 
+ local function create_step(): Node
+-	local shape_cells, colour_cells = {}, {}
+-	for _, each in Character.SHAPES do
+-		table.insert(shape_cells, shape_choice(each))
+-	end
+-	for _, each in Character.COLORS do
+-		table.insert(colour_cells, colour_choice(each))
+-	end
+ 	local cards = {}
+ 	for _, s in suggestions.SUGGESTIONS do
+ 		table.insert(cards, suggestion_card(s))
+@@ -253,8 +267,8 @@ local function create_step(): Node
+ 			gap = "$space.5",
+ 			items = "center",
+ 			ui.div { role = "img", label = look_label, pb = "$space.4", CharacterView.Live { look = look, state = idle, size = PREVIEW } },
+-			ui.row { role = "radiogroup", label = locale.s("bots.colour"), rows_of(colour_cells, #colour_cells, "$space.2") },
+-			ui.column { role = "radiogroup", label = locale.s("bots.shape"), rows_of(shape_cells, SHAPES_PER_ROW, "$space.2") },
++			M.ColourRow(CREATING),
++			M.ShapeGrid(CREATING),
+ 			ui.column {
+ 				w = 344,
+ 				gap = "$space.2",
+diff --git a/apps/zgx/ui/screens/bots/panel.luau b/apps/zgx/ui/screens/bots/panel.luau
+index 7e2b3a0df2eb5614796ed4f0ebfb92da592c3e9b..b0d39e5d10021c052f8f40c01acda43a8d8cae90 100644
+--- a/apps/zgx/ui/screens/bots/panel.luau
++++ b/apps/zgx/ui/screens/bots/panel.luau
+@@ -17,6 +17,8 @@ local shared = require("@app/screens/chat/shared")
+ local Where = require("@app/screens/chat/where")
+ local WorkIn = require("@ds/work_in")
+ local Character = require("@ds/character")
++local control = require("@ds/control")
++local Dialog = require("@app/screens/bots/dialog")
+ local CharacterView = require("@ds/character_view")
+ local Activity = require("@app/screens/bots/activity")
+ local Library = require("@app/screens/bots/library")
+@@ -168,6 +170,296 @@ local function edit(chat_id: string, changes: { [string]: any }, undo: (() -> ()
+ 	return call
+ end
+ 
++local LOOK_OPEN = ui.state("bot_look_open", nil :: string?)
++local PICTURE_TYPES = { "png", "jpg", "jpeg", "gif", "webp" }
++local EDITOR_FACE = 64
++
++local function patch(chat_id: string, changes: { [string]: any })
++	local all = table.clone(bots.now:peek())
++	for i, bot in all do
++		if bot.chatId == chat_id then
++			local changed = table.clone(bot) :: any
++			for field, value in changes do
++				changed[field] = if value == ui.null then nil else value
++			end
++			all[i] = changed
++		end
++	end
++	bots.now:set(all)
++end
++
++local function save_look(chat_id: string, changes: { [string]: any })
++	local bot = bot_of(chat_id) :: any
++	local before: { [string]: any } = {}
++	for field in changes do
++		before[field] = if bot and bot[field] ~= nil then bot[field] else ui.null
++	end
++	patch(chat_id, changes)
++	edit(chat_id, changes, function()
++		patch(chat_id, before)
++	end)
++end
++
++local function picked(chat_id: string, field: string): any
++	return {
++		get = function(): string
++			return (look_of(chat_id) :: any)[field]
++		end,
++		set = function(_, value: string)
++			local bot = bot_of(chat_id)
++			if not bot or ((bot :: any)[field] == value and bot.picture == nil) then
++				return
++			end
++			local changes: { [string]: any } = { [field] = value }
++			if bot.picture then
++				changes.picture = ui.null
++			end
++			save_look(chat_id, changes)
++		end,
++	}
++end
++
++local LookPicture = ui.component(function(props: { chat: string }): Node
++	local chat_id = props.chat
++	local busy = ui.use_state(false)
++	local start = bot_of(chat_id)
++	local crop = ui.use_state((start and start.picture and start.picture.crop or "circle") :: string)
++	local function has_picture(): boolean
++		local bot = bot_of(chat_id)
++		return bot ~= nil and bot.picture ~= nil
++	end
++	ui.effect(function()
++		local chosen = crop:get()
++		local bot = bot_of(chat_id)
++		local picture = bot and bot.picture
++		if picture and picture.crop ~= chosen then
++			patch(chat_id, { picture = { id = picture.id, crop = chosen } })
++			edit(chat_id, { crop = chosen }, function()
++				patch(chat_id, { picture = picture })
++			end)
++		end
++	end)
++	local function take(path: string)
++		busy:set(true)
++		bots.edit(chat_id, { picture = { path = path, crop = crop:peek() } }):after(function()
++			busy:set(false)
++		end, function(err: any)
++			busy:set(false)
++			failed(err)
++		end)
++	end
++	local function choose()
++		if busy:peek() then
++			return
++		end
++		ui.task(function()
++			local files = ui.open_files({
++				title = locale.s("bots.look_editor.choose_title"),
++				filters = { { locale.s("bots.look_editor.pictures"), PICTURE_TYPES } },
++			}):await()
++			local file = files and files[1]
++			if file then
++				take(file.path)
++			end
++		end)
++	end
++	return ui.column {
++		id = "bot-look-picture",
++		w_full = true,
++		gap = "$space.2",
++		on_file_drop = function(files: { any })
++			if files[1] and not busy:peek() then
++				take(files[1].path)
++			end
++		end,
++		ui.text { ui.t("bots.look_editor.picture"), text_size = "$font.size.sm", weight = "$font.weight.medium", color = "$text.secondary" },
++		ui.presence(function(): boolean
++			return has_picture()
++		end, function(on: boolean): Node
++			if not on then
++				return ds.Button {
++					ui.t("bots.look_editor.choose"),
++					tone = "secondary",
++					w_full = true,
++					busy = function(): boolean
++						return busy:get()
++					end,
++					on_click = choose,
++				}
++			end
++			return ui.column {
++				w_full = true,
++				gap = "$space.2",
++				ds.Segmented {
++					value = crop,
++					fill = true,
++					label = locale.s("bots.look_editor.crop"),
++					options = {
++						{ value = "circle", label = ui.t("bots.look_editor.circle") },
++						{ value = "rounded", label = ui.t("bots.look_editor.rounded") },
++						{ value = "square", label = ui.t("bots.look_editor.square") },
++					},
++				},
++				ui.row {
++					w_full = true,
++					gap = "$space.2",
++					ds.Button {
++						ui.t("bots.look_editor.replace"),
++						tone = "ghost",
++						busy = function(): boolean
++							return busy:get()
++						end,
++						on_click = choose,
++					},
++					ds.Button {
++						ui.t("bots.look_editor.remove"),
++						tone = "ghost",
++						on_click = function()
++							save_look(chat_id, { picture = ui.null })
++						end,
++					},
++				},
++			}
++		end, { w_full = true }),
++		ui.text { ui.t("bots.look_editor.picture_hint"), text_size = "$font.size.sm", color = "$text.tertiary", wrap = true, w_full = true },
++	}
++end)
++
++local function close_look()
++	LOOK_OPEN:set(nil)
++end
++
++local function LookEditor(chat_id: string): Node
++	local picker = {
++		shape = picked(chat_id, "shape"),
++		color = picked(chat_id, "color"),
++		cell = 32,
++		face = 22,
++		per_row = 4,
++		swatch = 18,
++		ring = 26,
++		gap = "$space.1",
++	}
++	return ui.column {
++		id = "bot-look-editor",
++		role = "dialog",
++		label = locale.s("bots.look_editor.title"),
++		w_full = true,
++		gap = "$space.4",
++		p = "$space.4",
++		rounded = "$radius.xl",
++		border = 1,
++		border_color = "$border.subtle",
++		bg = "$surface.raised",
++		shadow = "$shadow.lg",
++		enter = motion.transition { opacity = { 0, 1 }, scale = { 0.94, 1 }, duration = 260, ease = "outBack(1.4)" },
++		on_key = function(e: any): boolean?
++			if e.key == "Escape" then
++				close_look()
++				return true
++			end
++			return nil
++		end,
++		ui.row {
++			w_full = true,
++			justify = "center",
++			CharacterView.Live {
++				look = function(): Character.Look
++					return look_of(chat_id)
++				end,
++				state = function(): Character.State
++					return "idle"
++				end,
++				size = EDITOR_FACE,
++			},
++		},
++		Dialog.ColourRow(picker, 6),
++		Dialog.ShapeGrid(picker),
++		LookPicture { chat = chat_id },
++		ui.row {
++			w_full = true,
++			justify = "between",
++			ds.Button {
++				ui.t("bots.look_editor.reset"),
++				tone = "ghost",
++				on_click = function()
++					local own = Character.look(chat_id, nil, nil)
++					save_look(chat_id, { shape = own.shape, color = own.color, picture = ui.null })
++				end,
++			},
++			ds.Button { ui.t("bots.look_editor.done"), tone = "secondary", on_click = close_look },
++		},
++	}
++end
++
++local function LookLayer(chat_id: string): Node
++	return ui.show(function(): boolean
++		return LOOK_OPEN:get() == chat_id
++	end, function(): Node
++		return ui.column {
++			id = "bot-look-layer",
++			absolute = true,
++			left = 0,
++			top = 0,
++			right = 0,
++			bottom = 0,
++			items = "center",
++			pt = "$zeron.bot.panel.head",
++			px = "$space.3",
++			ui.div {
++				id = "bot-look-scrim",
++				absolute = true,
++				left = 0,
++				top = 0,
++				right = 0,
++				bottom = 0,
++				bg = "$zeron.drop.scrim",
++				enter = motion.transition { opacity = { 0, 1 }, duration = 160 },
++				on_click = close_look,
++			},
++			LookEditor(chat_id),
++		}
++	end)
++end
++
++local FaceButton = ui.component(function(props: { chat: string }): Node
++	local hovered = ui.use_state(false)
++	return ui.button {
++		id = "bot-face",
++		label = locale.s("bots.look_editor.open"),
++		relative = true,
++		cursor = "pointer",
++		bg = "#00000000",
++		rounded = "$radius.full",
++		focus = control.ring,
++		on_hover = function(inside: boolean)
++			hovered:set(inside)
++		end,
++		on_click = function()
++			LOOK_OPEN:set(props.chat)
++		end,
++		ui.div {
++			brightness = function(): number
++				return if hovered:get() then 0.7 else 1
++			end,
++			Face(props.chat, panel_size("face"), true),
++		},
++		ui.show(function(): boolean
++			return hovered:get()
++		end, ui.row {
++			absolute = true,
++			left = 0,
++			top = 0,
++			right = 0,
++			bottom = 0,
++			items = "center",
++			justify = "center",
++			pointer_events = "none",
++			Icon { name = "pen", size = 14, color = ui.raw("#ffffff", "white on the darkened face in every theme") },
++		}),
++	}
++end)
++
+ local function markdown_of(chat_id: string): string?
+ 	local session = store.session:peek()
+ 	if not session or session.id ~= chat_id then
+@@ -441,7 +733,7 @@ local function Hero(chat_id: string): Node
+ 		w_full = true,
+ 		items = "center",
+ 		gap = "$space.4",
+-		Face(chat_id, panel_size("face"), true),
++		FaceButton { chat = chat_id },
+ 		ui.column {
+ 			w_full = true,
+ 			items = "center",
+@@ -881,9 +1173,108 @@ local Settings = ui.component(function(props: { chat: string }): Node
+ 	})
+ end)
+ 
++
++local MAX_INSTRUCTIONS = 8000
++
++local function length(text: string): number
++	return utf8.len(text) or #text
++end
++
++local Instructions = ui.component(function(props: { chat: string }): Node
++	local chat_id = props.chat
++	local open = ui.use_state(false)
++	local text = ui.use_state("")
++	local busy = ui.use_state(false)
++	local function saved(): string
++		local bot = bot_of(chat_id)
++		return if bot then bot.instructions or "" else ""
++	end
++	local function save()
++		local typed = string.match(text:peek(), "^%s*(.-)%s*$") or ""
++		if typed == saved() then
++			open:set(false)
++			return
++		end
++		busy:set(true)
++		bots.edit(chat_id, { instructions = typed }):after(function()
++			busy:set(false)
++			open:set(false)
++		end, function(err: any)
++			busy:set(false)
++			failed(err)
++		end)
++	end
++	return ui.column {
++		id = "bot-instructions",
++		w_full = true,
++		Row {
++			label = ui.t("bots.panel.instructions"),
++			name = locale.s("bots.panel.instructions"),
++			value = function(): string
++				local first = string.match(saved(), "^[^\n]*") or ""
++				return if first ~= "" then first else locale.s("bots.panel.none")
++			end,
++			on_click = function()
++				text:set(saved())
++				open:set(true)
++			end,
++		},
++		ds.Dialog {
++			open = open,
++			size = "lg",
++			title = function(): string
++				return locale.s("bots.instructions.title", { name = name_of(chat_id) })
++			end,
++			body = function(): string
++				return locale.s("bots.instructions.body", { name = name_of(chat_id) })
++			end,
++			confirm = {
++				label = ui.t("bots.instructions.save"),
++				keep_open = true,
++				busy = function(): boolean
++					return busy:get()
++				end,
++				disabled = function(): boolean
++					return length(text:get()) > MAX_INSTRUCTIONS
++				end,
++				on_click = save,
++			},
++			build = function(): Node
++				return ui.column {
++					w_full = true,
++					gap = "$space.1",
++					ds.TextArea {
++						value = text,
++						name = locale.s("bots.panel.instructions"),
++						placeholder = locale.s("bots.instructions.placeholder"),
++						rows = 10,
++						max_rows = 18,
++						w_full = true,
++						autofocus = true,
++					},
++					ui.text {
++						function(): string
++							return locale.s("bots.instructions.count", { n = length(text:get()), max = MAX_INSTRUCTIONS })
++						end,
++						id = "bot-instructions-count",
++						literal = true,
++						w_full = true,
++						align = "end",
++						text_size = "$font.size.sm",
++						color = function(): string
++							return if length(text:get()) > MAX_INSTRUCTIONS then "$danger" else "$text.tertiary"
++						end,
++					},
++				}
++			end,
++		},
++	}
++end)
++
+ local function ThisBot(chat_id: string): Node
+ 	return Group("bot-this", "bots.panel.this_bot", Card {
+ 		About { chat = chat_id },
++		Instructions { chat = chat_id },
+ 		Row {
+ 			label = ui.t("bots.panel.memory"),
+ 			name = locale.s("bots.panel.memory"),
+@@ -1102,7 +1493,12 @@ function M.Tab(props: { chat: string }): Node
+ 		w_full = true,
+ 		min_h = 0,
+ 		overflow = "hidden",
++		relative = true,
+ 		on_key = function(e: any): boolean?
++			if e.key == "Escape" and LOOK_OPEN:peek() == chat_id then
++				close_look()
++				return true
++			end
+ 			if e.key == "Escape" and page_of(chat_id) then
+ 				go_back(chat_id)
+ 				return true
+@@ -1125,6 +1521,7 @@ function M.Tab(props: { chat: string }): Node
+ 				Page(chat_id, if which == "tabs" then nil else which),
+ 			}
+ 		end, { grow = 1, w_full = true, min_h = 0 }),
++		LookLayer(chat_id),
+ 	}
+ end
+ 
+diff --git a/apps/zgx/ui/tests/bots_panel.test.luau b/apps/zgx/ui/tests/bots_panel.test.luau
+index c6462184804e9d8d58918cd22b5b1d6d5fb7540b..8f96fcf47ef8dba8414cfd93b6c527dd28ae7c6d 100644
+--- a/apps/zgx/ui/tests/bots_panel.test.luau
++++ b/apps/zgx/ui/tests/bots_panel.test.luau
+@@ -366,3 +366,102 @@ test("bot panel: the primary bot's Delete bot is turned off, saying why", functi
+ 	expect(app:tree(`{PANEL} >> role:button "Delete bot"`)).to_contain("disabled")
+ 	expect(shows(app, PANEL, "Your primary bot can't be deleted")).to_be(true)
+ end)
++
++local LOOK = "#bot-look-editor"
++
++local function open_look(app: any)
++	app:click(`{HEADER} >> role:button "Change look"`)
++	expect(app:wait(LOOK)).to_be(true)
++	app:frames(20)
++end
++
++test("bot panel: clicking the face opens the look editor over it, and Done and Escape each close it", function()
++	local app = open_scout()
++	open_look(app)
++	app:click(`{LOOK} >> role:button "Done"`)
++	expect(app:wait(LOOK, { gone = true })).to_be(true)
++	open_look(app)
++	app:key("Escape")
++	expect(app:wait(LOOK, { gone = true })).to_be(true)
++	expect(app:has(PANEL)).to_be(true)
++	expect(app:error()).to_be(nil)
++end)
++
++test("bot panel: Escape closes the look editor first and leaves the panel where it was", function()
++	local app = open_scout()
++	open_look(app)
++	app:click(`{LOOK} >> role:radio "Teal"`)
++	app:key("Escape")
++	expect(app:wait(LOOK, { gone = true })).to_be(true)
++	expect(app:has(PANEL)).to_be(true)
++	expect(app:has(`{HEADER} >> role:button "Change look"`)).to_be(true)
++end)
++
++test("bot panel: a shape or colour picked in the look editor is saved at once and shows on the face", function()
++	local app = open_scout()
++	open_look(app)
++	app:click(`{LOOK} >> role:radio "Cloud"`)
++	app:frames(10)
++	app:click(`{LOOK} >> role:radio "Teal"`)
++	app:frames(30)
++	expect(bots_calls(app)).to_be("edit:b2:shape=cloud,edit:b2:color=teal")
++	expect(app:tree(`{LOOK} >> role:radio "Cloud"`)).to_contain("checked")
++	expect(app:tree(`{LOOK} >> role:radio "Teal"`)).to_contain("checked")
++end)
++
++test("bot panel: a chosen picture is saved with its crop, re-cropped and removed from the look editor", function()
++	local app = open_scout()
++	open_look(app)
++	app:write_file("me.png", "not really a picture")
++	app:pick({ "me.png" })
++	app:click(`{LOOK} >> role:button "Choose a picture"`)
++	expect(app:wait(`{LOOK} >> role:button "Remove picture"`)).to_be(true)
++	app:click('#bot-look-picture >> role:radio "Square"')
++	app:frames(30)
++	app:click(`{LOOK} >> role:button "Remove picture"`)
++	app:frames(30)
++	expect(bots_calls(app)).to_be("edit:b2:picture=me.png:circle,edit:b2:crop=square,edit:b2:picture=-")
++	expect(app:has(`{LOOK} >> role:button "Choose a picture"`)).to_be(true)
++end)
++
++test("bot panel: a bot's picture takes the place of its drawn face, in the crop chosen for it", function()
++	local app = open_scout("fixture.bot_picture")
++	local pictures = app:state("bot_pictures")
++	expect(pictures.b2.src).to_be("data:image/png;base64,pic1")
++	expect(pictures.b2.crop).to_be("rounded")
++	open_look(app)
++	app:click(`{LOOK} >> role:radio "Cloud"`)
++	app:frames(30)
++	expect(bots_calls(app)).to_be("edit:b2:shape=cloud;picture=-")
++	expect(app:state("bot_pictures").b2).to_be_nil()
++end)
++
++test("bot panel: Instructions opens a dialog whose Save keeps the text, and the row shows its first line", function()
++	local app = open_scout()
++	expect(app:tree('#bot-instructions >> role:button "Instructions"')).to_contain("None")
++	app:click('#bot-instructions >> role:button "Instructions"')
++	expect(app:wait('role:textbox "Instructions"')).to_be(true)
++	app:frames(30)
++	expect(app:tree('role:dialog')).to_contain("Standing instructions Scout follows")
++	app:fill('role:textbox "Instructions"', "Always link the CI run.\nNever merge on Fridays.")
++	expect(app:text("#bot-instructions-count")).to_be("47 / 8000")
++	app:click('role:button "Save"')
++	app:frames(40)
++	expect(bots_calls(app)).to_be("edit:b2:instructions=Always link the CI run.\nNever merge on Fridays.")
++	app:frames(40)
++	expect(app:tree('role:dialog')).to_contain("hidden")
++	expect(app:tree('#bot-instructions >> role:button "Instructions"')).to_contain("Always link the CI run.")
++end)
++
++test("bot panel: Cancel in the Instructions dialog keeps the old instructions", function()
++	local app = open_scout()
++	app:click('#bot-instructions >> role:button "Instructions"')
++	expect(app:wait('role:textbox "Instructions"')).to_be(true)
++	app:frames(30)
++	app:fill('role:textbox "Instructions"', "Something else.")
++	app:click('role:button "Cancel"')
++	app:frames(40)
++	expect(app:tree('role:dialog')).to_contain("hidden")
++	expect(bots_calls(app)).to_be("")
++	expect(app:tree('#bot-instructions >> role:button "Instructions"')).to_contain("None")
++end)
+diff --git a/apps/zgx/ui/tests/character.test.luau b/apps/zgx/ui/tests/character.test.luau
+index 7712372acd3b6b0e7ccd20f3f161b85c314d8b4f..19fccb247f49b915100621134e668bf67638cb29 100644
+--- a/apps/zgx/ui/tests/character.test.luau
++++ b/apps/zgx/ui/tests/character.test.luau
+@@ -497,3 +497,38 @@ test("Character: the working face never clips its box, for any shape, at work, b
+ 		end
+ 	end
+ end)
++
++test("Character: a picture face draws the picture in its crop, cut round the badge that still sits on it", function()
++	local look = { shape = "ball", color = "violet", picture = { src = "me.png", crop = "rounded" } } :: Character.Look
++	local marks = Character.marks(look, Character.rest("working"), 40, "still", "working")
++	local kinds = {}
++	for _, m in marks do
++		table.insert(kinds, m.kind)
++	end
++	expect(table.concat(kinds, " ")).to_be("clip image restore circle")
++	local image = marks[2] :: any
++	expect({ image.src, image.x, image.y, image.w, image.h }).to_equal({ "me.png", 0, 0, 40, 40 })
++	expect(math.abs(image.radius - 8.8) < 1e-6).to_be(true)
++	expect(marks[4].color).to_be("$zeron.bot.badge.working")
++	local circle = Character.marks({ shape = "ball", color = "violet", picture = { src = "me.png", crop = "circle" } }, Character.rest("idle"), 40, "still")
++	expect((circle[1] :: any).radius).to_be(20)
++end)
++
++test("Character: a face changing shape turns, its old body fading out as the new one comes round", function()
++	local from = Character.look("seed", "ball", "violet")
++	local to = Character.look("seed", "square", "violet")
++	local f = Character.rest("idle")
++	local function bodies(k: number): { string }
++		local out = {}
++		for _, m in Character.reshaped(from, to, f, k, 40, "still") do
++			if m.kind == "fill" and string.find(m.color, "violet") and #m.pts > 8 then
++				table.insert(out, m.color)
++			end
++		end
++		return out
++	end
++	expect(bodies(0)).to_equal({ "$zeron.bot.violet", "$zeron.bot.fade.violet.0" })
++	expect(bodies(1)).to_equal({ "$zeron.bot.fade.violet.0", "$zeron.bot.violet" })
++	local half = bodies(0.5)
++	expect(half[1] ~= "$zeron.bot.violet" and half[2] ~= "$zeron.bot.violet").to_be(true)
++end)
+-- 
+2.50.1
+
