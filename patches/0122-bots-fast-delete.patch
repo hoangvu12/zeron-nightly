@@ -1,0 +1,79 @@
+From f28a9c53384a29c92171d206f77dd3cb2da1d398 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Mon, 14 Dec 2026 15:10:56 +0000
+Subject: [PATCH] Bots: deleting a bot replies before its memory folder is
+ erased
+
+---
+ crates/engine/src/rpc.rs         |  9 +++++++--
+ crates/engine/tests/bots_menu.rs | 26 ++++++++++++++++++++++++--
+ 2 files changed, 31 insertions(+), 4 deletions(-)
+
+diff --git a/crates/engine/src/rpc.rs b/crates/engine/src/rpc.rs
+index 2f64070b0f932f28eebec2093a038fe95b3c5fcf..22c7a69594196dd1831108309af07b0b507780e3 100644
+--- a/crates/engine/src/rpc.rs
++++ b/crates/engine/src/rpc.rs
+@@ -1117,8 +1117,6 @@ impl EngineRpc {
+         crate::bots::refuse_delete(&self.workspace, &chat_id).map_err(RpcError::Failed)?;
+         let bot = self.workspace.bot(&chat_id).ok_or_else(|| RpcError::Failed("No such bot".into()))?;
+         let chats = self.workspace.read_chats().map_err(|e| RpcError::Failed(e.to_string()))?;
+-        let root = self.repos.data_dir().join(crate::bot_memory::CHECKOUTS);
+-        crate::bot_memory_tab::erase(&self.workspace, &root, &bot).await.map_err(RpcError::Failed)?;
+         let workers = chats.into_iter().filter(|chat| {
+             chat.parent_chat_id.as_deref() == Some(chat_id.as_str()) && chat.child_kind == Some(zeron_proto::ChildKind::Subagent)
+         });
+@@ -1126,6 +1124,13 @@ impl EngineRpc {
+             self.workspace.detach_chat(&worker.id).map_err(|e| RpcError::Failed(e.to_string()))?;
+         }
+         self.mutate(MutateParams::DeleteChat { chat_id: chat_id.clone() })?;
++        let workspace = self.workspace.clone();
++        let root = self.repos.data_dir().join(crate::bot_memory::CHECKOUTS);
++        tokio::spawn(async move {
++            if let Err(error) = crate::bot_memory_tab::erase(&workspace, &root, &bot).await {
++                tracing::warn!(chat = %bot.chat_id, folder = %bot.memory_folder, %error, "a deleted bot's memory folder wasn't erased");
++            }
++        });
+         Ok(serde_json::json!({}))
+     }
+ 
+diff --git a/crates/engine/tests/bots_menu.rs b/crates/engine/tests/bots_menu.rs
+index 5ba9cc1609930dd3eb285f537f85b84e89a00f15..8cf1fb09e84cbf071a720ccd4fe74248ff2e53c0 100644
+--- a/crates/engine/tests/bots_menu.rs
++++ b/crates/engine/tests/bots_menu.rs
+@@ -309,9 +309,31 @@ async fn deleting_a_bot_erases_its_chats_routines_and_memory_folder_and_keeps_it
+     let worker = rig.core.workspace.chat("worker").unwrap().expect("its worker stays");
+     assert_eq!((worker.parent_chat_id, worker.child_kind), (None, None), "listed as a chat of its own");
+     rig.until("its routine gone", || rig.core.scheduler.store.tasks().iter().all(|t| t.bound_chat() != Some(scout.as_str()))).await;
+-    let folders = remote_folders(dir.path(), &remote);
+-    assert_eq!(folders.lines().collect::<Vec<_>>(), ["atlas", "shared"], "{folders}");
++    rig.until("its memory folder gone", || remote_folders(dir.path(), &remote).lines().eq(["atlas", "shared"])).await;
+     assert_eq!(std::fs::read_to_string(Path::new(&scratch).join("notes.txt")).unwrap(), "keep me");
+     assert!(rig.listed(&atlas).await.is_some());
+     rig.core.sessions.shutdown().await;
+ }
++
++#[tokio::test]
++async fn deleting_a_bot_replies_at_once_while_its_memory_folder_is_still_being_erased() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(&dir.path().join("engine"));
++    let remote = memory_remote(dir.path(), &["shared", "atlas", "scout"]);
++    rig.rpc(methods::SET_UP_BOT_MEMORY, json!({ "remote": remote.display().to_string() })).await.unwrap();
++    rig.create_bot(json!({ "name": "Atlas", "role": "" })).await;
++    let scout = rig.create_bot(json!({ "name": "Scout", "role": "" })).await["chatId"].as_str().unwrap().to_owned();
++    let gate = dir.path().join("push-may-finish");
++    let hook = remote.join("hooks/pre-receive");
++    std::fs::write(&hook, format!("#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.05; done\n", gate.display())).unwrap();
++    sh(dir.path(), &format!("chmod +x '{}'", hook.display()));
++
++    let deleted = tokio::time::timeout(Duration::from_millis(300), rig.rpc(methods::DELETE_BOT, json!({ "chatId": scout })));
++    deleted.await.expect("the delete waited on its memory folder's push").unwrap();
++    assert_eq!(rig.listed(&scout).await, None, "gone from the sidebar's list at once");
++    assert!(remote_folders(dir.path(), &remote).lines().any(|f| f == "scout"), "the push is still held");
++
++    std::fs::write(&gate, "").unwrap();
++    rig.until("its memory folder erased afterwards", || remote_folders(dir.path(), &remote).lines().eq(["atlas", "shared"])).await;
++    rig.core.sessions.shutdown().await;
++}
+-- 
+2.50.1
+
