@@ -1,0 +1,2922 @@
+From 681a00fdbd6e71b00825ad9573a609ff92feeef1 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Tue, 15 Dec 2026 06:48:23 +0000
+Subject: [PATCH] Bots: the What it remembers page in a bot's panel (notes by
+ topic, inline edit with a conflict check, forget with Undo, Add a note,
+ capacity, Recent changes) and About you in Settings; the memory repo card and
+ setup flow removed (0154)
+
+---
+ apps/zgx/src/bots.rs                      |  82 +---
+ apps/zgx/src/plugins/preview.rs           |   6 +-
+ apps/zgx/ui/account/bots.luau             |  95 ++--
+ apps/zgx/ui/bot_memory_setup_fixture.luau |  27 --
+ apps/zgx/ui/bots_stub.luau                | 329 ++++++++-----
+ apps/zgx/ui/locales/en.json               |  97 ++--
+ apps/zgx/ui/locales/zh-Hans.json          |  97 ++--
+ apps/zgx/ui/screens/bots/library.luau     | 123 +----
+ apps/zgx/ui/screens/bots/memory.luau      | 540 ++++++++++++++++++++++
+ apps/zgx/ui/screens/bots/menu.luau        |   2 +-
+ apps/zgx/ui/screens/bots/panel.luau       |  23 +-
+ apps/zgx/ui/screens/bots/setup.luau       | 282 +----------
+ apps/zgx/ui/screens/settings/bots.luau    | 214 +--------
+ apps/zgx/ui/tests/bot_library.test.luau   |  39 +-
+ apps/zgx/ui/tests/bot_memory.test.luau    | 151 ++++++
+ apps/zgx/ui/tests/bot_setup.test.luau     |  78 +---
+ apps/zgx/ui/tests/bots_menu.test.luau     |   2 +-
+ apps/zgx/ui/tests/settings_bots.test.luau |  88 ++--
+ 18 files changed, 1119 insertions(+), 1156 deletions(-)
+ delete mode 100644 apps/zgx/ui/bot_memory_setup_fixture.luau
+ create mode 100644 apps/zgx/ui/screens/bots/memory.luau
+ create mode 100644 apps/zgx/ui/tests/bot_memory.test.luau
+
+diff --git a/apps/zgx/src/bots.rs b/apps/zgx/src/bots.rs
+index 87a7c4f690efe55444856bf419e531157e8bfcef..4cb36ef77973a82d8faca164aaabadd19546dc52 100644
+--- a/apps/zgx/src/bots.rs
++++ b/apps/zgx/src/bots.rs
+@@ -2,7 +2,7 @@
+ //! and sections live in the workspace registry, which every device of the
+ //! account shares.
+ //!
+-//!   bots.list                               `{ bots, sections, memory, memoryStatus, memoryDeclined, defaults }`
++//!   bots.list                               `{ bots, sections, defaults }`
+ //!   bots.create { name, title, role, description, shape, color, primary } `{ bot }`, its chat made
+ //!                                           on this device, asking its setup question
+ //!   bots.answer_setup { chatId, answer }    `{ bot }`: the answer becomes its description
+@@ -15,21 +15,20 @@
+ //!                                           work to, from its host's delegated tasks
+ //!   bots.check_pr { chatId, targetDeviceId? }  `{ pr }`: the chat's host asks GitHub now
+ //!   bots.set_primary { chatId }             `{ bot }`
+-//!   bots.edit { chatId, name?, title?, role?, notifications?, hidden?, unread?, deviceId? }
++//!   bots.edit { chatId, name?, title?, role?, notifications?, hidden?, unread?, memory?, deviceId? }
+ //!   bots.duplicate { chatId, color?, targetDeviceId? }  `{ bot }`, made on its host with its
+ //!                                           routines paused
+-//!   bots.delete { chatId }                  its chats, routines and memory folder erased;
++//!   bots.delete { chatId }                  its chats, routines and memory erased;
+ //!                                           its workers kept
+-//!   bots.memory { chatId, targetDeviceId? } the bot's memory as its host's checkout has it:
+-//!                                           `{ repo, folder, index, files, commits }`
+-//!   bots.memory_file { chatId, path, targetDeviceId? }  `{ path, content }`
++//!   bots.memory { chatId }                  `{ on, notes, core, changes }`, from the bot's home device
++//!   bots.add_note { chatId, text, topic? }  `{ note }`
++//!   bots.edit_note { chatId, id, text, was }  `{ note }`, or `{ conflict }` when the note changed meanwhile
++//!   bots.forget_note { chatId, id }         `{ change }`, which bots.undo_memory takes back
++//!   bots.undo_memory { chatId, id }
++//!   bots.about_me / bots.set_about_me { text }  `{ text, learned, changes }`, from the primary bot's device;
++//!                                           the note calls take `{ aboutMe = true }` for its lines
+ //!   bots.library { chatId, dayStart, targetDeviceId? }
+ //!                                           `{ groups }`: the files and pages the bot handed over
+-//!   bots.set_up_memory { create } | { remote } | { notNow }
+-//!                                           `{ memory }`, the owner's approval of the
+-//!                                           memory repo (create: make it on GitHub);
+-//!                                           `{ problem: { reason, hint? } }` when it failed;
+-//!                                           notNow: memory stays off and isn't asked again
+ //!   bots.set_defaults { harness?, model?, reasoning?, deviceId?, spaceId? }
+ //!                                           where and on what new bots start
+ //!   cards.list                              `{ cards }`: what bots asked of you here
+@@ -60,13 +59,6 @@ fn change(host: &ScriptHost, action: &str, method: &'static str, allowed: fn() -
+             on(method, arg).await
+         }
+     });
+-    host.async_action("bots.set_up_memory", |arg| {
+-        let allowed = crate::plugins::preview::refuse("bots.set_up_memory");
+-        async move {
+-            allowed?;
+-            on("SetUpBotMemory", arg).await
+-        }
+-    });
+     host.async_action("cards.list", |arg| on("ListCards", arg));
+     host.async_action("cards.resolve", |arg| {
+         let allowed = crate::plugins::preview::refuse("cards.resolve");
+@@ -120,7 +112,12 @@ pub fn install(host: &ScriptHost) {
+     change(host, "bots.delete", "DeleteBot", || refuse("bots.delete"));
+     change(host, "bots.react", "React", || refuse("bots.react"));
+     host.async_action("bots.memory", |arg| on("BotMemory", arg));
+-    host.async_action("bots.memory_file", |arg| on("ReadBotMemoryFile", arg));
++    change(host, "bots.add_note", "AddBotNote", || refuse("bots.add_note"));
++    change(host, "bots.edit_note", "EditBotNote", || refuse("bots.edit_note"));
++    change(host, "bots.forget_note", "ForgetBotNote", || refuse("bots.forget_note"));
++    change(host, "bots.undo_memory", "UndoBotMemoryChange", || refuse("bots.undo_memory"));
++    host.async_action("bots.about_me", |arg| on("AboutMe", arg));
++    change(host, "bots.set_about_me", "SetAboutMe", || refuse("bots.set_about_me"));
+     host.async_action("bots.library", |arg| on("BotLibrary", arg));
+     host.async_action("cards.rules", |arg| on("ListApprovalRules", arg));
+     change(host, "cards.remove_rule", "RemoveApprovalRule", || refuse("cards.remove_rule"));
+@@ -128,55 +125,8 @@ pub fn install(host: &ScriptHost) {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use std::cell::RefCell;
+-    use std::rc::Rc;
+-
+-    use zgx_script::testing::TestApp;
+-
+     use super::*;
+ 
+-    #[test]
+-    fn the_memory_card_s_create_try_again_and_existing_repo_each_send_the_engine_a_named_request() {
+-        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui/bot_memory_setup_fixture.luau");
+-        let mut app = TestApp::new(|runtime| ScriptHost::new(runtime, path));
+-        app.ui.scene.borrow_mut().resize(900., 700.);
+-        let sent: Rc<RefCell<Vec<Json>>> = Rc::default();
+-        let heard = sent.clone();
+-        app.host.async_action("bots.set_up_memory", move |arg| {
+-            let request = value_json(&arg);
+-            heard.borrow_mut().push(request.clone());
+-            let reply = match request.get("remote") {
+-                Some(remote) => json!({ "memory": remote }),
+-                None => json!({ "memory": null, "problem": { "reason": "The GitHub CLI isn't signed in on this device", "hint": "Run: gh auth login" } }),
+-            };
+-            async move { Ok(json_value(&reply)) }
+-        });
+-        app.host.async_action("bots.list", |_| async {
+-            Ok(json_value(&json!({ "bots": [{ "chatId": "nova", "name": "Nova", "role": "Code in my projects", "title": "",
+-                "createdAt": 1, "notifications": true, "memoryFolder": "nova", "setup": "done",
+-                "setupAnswer": "Code in my projects", "memoryAsk": true }], "sections": [], "memory": null,
+-                "memoryDeclined": false, "memoryStatus": { "state": "off" }, "defaults": {} })))
+-        });
+-        app.frames(30);
+-
+-        app.click("role:button \"Create private repo\"");
+-        assert!(app.wait_until(|app| app.texts().concat().contains("The GitHub CLI isn't signed in on this device")));
+-        app.click("role:button \"Try again\"");
+-        assert!(app.wait_until(|_| sent.borrow().len() == 2));
+-        assert!(app.wait_until(|app| app.texts().iter().any(|t| t == "Try again")));
+-        app.click("role:button \"Use existing repo\"");
+-        app.frames(20);
+-        app.type_text("role:textbox \"Repo URL\"", "git@github.com:ada/notes.git");
+-        app.click("role:button \"Connect\"");
+-        assert!(app.wait_until(|_| sent.borrow().len() == 3));
+-
+-        assert_eq!(
+-            *sent.borrow(),
+-            [json!({ "create": true }), json!({ "create": true }), json!({ "remote": "git@github.com:ada/notes.git" })]
+-        );
+-        assert_eq!(app.error(), None);
+-    }
+-
+     #[test]
+     fn a_bot_s_workers_carry_their_step_result_and_times() {
+         let tasks = json!([
+diff --git a/apps/zgx/src/plugins/preview.rs b/apps/zgx/src/plugins/preview.rs
+index 4d656cae649497bd121d03aec512b5cf26d62973..f12578e8f9ec4cdaad2189f5bb1a2dd5a37b9d17 100644
+--- a/apps/zgx/src/plugins/preview.rs
++++ b/apps/zgx/src/plugins/preview.rs
+@@ -109,7 +109,11 @@ pub const BLOCKED: &[&str] = &[
+     "bots.edit",
+     "bots.duplicate",
+     "bots.delete",
+-    "bots.set_up_memory",
++    "bots.add_note",
++    "bots.edit_note",
++    "bots.forget_note",
++    "bots.undo_memory",
++    "bots.set_about_me",
+     "bots.answer_setup",
+     "bots.set_defaults",
+     "bots.react",
+diff --git a/apps/zgx/ui/account/bots.luau b/apps/zgx/ui/account/bots.luau
+index fbba3d4625ca15eb28996597d28cf803cdd04576..3dd1c602512222b9ce4f9dce786507706f07b597 100644
+--- a/apps/zgx/ui/account/bots.luau
++++ b/apps/zgx/ui/account/bots.luau
+@@ -15,12 +15,12 @@
+ --                                      title, when it has none and the answer fits)
+ --   bots.set_primary(chatId)           a promise of { bot }
+ --   bots.edit(chatId, changes)         a promise; changes: any of name, title,
+---                                      role, notifications, hidden, unread,
+---                                      deviceId (moves its chat)
++--                                      role, notifications, hidden, unread, memory,
++--                                      deviceId (moves its chat and its notes)
+ --   bots.duplicate(chatId, look)       a promise of { bot }: a copy made on its
+ --                                      host; look: color, targetDeviceId
+---   bots.delete(chatId)                a promise: its chats, routines and memory
+---                                      folder erased, its workers kept
++--   bots.delete(chatId)                a promise: its chats, routines and notes
++--                                      erased, its workers kept
+ --   bots.react(chatId, device, messageId, emoji, cardId?)
+ --                                      a promise of { outcome }: your reaction
+ --                                      toggled; a 👍 / 👎 answers card cardId
+@@ -33,47 +33,44 @@
+ --                                      handed work to, as its engine keeps them
+ --   bots.read_workers(chat, device)    read bot `chat`'s workers again
+ --   bots.check_pr(chat, device)        ask chat's host to check its pull request now
+---   bots.read_memory(chat, device)     a promise of bot `chat`'s memory: { repo,
+---                                      folder, index = { lines, cap, entries },
+---                                      files, commits }, from its host `device`
+---   bots.memory_file(chat, device, path)  a promise of { path, content }
++--   bots.read_memory(chat)             a promise of bot `chat`'s memory, read on its
++--                                      home device: { on, notes = { Note }, core =
++--                                      { chars, cap }, changes = { Change } }
++--   bots.add_note(chat, text, topic?)  a promise of { note }
++--   bots.edit_note(chat, id, text, was)  a promise of { note }, or { conflict = Note }
++--                                      when the note no longer says `was`
++--   bots.forget_note(chat, id)         a promise of { change }
++--   bots.undo_memory(chat, id)         a promise: change `id` taken back
++--   bots.about_me()                    a promise of { text, learned = { Note },
++--                                      changes }, kept with the primary bot
++--   bots.set_about_me(text)            a promise of the same
++--                                      (the note calls take chat = nil for About me)
+ --   bots.library(chat, device, day_start)  a promise of the files and pages bot
+ --                                      `chat` handed over: { groups = { { when =
+ --                                      "today" | "week" | "older", items } } },
+ --                                      newest first; day_start: this device's
+ --                                      midnight, in seconds
+---   bots.memory:get()                  the memory repo's URL, nil until the owner sets it up
+---   bots.memory_declined:get()         the owner said Not now to memory
+---   bots.memory_status:get()           { state = "off" | "creating" | "problem" | "connected",
+---                                      reason?, hint? }: how setting it up goes
+---   bots.set_up_memory(remote)         the owner's approval: a promise of { memory }
+---                                      or { problem = { reason, hint? } }; "" creates
+---                                      the private zeron-bot-memory on GitHub; a
+---                                      remote once it's set up changes it
+ --   bots.thread(chat, with)            a promise of { messages } between two
+ --                                      bots, in order
+---   bots.decline_memory()              Not now: memory stays off, never asked again
+ --   bots.defaults:get()                Defaults: what new bots start with
+ --   bots.set_defaults(defaults)        a promise
+ 
+ local M = {}
+ 
+ export type Setup = "ask" | "done"
+-export type Bot = { chatId: string, name: string, title: string?, role: string, sectionId: string?, createdAt: number, shape: string?, color: string?, notifications: boolean, memoryFolder: string, primary: boolean?, lastPrompt: string?, setup: Setup?, setupAnswer: string?, memoryAsk: boolean?, hidden: boolean?, unread: boolean? }
++export type Bot = { chatId: string, name: string, title: string?, role: string, sectionId: string?, createdAt: number, shape: string?, color: string?, notifications: boolean, memoryFolder: string, memory: boolean?, primary: boolean?, lastPrompt: string?, setup: Setup?, setupAnswer: string?, hidden: boolean?, unread: boolean? }
+ export type Section = { id: string, name: string }
+ export type TaskStatus = "queued" | "running" | "awaitingInput" | "completed" | "failed" | "cancelled"
+ export type Worker = { chat: string, title: string, status: TaskStatus, step: string?, result: string?, started: number, settled: number? }
+-export type MemoryStatus = { state: "off" | "creating" | "problem" | "connected", reason: string?, hint: string? }
++export type Note = { id: string, topic: string, text: string, by: string, at: number }
++export type Change = { id: string, kind: "added" | "edited" | "forgot", topic: string, text: string, by: string, at: number }
+ export type Defaults = { harness: string?, model: string?, reasoning: string?, deviceId: string?, spaceId: string? }
+ export type Profile = { name: string, title: string, role: string, shape: string, color: string, primary: boolean? }
+ 
+ M.now = ui.state("bots", {} :: { Bot })
+ M.sections = ui.state("bots_sections", {} :: { Section })
+ M.workers = ui.state("bot_workers", {} :: { [string]: Worker })
+-M.memory = ui.state("bots_memory", nil :: string?)
+-M.memory_declined = ui.state("bots_memory_declined", false)
+ M.listed = ui.state("bots_listed", false)
+-M.memory_status = ui.state("bots_memory_status", { state = "off" } :: MemoryStatus)
+ M.defaults = ui.state("bots_defaults", {} :: Defaults)
+ 
+ function M.refresh()
+@@ -81,10 +78,7 @@ function M.refresh()
+ 		if type(listing) == "table" then
+ 			M.now:set(listing.bots or {})
+ 			M.sections:set(listing.sections or {})
+-			M.memory:set(listing.memory)
+-			M.memory_declined:set(listing.memoryDeclined == true)
+ 			M.listed:set(true)
+-			M.memory_status:set(listing.memoryStatus)
+ 			M.defaults:set(listing.defaults)
+ 		end
+ 	end, function() end)
+@@ -100,12 +94,44 @@ function M.watch()
+ 	ui.every(5000, M.refresh)
+ end
+ 
+-function M.read_memory(chat: string, device: string?): any
+-	return ui.call("bots.memory", { chatId = chat, targetDeviceId = device })
++local function whose(chat: string?): { [string]: any }
++	return if chat then { chatId = chat } else { aboutMe = true }
+ end
+ 
+-function M.memory_file(chat: string, device: string?, path: string): any
+-	return ui.call("bots.memory_file", { chatId = chat, targetDeviceId = device, path = path })
++local function with(chat: string?, fields: { [string]: any }): { [string]: any }
++	local params = whose(chat)
++	for key, value in fields do
++		params[key] = value
++	end
++	return params
++end
++
++function M.read_memory(chat: string): any
++	return ui.call("bots.memory", whose(chat))
++end
++
++function M.add_note(chat: string?, text: string, topic: string?): any
++	return ui.call("bots.add_note", with(chat, { text = text, topic = topic }))
++end
++
++function M.edit_note(chat: string?, id: string, text: string, was: string?): any
++	return ui.call("bots.edit_note", with(chat, { id = id, text = text, was = was }))
++end
++
++function M.forget_note(chat: string?, id: string): any
++	return ui.call("bots.forget_note", with(chat, { id = id }))
++end
++
++function M.undo_memory(chat: string?, id: string): any
++	return ui.call("bots.undo_memory", with(chat, { id = id }))
++end
++
++function M.about_me(): any
++	return ui.call("bots.about_me", {})
++end
++
++function M.set_about_me(text: string): any
++	return ui.call("bots.set_about_me", { text = text })
+ end
+ 
+ function M.library(chat: string, device: string?, day_start: number): any
+@@ -207,13 +233,6 @@ function M.hidden(): { Bot }
+ 	return out
+ end
+ 
+-function M.set_up_memory(remote: string): any
+-	M.memory_status:set({ state = "creating" })
+-	local call = ui.call("bots.set_up_memory", if remote ~= "" then { remote = remote } else { create = true })
+-	call:after(M.refresh, M.refresh)
+-	return call
+-end
+-
+ function M.set_defaults(defaults: Defaults): any
+ 	M.defaults:set(defaults)
+ 	return refreshed(ui.call("bots.set_defaults", defaults))
+@@ -227,8 +246,4 @@ function M.thread(chat: string, with: string): any
+ 	return ui.call("bots.thread", { chatId = chat, with = with })
+ end
+ 
+-function M.decline_memory(): any
+-	return refreshed(ui.call("bots.set_up_memory", { notNow = true }))
+-end
+-
+ return M
+diff --git a/apps/zgx/ui/bot_memory_setup_fixture.luau b/apps/zgx/ui/bot_memory_setup_fixture.luau
+deleted file mode 100644
+index c625d227de5d1a8a55227b955336b4d70cad3234..0000000000000000000000000000000000000000
+--- a/apps/zgx/ui/bot_memory_setup_fixture.luau
++++ /dev/null
+@@ -1,27 +0,0 @@
+-ui.theme.strict("warn")
+-local ds = require("@ds")
+-ds.setup()
+-local bots = require("@account/bots")
+-local setup = require("@screens/bots/setup")
+-
+-bots.listed:set(true)
+-bots.now:set({
+-	{
+-		chatId = "nova",
+-		name = "Nova",
+-		role = "Code in my projects",
+-		title = "",
+-		createdAt = 1,
+-		notifications = true,
+-		memoryFolder = "nova",
+-		setup = "done",
+-		setupAnswer = "Code in my projects",
+-		memoryAsk = true,
+-	},
+-})
+-
+-return setup.Thread {
+-	chat = function(): string?
+-		return "nova"
+-	end,
+-}
+diff --git a/apps/zgx/ui/bots_stub.luau b/apps/zgx/ui/bots_stub.luau
+index 2fe676ce7161f2849f93f51f639bc04569e0a436..c343de296514d6ddfd1fda683ccfc8a8eca7b7f4 100644
+--- a/apps/zgx/ui/bots_stub.luau
++++ b/apps/zgx/ui/bots_stub.luau
+@@ -17,6 +17,18 @@ local function answered(value: any): any
+ 	}
+ end
+ 
++local function refused(message: string): any
++	return {
++		after = function(_, _ok: (any) -> (), fail: ((any) -> ())?)
++			ui.after(0, function()
++				if fail then
++					fail({ message = message })
++				end
++			end)
++		end,
++	}
++end
++
+ bots.listed:set(true)
+ 
+ local function add(chat_id: string, name: string, role: string, look: { [string]: any }?)
+@@ -125,7 +137,7 @@ end
+ 
+ bots.edit = function(chat_id: string, changes: { [string]: any }): any
+ 	local said_now: { string } = {}
+-	for _, field in { "name", "title", "role", "notifications", "hidden", "unread", "deviceId", "spaceId" } do
++	for _, field in { "name", "title", "role", "notifications", "hidden", "unread", "memory", "deviceId", "spaceId" } do
+ 		local value = changes[field]
+ 		if value ~= nil then
+ 			table.insert(said_now, `{field}={if value == ui.null then "-" else tostring(value)}`)
+@@ -157,7 +169,6 @@ bots.answer_setup = function(chat_id: string, answer: string): any
+ 			answered_bot.setup = "done"
+ 			answered_bot.setupAnswer = answer
+ 			answered_bot.role = answer
+-			answered_bot.memoryAsk = bots.memory:peek() == nil and not bots.memory_declined:peek()
+ 			all[i] = answered_bot
+ 		end
+ 	end
+@@ -165,20 +176,6 @@ bots.answer_setup = function(chat_id: string, answer: string): any
+ 	return answered({})
+ end
+ 
+-local signed_out = false
+-local holding = false
+-local held: (() -> ())? = nil
+-
+-local function later(settle: () -> any): any
+-	return {
+-		after = function(_, ok: (any) -> (), _fail: ((any) -> ())?)
+-			held = function()
+-				ok(settle())
+-			end
+-		end,
+-	}
+-end
+-
+ bots.duplicate = function(chat_id: string, look: { [string]: any }): any
+ 	note(`duplicate:{chat_id}:{look.color}:{look.targetDeviceId or "-"}`)
+ 	return answered({})
+@@ -196,32 +193,6 @@ bots.delete = function(chat_id: string): any
+ 	return answered({})
+ end
+ 
+-bots.set_up_memory = function(remote: string): any
+-	note(`memory:{remote}`)
+-	bots.memory_status:set({ state = "creating" })
+-	local function settle(): any
+-		if remote == "" and signed_out then
+-			local problem = { reason = "The GitHub CLI isn't signed in on this device", hint = "Run: gh auth login" }
+-			bots.memory_status:set({ state = "problem", reason = problem.reason, hint = problem.hint })
+-			return { problem = problem }
+-		end
+-		local made = if remote ~= "" then remote else "https://github.com/ada/zeron-bot-memory"
+-		bots.memory:set(made)
+-		bots.memory_status:set({ state = "connected" })
+-		return { memory = made }
+-	end
+-	if holding then
+-		return later(settle)
+-	end
+-	return answered(settle())
+-end
+-
+-bots.decline_memory = function(): any
+-	note("memory:not_now")
+-	bots.memory_declined:set(true)
+-	return answered({})
+-end
+-
+ bots.set_defaults = function(d: any): any
+ 	note(`defaults:{d.harness or "-"}|{d.model or "-"}|{d.reasoning or "-"}|{d.deviceId or "-"}|{d.spaceId or "-"}`)
+ 	bots.defaults:set(d)
+@@ -235,63 +206,6 @@ ui.command {
+ 	end,
+ }
+ 
+-ui.command {
+-	id = "fixture.gh_signed_out",
+-	run = function()
+-		signed_out = true
+-	end,
+-}
+-
+-ui.command {
+-	id = "fixture.gh_signed_in",
+-	run = function()
+-		signed_out = false
+-	end,
+-}
+-
+-ui.command {
+-	id = "fixture.memory_holds",
+-	run = function()
+-		holding = true
+-	end,
+-}
+-
+-ui.command {
+-	id = "fixture.memory_answers",
+-	run = function()
+-		holding = false
+-		if held then
+-			local go = held
+-			held = nil
+-			go()
+-		end
+-	end,
+-}
+-
+-ui.command {
+-	id = "fixture.memory_tidy",
+-	run = function()
+-		local scheduled = require("@account/scheduled") :: any
+-		local task = {
+-			id = "memory-tidy",
+-			title = "Memory tidy",
+-			prompt = "Tidy the memory repo.",
+-			schedule = { type = "daily", time = "03:00" },
+-			target = { kind = "chat", chatId = "b1" },
+-			deviceId = "mac",
+-			enabled = true,
+-		}
+-		scheduled.now:set_key({ "mac" }, { tasks = { task }, offset = 0, read = os.time() })
+-		scheduled.set_enabled = function(t: any, on: boolean): any
+-			note(`tidy:{t.id}:{tostring(on)}`)
+-			local changed = table.clone(t)
+-			changed.enabled = on
+-			scheduled.now:set_key({ "mac" }, { tasks = { changed }, offset = 0, read = os.time() })
+-			return answered({})
+-		end
+-	end,
+-}
+-
+ ui.command {
+ 	id = "fixture.bots",
+ 	run = function()
+@@ -326,28 +240,6 @@ ui.command {
+ 	end,
+ }
+ 
+-local memory_files: { [string]: string } = {
+-	["MEMORY.md"] = "- Commit messages are one line. [source: chat; added: 2026-12-02]\n",
+-	["auth-tokens.md"] = "Refresh tokens are saved before they're read.\n",
+-}
+-
+-bots.read_memory = function(): any
+-	return answered({
+-		repo = "zeron-bot-memory",
+-		folder = "scout",
+-		index = { lines = 142, cap = 200, entries = {} },
+-		files = {
+-			{ path = "auth-tokens.md", lines = 38 },
+-			{ path = "release-flow.md", lines = 24 },
+-			{ path = "reviewers.md", lines = 12 },
+-		},
+-		commits = {},
+-	})
+-end
+-bots.memory_file = function(_chat: string, _device: string?, path: string): any
+-	return answered({ path = path, content = memory_files[path] })
+-end
+-
+ local DAY = 86400
+ local handed: { { id: string, kind: string, age: number, path: string?, name: string?, title: string?, markdown: string? } } = {}
+ 
+@@ -384,13 +276,6 @@ ui.command {
+ 	end,
+ }
+ 
+-ui.command {
+-	id = "fixture.bot_memory",
+-	run = function()
+-		bots.memory:set("https://github.com/ada/zeron-bot-memory")
+-	end,
+-}
+-
+ ui.command {
+ 	id = "fixture.bot_talk",
+ 	run = function()
+@@ -417,3 +302,191 @@ ui.command {
+ 		end
+ 	end,
+ }
++
++type Store = { notes: { any }, changes: { any }, chars: number?, text: string? }
++local stores: { [string]: Store } = {}
++local reads_fail = false
++local ABOUT = "about-me"
++
++local function store_of(chat: string?): Store
++	local key = chat or ABOUT
++	stores[key] = stores[key] or { notes = {}, changes = {} }
++	return stores[key]
++end
++
++local function chars_of(store: Store): number
++	if store.chars then
++		return store.chars
++	end
++	local n = 0
++	for _, each in store.notes do
++		if each.topic == "core" then
++			n += #each.text
++		end
++	end
++	return n
++end
++
++local function overview(chat: string): any
++	local store = store_of(chat)
++	local on = true
++	for _, bot in bots.now:peek() do
++		if bot.chatId == chat and bot.memory == false then
++			on = false
++		end
++	end
++	return { on = on, notes = table.clone(store.notes), core = { chars = chars_of(store), cap = 2500 }, changes = table.clone(store.changes) }
++end
++
++local function find(store: Store, id: string): number?
++	for i, each in store.notes do
++		if each.id == id then
++			return i
++		end
++	end
++	return nil
++end
++
++bots.read_memory = function(chat: string): any
++	if reads_fail then
++		return refused("Scout's memory is on Laptop, which is offline")
++	end
++	return answered(overview(chat))
++end
++
++bots.add_note = function(chat: string?, text: string, topic: string?): any
++	note(`add_note:{chat or ABOUT}:{text}|{topic or ""}`)
++	local store = store_of(chat)
++	local made = { id = `n{#store.notes + 10}`, topic = if topic and topic ~= "" then topic else "core", text = text, by = "you", at = os.time() * 1000 }
++	table.insert(store.notes, made)
++	return answered({ note = made })
++end
++
++bots.edit_note = function(chat: string?, id: string, text: string, was: string?): any
++	note(`edit_note:{id}:{text}|was={was or ""}`)
++	local store = store_of(chat)
++	local at = find(store, id)
++	if not at then
++		return refused("That note is gone")
++	end
++	local now = store.notes[at]
++	if was and was ~= now.text then
++		return answered({ conflict = now })
++	end
++	local edited = table.clone(now)
++	edited.text = text
++	store.notes[at] = edited
++	return answered({ note = edited })
++end
++
++local forgotten: { [string]: any } = {}
++
++bots.forget_note = function(chat: string?, id: string): any
++	note(`forget_note:{id}`)
++	local store = store_of(chat)
++	local at = find(store, id)
++	if not at then
++		return refused("That note is gone")
++	end
++	local change = `c-forget-{id}`
++	forgotten[change] = { store = store, note = table.remove(store.notes, at), at = at }
++	return answered({ change = change })
++end
++
++bots.undo_memory = function(_chat: string?, id: string): any
++	note(`undo:{id}`)
++	local back = forgotten[id]
++	if back then
++		forgotten[id] = nil
++		table.insert(back.store.notes, back.at, back.note)
++	end
++	return answered({})
++end
++
++bots.about_me = function(): any
++	if reads_fail then
++		return refused("About me is on Laptop, which is offline")
++	end
++	local store = store_of(nil)
++	return answered({ text = store.text or "", learned = table.clone(store.notes), changes = {} })
++end
++
++bots.set_about_me = function(text: string): any
++	note(`about:{text}`)
++	store_of(nil).text = text
++	return answered({ text = text, learned = store_of(nil).notes, changes = {} })
++end
++
++ui.command {
++	id = "fixture.bot_notes",
++	run = function()
++		local at = os.time() * 1000
++		stores.b2 = {
++			chars = 1550,
++			notes = {
++				{ id = "n1", topic = "core", text = "Prefers short answers", by = "Scout", at = at },
++				{ id = "n2", topic = "core", text = "Reviews go to Ada first", by = "you", at = at },
++				{ id = "n3", topic = "deploys", text = "Staging deploys need the VPN", by = "Scout", at = at },
++			},
++			changes = {
++				{ id = "c1", kind = "added", topic = "deploys", text = "Staging deploys need the VPN", by = "Scout", at = at - 3600000 },
++			},
++		}
++	end,
++}
++
++ui.command {
++	id = "fixture.bot_notes_over",
++	run = function()
++		store_of("b2").chars = 2700
++	end,
++}
++
++ui.command {
++	id = "fixture.bot_note_changed",
++	run = function()
++		local store = store_of("b2")
++		local changed = table.clone(store.notes[1])
++		changed.text = "Prefers very short answers"
++		store.notes[1] = changed
++	end,
++}
++
++ui.command {
++	id = "fixture.bot_memory_off",
++	run = function()
++		local all = table.clone(bots.now:peek())
++		for i, bot in all do
++			if bot.chatId == "b2" then
++				all[i] = table.clone(bot)
++				all[i].memory = false
++			end
++		end
++		bots.now:set(all)
++	end,
++}
++
++ui.command {
++	id = "fixture.bot_memory_fails",
++	run = function()
++		reads_fail = true
++	end,
++}
++
++ui.command {
++	id = "fixture.bot_memory_reads",
++	run = function()
++		reads_fail = false
++	end,
++}
++
++ui.command {
++	id = "fixture.about_me",
++	run = function()
++		stores[ABOUT] = {
++			text = "I'm Ada. I work on the engine.",
++			notes = { { id = "a1", topic = "about me", text = "Works late on Fridays", by = "Scout", at = 1765800000000 } },
++			changes = {},
++		}
++	end,
++}
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 630c774034125c2b3fa5e9b8d5f92a74d1750fd7..ee1157403820cd7adb19c28621d255f249464496 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -2781,30 +2781,8 @@
+     },
+     "bots": {
+       "title": "Bots",
+-      "terms": "bot memory repo git github zeron-bot-memory primary model folder defaults",
++      "terms": "bot memory about me notes primary model folder defaults",
+       "section": "Bots",
+-      "memory": {
+-        "section": "Memory",
+-        "label": "Memory repo",
+-        "terms": "remember notes git github private repo zeron-bot-memory",
+-        "description": "Where your bots keep what they learn.",
+-        "not_set_up": "Not set up",
+-        "create": "Create private repo",
+-        "use_existing": "Use existing",
+-        "creating": "Creating…",
+-        "try_again": "Try again",
+-        "connected": "Connected",
+-        "change": "Change",
+-        "existing": "Repo URL",
+-        "existing_description": "A git repo your bots can push to, on GitHub or anywhere this device's git reaches.",
+-        "connect": "Connect",
+-        "back": "Back"
+-      },
+-      "tidy": {
+-        "label": "Nightly memory tidy",
+-        "description": "Every night at 03:00, by the primary bot",
+-        "needs_memory": "Needs a memory repo"
+-      },
+       "primary": {
+         "label": "Primary bot",
+         "terms": "primary star main default bot",
+@@ -2822,6 +2800,14 @@
+         "terms": "folder project device work in scratch default",
+         "description": "Where a new bot works until you move it.",
+         "scratch": "Own scratch folder"
++      },
++      "about": {
++        "label": "About you",
++        "description": "Every bot reads this. Bots add what they learn about you below, with who learned it and when.",
++        "placeholder": "Your name, what you work on, how you like answers",
++        "terms": "about me memory remember notes facts",
++        "learned_by": "{name} · {date}",
++        "couldnt_read": "Couldn't read About you"
+       }
+     }
+   },
+@@ -4684,15 +4670,34 @@
+       "n_failed": "{n} failed"
+     },
+     "memory": {
+-      "index_lines": "{n} / {cap} lines",
+-      "lines": "{n, plural, one {# line} other {# lines}}",
+-      "couldnt_read": "Couldn't read the bot's memory"
++      "couldnt_read": "Couldn't read the bot's memory",
++      "off": "Off",
++      "nothing_yet": "Nothing yet",
++      "notes": "{n, plural, one {# note} other {# notes}}",
++      "unavailable": "Can't be read now",
++      "use": "Let this bot use memory",
++      "use_hint": "It keeps notes across chats and reads them before each turn",
++      "core": "Core notes",
++      "empty": "Nothing yet. What the bot learns shows up here, and you can add notes yourself.",
++      "note": "Note",
++      "topic": "Topic",
++      "topic_placeholder": "Topic (optional)",
++      "add": "Add a note",
++      "forget": "Forget",
++      "forgot": "Forgot a note",
++      "undo": "Undo",
++      "undo_label": "Undo: {text}",
++      "conflict": "{name} changed this note while you were editing. It now says “{text}”. Save again to replace it with yours.",
++      "capacity": "Core notes {n}% full",
++      "over_cap": "Core notes are over the limit ({n}%): the oldest don't load. Shorten some or move them to a topic.",
++      "recent": "Recent changes",
++      "no_changes": "No changes yet",
++      "added": "Added “{text}”",
++      "edited": "Edited “{text}”",
++      "forgot_line": "Forgot “{text}”",
++      "by_you": "You"
+     },
+     "library": {
+-      "memory": "Memory",
+-      "topic_files": "{n, plural, one {# topic file} other {# topic files}}",
+-      "off": "Memory is off",
+-      "set_up": "Set up",
+       "today": "Today",
+       "week": "This week",
+       "older": "Older",
+@@ -4763,13 +4768,11 @@
+       "worker_stopped": "Stopped",
+       "none": "None",
+       "this_bot": "This bot",
+-      "memory": "Memory",
+-      "memory_on": "On",
+-      "memory_off": "Off",
+       "actions": "Actions",
+       "share": "Share",
+       "copy_markdown": "Copy chat as Markdown",
+-      "copied": "Chat copied"
++      "copied": "Chat copied",
++      "remembers": "What it remembers"
+     },
+     "first_bot": "Create your first bot",
+     "setup": {
+@@ -4779,29 +4782,7 @@
+       "question": "What should I mainly do for you?",
+       "something_else": "Something else…",
+       "couldnt_answer": "Couldn't save your answer",
+-      "one_more": "Got it. One more thing before I start.",
+-      "ready": "Got it. I'm ready when you are.",
+-      "memory": {
+-        "title": "Give your bots a memory?",
+-        "body": "A private GitHub repo only you can see. Your bots write down what they learn there and read it before every reply, on every device.",
+-        "creates": "Creates zeron-bot-memory with the GitHub login on this device.",
+-        "create": "Create private repo",
+-        "use_existing": "Use existing repo",
+-        "not_now": "Not now",
+-        "url": "Repo URL",
+-        "url_hint": "Any private repo you own. It should be empty or made by Zeron.",
+-        "connect": "Connect",
+-        "creating": "Creating {repo}…",
+-        "connecting": "Connecting {repo}…",
+-        "couldnt_create": "Couldn't create the repo",
+-        "couldnt_connect": "Couldn't connect the repo",
+-        "try_again": "Try again",
+-        "on": "Memory is on",
+-        "private": "· private",
+-        "open": "Open on GitHub",
+-        "remember": "Great. I'll remember what matters from here on.",
+-        "off": "Okay, memory stays off. You can turn it on in Settings › Bots."
+-      }
++      "ready": "Got it. I'm ready when you are."
+     },
+     "routine": {
+       "edit": "Edit",
+@@ -4838,7 +4819,7 @@
+       "hidden_row": "Hidden bots ({n})",
+       "delete": "Delete…",
+       "delete_title": "Delete {name}?",
+-      "delete_erases": "This erases {name}'s chats, its routines, its approval rules and its memory folder ({folder}).",
++      "delete_erases": "This erases {name}'s chats, its routines, its approval rules and its notes.",
+       "delete_keeps": "It keeps the worker chats {name} started and the files in its folder.",
+       "couldnt_delete": "Couldn't delete {name}",
+       "hidden_named": "{name} is hidden",
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index a300005e6d140632f00508e9aaa67513edeea001..2ed2aef22eb7149aed9d2ed1ccfb82f9ddb62388 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -2781,30 +2781,8 @@
+     },
+     "bots": {
+       "title": "机器人",
+-      "terms": "机器人 记忆 仓库 git github zeron-bot-memory 主要 模型 文件夹 默认",
++      "terms": "机器人 记忆 关于我 笔记 主要 模型 文件夹 默认",
+       "section": "机器人",
+-      "memory": {
+-        "section": "记忆",
+-        "label": "记忆仓库",
+-        "terms": "记住 笔记 git github 私有 仓库 zeron-bot-memory",
+-        "description": "机器人保存所学内容的地方。",
+-        "not_set_up": "未设置",
+-        "create": "创建私有仓库",
+-        "use_existing": "使用已有仓库",
+-        "creating": "正在创建…",
+-        "try_again": "重试",
+-        "connected": "已连接",
+-        "change": "更改",
+-        "existing": "仓库 URL",
+-        "existing_description": "机器人可以推送到的 git 仓库，可以在 GitHub 上，也可以在此设备的 git 能访问的任何地方。",
+-        "connect": "连接",
+-        "back": "返回"
+-      },
+-      "tidy": {
+-        "label": "每晚整理记忆",
+-        "description": "每晚 03:00，由主要机器人完成",
+-        "needs_memory": "需要记忆仓库"
+-      },
+       "primary": {
+         "label": "主要机器人",
+         "terms": "主要 星标 默认 机器人",
+@@ -2822,6 +2800,14 @@
+         "terms": "文件夹 项目 设备 工作位置 草稿 默认",
+         "description": "新机器人在你移动它之前工作的地方。",
+         "scratch": "自己的草稿文件夹"
++      },
++      "about": {
++        "label": "关于你",
++        "description": "每个机器人都会读取这里。机器人了解到的关于你的内容会列在下方，并注明是谁、何时了解到的。",
++        "placeholder": "你的名字、你在做什么、你喜欢怎样的回答",
++        "terms": "关于我 记忆 记住 笔记 事实 about me memory",
++        "learned_by": "{name} · {date}",
++        "couldnt_read": "无法读取“关于你”"
+       }
+     }
+   },
+@@ -4684,15 +4670,34 @@
+       "n_failed": "{n} 个失败"
+     },
+     "memory": {
+-      "index_lines": "{n} / {cap} 行",
+-      "lines": "{n} 行",
+-      "couldnt_read": "无法读取机器人的记忆"
++      "couldnt_read": "无法读取机器人的记忆",
++      "off": "已关闭",
++      "nothing_yet": "暂无",
++      "notes": "{n, plural, other {# 条笔记}}",
++      "unavailable": "暂时无法读取",
++      "use": "允许此机器人使用记忆",
++      "use_hint": "它会跨对话保存笔记，并在每轮之前读取",
++      "core": "核心笔记",
++      "empty": "暂无。机器人学到的内容会显示在这里，你也可以自己添加笔记。",
++      "note": "笔记",
++      "topic": "主题",
++      "topic_placeholder": "主题（可选）",
++      "add": "添加笔记",
++      "forget": "忘记",
++      "forgot": "已忘记一条笔记",
++      "undo": "撤销",
++      "undo_label": "撤销：{text}",
++      "conflict": "{name} 在你编辑时改了这条笔记，现在是“{text}”。再次保存会用你的内容替换它。",
++      "capacity": "核心笔记已用 {n}%",
++      "over_cap": "核心笔记超出上限（{n}%）：最早的不会加载。请缩短一些或移到某个主题。",
++      "recent": "最近的更改",
++      "no_changes": "暂无更改",
++      "added": "添加了“{text}”",
++      "edited": "编辑了“{text}”",
++      "forgot_line": "忘记了“{text}”",
++      "by_you": "你"
+     },
+     "library": {
+-      "memory": "记忆",
+-      "topic_files": "{n} 个主题文件",
+-      "off": "记忆未开启",
+-      "set_up": "设置",
+       "today": "今天",
+       "week": "本周",
+       "older": "更早",
+@@ -4763,13 +4768,11 @@
+       "worker_stopped": "已停止",
+       "none": "无",
+       "this_bot": "这个机器人",
+-      "memory": "记忆",
+-      "memory_on": "开",
+-      "memory_off": "关",
+       "actions": "操作",
+       "share": "分享",
+       "copy_markdown": "将聊天复制为 Markdown",
+-      "copied": "已复制聊天"
++      "copied": "已复制聊天",
++      "remembers": "它记住的内容"
+     },
+     "first_bot": "创建你的第一个机器人",
+     "setup": {
+@@ -4779,29 +4782,7 @@
+       "question": "我主要该为你做什么？",
+       "something_else": "其他…",
+       "couldnt_answer": "无法保存你的回答",
+-      "one_more": "明白了。开始之前还有一件事。",
+-      "ready": "明白了。随时可以开始。",
+-      "memory": {
+-        "title": "给你的机器人加上记忆？",
+-        "body": "一个只有你能看到的私有 GitHub 仓库。你的机器人会把学到的东西记在那里，并在每次回复前读取，在每台设备上都一样。",
+-        "creates": "用这台设备上的 GitHub 登录创建 zeron-bot-memory。",
+-        "create": "创建私有仓库",
+-        "use_existing": "使用现有仓库",
+-        "not_now": "暂不",
+-        "url": "仓库地址",
+-        "url_hint": "任何你拥有的私有仓库。它应为空或由 Zeron 创建。",
+-        "connect": "连接",
+-        "creating": "正在创建 {repo}…",
+-        "connecting": "正在连接 {repo}…",
+-        "couldnt_create": "无法创建仓库",
+-        "couldnt_connect": "无法连接仓库",
+-        "try_again": "重试",
+-        "on": "记忆已开启",
+-        "private": "· 私有",
+-        "open": "在 GitHub 上打开",
+-        "remember": "好的。从现在起我会记住重要的事。",
+-        "off": "好的，记忆保持关闭。你可以在 设置 › 机器人 中开启。"
+-      }
++      "ready": "明白了。随时可以开始。"
+     },
+     "routine": {
+       "edit": "编辑",
+@@ -4838,7 +4819,7 @@
+       "hidden_row": "已隐藏的机器人（{n}）",
+       "delete": "删除…",
+       "delete_title": "删除 {name}？",
+-      "delete_erases": "这会清除 {name} 的聊天、例行任务、审批规则和记忆文件夹（{folder}）。",
++      "delete_erases": "这会清除 {name} 的聊天、例行任务、审批规则和笔记。",
+       "delete_keeps": "保留 {name} 启动的工作聊天，以及其文件夹中的文件。",
+       "couldnt_delete": "无法删除 {name}",
+       "hidden_named": "已隐藏 {name}",
+diff --git a/apps/zgx/ui/screens/bots/library.luau b/apps/zgx/ui/screens/bots/library.luau
+index 47f669710f34383f15a6956970923117c5144a5c..faac87c533af555725fbc36f08759e47289caa87 100644
+--- a/apps/zgx/ui/screens/bots/library.luau
++++ b/apps/zgx/ui/screens/bots/library.luau
+@@ -1,6 +1,5 @@
+---   Library { chat }   what bot `chat` keeps and hands you: its memory files
+---                      (read-only), then the files and pages it handed over,
+---                      under Today, This week and Older
++--   Library { chat }   the files and pages bot `chat` handed over, under
++--                      Today, This week and Older
+ --   show_page(chat, page)  `page` in bot `chat`'s panel, on its Library tab
+ 
+ local ds = require("@ds")
+@@ -17,14 +16,12 @@ local workers = require("@app/screens/bots/workers")
+ 
+ local M = {}
+ 
+-type Memory = { index: { lines: number, cap: number }, files: { { path: string, lines: number } } }
+ type Item = { id: string, kind: "file" | "page", at: number, path: string?, name: string?, title: string?, markdown: string? }
+ type Group = { when: "today" | "week" | "older", items: { Item } }
+-export type Page = { title: string, markdown: string?, memory: string? }
++export type Page = { title: string, markdown: string? }
+ 
+ local SHOWN_PAGE = ui.state("bot_library_page", {} :: { [string]: Page })
+ 
+-local INDEX = "MEMORY.md"
+ local ROW_H = 35
+ 
+ local function device_of(chat_id: string): string?
+@@ -32,14 +29,6 @@ local function device_of(chat_id: string): string?
+ 	return chat and chat.device
+ end
+ 
+-local function failed(key: string, err: any)
+-	ds.toast.show {
+-		title = locale.s(key),
+-		body = if type(err) == "table" then err.message else tostring(err),
+-		tone = "danger",
+-	}
+-end
+-
+ local function day_start(now: number): number
+ 	local d = os.date("*t", now) :: any
+ 	return now - (d.hour * 3600 + d.min * 60 + d.sec)
+@@ -94,53 +83,6 @@ local function row(props: { id: string?, label: string, icon: Node, aside: strin
+ 	}
+ end
+ 
+-local function MemoryRows(memory: Memory, open: (path: string) -> ()): { Node }
+-	local fill = math.min(memory.index.lines / math.max(memory.index.cap, 1), 1)
+-	local rows = {
+-		heading("bots.library.memory", locale.s("bots.library.topic_files", { n = #memory.files })),
+-		row {
+-			label = INDEX,
+-			icon = Icon { name = "lightbulb-minimalistic", size = 16 },
+-			aside = locale.s("bots.memory.index_lines", { n = memory.index.lines, cap = memory.index.cap }),
+-			on_click = function()
+-				open(INDEX)
+-			end,
+-			under = ds.ProgressBar { value = function(): number?
+-				return fill
+-			end, size = "thin", tone = if fill >= 1 then "warning" else "neutral", label = INDEX, w_full = true },
+-		},
+-	}
+-	for _, file in memory.files do
+-		table.insert(
+-			rows,
+-			row {
+-				label = file.path,
+-				icon = Icon { name = "document", size = 16 },
+-				aside = locale.s("bots.memory.lines", { n = file.lines }),
+-				on_click = function()
+-					open(file.path)
+-				end,
+-			}
+-		)
+-	end
+-	return rows
+-end
+-
+-local function MemoryOff(): Node
+-	return ui.row {
+-		id = "library-memory-off",
+-		w_full = true,
+-		items = "center",
+-		px = "$space.2",
+-		h = ROW_H,
+-		gap = "$space.2",
+-		ui.text { ui.t("bots.library.off"), grow = 1, color = "$text.secondary" },
+-		ds.Link { locale.s("bots.library.set_up"), size = "sm", on_click = function()
+-			route.settings("bots")
+-		end },
+-	}
+-end
+-
+ local function when_of(group: Group, at: number): string
+ 	if group.when == "today" then
+ 		return locale.clock(at)
+@@ -215,38 +157,12 @@ local function Failed(key: string, retry: () -> ()): Node
+ 	}
+ end
+ 
+-local MemoryFile = ui.component(function(props: { chat: string, path: string }): Node
+-	local content = ui.use_state(nil :: string?)
+-	ui.on_mount(function()
+-		bots.memory_file(props.chat, device_of(props.chat), props.path):after(function(reply: any)
+-			content:set(reply.content)
+-		end, function(err: any)
+-			failed("bots.memory.couldnt_read", err)
+-			M.back(props.chat)
+-		end)
+-	end)
+-	return ui.column {
+-		id = "library-memory-file",
+-		w_full = true,
+-		ui.presence(function(): string?
+-			return content:get()
+-		end, function(shown: string?): Node
+-			if shown == nil then
+-				return ds.Skeleton { w_full = true }
+-			end
+-			return ui.text { shown, literal = true, font = "$font.mono", text_size = "$font.size.sm", wrap = true, w_full = true }
+-		end),
+-	}
+-end)
+-
+ M.Page = ui.component(function(props: { chat: string }): Node
+ 	return ui.presence(function(): Page | false
+ 		return SHOWN_PAGE:get()[props.chat] or false
+ 	end, function(page: Page | false): Node
+ 		if not page then
+ 			return ui.null
+-		elseif page.memory then
+-			return MemoryFile { chat = props.chat, path = page.memory }
+ 		end
+ 		return ui.column {
+ 			id = "library-page",
+@@ -257,18 +173,8 @@ M.Page = ui.component(function(props: { chat: string }): Node
+ end)
+ 
+ M.Library = ui.component(function(props: { chat: string }): Node
+-	local memory = ui.use_state(nil :: Memory? | "failed")
+ 	local groups = ui.use_state(nil :: { Group }? | "failed")
+ 
+-	local function read_memory()
+-		memory:set(nil)
+-		bots.read_memory(props.chat, device_of(props.chat)):after(function(reply: any)
+-			memory:set(reply)
+-		end, function()
+-			memory:set("failed")
+-		end)
+-	end
+-
+ 	local function read_groups()
+ 		groups:set(nil)
+ 		bots.library(props.chat, device_of(props.chat), day_start(os.time())):after(function(reply: any)
+@@ -279,9 +185,6 @@ M.Library = ui.component(function(props: { chat: string }): Node
+ 	end
+ 
+ 	ui.on_mount(function()
+-		if bots.memory:peek() ~= nil then
+-			read_memory()
+-		end
+ 		read_groups()
+ 	end)
+ 
+@@ -289,25 +192,6 @@ M.Library = ui.component(function(props: { chat: string }): Node
+ 		id = "bot-library",
+ 		w_full = true,
+ 		gap = "$space.1",
+-		ui.presence(function(): any
+-			return if bots.memory:get() == nil then "off" else memory:get() or false
+-		end, function(m: any): Node
+-			if m == "off" then
+-				return ui.column { w_full = true, heading("bots.library.memory"), MemoryOff() }
+-			elseif m == "failed" then
+-				return Failed("bots.memory.couldnt_read", read_memory)
+-			elseif m == false then
+-				return ds.Skeleton { w_full = true }
+-			end
+-			return ui.column {
+-				id = "library-memory",
+-				w_full = true,
+-				gap = 0,
+-				table.unpack(MemoryRows(m :: Memory, function(path: string)
+-					SHOWN_PAGE:set_key(props.chat, { title = path, memory = path })
+-				end)),
+-			}
+-		end),
+ 		ui.presence(function(): any
+ 			return groups:get() or false
+ 		end, function(g: any): Node
+@@ -320,7 +204,6 @@ M.Library = ui.component(function(props: { chat: string }): Node
+ 				id = "library-handed-over",
+ 				w_full = true,
+ 				gap = 0,
+-				pt = "$space.3",
+ 				table.unpack(HandedOver(props.chat, g :: { Group })),
+ 			}
+ 		end),
+diff --git a/apps/zgx/ui/screens/bots/memory.luau b/apps/zgx/ui/screens/bots/memory.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..d83e05eae011e04b919bda92732009de60cbc37b
+--- /dev/null
++++ b/apps/zgx/ui/screens/bots/memory.luau
+@@ -0,0 +1,540 @@
++--   Memory.show(chat) / Memory.opened(chat) / Memory.back(chat)
++--                         bot `chat`'s memory page, pushed over its panel's tabs
++--   Memory.follow(chat)   keep its panel row's value read, live from the bot's home device
++--   Memory.summary(chat)  that value: Off, Nothing yet, N notes, or that it can't be read
++--   Memory.Page { chat, kit }  the page, drawn with the panel's Card, Group and Row
++--   Memory.AboutYou {}    About me, for Settings: what you typed and what bots learned
++
++local ds = require("@ds")
++local locale = require("@ds/locale")
++local Icon = require("@ds/icon")
++local bots = require("@account/bots")
++
++local M = {}
++
++export type Kit = { Card: ({ any }) -> Node, Group: (string, string?, Node) -> Node, Row: (any) -> Node }
++type Memory = { on: boolean, notes: { bots.Note }, core: { chars: number, cap: number }, changes: { bots.Change } }
++type Read = Memory | { failed: string }
++
++local CORE = "core"
++local UNDO_FOR_MS = 5000
++
++local OPEN = ui.state("bot_memory_open", {} :: { [string]: boolean })
++local VERSION = ui.state("bot_memory_version", 0)
++local COUNTS = ui.state("bot_memory_counts", {} :: { [string]: number | false })
++
++local function reread()
++	VERSION:set(VERSION:peek() + 1)
++	bots.refresh()
++end
++
++local function said(err: any): string
++	return if type(err) == "table" then err.message else tostring(err)
++end
++
++local function failed(err: any)
++	ds.toast.show { title = locale.s("bots.couldnt_save"), body = said(err), tone = "danger" }
++end
++
++ds.toast.action("bots.memory.undo", function(undo: { chat: string?, change: string })
++	bots.undo_memory(undo.chat, undo.change):after(reread, failed)
++end)
++
++function M.show(chat: string)
++	OPEN:set_key(chat, true)
++end
++
++function M.opened(chat: string): boolean
++	return OPEN:get()[chat] == true
++end
++
++function M.back(chat: string)
++	OPEN:set_key(chat, nil)
++end
++
++local function bot_of(chat: string): bots.Bot?
++	for _, bot in bots.now:get() do
++		if bot.chatId == chat then
++			return bot
++		end
++	end
++	return nil
++end
++
++function M.follow(chat: string)
++	ui.effect(function()
++		VERSION:get()
++		bots.now:get()
++		bots.read_memory(chat):after(function(reply: any)
++			COUNTS:set_key(chat, #(reply.notes or {}))
++		end, function()
++			COUNTS:set_key(chat, false)
++		end)
++	end)
++end
++
++function M.summary(chat: string): string
++	local bot = bot_of(chat)
++	if bot and bot.memory == false then
++		return locale.s("bots.memory.off")
++	end
++	local n = COUNTS:get()[chat]
++	if n == false then
++		return locale.s("bots.memory.unavailable")
++	elseif n == nil then
++		return ""
++	end
++	return if n == 0 then locale.s("bots.memory.nothing_yet") else locale.s("bots.memory.notes", { n = n })
++end
++
++local function topic_name(topic: string): string
++	return if topic == CORE then locale.s("bots.memory.core") else topic
++end
++
++local function forget(chat: string?, note: bots.Note)
++	bots.forget_note(chat, note.id):after(function(reply: any)
++		reread()
++		ds.toast.show {
++			title = locale.s("bots.memory.forgot"),
++			body = note.text,
++			duration = UNDO_FOR_MS,
++			action = { label = locale.s("bots.memory.undo"), run = "bots.memory.undo", value = { chat = chat, change = reply.change } },
++		}
++	end, failed)
++end
++
++local Editor = ui.component(function(props: {
++	id: string,
++	text: State<string>,
++	topic: State<string>?,
++	warning: () -> string?,
++	save: () -> (),
++	cancel: () -> (),
++}): Node
++	return ui.column {
++		id = props.id,
++		w_full = true,
++		gap = "$space.2",
++		p = "$space.1",
++		ds.TextArea {
++			value = props.text,
++			name = locale.s("bots.memory.note"),
++			rows = 2,
++			max_rows = 10,
++			w_full = true,
++			autofocus = true,
++			on_submit = props.save,
++			on_key = function(e: any): boolean?
++				if e.key == "Escape" then
++					props.cancel()
++					return true
++				end
++				return nil
++			end,
++		},
++		if props.topic
++			then ds.TextField { value = props.topic, name = locale.s("bots.memory.topic"), placeholder = ui.t("bots.memory.topic_placeholder"), w_full = true, size = "sm" }
++			else nil,
++		ui.show(function(): boolean
++			return props.warning() ~= nil
++		end, ui.text {
++			function(): string
++				return props.warning() or ""
++			end,
++			class = "bot-memory-conflict",
++			literal = true,
++			wrap = true,
++			w_full = true,
++			text_size = "$font.size.sm",
++			color = "$warning",
++		}),
++		ui.row {
++			w_full = true,
++			justify = "end",
++			gap = "$space.2",
++			ds.Button { ui.t("common.cancel"), size = "sm", tone = "ghost", on_click = props.cancel },
++			ds.Button { ui.t("common.save"), size = "sm", disabled = function(): boolean
++				return not string.match(props.text:get(), "%S")
++			end, on_click = props.save },
++		},
++	}
++end)
++
++local function trimmed(text: string): string
++	return string.match(text, "^%s*(.-)%s*$") or ""
++end
++
++local NoteRow = ui.component(function(props: { chat: string?, note: bots.Note, by: string? }): Node
++	local note = props.note
++	local over = ui.use_state(false)
++	local editing = ui.use_state(false)
++	local text = ui.use_state(note.text)
++	local was = ui.use_state(note.text)
++	local clash = ui.use_state(nil :: string?)
++	local function save()
++		local typed = trimmed(text:peek())
++		if typed == "" then
++			return
++		end
++		bots.edit_note(props.chat, note.id, typed, was:peek()):after(function(reply: any)
++			if type(reply) == "table" and reply.conflict then
++				was:set(reply.conflict.text)
++				clash:set(locale.s("bots.memory.conflict", { name = reply.conflict.by, text = reply.conflict.text }))
++				return
++			end
++			editing:set(false)
++			reread()
++		end, failed)
++	end
++	return ui.presence(function(): boolean
++		return editing:get()
++	end, function(on: boolean): Node
++		if on then
++			return Editor {
++				id = "bot-memory-edit",
++				text = text,
++				warning = function(): string?
++					return clash:get()
++				end,
++				save = save,
++				cancel = function()
++					editing:set(false)
++				end,
++			}
++		end
++		return ui.row {
++			class = "bot-memory-note",
++			w_full = true,
++			items = "start",
++			gap = "$space.1",
++			rounded = "$radius.lg",
++			hover = { bg = "$zeron.secondary.hover" },
++			on_hover = function(inside: boolean)
++				over:set(inside)
++			end,
++			ui.button {
++				label = note.text,
++				grow = 1,
++				min_w = 0,
++				px = "$space.2",
++				py = "$space.2",
++				bg = "#00000000",
++				cursor = "text",
++				on_click = function()
++					text:set(note.text)
++					was:set(note.text)
++					clash:set(nil)
++					editing:set(true)
++				end,
++				ui.column {
++					w_full = true,
++					items = "start",
++					gap = "$space.1",
++					ui.text { note.text, literal = true, wrap = true, w_full = true, text_size = "$font.size.md", color = "$text.primary" },
++					if props.by then ui.text { props.by, literal = true, text_size = "$font.size.sm", color = "$text.tertiary" } else nil,
++				},
++			},
++			ui.div {
++				shrink = 0,
++				p = "$space.1",
++				opacity = ui.tween(over, { from = 0, to = 1, duration = 120 }),
++				ds.IconButton {
++					icon = "trash-bin-minimalistic",
++					label = locale.s("bots.memory.forget"),
++					size = "sm",
++					on_click = function()
++						forget(props.chat, note)
++					end,
++				},
++			},
++		}
++	end, { w_full = true })
++end)
++
++local function topics(notes: { bots.Note }): { { topic: string, notes: { bots.Note } } }
++	local by: { [string]: { bots.Note } } = {}
++	local order: { string } = {}
++	for _, note in notes do
++		if not by[note.topic] then
++			by[note.topic] = {}
++			table.insert(order, note.topic)
++		end
++		table.insert(by[note.topic], note)
++	end
++	table.sort(order, function(a: string, b: string): boolean
++		if a == CORE or b == CORE then
++			return a == CORE and b ~= CORE
++		end
++		return a < b
++	end)
++	local out = {}
++	for _, topic in order do
++		table.insert(out, { topic = topic, notes = by[topic] })
++	end
++	return out
++end
++
++local function Notes(chat: string, memory: Memory, kit: Kit): Node
++	local groups: { Node } = {}
++	for _, group in topics(memory.notes) do
++		local rows: { Node } = {}
++		for _, note in group.notes do
++			table.insert(rows, NoteRow { chat = chat, note = note })
++		end
++		table.insert(groups, ui.column {
++			class = "bot-memory-topic",
++			w_full = true,
++			gap = "$space.2",
++			ui.text { topic_name(group.topic), literal = true, px = "$space.2", text_size = "$font.size.md", color = "$text.secondary" },
++			kit.Card(rows),
++		})
++	end
++	if #groups == 0 then
++		table.insert(groups, ui.text { ui.t("bots.memory.empty"), id = "bot-memory-empty", px = "$space.2", wrap = true, w_full = true, text_size = "$font.size.md", color = "$text.tertiary" })
++	end
++	return ui.column { id = "bot-memory-notes", w_full = true, gap = "$zeron.bot.panel.gap", table.unpack(groups) }
++end
++
++local AddNote = ui.component(function(props: { chat: string, kit: Kit }): Node
++	local adding = ui.use_state(false)
++	local text = ui.use_state("")
++	local topic = ui.use_state("")
++	local function save()
++		local typed = trimmed(text:peek())
++		if typed == "" then
++			return
++		end
++		bots.add_note(props.chat, typed, trimmed(topic:peek())):after(function()
++			adding:set(false)
++			reread()
++		end, failed)
++	end
++	return props.kit.Card {
++		ui.presence(function(): boolean
++			return adding:get()
++		end, function(on: boolean): Node
++			if on then
++				return Editor {
++					id = "bot-memory-add",
++					text = text,
++					topic = topic,
++					warning = function(): string?
++						return nil
++					end,
++					save = save,
++					cancel = function()
++						adding:set(false)
++					end,
++				}
++			end
++			return props.kit.Row {
++				label = ui.t("bots.memory.add"),
++				name = locale.s("bots.memory.add"),
++				control = Icon { name = "plus", size = 14, color = "$text.tertiary" },
++				on_click = function()
++					text:set("")
++					topic:set("")
++					adding:set(true)
++				end,
++			}
++		end, { w_full = true }),
++	}
++end)
++
++local function Capacity(memory: Memory): Node
++	local full = math.floor(memory.core.chars * 100 / math.max(memory.core.cap, 1) + 0.5)
++	local over = memory.core.chars > memory.core.cap
++	return ui.row {
++		id = "bot-memory-capacity",
++		w_full = true,
++		px = "$space.2",
++		gap = "$space.1",
++		items = "center",
++		color = if over then "$warning" else "$text.tertiary",
++		if over then Icon { name = "danger-triangle", size = 14 } else nil,
++		ui.text {
++			locale.s(if over then "bots.memory.over_cap" else "bots.memory.capacity", { n = full }),
++			literal = true,
++			wrap = true,
++			grow = 1,
++			min_w = 0,
++			text_size = "$font.size.sm",
++			color = if over then "$warning" else "$text.tertiary",
++		},
++	}
++end
++
++local CHANGE_KEYS = { added = "bots.memory.added", edited = "bots.memory.edited", forgot = "bots.memory.forgot_line" }
++
++local function Changes(chat: string, memory: Memory, kit: Kit): Node
++	local rows: { Node } = {}
++	for _, change in memory.changes do
++		table.insert(rows, kit.Row {
++			class = "bot-memory-change",
++			label = locale.s(CHANGE_KEYS[change.kind] or CHANGE_KEYS.edited, { text = change.text }),
++			hint = function(): string
++				local who = if change.by == "you" then locale.s("bots.memory.by_you") else change.by
++				return `{who} · {locale.ago(os.time() - change.at / 1000)}`
++			end,
++			control = ds.Button {
++				ui.t("bots.memory.undo"),
++				size = "sm",
++				tone = "ghost",
++				label = locale.s("bots.memory.undo_label", { text = change.text }),
++				on_click = function()
++					bots.undo_memory(chat, change.id):after(reread, failed)
++				end,
++			},
++		})
++	end
++	if #rows == 0 then
++		table.insert(rows, ui.text { ui.t("bots.memory.no_changes"), px = "$space.2", py = "$space.2", text_size = "$font.size.md", color = "$text.tertiary" })
++	end
++	return kit.Group("bot-memory-changes", "bots.memory.recent", kit.Card(rows))
++end
++
++local Switch = ui.component(function(props: { chat: string, on: boolean, kit: Kit }): Node
++	local on = ui.use_state(props.on)
++	local bot = bot_of(props.chat)
++	return props.kit.Card {
++		props.kit.Row {
++			label = ui.t("bots.memory.use"),
++			hint = function(): string
++				return locale.s("bots.memory.use_hint")
++			end,
++			control = ds.Switch {
++				value = on,
++				label = locale.s("bots.memory.use"),
++				size = "sm",
++				on = `$zeron.bot.{bot and bot.color or "blue"}`,
++				on_change = function(to: boolean)
++					bots.edit(props.chat, { memory = to }):after(reread, function(err: any)
++						on:set(not to)
++						failed(err)
++					end)
++				end,
++			},
++		},
++	}
++end)
++
++local function Failed(title: string, reason: string, retry: () -> ()): Node
++	return ui.column {
++		id = "bot-memory-failed",
++		w_full = true,
++		items = "center",
++		gap = "$space.2",
++		py = "$space.4",
++		ui.text { ui.t(title), text_size = "$font.size.md", color = "$text.primary", align = "center", wrap = true },
++		ui.text { reason, literal = true, text_size = "$font.size.md", color = "$text.secondary", align = "center", wrap = true },
++		ds.Button { ui.t("common.try_again"), size = "sm", tone = "secondary", on_click = retry },
++	}
++end
++
++local function Reading(read: (State<Read?>) -> (), body: (any) -> Node, id: string, couldnt: string): Node
++	local memory = ui.use_state(nil :: Read?)
++	ui.effect(function()
++		VERSION:get()
++		read(memory)
++	end)
++	return ui.column {
++		id = id,
++		w_full = true,
++		ui.presence(function(): any
++			return memory:get() or false
++		end, function(m: any): Node
++			if m == false then
++				return ds.Skeleton { w_full = true }
++			elseif m.failed then
++				return Failed(couldnt, m.failed, function()
++					memory:set(nil)
++					read(memory)
++				end)
++			end
++			return body(m)
++		end),
++	}
++end
++
++local function reader(call: () -> any): (State<Read?>) -> ()
++	return function(memory: State<Read?>)
++		call():after(function(reply: any)
++			memory:set(reply)
++		end, function(err: any)
++			memory:set({ failed = said(err) })
++		end)
++	end
++end
++
++M.Page = ui.component(function(props: { chat: string, kit: Kit }): Node
++	return Reading(
++		reader(function(): any
++			return bots.read_memory(props.chat)
++		end),
++		function(m: Memory): Node
++			return ui.column {
++				w_full = true,
++				gap = "$zeron.bot.panel.gap",
++				Switch { chat = props.chat, on = m.on, kit = props.kit },
++				Notes(props.chat, m, props.kit),
++				AddNote { chat = props.chat, kit = props.kit },
++				Capacity(m),
++				Changes(props.chat, m, props.kit),
++			}
++		end,
++		"bot-memory",
++		"bots.memory.couldnt_read"
++	)
++end)
++
++local AboutText = ui.component(function(props: { text: string }): Node
++	local text = ui.use_state(props.text)
++	local saved = ui.use_state(props.text)
++	return ui.column {
++		w_full = true,
++		gap = "$space.2",
++		ds.TextArea {
++			value = text,
++			name = locale.s("settings.bots.about.label"),
++			placeholder = ui.t("settings.bots.about.placeholder"),
++			rows = 3,
++			max_rows = 12,
++			w_full = true,
++		},
++		ui.show(function(): boolean
++			return trimmed(text:get()) ~= saved:get()
++		end, ui.row {
++			w_full = true,
++			justify = "end",
++			ds.Button { ui.t("common.save"), size = "sm", on_click = function()
++				local typed = trimmed(text:peek())
++				bots.set_about_me(typed):after(function()
++					saved:set(typed)
++				end, failed)
++			end },
++		}),
++	}
++end)
++
++M.AboutYou = ui.component(function(): Node
++	return Reading(
++		reader(bots.about_me),
++		function(about: any): Node
++			local learned: { Node } = {}
++			for _, note in about.learned or {} do
++				local by = locale.s("settings.bots.about.learned_by", { name = note.by, date = locale.month_day(note.at / 1000) })
++				table.insert(learned, NoteRow { note = note, by = by })
++			end
++			return ui.column {
++				w_full = true,
++				gap = "$space.2",
++				AboutText { text = about.text or "" },
++				ui.column { id = "about-me-learned", w_full = true, table.unpack(learned) },
++			}
++		end,
++		"about-me",
++		"settings.bots.about.couldnt_read"
++	)
++end)
++
++return M
+diff --git a/apps/zgx/ui/screens/bots/menu.luau b/apps/zgx/ui/screens/bots/menu.luau
+index 983443a72449be886481387633ddcde219724cc0..80f580d1ed305b7de150ffd7fb73913141b64708 100644
+--- a/apps/zgx/ui/screens/bots/menu.luau
++++ b/apps/zgx/ui/screens/bots/menu.luau
+@@ -48,7 +48,7 @@ local function next_color(bot: bots.Bot): string
+ end
+ 
+ local function said(key: string, bot: bots.Bot): string
+-	return locale.s(`bots.menu.{key}`, { name = bot.name, folder = bot.memoryFolder })
++	return locale.s(`bots.menu.{key}`, { name = bot.name })
+ end
+ 
+ function M.ask_delete(bot: bots.Bot)
+diff --git a/apps/zgx/ui/screens/bots/panel.luau b/apps/zgx/ui/screens/bots/panel.luau
+index 7e2b3a0df2eb5614796ed4f0ebfb92da592c3e9b..2047d070c903def09871bb6bd22ce27e547a02e8 100644
+--- a/apps/zgx/ui/screens/bots/panel.luau
++++ b/apps/zgx/ui/screens/bots/panel.luau
+@@ -20,6 +20,7 @@ local Character = require("@ds/character")
+ local CharacterView = require("@ds/character_view")
+ local Activity = require("@app/screens/bots/activity")
+ local Library = require("@app/screens/bots/library")
++local Memory = require("@app/screens/bots/memory")
+ local workers = require("@app/screens/bots/workers")
+ local WorkerCards = require("@ds/worker_cards")
+ local strip = require("@app/screens/scheduled/strip")
+@@ -93,9 +94,12 @@ local function page_of(chat_id: string): string?
+ 	if file then
+ 		return `file:{file}`
+ 	end
++	if Memory.opened(chat_id) then
++		return "memory"
++	end
+ 	local page = Library.page_of(chat_id)
+ 	if page then
+-		return `library:{page.memory or page.title}`
++		return `library:{page.title}`
+ 	end
+ 	return nil
+ end
+@@ -112,6 +116,9 @@ local function page_title(chat_id: string): string
+ 	if file then
+ 		return base_name(file)
+ 	end
++	if Memory.opened(chat_id) then
++		return locale.s("bots.panel.remembers")
++	end
+ 	local page = Library.page_of(chat_id)
+ 	return if page then page.title else ""
+ end
+@@ -123,6 +130,8 @@ local function go_back(chat_id: string)
+ 		workers.back(chat_id)
+ 	elseif FILE_SHOWN:peek()[chat_id] then
+ 		file_back(chat_id)
++	elseif Memory.opened(chat_id) then
++		Memory.back(chat_id)
+ 	else
+ 		Library.back(chat_id)
+ 	end
+@@ -882,16 +891,17 @@ local Settings = ui.component(function(props: { chat: string }): Node
+ end)
+ 
+ local function ThisBot(chat_id: string): Node
++	Memory.follow(chat_id)
+ 	return Group("bot-this", "bots.panel.this_bot", Card {
+ 		About { chat = chat_id },
+ 		Row {
+-			label = ui.t("bots.panel.memory"),
+-			name = locale.s("bots.panel.memory"),
++			label = ui.t("bots.panel.remembers"),
++			name = locale.s("bots.panel.remembers"),
+ 			value = function(): string
+-				return locale.s(if bots.memory:get() == nil then "bots.panel.memory_off" else "bots.panel.memory_on")
++				return Memory.summary(chat_id)
+ 			end,
+ 			on_click = function()
+-				Activity.show_tab(chat_id, "library")
++				Memory.show(chat_id)
+ 			end,
+ 		},
+ 	})
+@@ -1073,6 +1083,9 @@ local function Page(chat_id: string, page: string?): Node
+ 	if page and string.sub(page, 1, 5) == "file:" and file then
+ 		return File(chat_id, file)
+ 	end
++	if page == "memory" then
++		return padded(Memory.Page { chat = chat_id, kit = { Card = Card, Group = Group, Row = Row } })
++	end
+ 	if page and string.sub(page, 1, 8) == "library:" then
+ 		return padded(Library.Page { chat = chat_id })
+ 	end
+diff --git a/apps/zgx/ui/screens/bots/setup.luau b/apps/zgx/ui/screens/bots/setup.luau
+index cb4d697f49b45f86a27c864d284537be8c72a8d5..120e8b6dcb0ca494de8d1a2125e05c1c0642ccef 100644
+--- a/apps/zgx/ui/screens/bots/setup.luau
++++ b/apps/zgx/ui/screens/bots/setup.luau
+@@ -1,6 +1,5 @@
+ -- A new bot's first chat, before anything is said in it: the bot greets
+--- you, asks what it should mainly do
+--- and, while no memory repo is set up, ends with the memory card.
++-- you and asks what it should mainly do.
+ --
+ --   setup.showing(chatId, messages)   whether the chat shows it
+ --   setup.Thread { chat = () -> chatId? }
+@@ -14,18 +13,9 @@ local suggestions = require("./suggestions")
+ local BotCard = require("./card")
+ local bot_speaker = require("./speaker")
+ local prefs = require("@app/screens/settings/prefs")
+-local Status = require("@ds/status")
+ 
+ local M = {}
+ 
+-type Mode = "ask" | "existing" | "working" | "problem"
+-type Attempt = { remote: string }
+-type Problem = { title: string, reason: string, hint: string? }
+-
+-local mode = ui.state("bot_setup_memory_mode", "ask" :: Mode)
+-local url = ui.state("bot_setup_memory_url", "")
+-local attempt = ui.state("bot_setup_memory_attempt", { remote = "" } :: Attempt)
+-local problem = ui.state("bot_setup_memory_problem", nil :: Problem?)
+ local answering = ui.state("bot_setup_answering", false)
+ 
+ local function bot_of(chat: string?): bots.Bot?
+@@ -46,40 +36,6 @@ local function trimmed(text: string): string
+ 	return (string.match(text, "^%s*(.-)%s*$") :: string)
+ end
+ 
+-local function repo_of(remote: string): string
+-	local path = string.match(remote, "github%.com[:/](.-)%.git$") or string.match(remote, "github%.com[:/](.+)$")
+-	return path or remote
+-end
+-
+-local function said(text: string | () -> string): Node
+-	return ui.text { text, literal = true, wrap = true, color = "$text.primary" }
+-end
+-
+-local function card(children: { [any]: any }): Node
+-	local props: { [any]: any } = { w_full = true, gap = "$space.3" }
+-	for key, child in children do
+-		if type(key) == "number" then
+-			table.insert(props, child)
+-		else
+-			props[key] = child
+-		end
+-	end
+-	return BotCard.Frame(ui.column(props))
+-end
+-
+-local function card_title(icon: string, text: string | () -> string, tone: string?): Node
+-	return ui.row {
+-		gap = "$space.2",
+-		items = "center",
+-		ds.Icon { name = icon, size = 16, color = tone or "$text.primary" },
+-		ui.text { text, literal = true, weight = "$font.weight.medium", color = tone or "$text.primary" },
+-	}
+-end
+-
+-local function quiet(text: string | () -> string): Node
+-	return ui.text { text, literal = true, wrap = true, text_size = "$font.size.sm", color = "$text.secondary" }
+-end
+-
+ local function answer(chat: string, text: string)
+ 	if answering:peek() or trimmed(text) == "" then
+ 		return
+@@ -111,218 +67,7 @@ local function question(chat: string): Node
+ 	}
+ end
+ 
+-local function set_up(remote: string)
+-	attempt:set({ remote = remote })
+-	mode:set("working")
+-	local function failed(reason: string, hint: string?)
+-		problem:set({
+-			title = locale.s(if remote == "" then "bots.setup.memory.couldnt_create" else "bots.setup.memory.couldnt_connect"),
+-			reason = reason,
+-			hint = hint,
+-		})
+-		mode:set("problem")
+-	end
+-	bots.set_up_memory(remote):after(function(reply: any)
+-		if type(reply) == "table" and reply.problem then
+-			failed(reply.problem.reason, reply.problem.hint)
+-		else
+-			mode:set("ask")
+-		end
+-	end, function(err: any)
+-		failed(if type(err) == "table" then err.message else tostring(err), nil)
+-	end)
+-end
+-
+-local function button(tone: string, key: string, on_click: () -> (), disabled: (() -> boolean)?): Node
+-	return ds.Button { ui.t(key), tone = tone :: any, size = "sm", on_click = on_click, disabled = disabled }
+-end
+-
+-local function working(): boolean
+-	return mode:get() == "working"
+-end
+-
+-local function asking(): Node
+-	return ui.column {
+-		w_full = true,
+-		gap = "$space.3",
+-		ui.show(function(): boolean
+-			return mode:get() == "working"
+-		end, ui.row {
+-			gap = "$space.2",
+-			items = "center",
+-			Status.Spinner { size = 16 },
+-			ui.text {
+-				function(): string
+-					local remote = attempt:get().remote
+-					return if remote == ""
+-						then locale.s("bots.setup.memory.creating", { repo = "zeron-bot-memory" })
+-						else locale.s("bots.setup.memory.connecting", { repo = repo_of(remote) })
+-				end,
+-				color = "$text.primary",
+-			},
+-		}),
+-		ui.show(function(): boolean
+-			return mode:get() == "ask"
+-		end, quiet(ui.t("bots.setup.memory.creates") :: any)),
+-		ui.row {
+-			w_full = true,
+-			gap = "$space.2",
+-			items = "center",
+-			button("primary", "bots.setup.memory.create", function()
+-				set_up("")
+-			end, working),
+-			button("secondary", "bots.setup.memory.use_existing", function()
+-				mode:set("existing")
+-			end, working),
+-			ui.div { grow = 1 },
+-			button("ghost", "bots.setup.memory.not_now", function()
+-				bots.decline_memory()
+-			end, working),
+-		},
+-	}
+-end
+-
+-local function existing(): Node
+-	return ui.column {
+-		w_full = true,
+-		gap = "$space.2",
+-		ds.TextField {
+-			value = url,
+-			name = locale.s("bots.setup.memory.url"),
+-			placeholder = "github.com/you/my-memory",
+-			inputmode = "url",
+-			w_full = true,
+-			autofocus = true,
+-		},
+-		quiet(ui.t("bots.setup.memory.url_hint") :: any),
+-		ui.row {
+-			gap = "$space.2",
+-			pt = "$space.1",
+-			button("primary", "bots.setup.memory.connect", function()
+-				set_up(trimmed(url:peek()))
+-			end, function(): boolean
+-				return trimmed(url:get()) == ""
+-			end),
+-			button("secondary", "bots.back", function()
+-				mode:set("ask")
+-			end),
+-		},
+-	}
+-end
+-
+-local function failed(): Node
+-	return card {
+-		id = "setup-memory",
+-		card_title("danger-triangle", function(): string
+-			local p = problem:get()
+-			return if p then p.title else ""
+-		end, "$danger"),
+-		said(function(): string
+-			local p = problem:get()
+-			return if p then p.reason else ""
+-		end),
+-		ui.show(function(): boolean
+-			local p = problem:get()
+-			return p ~= nil and p.hint ~= nil
+-		end, ui.row {
+-			w_full = true,
+-			px = "$space.3",
+-			py = "$space.2",
+-			rounded = "$radius.md",
+-			bg = "$hover",
+-			ui.text {
+-				function(): string
+-					local p = problem:get()
+-					return if p and p.hint then p.hint else ""
+-				end,
+-				literal = true,
+-				font = "$font.mono",
+-				text_size = "$font.size.sm",
+-				color = "$text.primary",
+-			},
+-		}),
+-		ui.row {
+-			gap = "$space.2",
+-			button("primary", "bots.setup.memory.try_again", function()
+-				set_up(attempt:peek().remote)
+-			end),
+-			button("secondary", "bots.setup.memory.use_existing", function()
+-				mode:set("existing")
+-			end),
+-		},
+-	}
+-end
+-
+-local function offer(): Node
+-	return ui.presence(function(): string
+-		return if mode:get() == "problem" then "problem" else "offer"
+-	end, function(kind: string): Node
+-		if kind == "problem" then
+-			return failed()
+-		end
+-		return card {
+-			id = "setup-memory",
+-			card_title("lightbulb-minimalistic", ui.t("bots.setup.memory.title") :: any),
+-			said(ui.t("bots.setup.memory.body") :: any),
+-			ui.show(function(): boolean
+-				return mode:get() ~= "existing"
+-			end, asking()),
+-			ui.show(function(): boolean
+-				return mode:get() == "existing"
+-			end, existing()),
+-		}
+-	end, { w_full = true })
+-end
+-
+-local function memory_on(): Node
+-	local function remote(): string
+-		return bots.memory:get() or ""
+-	end
+-	return card {
+-		id = "setup-memory",
+-		card_title("check-circle", ui.t("bots.setup.memory.on") :: any, "$success"),
+-		ui.row {
+-			w_full = true,
+-			gap = "$space.2",
+-			items = "center",
+-			pl = "$space.6",
+-			ui.text {
+-				function(): string
+-					return repo_of(remote())
+-				end,
+-				literal = true,
+-				font = "$font.mono",
+-				text_size = "$font.size.sm",
+-				color = "$text.primary",
+-			},
+-			quiet(ui.t("bots.setup.memory.private") :: any),
+-			ui.div { grow = 1 },
+-			ui.show(function(): boolean
+-				return string.find(remote(), "github%.com") ~= nil
+-			end, ds.Button {
+-				ui.t("bots.setup.memory.open"),
+-				ds.Icon { name = "arrow-up-right", size = 14 },
+-				tone = "ghost",
+-				size = "sm",
+-				on_click = function()
+-					local path = repo_of(remote())
+-					ui.invoke("open_url", `https://github.com/{path}`)
+-				end,
+-			}),
+-		},
+-	}
+-end
+-
+ local QUESTION = "setup:question"
+-local MEMORY = "setup:memory"
+-
+-local function memory_card(): Node
+-	return ui.presence(function(): string
+-		return if bots.memory:get() ~= nil then "on" else "ask"
+-	end, function(state: string): Node
+-		return if state == "on" then memory_on() else offer()
+-	end, { w_full = true })
+-end
+ 
+ local function owner(): string?
+ 	local u = auth.user:get()
+@@ -349,30 +94,11 @@ local function thread_of(bot: bots.Bot): { { [string]: any } }
+ 		return { bot_message("setup-hi", at, { text_block("hi", greeting), { id = "ask", kind = "bot_card", card = QUESTION } }) }
+ 	end
+ 	local answer_text = bot.setupAnswer or ""
+-	local out = {
++	return {
+ 		bot_message("setup-hi", at, { text_block("hi", greeting) }),
+ 		{ id = "setup-answer", role = "user", text = answer_text, copy = answer_text, sent = at },
++		bot_message("setup-after", at, { text_block("ready", locale.s("bots.setup.ready")) }),
+ 	}
+-	if not bot.memoryAsk then
+-		table.insert(out, bot_message("setup-after", at, { text_block("ready", locale.s("bots.setup.ready")) }))
+-	elseif bots.memory:get() ~= nil then
+-		table.insert(out, bot_message("setup-after", at, {
+-			text_block("more", locale.s("bots.setup.one_more")),
+-			{ id = "memory", kind = "bot_card", card = MEMORY },
+-			text_block("remember", locale.s("bots.setup.memory.remember")),
+-		}))
+-	elseif bots.memory_declined:get() then
+-		table.insert(out, bot_message("setup-after", at, {
+-			text_block("more", locale.s("bots.setup.one_more")),
+-			text_block("off", locale.s("bots.setup.memory.off")),
+-		}))
+-	else
+-		table.insert(out, bot_message("setup-after", at, {
+-			text_block("more", locale.s("bots.setup.one_more")),
+-			{ id = "memory", kind = "bot_card", card = MEMORY },
+-		}))
+-	end
+-	return out
+ end
+ 
+ M.Thread = ui.component(function(props: { chat: () -> string?, foot: (() -> number)?, foot_target: (() -> number)? }): Node
+@@ -408,8 +134,6 @@ M.Thread = ui.component(function(props: { chat: () -> string?, foot: (() -> numb
+ 				local chat = props.chat()
+ 				if id == QUESTION and chat then
+ 					return question(chat)
+-				elseif id == MEMORY then
+-					return memory_card()
+ 				end
+ 				return BotCard.by_id(id)
+ 			end,
+diff --git a/apps/zgx/ui/screens/settings/bots.luau b/apps/zgx/ui/screens/settings/bots.luau
+index 067a28987038a28e6772b9931042ec14453bea89..b27a88d31aa7b03ddac3a21aa6552c7ef1b70950 100644
+--- a/apps/zgx/ui/screens/settings/bots.luau
++++ b/apps/zgx/ui/screens/settings/bots.luau
+@@ -6,220 +6,28 @@ local ModelPicker = require("@ds/model_picker")
+ local WorkIn = require("@ds/work_in")
+ local Character = require("@ds/character")
+ local CharacterView = require("@ds/character_view")
+-local Spinner = require("@ds/status").Spinner
+ local bots = require("@account/bots")
+-local scheduled = require("@account/scheduled")
+ local sessions = require("@account/sessions")
+ local search = require("@app/screens/settings/search")
+ local chat_store = require("@app/screens/chat/store")
+ local where = require("@app/screens/chat/where")
+ local ApprovalRules = require("@app/screens/bots/approval_rules")
++local Memory = require("@app/screens/bots/memory")
+ 
+ local M = {}
+ 
+ M.ID = "bots"
+ M.TITLE = "Bots"
+ 
+-local TIDY = "memory-tidy"
+ local CHEVRON = 14
+ 
+ search.index(M.ID, ui.t("settings.bots.title"), ui.t("settings.bots.terms"), {
+-	{ key = "memory", title = ui.t("settings.bots.memory.label"), terms = ui.t("settings.bots.memory.terms") },
++	{ key = "about", title = ui.t("settings.bots.about.label"), terms = ui.t("settings.bots.about.terms") },
+ 	{ key = "primary", title = ui.t("settings.bots.primary.label"), terms = ui.t("settings.bots.primary.terms") },
+ 	{ key = "model", title = ui.t("settings.bots.model.label"), terms = ui.t("settings.bots.model.terms") },
+ 	{ key = "folder", title = ui.t("settings.bots.folder.label"), terms = ui.t("settings.bots.folder.terms") },
+ })
+ 
+-local typing = ui.state("settings_bots_typing", false)
+-local typed = ui.state("settings_bots_typed", "")
+-local last_try = ui.state("settings_bots_last_try", "")
+-
+-local function connect(remote: string)
+-	last_try:set(remote)
+-	typing:set(false)
+-	bots.set_up_memory(remote):after(function() end, function() end)
+-end
+-
+-local function status(): bots.MemoryStatus
+-	return bots.memory_status:get()
+-end
+-
+-local function state_is(state: string): () -> boolean
+-	return function(): boolean
+-		return status().state == state
+-	end
+-end
+-
+-local function repo_name(remote: string): string
+-	return string.match(remote, "github%.com[:/](.-)%.git$") or string.match(remote, "github%.com[:/](.-)/?$") or remote
+-end
+-
+-local function quiet(text: Message): Node
+-	return ui.text { text, text_size = "$font.size.md", color = "$text.secondary" }
+-end
+-
+-local function memory_control(): Node
+-	return ui.row {
+-		items = "center",
+-		gap = "$space.2",
+-		shrink = 0,
+-		ui.show(state_is("off"), ui.row {
+-			items = "center",
+-			gap = "$space.2",
+-			quiet(ui.t("settings.bots.memory.not_set_up")),
+-			ds.Button { ui.t("settings.bots.memory.create"), size = "sm", on_click = function()
+-				connect("")
+-			end },
+-			ds.Button { ui.t("settings.bots.memory.use_existing"), size = "sm", tone = "secondary", on_click = function()
+-				typed:set("")
+-				typing:set(true)
+-			end },
+-		}),
+-		ui.show(state_is("creating"), ui.row {
+-			items = "center",
+-			gap = "$space.2",
+-			Spinner { size = 14 },
+-			quiet(ui.t("settings.bots.memory.creating")),
+-		}),
+-		ui.show(state_is("problem"), ds.Button { ui.t("settings.bots.memory.try_again"), size = "sm", on_click = function()
+-			connect(last_try:peek())
+-		end }),
+-		ui.show(state_is("connected"), ui.row {
+-			items = "center",
+-			gap = "$space.2",
+-			ui.div { color = "$text.tertiary", Icon { name = "git-branch", size = 14 } },
+-			ui.text {
+-				function(): string
+-					return repo_name(bots.memory:get() or "")
+-				end,
+-				font = "$font.mono",
+-				text_size = "$font.size.sm",
+-				color = "$text.primary",
+-			},
+-			ds.Badge { ui.t("settings.bots.memory.connected"), tone = "success", dot = true, shape = "pill" },
+-			ds.Button { ui.t("settings.bots.memory.change"), size = "sm", tone = "secondary", on_click = function()
+-				typed:set("")
+-				typing:set(true)
+-			end },
+-		}),
+-	}
+-end
+-
+-local function problem_line(): Node
+-	return ui.row {
+-		items = "center",
+-		gap = "$space.1",
+-		color = "$danger",
+-		Icon { name = "info-circle", size = 14 },
+-		ui.text {
+-			function(): string
+-				local s = status()
+-				return if s.hint then `{s.reason or ""} ·` else s.reason or ""
+-			end,
+-			text_size = "$font.size.sm",
+-			color = "$danger",
+-		},
+-		ui.text {
+-			function(): string
+-				return status().hint or ""
+-			end,
+-			font = "$font.mono",
+-			text_size = "$font.size.sm",
+-			color = "$danger",
+-		},
+-	}
+-end
+-
+-local function repo_field(): Node
+-	return ds.Settings.Row {
+-		label = ui.t("settings.bots.memory.existing"),
+-		description = ui.t("settings.bots.memory.existing_description"),
+-		stacked = true,
+-		control = ui.row {
+-			w_full = true,
+-			gap = "$space.2",
+-			items = "center",
+-			ui.div {
+-				grow = 1,
+-				ds.TextField {
+-					value = typed,
+-					name = ui.t("settings.bots.memory.existing"),
+-					placeholder = "git@github.com:you/zeron-bot-memory.git",
+-					inputmode = "url",
+-					w_full = true,
+-				},
+-			},
+-			ds.Button { ui.t("settings.bots.memory.connect"), size = "sm", disabled = function(): boolean
+-				return not string.match(typed:get(), "%S")
+-			end, on_click = function()
+-				connect(string.match(typed:peek(), "^%s*(.-)%s*$") or "")
+-			end },
+-			ds.Button { ui.t("settings.bots.memory.back"), size = "sm", tone = "ghost", on_click = function()
+-				typing:set(false)
+-			end },
+-		},
+-	}
+-end
+-
+-local function memory_row(): Node
+-	return ui.column {
+-		w_full = true,
+-		search.anchor(
+-			"memory",
+-			ds.Settings.Row {
+-				label = ui.t("settings.bots.memory.label"),
+-				description = ui.t("settings.bots.memory.description"),
+-				control = memory_control(),
+-			}
+-		),
+-		ui.show(state_is("problem"), ui.div { px = ds.Settings.inset(), pb = "$space.3", problem_line() }),
+-		ui.show(function(): boolean
+-			return typing:get()
+-		end, repo_field()),
+-	}
+-end
+-
+-local function tidy_task(): scheduled.Task?
+-	for _, task in scheduled.tasks() do
+-		if task.id == TIDY then
+-			return task
+-		end
+-	end
+-	return nil
+-end
+-
+-local function tidy_row(): Node
+-	local on = ui.state("settings_bots_tidy", false)
+-	ui.effect(function()
+-		local task = tidy_task()
+-		local now = bots.memory:get() ~= nil and task ~= nil and task.enabled
+-		if on:peek() ~= now then
+-			on:set(now)
+-		end
+-	end)
+-	return ds.Settings.Row {
+-		label = ui.t("settings.bots.tidy.label"),
+-		description = function(): string
+-			return locale.s(if bots.memory:get() then "settings.bots.tidy.description" else "settings.bots.tidy.needs_memory")
+-		end,
+-		disabled = function(): boolean
+-			return bots.memory:get() == nil
+-		end,
+-		control = ds.Switch {
+-			value = on,
+-			label = ui.t("settings.bots.tidy.label"),
+-			on_change = function(to: boolean)
+-				local task = tidy_task()
+-				if task and bots.memory:peek() then
+-					scheduled.set_enabled(task, to)
+-				else
+-					on:set(false)
+-				end
+-			end,
+-		},
+-	}
+-end
+-
+ local function face(bot: () -> bots.Bot?): Node
+ 	return ui.div {
+ 		w = 16,
+@@ -484,12 +292,18 @@ function M.view(): Node
+ 	return ds.Settings.Page {
+ 		title = ui.t("settings.bots.title"),
+ 		ds.Settings.Section {
+-			title = ui.t("settings.bots.memory.section"),
+-			ds.Settings.Group {
+-				memory_row(),
+-				ds.Settings.Rule(),
+-				tidy_row(),
+-			},
++			title = ui.t("settings.bots.about.label"),
++			search.anchor(
++				"about",
++				ds.Settings.Group {
++					ds.Settings.Row {
++						label = ui.t("settings.bots.about.label"),
++						description = ui.t("settings.bots.about.description"),
++						stacked = true,
++						control = Memory.AboutYou {},
++					},
++				}
++			),
+ 		},
+ 		ds.Settings.Section {
+ 			title = ui.t("settings.bots.section"),
+diff --git a/apps/zgx/ui/tests/bot_library.test.luau b/apps/zgx/ui/tests/bot_library.test.luau
+index f3766654c00b20f5a2f18436d0ef1e2e0eba4ca2..a99d4ec318dda4023e0875e575b7b86a362232c9 100644
+--- a/apps/zgx/ui/tests/bot_library.test.luau
++++ b/apps/zgx/ui/tests/bot_library.test.luau
+@@ -42,43 +42,8 @@ local function row(name: string): string
+ 	return `{TAB} >> role:button "{name}"`
+ end
+ 
+-test("bot library: Memory shows MEMORY.md against its cap and the topic files with their lines", function()
+-	local app = open_library("fixture.bot_memory")
+-	expect(shows(app, "Memory")).to_be(true)
+-	expect(shows(app, "3 topic files")).to_be(true)
+-	expect(app:tree(row("MEMORY.md"))).to_contain("142 / 200 lines")
+-	expect(app:tree(row("MEMORY.md"))).to_contain("71%")
+-	expect(app:tree(row("auth-tokens.md"))).to_contain("38 lines")
+-	expect(app:tree(row("release-flow.md"))).to_contain("24 lines")
+-	expect(app:tree(row("reviewers.md"))).to_contain("12 lines")
+-	expect(app:error()).to_be(nil)
+-end)
+-
+-test("bot library: a memory file opens read-only, and Back returns to the list", function()
+-	local app = open_library("fixture.bot_memory")
+-	app:click(row("auth-tokens.md"))
+-	expect(app:wait("#library-memory-file", { timeout_ms = 5000 })).to_be(true)
+-	app:frames(20)
+-	expect(app:tree("#library-memory-file")).to_contain("Refresh tokens are saved before they're read.")
+-	expect(app:has('#library-memory-file >> role:button "Edit"')).to_be(false)
+-	expect(app:has("#library-memory-file >> role:textbox")).to_be(false)
+-	app:click('#bot-panel-head >> role:button "Back"')
+-	app:frames(20)
+-	expect(app:has(row("reviewers.md"))).to_be(true)
+-end)
+-
+-test("bot library: without a memory repo the section says Memory is off, and Set up opens Settings › Bots", function()
+-	local app = open_library()
+-	expect(app:tree("#library-memory-off")).to_contain("Memory is off")
+-	expect(app:has(row("MEMORY.md"))).to_be(false)
+-	app:click('#library-memory-off >> role:link "Set up"')
+-	expect(app:wait('#settings-nav >> role:tab "Bots"', { timeout_ms = 5000 })).to_be(true)
+-	app:frames(20)
+-	expect(app:tree("#settings-page")).to_contain("Memory repo")
+-end)
+-
+ test("bot library: handed-over files and pages sit under Today, This week and Older, newest first, with a clock, a weekday or a date", function()
+-	local app = open_library("fixture.bot_memory", "fixture.bot_library")
++	local app = open_library("fixture.bot_library")
+ 	local list = app:tree("#library-handed-over")
+ 	local order = {}
+ 	for _, text in { "Today", "refresh.ts.diff", "Nightly health · week 50", "This week", "nightly-health.md", "Login fix plan", "Older", "login-error.png" } do
+@@ -115,7 +80,7 @@ test("bot library: a handed-over file opens in the bot's panel, and a page opens
+ end)
+ 
+ test("bot library: a bot that handed nothing over says so", function()
+-	local app = open_library("fixture.bot_memory")
++	local app = open_library()
+ 	expect(app:tree("#library-handed-over")).to_contain("Nothing handed over yet")
+ end)
+ 
+diff --git a/apps/zgx/ui/tests/bot_memory.test.luau b/apps/zgx/ui/tests/bot_memory.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..d3dfd0972e8b58909861d10b09b1cc7ae3e6d188
+--- /dev/null
++++ b/apps/zgx/ui/tests/bot_memory.test.luau
+@@ -0,0 +1,151 @@
++local PAGE = "#bot-memory"
++
++local function open_memory(...: string): any
++	local app = mount("shell_fixture.luau")
++	app:resize(1400, 900)
++	app:frames(30)
++	app:command("fixture.bots")
++	for _, fixture in { ... } do
++		app:command(fixture)
++	end
++	app:frames(20)
++	app:click('#sidebar-tabs >> role:radio "Bots"')
++	app:frames(30)
++	app:click('#shell-sidebar >> role:button "Scout"')
++	app:frames(20)
++	app:click('#titlebar >> role:button "Panel"')
++	expect(app:wait("#bot-details", { timeout_ms = 15000 })).to_be(true)
++	app:frames(30)
++	return app
++end
++
++local function to_page(app: any)
++	app:click('#bot-this >> role:button "What it remembers"')
++	expect(app:wait(PAGE, { timeout_ms = 5000 })).to_be(true)
++	app:frames(30)
++end
++
++local function shows(app: any, text: string): boolean
++	return string.find(app:tree(PAGE), text, 1, true) ~= nil
++end
++
++test("bot memory: the panel row says Nothing yet, N notes or Off", function()
++	expect(open_memory():tree("#bot-this")).to_contain("Nothing yet")
++	expect(open_memory("fixture.bot_notes"):tree("#bot-this")).to_contain("3 notes")
++	expect(open_memory("fixture.bot_notes", "fixture.bot_memory_off"):tree("#bot-this")).to_contain("Off")
++end)
++
++test("bot memory: the page groups notes by topic, core first, with the switch and the capacity line", function()
++	local app = open_memory("fixture.bot_notes")
++	to_page(app)
++	expect(app:tree("#bot-panel-head")).to_contain("What it remembers")
++	expect(app:has(`{PAGE} >> role:switch "Let this bot use memory"`)).to_be(true)
++	local tree = app:tree("#bot-memory-notes")
++	local core = string.find(tree, "Core notes", 1, true)
++	local deploys = string.find(tree, "deploys", 1, true)
++	local prefers = string.find(tree, "Prefers short answers", 1, true)
++	local vpn = string.find(tree, "Staging deploys need the VPN", 1, true)
++	expect(core ~= nil and deploys ~= nil and prefers ~= nil and vpn ~= nil).to_be(true)
++	expect(core < prefers and prefers < deploys and deploys < vpn).to_be(true)
++	expect(app:tree("#bot-memory-capacity")).to_contain("Core notes 62% full")
++	app:click('#bot-panel-head >> role:button "Back"')
++	app:frames(20)
++	expect(app:has(PAGE)).to_be(false)
++	expect(app:has("#bot-details")).to_be(true)
++end)
++
++test("bot memory: core notes over the cap warn that the oldest don't load", function()
++	local app = open_memory("fixture.bot_notes", "fixture.bot_notes_over")
++	to_page(app)
++	expect(app:tree("#bot-memory-capacity")).to_contain("over the limit")
++end)
++
++test("bot memory: a note edits in place and saves what was typed", function()
++	local app = open_memory("fixture.bot_notes")
++	to_page(app)
++	app:click(`{PAGE} >> role:button "Prefers short answers"`)
++	expect(app:wait("#bot-memory-edit", { timeout_ms = 5000 })).to_be(true)
++	app:fill("#bot-memory-edit >> role:textbox", "Prefers short answers in English")
++	app:click('#bot-memory-edit >> role:button "Save"')
++	app:frames(20)
++	expect(app:state("bots_calls")).to_contain("edit_note:n1:Prefers short answers in English|was=Prefers short answers")
++	expect(app:has("#bot-memory-edit")).to_be(false)
++	expect(shows(app, "Prefers short answers in English")).to_be(true)
++end)
++
++test("bot memory: when the bot changed a note meanwhile, the editor says so and a second save goes over it", function()
++	local app = open_memory("fixture.bot_notes")
++	to_page(app)
++	app:click(`{PAGE} >> role:button "Prefers short answers"`)
++	expect(app:wait("#bot-memory-edit", { timeout_ms = 5000 })).to_be(true)
++	app:command("fixture.bot_note_changed")
++	app:fill("#bot-memory-edit >> role:textbox", "Prefers short answers!")
++	app:click('#bot-memory-edit >> role:button "Save"')
++	app:frames(20)
++	expect(app:text(".bot-memory-conflict")).to_contain("Scout changed this note")
++	expect(app:text(".bot-memory-conflict")).to_contain("Prefers very short answers")
++	app:click('#bot-memory-edit >> role:button "Save"')
++	app:frames(20)
++	expect(app:state("bots_calls")).to_contain("was=Prefers very short answers")
++	expect(app:has("#bot-memory-edit")).to_be(false)
++end)
++
++test("bot memory: forgetting a note shows an Undo toast that brings it back", function()
++	local app = open_memory("fixture.bot_notes")
++	to_page(app)
++	app:hover(`{PAGE} >> role:button "Prefers short answers"`)
++	app:frames(10)
++	app:click(`{PAGE} >> role:button "Forget"`)
++	app:frames(20)
++	expect(shows(app, "Prefers short answers")).to_be(false)
++	expect(app:wait('role:button "Undo"', { timeout_ms = 2000 })).to_be(true)
++	app:click('role:button "Undo"')
++	app:frames(20)
++	expect(app:state("bots_calls")).to_contain("undo:c-forget-n1")
++	expect(shows(app, "Prefers short answers")).to_be(true)
++end)
++
++test("bot memory: Recent changes lists each change with an Undo", function()
++	local app = open_memory("fixture.bot_notes")
++	to_page(app)
++	local changes = app:tree("#bot-memory-changes")
++	expect(changes).to_contain("Added “Staging deploys need the VPN”")
++	expect(changes).to_contain("Scout")
++	app:click('#bot-memory-changes >> role:button "Undo: Staging deploys need the VPN"')
++	app:frames(20)
++	expect(app:state("bots_calls")).to_contain("undo:c1")
++end)
++
++test("bot memory: Add a note saves its text and topic", function()
++	local app = open_memory()
++	to_page(app)
++	expect(app:tree("#bot-memory-empty")).to_contain("Nothing yet")
++	app:click(`{PAGE} >> role:button "Add a note"`)
++	expect(app:wait("#bot-memory-add", { timeout_ms = 5000 })).to_be(true)
++	app:fill('#bot-memory-add >> role:textbox "Note"', "Reviews happen on Tuesdays")
++	app:fill('#bot-memory-add >> role:textbox "Topic"', "reviews")
++	app:click('#bot-memory-add >> role:button "Save"')
++	app:frames(20)
++	expect(app:state("bots_calls")).to_contain("add_note:b2:Reviews happen on Tuesdays|reviews")
++	expect(shows(app, "Reviews happen on Tuesdays")).to_be(true)
++end)
++
++test("bot memory: the switch turns this bot's memory off", function()
++	local app = open_memory("fixture.bot_notes")
++	to_page(app)
++	app:click(`{PAGE} >> role:switch "Let this bot use memory"`)
++	app:frames(20)
++	expect(app:state("bots_calls")).to_contain("edit:b2:memory=false")
++end)
++
++test("bot memory: a read that fails says why, shows no notes, and Try again reads it", function()
++	local app = open_memory("fixture.bot_notes", "fixture.bot_memory_fails")
++	to_page(app)
++	expect(app:tree("#bot-memory-failed")).to_contain("Couldn't read the bot's memory")
++	expect(app:tree("#bot-memory-failed")).to_contain("Scout's memory is on Laptop, which is offline")
++	expect(shows(app, "Prefers short answers")).to_be(false)
++	app:command("fixture.bot_memory_reads")
++	app:click('#bot-memory-failed >> role:button "Try again"')
++	app:frames(30)
++	expect(shows(app, "Prefers short answers")).to_be(true)
++end)
+diff --git a/apps/zgx/ui/tests/bot_setup.test.luau b/apps/zgx/ui/tests/bot_setup.test.luau
+index 8cce4cb3679ce3a14e6b9dc5da994c606efcff4a..63781095aec082616e2dc3b40815c47cb2af9599 100644
+--- a/apps/zgx/ui/tests/bot_setup.test.luau
++++ b/apps/zgx/ui/tests/bot_setup.test.luau
+@@ -54,84 +54,10 @@ test("the answer, picked or typed, becomes the bot's role and the question is as
+ 	expect(typed:state("bots_calls")).to_contain("setup:a3:Sort new issues by area")
+ end)
+ 
+-test("with no memory yet, setup ends with the memory card; Use existing shows the URL field and Back returns", function()
++test("after the answer, setup says it's ready, with no repo to set up", function()
+ 	local app = new_bot_chat("Nova")
+ 	answer_first_question(app)
+-	expect(shows(app, "Got it. One more thing before I start.")).to_be(true)
+-	expect(shows(app, "Give your bots a memory?")).to_be(true)
+-	for _, button in { "Create private repo", "Use existing repo", "Not now" } do
+-		expect(app:has(in_setup(`role:button "{button}"`))).to_be(true)
+-	end
+-	app:click(in_setup('role:button "Use existing repo"'))
+-	app:frames(20)
+-	expect(app:has(in_setup('role:textbox "Repo URL"'))).to_be(true)
+-	expect(shows(app, "Any private repo you own.")).to_be(true)
+-	expect(app:has(in_setup('role:button "Back"'))).to_be(true)
+-	app:type(in_setup('role:textbox "Repo URL"'), "git@github.com:ada/notes.git")
+-	app:frames(10)
+-	app:click(in_setup('role:button "Connect"'))
+-	app:frames(20)
+-	expect(app:state("bots_calls")).to_contain("memory:git@github.com:ada/notes.git")
+-	expect(shows(app, "Memory is on")).to_be(true)
+-	expect(shows(app, "ada/notes")).to_be(true)
+-
+-	local back = new_bot_chat("Ada")
+-	answer_first_question(back)
+-	back:click(in_setup('role:button "Use existing repo"'))
+-	back:frames(20)
+-	back:click(in_setup('role:button "Back"'))
+-	back:frames(20)
+-	expect(back:has(in_setup('role:textbox "Repo URL"'))).to_be(false)
+-	expect(back:has(in_setup('role:button "Create private repo"'))).to_be(true)
+-end)
+-
+-test("creating the repo goes through a problem with its fix, then working with the buttons off, then done", function()
+-	local app = new_bot_chat("Nova")
+-	answer_first_question(app)
+-	app:command("fixture.gh_signed_out")
+-	app:click(in_setup('role:button "Create private repo"'))
+-	app:frames(20)
+-	expect(shows(app, "Couldn't create the repo")).to_be(true)
+-	expect(shows(app, "The GitHub CLI isn't signed in on this device")).to_be(true)
+-	expect(shows(app, "Run: gh auth login")).to_be(true)
+-	expect(app:has(in_setup('role:button "Use existing repo"'))).to_be(true)
+-
+-	app:command("fixture.gh_signed_in")
+-	app:command("fixture.memory_holds")
+-	app:click(in_setup('role:button "Try again"'))
+-	app:frames(20)
+-	expect(shows(app, "Creating zeron-bot-memory…")).to_be(true)
+-	expect(app:tree(in_setup('role:button "Create private repo"')):match("^[^\n]*")).to_contain("disabled")
+-	expect(app:tree(in_setup('role:button "Not now"')):match("^[^\n]*")).to_contain("disabled")
+-
+-	app:command("fixture.memory_answers")
+-	app:frames(20)
+-	expect(shows(app, "Memory is on")).to_be(true)
+-	expect(shows(app, "ada/zeron-bot-memory")).to_be(true)
+-	expect(app:has(in_setup('role:button "Open on GitHub"'))).to_be(true)
+-	expect(shows(app, "Great. I'll remember what matters from here on.")).to_be(true)
+-	expect(app:has(in_setup('role:button "Create private repo"'))).to_be(false)
+-end)
+-
+-test("Not now leaves memory off, and a bot made later doesn't ask", function()
+-	local app = new_bot_chat("Nova")
+-	answer_first_question(app)
+-	app:click(in_setup('role:button "Not now"'))
+-	app:frames(20)
+-	expect(app:state("bots_calls")).to_contain("memory:not_now")
+-	expect(app:has(in_setup('role:button "Create private repo"'))).to_be(false)
+-
+-	app:set_state("bots", {})
+-	app:frames(10)
+-	app:click('#sidebar-tabs >> role:radio "Chats"')
+-	app:frames(10)
+-	app:click('#sidebar-tabs >> role:radio "Bots"')
+-	app:frames(30)
+-	app:type(`{PAGE} >> role:textbox "Name"`, "Ada")
+-	app:frames(10)
+-	app:click(`{PAGE} >> role:button "Get started"`)
+-	app:frames(160)
+-	answer_first_question(app)
+ 	expect(shows(app, "Got it. I'm ready when you are.")).to_be(true)
+ 	expect(shows(app, "Give your bots a memory?")).to_be(false)
++	expect(app:has(in_setup('role:button "Create private repo"'))).to_be(false)
+ end)
+diff --git a/apps/zgx/ui/tests/bots_menu.test.luau b/apps/zgx/ui/tests/bots_menu.test.luau
+index 33f01c999b89a25f95aa0f3199cbcfe5bbba0290..5a05b7553400195c75498d5185298cd0fe9c5417 100644
+--- a/apps/zgx/ui/tests/bots_menu.test.luau
++++ b/apps/zgx/ui/tests/bots_menu.test.luau
+@@ -211,7 +211,7 @@ test("Delete… says what is erased and what stays, then deletes the bot", funct
+ 	menu(app, row("Docs"))
+ 	pick(app, "Delete…")
+ 	expect(app:has('role:dialog "Delete Docs?"')).to_be(true)
+-	expect(app:has(`role:dialog >> "This erases Docs's chats, its routines, its approval rules and its memory folder (docs)."`)).to_be(true)
++	expect(app:has(`role:dialog >> "This erases Docs's chats, its routines, its approval rules and its notes."`)).to_be(true)
+ 	expect(app:has('role:dialog >> "It keeps the worker chats Docs started and the files in its folder."')).to_be(true)
+ 	app:click('role:dialog >> role:button "Delete"')
+ 	app:frames(30)
+diff --git a/apps/zgx/ui/tests/settings_bots.test.luau b/apps/zgx/ui/tests/settings_bots.test.luau
+index 8fbac3d0371388bb87fb16e99ea959112412fdf1..d5ae16d1070d60a1705c08c3073a5c490dd0586c 100644
+--- a/apps/zgx/ui/tests/settings_bots.test.luau
++++ b/apps/zgx/ui/tests/settings_bots.test.luau
+@@ -54,77 +54,47 @@ test("Bots is the last page in Settings, under Zeron", function()
+ 	end
+ 	expect(tabs[#tabs]).to_be("Bots")
+ 	expect(heading_of_bots).to_be("Zeron")
+-	expect(shows(app, "Memory repo")).to_be(true)
++	expect(shows(app, "About you")).to_be(true)
+ 	expect(shows(app, "Default folder")).to_be(true)
+ end)
+ 
+-test("the memory repo is not set up until Create private repo is clicked, then creating", function()
+-	local app = bots_settings({ "fixture.primary_bot", "fixture.memory_tidy", "fixture.memory_holds" })
+-	expect(shows(app, "Not set up")).to_be(true)
+-	expect(shows(app, "Needs a memory repo")).to_be(true)
+-	expect(app:tree(`{PAGE} >> role:switch "Nightly memory tidy"`)).to_contain("unchecked")
+-	app:frames(60)
+-	expect(app:state("bots_calls")).to_be("")
+-
+-	app:click(`{PAGE} >> role:button "Create private repo"`)
++test("About you shows what you typed and what each bot learned, with who and when, and Save keeps an edit", function()
++	local app = bots_settings({ "fixture.about_me" })
+ 	app:frames(20)
+-	expect(app:state("bots_calls")).to_be("memory:")
+-	expect(shows(app, "Creating…")).to_be(true)
+-	expect(app:has(`{PAGE} >> role:button "Create private repo"`)).to_be(false)
+-	expect(shows(app, "Needs a memory repo")).to_be(true)
+-end)
+-
+-test("a problem says why and how to fix it, and Try again connects", function()
+-	local app = bots_settings({ "fixture.gh_signed_out" })
+-	app:click(`{PAGE} >> role:button "Create private repo"`)
+-	app:frames(30)
+-	expect(shows(app, "The GitHub CLI isn't signed in on this device")).to_be(true)
+-	expect(shows(app, "Run: gh auth login")).to_be(true)
+-	expect(shows(app, "Needs a memory repo")).to_be(true)
+-
+-	app:command("fixture.gh_signed_in")
+-	app:click(`{PAGE} >> role:button "Try again"`)
+-	app:frames(30)
+-	expect(app:state("bots_calls")).to_be("memory:,memory:")
+-	expect(shows(app, "ada/zeron-bot-memory")).to_be(true)
+-	expect(shows(app, "Connected")).to_be(true)
+-	expect(shows(app, "Run: gh auth login")).to_be(false)
+-end)
+-
+-test("connected memory shows its repo, the tidy switch works, and Change points it at another repo", function()
+-	local app = bots_settings({ "fixture.primary_bot", "fixture.memory_tidy" })
+-	app:click(`{PAGE} >> role:button "Create private repo"`)
+-	app:frames(30)
+-	expect(shows(app, "ada/zeron-bot-memory")).to_be(true)
+-	expect(shows(app, "Every night at 03:00, by the primary bot")).to_be(true)
+-	expect(app:tree(`{PAGE} >> role:switch "Nightly memory tidy"`)).never.to_contain("unchecked")
++	expect(app:tree(`#about-me >> role:textbox "About you"`)).to_contain("I'm Ada. I work on the engine.")
++	expect(app:tree("#about-me-learned")).to_contain("Works late on Fridays")
++	expect(app:tree("#about-me-learned")).to_contain("Scout · ")
++	expect(app:has('#about-me >> role:button "Save"')).to_be(false)
+ 
+-	app:click(`{PAGE} >> role:switch "Nightly memory tidy"`)
++	app:fill(`#about-me >> role:textbox "About you"`, "I'm Ada. I work on the engine. Call me Ada.")
++	app:click('#about-me >> role:button "Save"')
+ 	app:frames(20)
+-	expect(app:state("bots_calls")).to_contain("tidy:memory-tidy:false")
+-	expect(app:tree(`{PAGE} >> role:switch "Nightly memory tidy"`)).to_contain("unchecked")
++	expect(app:state("bots_calls")).to_be("about:I'm Ada. I work on the engine. Call me Ada.")
++	expect(app:has('#about-me >> role:button "Save"')).to_be(false)
++end)
+ 
+-	app:click(`{PAGE} >> role:button "Change"`)
++test("a fact a bot learned about you is forgotten with an Undo toast that brings it back", function()
++	local app = bots_settings({ "fixture.about_me" })
+ 	app:frames(20)
+-	app:type(`{PAGE} >> role:textbox "Repo URL"`, "git@github.com:ada/notes.git")
++	app:hover('#about-me-learned >> role:button "Works late on Fridays"')
+ 	app:frames(10)
+-	app:click(`{PAGE} >> role:button "Connect"`)
+-	app:frames(30)
+-	expect(app:state("bots_calls")).to_contain("memory:git@github.com:ada/notes.git")
+-	expect(shows(app, "ada/notes")).to_be(true)
+-	expect(app:has(`{PAGE} >> role:textbox "Repo URL"`)).to_be(false)
++	app:click('#about-me-learned >> role:button "Forget"')
++	app:frames(20)
++	expect(app:tree("#about-me")).never.to_contain("Works late on Fridays")
++	app:click('role:button "Undo"')
++	app:frames(20)
++	expect(app:state("bots_calls")).to_be("forget_note:a1,undo:c-forget-a1")
++	expect(app:tree("#about-me-learned")).to_contain("Works late on Fridays")
+ end)
+ 
+-test("Use existing connects a repo the owner already has", function()
+-	local app = bots_settings()
+-	app:click(`{PAGE} >> role:button "Use existing"`)
++test("About you says why it can't be read, and Try again reads it", function()
++	local app = bots_settings({ "fixture.about_me", "fixture.bot_memory_fails" })
+ 	app:frames(20)
+-	app:type(`{PAGE} >> role:textbox "Repo URL"`, "git@github.com:ada/notes.git")
+-	app:frames(10)
+-	app:click(`{PAGE} >> role:button "Connect"`)
+-	app:frames(30)
+-	expect(app:state("bots_calls")).to_be("memory:git@github.com:ada/notes.git")
+-	expect(shows(app, "ada/notes")).to_be(true)
++	expect(app:tree("#bot-memory-failed")).to_contain("About me is on Laptop, which is offline")
++	app:command("fixture.bot_memory_reads")
++	app:click('#bot-memory-failed >> role:button "Try again"')
++	app:frames(20)
++	expect(app:tree("#about-me-learned")).to_contain("Works late on Fridays")
+ end)
+ 
+ test("the primary bot can be changed here", function()
+-- 
+2.50.1
+
