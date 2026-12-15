@@ -1,0 +1,1503 @@
+From cb0ef16f54df5a6007dac78552eb41318413f59f Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Tue, 15 Dec 2026 08:50:10 +0000
+Subject: [PATCH] Bots: a model saved on each bot, backup AIs when it hits its
+ limit, and a usage meter (0149)
+
+---
+ apps/zgx/src/agents.rs                 |   2 +
+ apps/zgx/src/chat.rs                   |  25 ++-
+ apps/zgx/ui/account/bots.luau          |   3 +-
+ apps/zgx/ui/bots_stub.luau             |  10 +
+ apps/zgx/ui/ds/transcript.luau         |  21 ++-
+ apps/zgx/ui/locales/en.json            |  21 +++
+ apps/zgx/ui/locales/zh-Hans.json       |  21 +++
+ apps/zgx/ui/screens/bots/backups.luau  | 252 +++++++++++++++++++++++++
+ apps/zgx/ui/screens/bots/panel.luau    | 140 +++++++++++++-
+ apps/zgx/ui/screens/chat/shared.luau   |   1 +
+ apps/zgx/ui/screens/shell/sidebar.luau |   2 +
+ apps/zgx/ui/shell_fixture.luau         |  17 ++
+ apps/zgx/ui/tests/bot_model.test.luau  |  98 ++++++++++
+ apps/zgx/ui/tests/bots_panel.test.luau |  25 ---
+ crates/doc/src/registry.rs             |   2 +-
+ crates/doc/src/registry/bots.rs        |  33 ++++
+ crates/engine/src/bot_models.rs        |  78 ++++++++
+ crates/engine/src/bots.rs              |   8 +-
+ crates/engine/src/lib.rs               |   5 +
+ crates/engine/src/scheduled.rs         |  11 +-
+ crates/engine/src/sessions.rs          |  90 +++++++++
+ crates/engine/tests/bot_model.rs       | 172 +++++++++++++++++
+ crates/proto/src/run_errors.rs         |   4 +
+ 23 files changed, 986 insertions(+), 55 deletions(-)
+ create mode 100644 apps/zgx/ui/screens/bots/backups.luau
+ create mode 100644 apps/zgx/ui/tests/bot_model.test.luau
+ create mode 100644 crates/engine/src/bot_models.rs
+ create mode 100644 crates/engine/tests/bot_model.rs
+
+diff --git a/apps/zgx/src/agents.rs b/apps/zgx/src/agents.rs
+index 4e854402389b25235757294ad3fe40cdd8310bd9..02c5457a08ceb1c57a959f6ff9fae4efa22a1975 100644
+--- a/apps/zgx/src/agents.rs
++++ b/apps/zgx/src/agents.rs
+@@ -1949,9 +1949,11 @@ fn device_accounts_value(accounts: &[Json], cloud: bool) -> Value {
+             .into_iter()
+             .flatten()
+             .map(|w| {
++                let resets = w["resetsAt"].as_str().and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
+                 Value::record([
+                     ("label", Value::from(w["label"].as_str().unwrap_or_default())),
+                     ("used", Value::from(w["usedFraction"].as_f64().unwrap_or(0.).clamp(0., 1.))),
++                    ("resets", resets.map_or(Value::Nil, |at| Value::from(at.timestamp() as f64))),
+                 ])
+             })
+             .collect();
+diff --git a/apps/zgx/src/chat.rs b/apps/zgx/src/chat.rs
+index 15fe76ec366d6cfe1c421d1ecb88728def88e240..ba85aabf501320fe578faf59f9e4a5ea2c63b65e 100644
+--- a/apps/zgx/src/chat.rs
++++ b/apps/zgx/src/chat.rs
+@@ -6047,11 +6047,17 @@ pub(crate) fn message(entry: &Json, model: Option<&str>) -> Option<Value> {
+         // moves to another agent): `[mark] From → [mark] To` over the prompt
+         // that switched, as the shipping app's `switch_marker`.
+         "system" => {
+-            let part = entry["parts"]
+-                .as_array()
+-                .into_iter()
+-                .flatten()
+-                .find(|p| p["kind"].as_str() == Some("switch"))?;
++            let mut parts = entry["parts"].as_array().into_iter().flatten();
++            if id.starts_with(zeron_proto::run_errors::NOTE_ID_PREFIX)
++                && let Some(note) = parts.clone().find(|p| p["kind"].as_str() == Some("text"))
++            {
++                return Some(Value::record([
++                    ("id", Value::from(id)),
++                    ("role", Value::from("note")),
++                    ("text", Value::from(note["text"].as_str().unwrap_or_default())),
++                ]));
++            }
++            let part = parts.find(|p| p["kind"].as_str() == Some("switch"))?;
+             let side = |name: &str, harness: &str| {
+                 let mark = part[harness].as_str().and_then(switch_mark);
+                 (
+@@ -9948,6 +9954,15 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn a_line_the_engine_wrote_into_the_chat_is_a_note_row_with_its_words() {
++        let words = "Switched to GPT-5.5, Claude Code is at its limit";
++        let entry = json!({ "id": "note:1", "role": "system", "parts": [{ "kind": "text", "id": "note:1", "text": words }] });
++        let row = super::message(&entry, None).unwrap();
++        assert!(matches!(row.field("role"), Some(Value::Str(r)) if &**r == "note"));
++        assert!(matches!(row.field("text"), Some(Value::Str(t)) if &**t == words));
++    }
++
+     #[test]
+     fn a_compaction_is_one_divider_and_a_bare_compact_shows_no_prompt() {
+         let s = |v: Option<&Value>| match v {
+diff --git a/apps/zgx/ui/account/bots.luau b/apps/zgx/ui/account/bots.luau
+index fbba3d4625ca15eb28996597d28cf803cdd04576..2206d737af61d651a5aa62d1f2a3bcd0d318107a 100644
+--- a/apps/zgx/ui/account/bots.luau
++++ b/apps/zgx/ui/account/bots.luau
+@@ -59,7 +59,8 @@
+ local M = {}
+ 
+ export type Setup = "ask" | "done"
+-export type Bot = { chatId: string, name: string, title: string?, role: string, sectionId: string?, createdAt: number, shape: string?, color: string?, notifications: boolean, memoryFolder: string, primary: boolean?, lastPrompt: string?, setup: Setup?, setupAnswer: string?, memoryAsk: boolean?, hidden: boolean?, unread: boolean? }
++export type Bot = { chatId: string, name: string, title: string?, role: string, sectionId: string?, createdAt: number, shape: string?, color: string?, notifications: boolean, memoryFolder: string, primary: boolean?, lastPrompt: string?, setup: Setup?, setupAnswer: string?, memoryAsk: boolean?, hidden: boolean?, unread: boolean?, backups: { Backup }?, atLimit: ("wait" | "ask")? }
++export type Backup = { harness: string, model: string, label: string, reasoning: string? }
+ export type Section = { id: string, name: string }
+ export type TaskStatus = "queued" | "running" | "awaitingInput" | "completed" | "failed" | "cancelled"
+ export type Worker = { chat: string, title: string, status: TaskStatus, step: string?, result: string?, started: number, settled: number? }
+diff --git a/apps/zgx/ui/bots_stub.luau b/apps/zgx/ui/bots_stub.luau
+index 2fe676ce7161f2849f93f51f639bc04569e0a436..c76f61a8cb2acabdb5ece4a6b317738719577ca3 100644
+--- a/apps/zgx/ui/bots_stub.luau
++++ b/apps/zgx/ui/bots_stub.luau
+@@ -131,6 +131,16 @@ bots.edit = function(chat_id: string, changes: { [string]: any }): any
+ 			table.insert(said_now, `{field}={if value == ui.null then "-" else tostring(value)}`)
+ 		end
+ 	end
++	if changes.backups then
++		local models: { string } = {}
++		for _, b in changes.backups do
++			table.insert(models, `{b.harness}/{b.model}`)
++		end
++		table.insert(said_now, `backups={table.concat(models, "|")}`)
++	end
++	if changes.atLimit then
++		table.insert(said_now, `atLimit={changes.atLimit}`)
++	end
+ 	note(`edit:{chat_id}:{table.concat(said_now, ";")}`)
+ 	local all = table.clone(bots.now:peek())
+ 	for i, bot in all do
+diff --git a/apps/zgx/ui/ds/transcript.luau b/apps/zgx/ui/ds/transcript.luau
+index 9d5814e025b842c3f34bd139f26ea54d95b309a7..fd07a5a5b1bf1b17a7aabf10fd7982b14b1d1094 100644
+--- a/apps/zgx/ui/ds/transcript.luau
++++ b/apps/zgx/ui/ds/transcript.luau
+@@ -85,7 +85,7 @@ export type Message = {
+ 	-- ("scheduled": a scheduled task's run, its `title` and when it was
+ 	-- `sent`, in seconds: a pill on the person's side, its prompt folded.)
+ 	-- ("bot": messages from other bots that woke this one: its `bots` lines.)
+-	role: "user" | "assistant" | "switch" | "wake" | "compaction" | "scheduled" | "bot",
++	role: "user" | "assistant" | "switch" | "wake" | "compaction" | "scheduled" | "bot" | "note",
+ 	-- Messages between this bot and others, as centred lines: over a
+ 	-- person's bubble, the ones held for its turn.
+ 	bots: { BotLine }?,
+@@ -561,6 +561,22 @@ local function seam(m: Message): Node
+ 	}
+ end
+ 
++local function note_line(m: Message): Node
++	return ui.row {
++		class = "transcript-note",
++		w_full = true,
++		justify = "center",
++		ui.text {
++			m.text,
++			literal = true,
++			wrap = true,
++			align = "center",
++			text_size = "$font.size.sm",
++			color = "$text.tertiary",
++		},
++	}
++end
++
+ -- A chat as it's listed now (the chat page's `chat_of`).
+ type Listed = { title: string, mark: Mark.Name?, status: string?, detail: string? }
+ type ChatOf = ((id: string) -> Listed?)?
+@@ -4405,7 +4421,7 @@ local function Transcript(props: Props): Node
+ 					end
+ 					else nil,
+ 				-- Anywhere on a message shows its lane (Zeron's entry hover).
+-				on_hover = if m.role == "switch" or m.role == "compaction"
++				on_hover = if m.role == "switch" or m.role == "compaction" or m.role == "note"
+ 					then nil
+ 					else function(inside: boolean)
+ 						if inside then
+@@ -4415,6 +4431,7 @@ local function Transcript(props: Props): Node
+ 						end
+ 					end,
+ 				if m.role == "switch" then seam(m)
++					elseif m.role == "note" then note_line(m)
+ 					elseif m.role == "wake" then ui.column {
+ 						w_full = true,
+ 						provide = { message = m.id },
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 630c774034125c2b3fa5e9b8d5f92a74d1750fd7..c41c6ca73d8ab18460e38cc0d063e8ec5ca77b1d 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -4887,6 +4887,27 @@
+       "delete_title": "Delete",
+       "delete_detail": "Its chat and its memory notes are deleted. This can't be undone.",
+       "delete": "Delete"
++    },
++    "backups": {
++      "title": "Backup AIs",
++      "none": "None",
++      "set_up": "{n} set up",
++      "body": "When the AI {name} uses is at its limit, {name} carries on with these, in this order.",
++      "empty": "No backup AIs yet",
++      "add": "Add a backup AI",
++      "move_up": "Move {name} up",
++      "move_down": "Move {name} down",
++      "remove": "Remove {name}",
++      "at_limit": "When every AI is at its limit",
++      "wait": "Wait and carry on",
++      "wait_hint": "Picks the message up again when the limit resets",
++      "ask": "Ask me",
++      "ask_hint": "Stops and says so in the chat"
++    },
++    "usage": {
++      "meter": "Plan usage",
++      "at_limit": "At limit",
++      "used": "{label} {percent}% used"
+     }
+   }
+ }
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index a300005e6d140632f00508e9aaa67513edeea001..73d9f92837feba5ac0aedd8d6e3f4de717e43dfb 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -4887,6 +4887,27 @@
+       "delete_title": "删除",
+       "delete_detail": "它的聊天和记忆笔记会被删除，且无法撤销。",
+       "delete": "删除"
++    },
++    "backups": {
++      "title": "备用 AI",
++      "none": "无",
++      "set_up": "已设置 {n} 个",
++      "body": "当 {name} 使用的 AI 达到用量上限时，{name} 会按此顺序改用这些 AI 继续。",
++      "empty": "还没有备用 AI",
++      "add": "添加备用 AI",
++      "move_up": "上移 {name}",
++      "move_down": "下移 {name}",
++      "remove": "移除 {name}",
++      "at_limit": "所有 AI 都达到上限时",
++      "wait": "等待后继续",
++      "wait_hint": "上限重置后重新处理这条消息",
++      "ask": "询问我",
++      "ask_hint": "停下来并在聊天中说明"
++    },
++    "usage": {
++      "meter": "套餐用量",
++      "at_limit": "已达上限",
++      "used": "{label} 已用 {percent}%"
+     }
+   }
+ }
+diff --git a/apps/zgx/ui/screens/bots/backups.luau b/apps/zgx/ui/screens/bots/backups.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..824014295a9bb126738a4c6c75443343c96ee2b5
+--- /dev/null
++++ b/apps/zgx/ui/screens/bots/backups.luau
+@@ -0,0 +1,252 @@
++--   Backups.open(chat_id)   the bot's Backup AIs dialog
++--   Backups.view()          its dialog, mounted once with the shell's others
++--   Backups.summary(bot)    what the panel's row says: "None" or "2 set up"
++
++local ds = require("@ds")
++local locale = require("@ds/locale")
++local AgentMark = require("@ds/agent_mark")
++local bots = require("@account/bots")
++local sessions = require("@account/sessions")
++local store = require("@app/screens/chat/store")
++local shared = require("@app/screens/chat/shared")
++
++local M = {}
++
++local open = ui.state("bot_backups_open", false)
++local chat = ui.state("bot_backups_chat", "")
++local list = ui.state("bot_backups_list", {} :: { bots.Backup })
++local at_limit = ui.state("bot_backups_at_limit", "wait")
++local adding = ui.state("bot_backups_adding", nil :: string?)
++local adding_effort = ui.state("bot_backups_adding_effort", nil :: string?)
++
++local function bot_of(chat_id: string): bots.Bot?
++	for _, bot in bots.now:get() do
++		if bot.chatId == chat_id then
++			return bot
++		end
++	end
++	return nil
++end
++
++function M.summary(bot: bots.Bot?): string
++	local n = if bot and bot.backups then #bot.backups else 0
++	return if n == 0 then locale.s("bots.backups.none") else locale.s("bots.backups.set_up", { n = n })
++end
++
++function M.open(chat_id: string)
++	local bot = bot_of(chat_id)
++	chat:set(chat_id)
++	list:set(if bot and bot.backups then table.clone(bot.backups) else {})
++	at_limit:set(if bot and bot.atLimit == "ask" then "ask" else "wait")
++	adding:set(nil)
++	open:set(true)
++end
++
++local function moved(from: number, to: number)
++	local next = table.clone(list:peek())
++	next[from], next[to] = next[to], next[from]
++	list:set(next)
++end
++
++local function removed(at: number)
++	local next = table.clone(list:peek())
++	table.remove(next, at)
++	list:set(next)
++end
++
++local function harness_of(id: string): any
++	for _, h in store.catalog:get().harnesses do
++		if h.id == id then
++			return h
++		end
++	end
++	return nil
++end
++
++local function added(value: string)
++	for _, m in store.catalog:peek().models do
++		if m.value == value then
++			local prefix = `{m.harness}/`
++			local model = if string.sub(value, 1, #prefix) == prefix then string.sub(value, #prefix + 1) else value
++			local next = table.clone(list:peek())
++			table.insert(next, { harness = m.harness, model = model, label = m.label, reasoning = adding_effort:peek() })
++			list:set(next)
++		end
++	end
++end
++
++local function icon_button(icon: string, key: string, name: string, on_click: () -> (), disabled: boolean): Node
++	return ui.button {
++		class = "bot-backup-action",
++		label = locale.s(key, { name = name }),
++		disabled = disabled,
++		w = "$space.6",
++		h = "$space.6",
++		items = "center",
++		justify = "center",
++		rounded = "$radius.full",
++		bg = "#00000000",
++		color = if disabled then "$text.disabled" else "$text.secondary",
++		hover = { bg = "$hover" },
++		cursor = if disabled then nil else "pointer",
++		on_click = on_click,
++		ds.Icon { name = icon, size = 14 },
++	}
++end
++
++local function row(backup: bots.Backup, at: number, count: number): Node
++	local h = harness_of(backup.harness)
++	return ui.row {
++		class = "bot-backup",
++		w_full = true,
++		min_h = "$zeron.bot.panel.row",
++		items = "center",
++		gap = "$space.2",
++		px = "$space.2",
++		rounded = "$radius.lg",
++		ui.text { tostring(at), w = "$space.3", text_size = "$font.size.sm", color = "$text.tertiary" },
++		AgentMark {
++			label = if h then h.label else backup.harness,
++			seed = backup.harness,
++			mark = if h and not h.icon then h.mark else nil,
++			icon = h and h.icon,
++			size = 16,
++			bare = true,
++		},
++		ds.FadeText { backup.label, literal = true, grow = 1, min_w = 0, text_size = "$font.size.md" },
++		icon_button("alt-arrow-up", "bots.backups.move_up", backup.label, function()
++			moved(at, at - 1)
++		end, at == 1),
++		icon_button("alt-arrow-down", "bots.backups.move_down", backup.label, function()
++			moved(at, at + 1)
++		end, at == count),
++		icon_button("close", "bots.backups.remove", backup.label, function()
++			removed(at)
++		end, false),
++	}
++end
++
++local function rows(): Node
++	return ui.presence(function(): string
++		local keys: { string } = {}
++		for _, b in list:get() do
++			table.insert(keys, `{b.harness}/{b.model}`)
++		end
++		return table.concat(keys, ",")
++	end, function(): Node
++		local all = list:peek()
++		if #all == 0 then
++			return ui.text { locale.t("bots.backups.empty"), id = "bot-backups-empty", px = "$space.2", text_size = "$font.size.md", color = "$text.tertiary" }
++		end
++		local out: { Node } = {}
++		for at, backup in all do
++			table.insert(out, row(backup, at, #all))
++		end
++		return ui.column { id = "bot-backups-list", w_full = true, table.unpack(out) }
++	end, { w_full = true })
++end
++
++local function add(): Node
++	local accounts = shared.model_accounts(function(): string?
++		local c = sessions.chat(chat:get())
++		return c and c.device
++	end)
++	local picker_open: State<boolean>? = nil
++	ui.effect(function()
++		local value = adding:get()
++		if value then
++			added(value)
++			adding:set(nil)
++			if picker_open then
++				picker_open:set(false)
++			end
++		end
++	end)
++	return ds.ModelPicker {
++		model = adding,
++		effort = adding_effort,
++		harnesses = function(): { any }
++			return store.catalog:get().harnesses
++		end,
++		models = function(): { any }
++			return store.catalog:get().models
++		end,
++		loading = function(): boolean
++			return store.catalog:get().complete ~= true
++		end,
++		accounts = accounts.accounts,
++		label = locale.s("bots.backups.add"),
++		placement = { side = "bottom", align = "start", offset = 6 },
++		trigger = function(menu: any): Node
++			picker_open = menu.open
++			return ui.button {
++				id = "bot-backups-add",
++				label = locale.s("bots.backups.add"),
++				expanded = menu.open,
++				h = "$space.7",
++				px = "$space.3",
++				gap = "$space.1",
++				items = "center",
++				rounded = "$radius.full",
++				border = 1,
++				border_color = "$border.subtle",
++				bg = "#00000000",
++				hover = { bg = "$hover" },
++				cursor = "pointer",
++				on_mount = menu.on_mount,
++				on_click = menu.toggle,
++				ds.Icon { name = "plus", size = 14 },
++				ui.text { locale.t("bots.backups.add"), text_size = "$font.size.md" },
++			}
++		end,
++	}
++end
++
++function M.view(): Node
++	return ds.Dialog {
++		open = open,
++		size = "sm",
++		title = locale.t("bots.backups.title"),
++		body = function(): string
++			local bot = bot_of(chat:get())
++			return locale.s("bots.backups.body", { name = if bot then bot.name else "" })
++		end,
++		confirm = {
++			label = locale.t("common.save") :: any,
++			on_click = function()
++				bots.edit(chat:peek(), { backups = list:peek(), atLimit = at_limit:peek() }):after(function() end, function(err: any)
++					ds.toast.show {
++						title = locale.s("bots.couldnt_save"),
++						body = if type(err) == "table" then err.message else tostring(err),
++						tone = "danger",
++					}
++				end)
++			end,
++		},
++		dismissable = true,
++		build = function(): Node
++			return ui.column {
++				id = "bot-backups",
++				w_full = true,
++				gap = "$space.3",
++				rows(),
++				ui.row { w_full = true, add() },
++				ui.column {
++					w_full = true,
++					gap = "$space.2",
++					ui.text { locale.t("bots.backups.at_limit"), text_size = "$font.size.md", weight = "$font.weight.medium" },
++					ds.RadioGroup {
++						value = at_limit,
++						label = locale.s("bots.backups.at_limit"),
++						options = {
++							{ value = "wait", label = locale.t("bots.backups.wait"), description = locale.t("bots.backups.wait_hint") },
++							{ value = "ask", label = locale.t("bots.backups.ask"), description = locale.t("bots.backups.ask_hint") },
++						},
++					},
++				},
++			}
++		end,
++	}
++end
++
++return M
+diff --git a/apps/zgx/ui/screens/bots/panel.luau b/apps/zgx/ui/screens/bots/panel.luau
+index 7e2b3a0df2eb5614796ed4f0ebfb92da592c3e9b..8196d8effb00805003f837009f9f860caab85af9 100644
+--- a/apps/zgx/ui/screens/bots/panel.luau
++++ b/apps/zgx/ui/screens/bots/panel.luau
+@@ -27,6 +27,9 @@ local actions = require("@app/screens/scheduled/actions")
+ local routine = require("@app/screens/bots/routine")
+ local ApprovalRules = require("@app/screens/bots/approval_rules")
+ local Files = require("@app/screens/files")
++local Backups = require("@app/screens/bots/backups")
++local ProviderCard = require("@ds/provider_card")
++local Progress = require("@ds/progress")
+ 
+ local M = {}
+ 
+@@ -296,19 +299,54 @@ local function Head(chat_id: string): Node
+ 	}
+ end
+ 
+-local function ModelRow(chat_id: string): Node
+-	local accounts = shared.model_accounts(function(): string?
++local function saved(chat_id: string, key: string): any
++	local s = store.session:get()
++	return if s and s.id == chat_id then (s :: any)[key] else nil
++end
++
++local function bot_accounts(chat_id: string): any
++	return shared.model_accounts(function(): string?
+ 		local chat = sessions.chat(chat_id)
+ 		return chat and chat.device
+ 	end)
+-	local choices = shared.choices :: shared.Choices
++end
++
++local ModelRow = ui.component(function(props: { chat: string }): Node
++	local chat_id = props.chat
++	local accounts = bot_accounts(chat_id)
++	local model = ui.use_state(nil :: string?)
++	local effort = ui.use_state(nil :: string?)
++	ui.effect(function()
++		model:set(saved(chat_id, "model"))
++		effort:set(saved(chat_id, "effort"))
++	end)
++	ui.effect(function()
++		local m, e = model:get(), effort:get()
++		local s = store.session:peek()
++		if not s or s.id ~= chat_id then
++			return
++		end
++		local changes: { [string]: any } = {}
++		if m ~= nil and m ~= s.model then
++			changes.model = m
++		end
++		if e ~= nil and e ~= s.effort then
++			changes.effort = e
++		end
++		if next(changes) then
++			store.configure(chat_id, changes)
++		end
++	end)
+ 	return ds.ModelPicker {
+-		model = choices.model,
+-		effort = choices.effort,
+-		fast = choices.fast,
+-		options = choices.options,
+-		model_label = choices.host_model_name,
+-		default_model = choices.agent_default_model,
++		model = model,
++		effort = effort,
++		model_label = function(): string?
++			return saved(chat_id, "model_label")
++		end,
++		default_model = function(): string?
++			local choices = shared.choices
++			return if choices then choices.agent_default_model() else nil
++		end,
+ 		harnesses = function(): { any }
+ 			return store.catalog:get().harnesses
+ 		end,
+@@ -324,8 +362,79 @@ local function ModelRow(chat_id: string): Node
+ 		on_accounts_open = accounts.on_accounts_open,
+ 		placement = { side = "bottom", align = "end", offset = 6 },
+ 	}
++end)
++
++local function busiest_window(chat_id: string, accounts: any): any
++	local value = saved(chat_id, "model")
++	local harness = string.match(value or "", "^([^/]+)/")
++	if not harness then
++		return nil
++	end
++	local most = nil
++	for _, a in accounts.accounts(harness, value) or {} do
++		if a.active then
++			for _, w in a.windows or {} do
++				if not most or w.used > most.used then
++					most = w
++				end
++			end
++		end
++	end
++	return most
+ end
+ 
++local Usage = ui.component(function(props: { chat: string }): Node
++	local chat_id = props.chat
++	local accounts = bot_accounts(chat_id)
++	local function window(): any
++		return busiest_window(chat_id, accounts)
++	end
++	return ui.show(function(): boolean
++		return window() ~= nil
++	end, function(): Node
++		local function used(): number
++			local w = window()
++			return if w then w.used else 0
++		end
++		return ui.column {
++			id = "bot-usage",
++			w_full = true,
++			gap = "$space.1",
++			px = "$space.2",
++			pb = "$space.2",
++			Progress.ProgressBar {
++				value = used,
++				tone = function(): string
++					local u = used()
++					return if u >= 1 then "danger" elseif u >= 0.8 then "warning" else "accent"
++				end,
++				size = "thin",
++				w_full = true,
++				label = locale.s("bots.usage.meter"),
++			},
++			ui.text {
++				function(): string
++					local w = window()
++					if not w then
++						return ""
++					end
++					local resets = ProviderCard.reset_words(w.resets)
++					local said = if w.used >= 1
++						then locale.s("bots.usage.at_limit")
++						else locale.s("bots.usage.used", { label = w.label, percent = math.floor(w.used * 100 + 0.5) })
++					return if resets then `{said} · {resets}` else said
++				end,
++				literal = true,
++				text_size = "$font.size.sm",
++				color = function(): string
++					local w = window()
++					return if w and w.used >= 1 then "$danger" else "$text.tertiary"
++				end,
++			},
++		}
++	end)
++end)
++
+ type InPlaceProps = {
+ 	node_id: string,
+ 	field: string,
+@@ -862,7 +971,18 @@ local Settings = ui.component(function(props: { chat: string }): Node
+ 		notifications:set(if bot then bot.notifications ~= false else true)
+ 	end)
+ 	return Group("bot-settings", nil, Card {
+-		Row { label = ui.t("bots.model"), control = ModelRow(chat_id) },
++		Row { label = ui.t("bots.model"), control = ModelRow { chat = chat_id } },
++		Usage { chat = chat_id },
++		Row {
++			label = ui.t("bots.backups.title"),
++			name = locale.s("bots.backups.title"),
++			value = function(): string
++				return Backups.summary(bot_of(chat_id))
++			end,
++			on_click = function()
++				Backups.open(chat_id)
++			end,
++		},
+ 		FolderRow { chat = chat_id },
+ 		Row {
+ 			label = ui.t("bots.notifications"),
+diff --git a/apps/zgx/ui/screens/chat/shared.luau b/apps/zgx/ui/screens/chat/shared.luau
+index db7fe5bbb15a5fdb251481fed60e3ef7a0cb48b0..bda32c49bc7023af09e86644e40ed95212971ab7 100644
+--- a/apps/zgx/ui/screens/chat/shared.luau
++++ b/apps/zgx/ui/screens/chat/shared.luau
+@@ -1491,6 +1491,7 @@ function M.model_accounts(device: () -> string?): any
+ 					can_switch = a.can_switch,
+ 					used = account_used(a, harness, model),
+ 					detail = account_detail(a, harness, model),
++					windows = a.windows,
+ 				}
+ 			end
+ 			return out
+diff --git a/apps/zgx/ui/screens/shell/sidebar.luau b/apps/zgx/ui/screens/shell/sidebar.luau
+index cf0fcb06dd8aa4b03d98d6db704627a94f29f9dd..dc3533d108a9aff55124c5b559b03090cd1aa702 100644
+--- a/apps/zgx/ui/screens/shell/sidebar.luau
++++ b/apps/zgx/ui/screens/shell/sidebar.luau
+@@ -20,6 +20,7 @@ local suggestions = require("@app/screens/bots/suggestions")
+ local bot_dialog = require("@app/screens/bots/dialog")
+ local cards = require("@account/cards")
+ local bot_thread = require("@app/screens/bots/thread")
++local bot_backups = require("@app/screens/bots/backups")
+ local Rail = require("@app/screens/bots/rail")
+ local BotMenu = require("@app/screens/bots/menu")
+ local scheduled_dialog = require("@app/screens/scheduled/dialog")
+@@ -2408,6 +2409,7 @@ M.Sidebar = ui.component(function(props: Props): Node
+ 	table.insert(holder, scheduled_actions.view())
+ 	table.insert(holder, bot_dialog.view())
+ 	table.insert(holder, bot_thread.view())
++	table.insert(holder, bot_backups.view())
+ 	table.insert(holder, BotMenu.view())
+ 	return ui.div(holder)
+ end)
+diff --git a/apps/zgx/ui/shell_fixture.luau b/apps/zgx/ui/shell_fixture.luau
+index 8fcfc6f2e267cd66e9e821ef0e20e3f0c115ce2b..4e33c3f5ee3150858477ae4fd17b47629e5193a7 100644
+--- a/apps/zgx/ui/shell_fixture.luau
++++ b/apps/zgx/ui/shell_fixture.luau
+@@ -240,6 +240,10 @@ chat_store.send = function(req: any): any
+ 		end,
+ 	}
+ end
++local configured = ui.state("fixture_configured", "")
++chat_store.configure = function(id: string, patch: any)
++	configured:set(`{id}:{patch.model or "-"}:{patch.effort or "-"}`)
++end
+ store.catalog:set({
+ 	state = "ready",
+ 	harnesses = { { id = "claude-code", label = "Claude", mark = "claude" } },
+@@ -255,6 +259,19 @@ ui.command { id = "fixture.two_models", title = "Fixture: Claude has Opus and So
+ 	} :: any)
+ end }
+ 
++ui.command { id = "fixture.bot_models", title = "Fixture: Claude and Codex models, named as the host names them", menu = "Fixture", run = function()
++	store.catalog:set({
++		state = "ready",
++		complete = true,
++		harnesses = { { id = "claude-code", label = "Claude", mark = "claude" }, { id = "codex", label = "Codex", mark = "openai" } },
++		models = {
++			{ value = "claude-code/opus", label = "Opus", harness = "claude-code" },
++			{ value = "claude-code/sonnet", label = "Sonnet", harness = "claude-code" },
++			{ value = "codex/gpt", label = "GPT-5.5", harness = "codex" },
++		},
++	} :: any)
++end }
++
+ local HOUR = 3600
+ local DAY = 24 * HOUR
+ local NOW = os.time()
+diff --git a/apps/zgx/ui/tests/bot_model.test.luau b/apps/zgx/ui/tests/bot_model.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..b36b3737fb1720ad675c0805b7931d42f851816b
+--- /dev/null
++++ b/apps/zgx/ui/tests/bot_model.test.luau
+@@ -0,0 +1,98 @@
++local PANEL = "#bot-details"
++local DIALOG = 'role:dialog "Backup AIs"'
++local NOW = os.time()
++
++local function session(): any
++	return { id = "b2", state = "ready", device = "box", harness = "claude-code", model = "claude-code/opus", model_label = "Opus" }
++end
++
++local function open(): any
++	local app = mount("shell_fixture.luau")
++	app:resize(1400, 900)
++	app:frames(30)
++	app:command("fixture.bots")
++	app:command("fixture.bot_models")
++	app:set_state("fixture.chats", { b2 = { session = session() } })
++	app:frames(20)
++	app:click('#sidebar-tabs >> role:radio "Bots"')
++	app:frames(30)
++	app:click('#shell-sidebar >> role:button "Scout"')
++	app:frames(20)
++	app:click('#titlebar >> role:button "Panel"')
++	expect(app:wait(PANEL, { timeout_ms = 15000 })).to_be(true)
++	app:frames(30)
++	return app
++end
++
++local function pick(app: any, opener: string, tab: string, model: string)
++	app:click(opener)
++	app:frames(30)
++	if app:has(".folded") then
++		app:click(".folded")
++		app:frames(30)
++	end
++	app:click(`role:tab "{tab}"`)
++	app:frames(20)
++	app:click(`role:option "{model}"`)
++	app:frames(60)
++end
++
++local function on_box(windows: { any }): { [string]: any }
++	return { box = { ["claude-code"] = { { id = "a1", email = "wing@example.test", plan = "Max", active = true, can_switch = true, windows = windows } } } }
++end
++
++test("bot model: a model picked on the panel's Model row is saved on the bot's chat", function()
++	local app = open()
++	expect(app:tree(`{PANEL} >> role:button "Model"`)).to_contain("Opus")
++	pick(app, `{PANEL} >> role:button "Model"`, "Claude", "Sonnet")
++	expect(app:state("fixture_configured")).to_be("b2:claude-code/sonnet:-")
++	expect(app:tree(`{PANEL} >> role:button "Model"`)).to_contain("Sonnet")
++end)
++
++test("bot model: Backup AIs says None, and its dialog adds backups, moves them, removes one and saves them with the at-limit choice", function()
++	local app = open()
++	expect(app:tree(`{PANEL} >> role:button "Backup AIs"`)).to_contain("None")
++	app:click(`{PANEL} >> role:button "Backup AIs"`)
++	app:frames(30)
++	expect(app:has(DIALOG)).to_be(true)
++	expect(app:has("#bot-backups-empty")).to_be(true)
++
++	pick(app, "#bot-backups-add", "Codex", "GPT-5.5")
++	pick(app, "#bot-backups-add", "Claude", "Sonnet")
++	expect(app:has("#bot-backups-empty")).to_be(false)
++	expect(app:tree(`{DIALOG} >> role:button "Move GPT-5.5 up"`)).to_contain("disabled")
++	app:click(`{DIALOG} >> role:button "Move Sonnet up"`)
++	app:frames(20)
++	app:click(`{DIALOG} >> role:radio "Ask me"`)
++	app:frames(10)
++	app:click(`{DIALOG} >> role:button "Save"`)
++	app:frames(30)
++	expect(app:state("bots_calls")).to_be("edit:b2:backups=claude-code/sonnet|codex/gpt;atLimit=ask")
++	expect(app:tree(`{PANEL} >> role:button "Backup AIs"`)).to_contain("2 set up")
++
++	app:click(`{PANEL} >> role:button "Backup AIs"`)
++	app:frames(30)
++	app:click(`{DIALOG} >> role:button "Remove Sonnet"`)
++	app:frames(20)
++	app:click(`{DIALOG} >> role:button "Save"`)
++	app:frames(30)
++	expect(app:state("bots_calls")).to_contain("edit:b2:backups=codex/gpt;atLimit=ask")
++	expect(app:tree(`{PANEL} >> role:button "Backup AIs"`)).to_contain("1 set up")
++end)
++
++test("bot model: the usage meter shows the busiest window of the account in use, says At limit with its reset, and is hidden with nothing reported", function()
++	local app = open()
++	expect(app:has("#bot-usage")).to_be(false)
++
++	app:set_state("agents.on_device", on_box({ { label = "Session", used = 0.4 }, { label = "Week", used = 0.7, resets = NOW + 3600 } }))
++	app:frames(20)
++	expect(app:tree("#bot-usage")).to_contain("Week 70% used · resets")
++
++	app:set_state("agents.on_device", on_box({ { label = "Session", used = 1, resets = NOW + 3600 } }))
++	app:frames(20)
++	expect(app:tree("#bot-usage")).to_contain("At limit · resets")
++
++	app:set_state("agents.on_device", on_box({}))
++	app:frames(20)
++	expect(app:has("#bot-usage")).to_be(false)
++end)
+diff --git a/apps/zgx/ui/tests/bots_panel.test.luau b/apps/zgx/ui/tests/bots_panel.test.luau
+index c6462184804e9d8d58918cd22b5b1d6d5fb7540b..b846bfb1f9d9ee5c5085e223f9cd0c0cb5b48218 100644
+--- a/apps/zgx/ui/tests/bots_panel.test.luau
++++ b/apps/zgx/ui/tests/bots_panel.test.luau
+@@ -278,17 +278,6 @@ test("bot panel: routines list with their schedule and a switch that turns them
+ 	expect(app:state("scheduled_calls")).to_be("save:morning::false")
+ end)
+ 
+-test("bot panel: the Model row opens the composer's own model picker, and a pick there is the composer's choice", function()
+-	local app = open_scout()
+-	app:click(`{PANEL} >> role:button "Model"`)
+-	app:frames(30)
+-	app:click(".folded")
+-	app:frames(30)
+-	app:click('role:option "Opus"')
+-	app:frames(30)
+-	expect(app:state("chat_model")).to_be("opus")
+-end)
+-
+ test("bot panel: the Folder row opens the composer's Work in, whose None moves the bot back to its scratch folder", function()
+ 	local app = open_scout()
+ 	app:click(`{PANEL} >> role:button "Folder"`)
+@@ -337,20 +326,6 @@ test("bot panel: the notifications switch saves at once", function()
+ 	expect(app:tree(`{PANEL} >> role:switch "Notifications"`)).to_contain("unchecked")
+ end)
+ 
+-test("bot panel: the Model row opens the composer's model picker, and a model chosen there is the composer's choice for the bot's chat", function()
+-	local app = open_scout()
+-	app:command("fixture.two_models")
+-	app:frames(20)
+-	app:click(`{PANEL} >> role:button "Model"`)
+-	app:frames(30)
+-	app:click(".folded")
+-	app:frames(30)
+-	app:click('role:option "Sonnet"')
+-	app:frames(120)
+-	expect(app:state("chat_model")).to_be("sonnet")
+-	expect(app:tree(`{PANEL} >> role:button "Model"`)).to_contain("Sonnet")
+-end)
+-
+ test("bot panel: Delete bot asks once more, saying what goes, and deletes the bot", function()
+ 	local app = open_scout()
+ 	app:click(`{PANEL} >> role:button "Delete bot"`)
+diff --git a/crates/doc/src/registry.rs b/crates/doc/src/registry.rs
+index 839d4dff1ccefcadca9da2e2fe8c53f567a99754..4a656efb2d8a6c0b1d43bfb2d64134b2027de753 100644
+--- a/crates/doc/src/registry.rs
++++ b/crates/doc/src/registry.rs
+@@ -46,7 +46,7 @@ pub const KIND_SIDEBAR_PINS: &str = "sidebarPins";
+ /// A repository's name and icon, shared by its copies; see `repository_looks`.
+ pub const KIND_REPOSITORY_LOOKS: &str = "repositoryLooks";
+ mod bots;
+-pub use bots::{Bot, BotDefaults, BotEdit, BotSection, BotSetup, KIND_BOTS};
++pub use bots::{AtLimit, Bot, BotDefaults, BotEdit, BotModel, BotSection, BotSetup, KIND_BOTS};
+ mod bot_messages;
+ pub use bot_messages::{BotMessage, KIND_BOT_MESSAGES};
+ mod cloud_agents;
+diff --git a/crates/doc/src/registry/bots.rs b/crates/doc/src/registry/bots.rs
+index b9984601816a9505e2d8012105a1c57f423f9a45..1f6b2dd02edce0b1f8f6e2d44e86502bbb70e296 100644
+--- a/crates/doc/src/registry/bots.rs
++++ b/crates/doc/src/registry/bots.rs
+@@ -26,6 +26,8 @@ const LAST_PROMPT: &str = "lastPrompt";
+ const SETUP: &str = "setup";
+ const SETUP_ANSWER: &str = "setupAnswer";
+ const MEMORY_ASK: &str = "memoryAsk";
++const BACKUPS: &str = "backups";
++const AT_LIMIT: &str = "atLimit";
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(rename_all = "camelCase")]
+@@ -33,6 +35,23 @@ pub enum BotSetup {
+     Ask,
+     Done,
+ }
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct BotModel {
++    pub harness: String,
++    pub model: String,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub reasoning: Option<String>,
++    pub label: String,
++}
++
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub enum AtLimit {
++    #[default]
++    Wait,
++    Ask,
++}
+ const NEW_BOTS: &str = "newBots";
+ const DEFAULT_FIELDS: [&str; 5] = ["harness", "model", "reasoning", "deviceId", "spaceId"];
+ 
+@@ -62,6 +81,10 @@ pub struct Bot {
+     pub hidden: bool,
+     #[serde(default)]
+     pub unread: bool,
++    #[serde(default)]
++    pub backups: Vec<BotModel>,
++    #[serde(default)]
++    pub at_limit: AtLimit,
+ }
+ 
+ #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+@@ -85,6 +108,8 @@ pub struct BotEdit<'a> {
+     pub hidden: Option<bool>,
+     pub unread: Option<bool>,
+     pub last_prompt: Option<&'a str>,
++    pub backups: Option<&'a [BotModel]>,
++    pub at_limit: Option<AtLimit>,
+ }
+ 
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+@@ -131,6 +156,8 @@ impl RegistryDoc {
+             memory_ask: row.fields.get(MEMORY_ASK).and_then(Value::as_bool).unwrap_or(false),
+             hidden: flag(row, HIDDEN),
+             unread: flag(row, UNREAD),
++            backups: row.fields.get(BACKUPS).cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default(),
++            at_limit: row.fields.get(AT_LIMIT).cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default(),
+         }
+     }
+ 
+@@ -195,6 +222,8 @@ impl RegistryDoc {
+             (NOTIFICATIONS, json!(bot.notifications)),
+             (CREATED_AT, json!(bot.created_at)),
+             (MEMORY_FOLDER, json!(bot.memory_folder)),
++            (BACKUPS, json!(bot.backups)),
++            (AT_LIMIT, json!(bot.at_limit)),
+         ]);
+         if let Some(setup) = bot.setup {
+             set.insert(SETUP.to_owned(), json!(setup));
+@@ -274,6 +303,8 @@ impl RegistryDoc {
+             (HIDDEN, edit.hidden.map(|v| json!(v))),
+             (UNREAD, edit.unread.map(|v| json!(v))),
+             (LAST_PROMPT, edit.last_prompt.map(|v| json!(v))),
++            (BACKUPS, edit.backups.map(|v| json!(v))),
++            (AT_LIMIT, edit.at_limit.map(|v| json!(v))),
+         ]
+         .into_iter()
+         .filter_map(|(field, value)| Some((field.to_owned(), value?)))
+@@ -357,6 +388,8 @@ mod tests {
+             memory_ask: false,
+             hidden: false,
+             unread: false,
++            backups: Vec::new(),
++            at_limit: AtLimit::Wait,
+         }
+     }
+ 
+diff --git a/crates/engine/src/bot_models.rs b/crates/engine/src/bot_models.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d1adb15975c2e1c23416ccec279f31076eebd1f2
+--- /dev/null
++++ b/crates/engine/src/bot_models.rs
+@@ -0,0 +1,78 @@
++use std::sync::Arc;
++
++use zeron_doc::{AtLimit, Bot};
++use zeron_proto::{AgentAccountsSnapshot, ChatConfig, HarnessId, ReasoningLevel};
++
++pub(crate) type LimitResets = Arc<dyn Fn(HarnessId) -> Option<i64> + Send + Sync>;
++
++pub(crate) const WAIT_WITHOUT_RESET_MS: i64 = 60 * 60 * 1000;
++
++pub(crate) fn limit_reset(snapshot: Option<&AgentAccountsSnapshot>, harness: HarnessId, now: i64) -> Option<i64> {
++    snapshot
++        .iter()
++        .flat_map(|s| &s.accounts)
++        .filter(|a| a.harness == harness && a.active)
++        .flat_map(|a| &a.usage_windows)
++        .filter(|w| w.used_fraction >= 1.0)
++        .filter_map(|w| w.resets_at.map(|at| at.timestamp_millis()))
++        .filter(|at| *at > now)
++        .max()
++}
++
++#[derive(Clone)]
++pub(crate) struct Pick {
++    pub harness: HarnessId,
++    pub model: Option<String>,
++    pub reasoning: Option<ReasoningLevel>,
++    pub label: String,
++}
++
++pub(crate) enum AfterLimit {
++    Switch(Pick),
++    Wait(Pick),
++    Ask,
++}
++
++pub(crate) fn after_limit(bot: &Bot, main: &ChatConfig, ran: HarnessId, ran_model: Option<&str>) -> AfterLimit {
++    let backups: Vec<Pick> = bot
++        .backups
++        .iter()
++        .filter_map(|backup| {
++            Some(Pick {
++                harness: HarnessId::from_slug(&backup.harness)?,
++                model: Some(backup.model.clone()),
++                reasoning: backup.reasoning.as_ref().and_then(|r| serde_json::from_value(serde_json::json!(r)).ok()),
++                label: backup.label.clone(),
++            })
++        })
++        .collect();
++    let on = |pick: &Pick| pick.harness == ran && pick.model.as_deref() == ran_model;
++    let next = match backups.iter().position(on) {
++        Some(at) => backups.get(at + 1),
++        None => backups.first(),
++    };
++    if let Some(next) = next {
++        return AfterLimit::Switch(next.clone());
++    }
++    match bot.at_limit {
++        AtLimit::Ask => AfterLimit::Ask,
++        AtLimit::Wait => AfterLimit::Wait(Pick {
++            harness: main.harness,
++            model: main.model.clone(),
++            reasoning: main.reasoning,
++            label: String::new(),
++        }),
++    }
++}
++
++pub(crate) fn switched(to: &str, from: &str) -> String {
++    format!("Switched to {to}, {from} is at its limit")
++}
++
++pub(crate) fn waiting(bot: &str, main: &str) -> String {
++    format!("Every AI {bot} can use is at its limit. {bot} carries on when {main} resets")
++}
++
++pub(crate) fn asking(bot: &str) -> String {
++    format!("Every AI {bot} can use is at its limit. Send a message to try again")
++}
+diff --git a/crates/engine/src/bots.rs b/crates/engine/src/bots.rs
+index e02d94797e1b4d0267dc606805d3becf20740563..ee5c4dd5a897ed179c2cb966127701113caa3e58 100644
+--- a/crates/engine/src/bots.rs
++++ b/crates/engine/src/bots.rs
+@@ -1,6 +1,6 @@
+ use serde::Deserialize;
+ use serde_json::{Value, json};
+-use zeron_doc::{Bot, BotDefaults, BotEdit, BotSetup};
++use zeron_doc::{AtLimit, Bot, BotDefaults, BotEdit, BotModel, BotSetup};
+ use zeron_proto::{AccessMode, ChatConfig, SandboxLevel};
+ use zeron_proto::scheduled::NOTHING_TO_REPORT;
+ use zeron_rpc::methods;
+@@ -63,6 +63,8 @@ struct Edit {
+     notifications: Option<bool>,
+     hidden: Option<bool>,
+     unread: Option<bool>,
++    backups: Option<Vec<BotModel>>,
++    at_limit: Option<AtLimit>,
+     device_id: Option<String>,
+     #[serde(default, deserialize_with = "present")]
+     space_id: Option<Option<String>>,
+@@ -254,6 +256,8 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+                 hidden: edit.hidden,
+                 unread: edit.unread,
+                 last_prompt: None,
++                backups: edit.backups.as_deref(),
++                at_limit: edit.at_limit,
+             };
+             if let Some(device) = &edit.device_id {
+                 move_to(workspace, &edit.chat_id, device)?;
+@@ -302,6 +306,8 @@ pub(crate) fn create(workspace: &WorkspaceHost, new: NewBot) -> Result<Bot, Stri
+         primary: false,
+         hidden: false,
+         unread: false,
++        backups: Vec::new(),
++        at_limit: Default::default(),
+         memory_folder: crate::bot_memory::folder_for(name, &taken),
+         last_prompt: String::new(),
+         setup: new.role.trim().is_empty().then_some(BotSetup::Ask),
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index 20a9080880c4a42e438eb0c0cb127b292fe13b6b..cb29e70d234d23062a243607baf2b8cd06ef7d84 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -39,6 +39,7 @@ pub mod auth;
+ mod change_request_store;
+ mod bot_guard;
+ mod bot_memory;
++mod bot_models;
+ mod bot_library;
+ mod bot_memory_tab;
+ mod bot_messages;
+@@ -595,6 +596,10 @@ impl EngineCore {
+         };
+         cards.clone().spawn();
+         sessions.set_cards(cards.clone());
++        let snapshots = agent_accounts.watch_snapshots();
++        sessions.set_limit_resets(Arc::new(move |harness| {
++            bot_models::limit_reset(snapshots.borrow().as_ref(), harness, now_ms())
++        }));
+         let chat_search = chat_search::ChatSearch::new(profile.store_root());
+         chat_search.start(device_id.clone(), workspace.watch_chats(), sessions.watch_sessions());
+         doc_host.set_chat_search(chat_search.clone());
+diff --git a/crates/engine/src/scheduled.rs b/crates/engine/src/scheduled.rs
+index cbcbc697af7c4c4beb278c3b6e37c11ae471e52f..549eee2a65f748d37fef09b67229e7c1c542aee8 100644
+--- a/crates/engine/src/scheduled.rs
++++ b/crates/engine/src/scheduled.rs
+@@ -1031,16 +1031,7 @@ impl Scheduler {
+     fn blocked_until(&self, task: &ScheduledTask, now: i64) -> i64 {
+         let harness = self.harness_of(task);
+         let snapshot = self.accounts.watch_snapshots().borrow().clone();
+-        snapshot
+-            .iter()
+-            .flat_map(|s| &s.accounts)
+-            .filter(|a| a.harness == harness && a.active)
+-            .flat_map(|a| &a.usage_windows)
+-            .filter(|w| w.used_fraction >= 1.0)
+-            .filter_map(|w| w.resets_at.map(|at| at.timestamp_millis()))
+-            .filter(|at| *at > now)
+-            .max()
+-            .unwrap_or(now + BLOCKED_FOR_MS)
++        crate::bot_models::limit_reset(snapshot.as_ref(), harness, now).unwrap_or(now + BLOCKED_FOR_MS)
+     }
+ 
+     /// Save a new task or an edit, checked. An edit changes what it is,
+diff --git a/crates/engine/src/sessions.rs b/crates/engine/src/sessions.rs
+index 92738ef85ee6a3f3425af6e1db6d92a57a8d905e..b1a2669c58bb6e75dbd466c1755a3f771f8d0053 100644
+--- a/crates/engine/src/sessions.rs
++++ b/crates/engine/src/sessions.rs
+@@ -370,6 +370,7 @@ struct Inner {
+     scratch_root: OnceLock<std::path::PathBuf>,
+     bot_memory_root: OnceLock<std::path::PathBuf>,
+     cards: OnceLock<crate::cards::Cards>,
++    limit_resets: OnceLock<crate::bot_models::LimitResets>,
+     wakes: Mutex<std::collections::HashSet<String>>,
+     /// Fired with `(chat_id, cwd)` when a user prompt starts a turn (fresh
+     /// dispatch or accepted steer) — the diff sync snapshots the checkout tree
+@@ -630,6 +631,7 @@ impl SessionsEngine {
+                 scratch_root: OnceLock::new(),
+                 bot_memory_root: OnceLock::new(),
+                 cards: OnceLock::new(),
++                limit_resets: OnceLock::new(),
+                 wakes: Mutex::default(),
+                 turn_listener: OnceLock::new(),
+                 plugins: OnceLock::new(),
+@@ -877,6 +879,79 @@ impl SessionsEngine {
+         let _ = self.inner.cards.set(cards);
+     }
+ 
++    pub(crate) fn set_limit_resets(&self, resets: crate::bot_models::LimitResets) {
++        let _ = self.inner.limit_resets.set(resets);
++    }
++
++    async fn carry_on_after_limit(&self, chat_id: &str, ran: HarnessId) {
++        use crate::bot_models::{AfterLimit, Pick};
++        let Some(workspace) = self.inner.workspace() else { return };
++        let (Some(bot), Some(main)) = (workspace.bot(chat_id), workspace.chat_config(chat_id)) else { return };
++        let (Some(mut request), Ok(handle)) = (self.last_request(chat_id), self.doc_handle(chat_id)) else { return };
++        let Some(asked) = handle.doc().read_entries().unwrap_or_default().into_iter().rfind(|e| e.role == MessageRole::User)
++        else {
++            return;
++        };
++        let prompt = folded_text(&asked.parts);
++        if prompt != request.prompt {
++            request.prompt = prompt;
++            request.attachments = Vec::new();
++        }
++        request.resume = None;
++        let stops = self.inner.user_stop_count(chat_id);
++        let name_of = |id: HarnessId| {
++            self.inner.registry.descriptors().into_iter().find(|d| d.id == id).map_or_else(|| id.as_str().to_owned(), |d| d.name)
++        };
++        let on = |mut request: RunRequest, pick: Pick| {
++            request.harness = Some(pick.harness);
++            request.model = pick.model;
++            request.reasoning = pick.reasoning;
++            request
++        };
++        match crate::bot_models::after_limit(&bot, &main, ran, request.model.as_deref()) {
++            AfterLimit::Switch(next) => {
++                self.note_line(&handle, crate::bot_models::switched(&next.label, &name_of(ran)));
++                let harness = next.harness;
++                if let Err(err) = self.dispatch_with(chat_id, harness, on(request, next), Some(asked.id), false, 0, Some(stops)).await {
++                    tracing::warn!(chat = %chat_id, error = %err, "the bot's backup AI didn't start");
++                }
++            }
++            AfterLimit::Ask => self.note_line(&handle, crate::bot_models::asking(&bot.name)),
++            AfterLimit::Wait(main) => {
++                self.note_line(&handle, crate::bot_models::waiting(&bot.name, &name_of(main.harness)));
++                let now = now_ms();
++                let reset = self.inner.limit_resets.get().and_then(|resets| resets(main.harness)).filter(|at| *at > now);
++                let wait = reset.unwrap_or(now + crate::bot_models::WAIT_WITHOUT_RESET_MS) - now;
++                tokio::time::sleep(std::time::Duration::from_millis(wait as u64)).await;
++                let latest = handle.doc().read_entries().unwrap_or_default().into_iter().rfind(|e| e.role == MessageRole::User);
++                if latest.is_none_or(|latest| latest.id != asked.id) || self.turn_in_flight(chat_id) {
++                    return;
++                }
++                let harness = main.harness;
++                if let Err(err) = self.dispatch_with(chat_id, harness, on(request, main), Some(asked.id), false, 0, Some(stops)).await {
++                    tracing::warn!(chat = %chat_id, error = %err, "the bot didn't carry on after its limit reset");
++                }
++            }
++        }
++    }
++
++    fn note_line(&self, handle: &ChatDocHandle, text: String) {
++        let id = format!("{}{}", zeron_proto::run_errors::NOTE_ID_PREFIX, new_id());
++        let entry = SessionMessageEntry {
++            id: id.clone(),
++            role: MessageRole::System,
++            parts: vec![MessagePart::Text { id, text }],
++            created_at: now_ms(),
++            device_id: self.inner.device_id.clone(),
++            status: Some(MessageStatus::Complete),
++            continuation_of: None,
++            duration_ms: None,
++        };
++        if let Err(err) = handle.doc().push_message(&entry) {
++            tracing::warn!(error = %err, "the bot's line wasn't written");
++        }
++    }
++
+     pub(crate) fn note_wake(&self, message_id: &str) {
+         lock(&self.inner.wakes).insert(message_id.to_owned());
+     }
+@@ -6748,6 +6823,7 @@ async fn drive_run(
+ 
+     let mut final_completed_turn = None;
+     let mut final_outcome = None;
++    let mut limit_hit = false;
+     // The turn's first request leaves now ([`idle_compact::CacheClock`]).
+     if !resume_state.idle {
+         inner.cache_request_started(&chat_id);
+@@ -8009,6 +8085,15 @@ async fn drive_run(
+             final_completed_turn = completed_turn;
+             // Retiring an already parked process is not a new turn outcome.
+             final_outcome = turn_was_active.then_some(*status);
++            limit_hit = *status == DoneStatus::Errored
++                && turn_was_active
++                && !interrupted
++                && matches!(
++                    &event,
++                    AgentEvent::Done { error: Some(error), .. }
++                        if zeron_proto::run_errors::provider_problem(error)
++                            == Some(zeron_proto::run_errors::ProviderProblem::LimitReached)
++                );
+             break match status {
+                 DoneStatus::Errored => SessionStatus::Errored,
+                 _ => SessionStatus::Idle,
+@@ -8083,6 +8168,11 @@ async fn drive_run(
+     } else {
+         orphans
+     };
++    if limit_hit && orphans.is_empty() {
++        let engine = SessionsEngine { inner: inner.clone() };
++        let chat = chat_id.clone();
++        tokio::spawn(async move { engine.carry_on_after_limit(&chat, harness_id).await });
++    }
+     if !orphans.is_empty() {
+         // The dying run accepted these into its mailbox but never confirmed a
+         // Steered boundary (idle-reaper race, a mid-turn error discarding
+diff --git a/crates/engine/tests/bot_model.rs b/crates/engine/tests/bot_model.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6cb57355289ed3ffeb068f8461a1b0c9f425e5b8
+--- /dev/null
++++ b/crates/engine/tests/bot_model.rs
+@@ -0,0 +1,172 @@
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use async_trait::async_trait;
++use futures::StreamExt;
++use futures::stream::BoxStream;
++use serde_json::{Value, json};
++
++use zeron_doc::{MessagePart, MessageRole};
++use zeron_engine::{EngineCore, HarnessRegistry};
++use zeron_harness::{Harness, HarnessError, RunControls};
++use zeron_proto::{AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SteeringMode};
++use zeron_rpc::methods;
++
++const LIMIT: &str = "Claude usage limit reached — try again after the limit resets.";
++
++#[derive(Default)]
++struct Ledger {
++    turns: Mutex<Vec<(String, Option<String>)>>,
++    limited: Mutex<Vec<String>>,
++}
++
++struct Scripted(Arc<Ledger>);
++
++#[async_trait]
++impl Harness for Scripted {
++    fn id(&self) -> HarnessId {
++        HarnessId::Mock
++    }
++    fn display_name(&self) -> &str {
++        "Scripted"
++    }
++    fn supports_steering(&self) -> bool {
++        false
++    }
++    fn steering_mode(&self) -> SteeringMode {
++        SteeringMode::StepBoundary
++    }
++    fn reasoning_levels(&self) -> &[ReasoningLevel] {
++        &[]
++    }
++    fn deterministic_turn_end(&self) -> bool {
++        true
++    }
++    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
++        Ok(vec![])
++    }
++    async fn run(
++        &self,
++        request: RunRequest,
++        _controls: RunControls,
++    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
++        self.0.turns.lock().unwrap().push((request.prompt.clone(), request.model.clone()));
++        let at_limit = request.model.as_ref().is_some_and(|m| self.0.limited.lock().unwrap().contains(m));
++        let (status, error) = if at_limit { (DoneStatus::Errored, Some(LIMIT.to_owned())) } else { (DoneStatus::Completed, None) };
++        let events = vec![
++            Ok(AgentEvent::SessionStarted {
++                harness: HarnessId::Mock,
++                model: request.model.clone().unwrap_or_default(),
++                tools: vec![],
++                cwd: request.cwd.clone(),
++                session_id: "provider-session".into(),
++                assistant_message_id: "a0".into(),
++            }),
++            Ok(AgentEvent::Done { status, result: None, error, session_id: Some("provider-session".into()) }),
++        ];
++        Ok(futures::stream::iter(events).boxed())
++    }
++}
++
++struct Rig {
++    core: EngineCore,
++    ledger: Arc<Ledger>,
++}
++
++impl Rig {
++    fn new(dir: &std::path::Path, limited: &[&str]) -> Self {
++        let ledger = Arc::new(Ledger::default());
++        *ledger.limited.lock().unwrap() = limited.iter().map(|m| (*m).to_owned()).collect();
++        let registry = HarnessRegistry::new();
++        registry.register(Arc::new(Scripted(ledger.clone())));
++        let core = EngineCore::assemble(dir, Arc::new(registry), HarnessId::Mock, None).unwrap();
++        core.sessions.set_no_ipc_port();
++        Self { core, ledger }
++    }
++
++    async fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
++        zeron_rpc::memory_client(self.core.rpc_service()).call(method, params).await.map_err(|e| e.to_string())
++    }
++
++    async fn bot(&self, settings: Value) -> String {
++        let reply = self.rpc(methods::CREATE_BOT, json!({ "name": "Atlas", "role": "" })).await.unwrap();
++        let chat = reply["bot"]["chatId"].as_str().unwrap().to_owned();
++        let config = json!({ "harness": "mock", "model": "main", "reasoning": null, "sandbox": "workspace-write", "access": "full-access" });
++        self.rpc(methods::MUTATE, json!({ "op": "setChatConfig", "chatId": chat, "config": config })).await.unwrap();
++        let mut edit = settings;
++        edit["chatId"] = json!(chat);
++        self.rpc(methods::EDIT_BOT, edit).await.unwrap();
++        chat
++    }
++
++    fn models_asked(&self, prompt: &str) -> Vec<Option<String>> {
++        self.ledger.turns.lock().unwrap().iter().filter(|(p, _)| p.contains(prompt)).map(|(_, m)| m.clone()).collect()
++    }
++
++    fn lines(&self, chat: &str) -> Vec<String> {
++        let entries = self.core.doc_host.open(chat).unwrap().doc().read_entries().unwrap();
++        entries
++            .into_iter()
++            .filter(|e| e.role == MessageRole::System)
++            .flat_map(|e| e.parts)
++            .filter_map(|p| match p {
++                MessagePart::Text { text, .. } => Some(text),
++                _ => None,
++            })
++            .collect()
++    }
++
++    async fn until(&self, what: &str, done: impl Fn(&Self) -> bool) {
++        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
++        while !done(self) {
++            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {what}");
++            tokio::time::sleep(Duration::from_millis(20)).await;
++        }
++    }
++}
++
++fn backup(model: &str, label: &str) -> Value {
++    json!({ "harness": "mock", "model": model, "label": label })
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn a_turn_at_the_main_models_limit_goes_on_with_each_backup_in_order_and_says_so() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path(), &["main", "first"]);
++    let chat = rig.bot(json!({ "backups": [backup("first", "First"), backup("second", "Second")] })).await;
++    let saved = rig.rpc(methods::LIST_BOTS, json!({})).await.unwrap()["bots"][0].clone();
++    assert_eq!(saved["backups"][1]["label"], "Second");
++    assert_eq!(saved["atLimit"], "wait");
++
++    rig.core.doc_host.queue_message(&chat, "what's late?", Vec::new()).unwrap();
++    rig.until("the second backup's turn", |r| r.models_asked("what's late?").len() == 3).await;
++    assert_eq!(
++        rig.models_asked("what's late?"),
++        [Some("main".into()), Some("first".into()), Some("second".into())]
++    );
++    rig.until("both lines", |r| r.lines(&chat).len() == 2).await;
++    assert_eq!(
++        rig.lines(&chat),
++        ["Switched to First, Scripted is at its limit", "Switched to Second, Scripted is at its limit"]
++    );
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn with_every_ai_at_its_limit_the_bot_asks_or_waits_as_set_and_runs_nothing_more() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path(), &["main", "first"]);
++    let asks = rig.bot(json!({ "backups": [backup("first", "First")], "atLimit": "ask" })).await;
++    rig.core.doc_host.queue_message(&asks, "status?", Vec::new()).unwrap();
++    rig.until("the ask line", |r| r.lines(&asks).len() == 2).await;
++    assert_eq!(rig.lines(&asks)[1], "Every AI Atlas can use is at its limit. Send a message to try again");
++
++    let waits = rig.bot(json!({ "atLimit": "wait" })).await;
++    rig.core.doc_host.queue_message(&waits, "any news?", Vec::new()).unwrap();
++    rig.until("the wait line", |r| !r.lines(&waits).is_empty()).await;
++    assert_eq!(rig.lines(&waits), ["Every AI Atlas can use is at its limit. Atlas carries on when Scripted resets"]);
++
++    assert_eq!(rig.models_asked("status?"), [Some("main".into()), Some("first".into())]);
++    assert_eq!(rig.models_asked("any news?"), [Some("main".into())]);
++    rig.core.sessions.shutdown().await;
++}
+diff --git a/crates/proto/src/run_errors.rs b/crates/proto/src/run_errors.rs
+index 9be8f723805b3a24f681fad7ccf91f8418972f12..bb1922c42cc1020bc00b1a652ae661c6c67e2073 100644
+--- a/crates/proto/src/run_errors.rs
++++ b/crates/proto/src/run_errors.rs
+@@ -3,6 +3,10 @@
+ //! and the phone read the same error text the harnesses and engine write, and
+ //! offer the same fix (signing in to that provider) for the first two.
+ 
++/// The id prefix of a line the engine writes into a chat about its turn
++/// ("Switched to …"): a system entry the transcript shows as a quiet line.
++pub const NOTE_ID_PREFIX: &str = "note:";
++
+ /// A provider-side reason a turn couldn't run that signing in can fix.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum ProviderProblem {
+-- 
+2.50.1
+
