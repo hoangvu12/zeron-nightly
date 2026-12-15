@@ -1,0 +1,548 @@
+From 4aee9cbb6779f95419f94263b573864ae7aeba2a Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Tue, 15 Dec 2026 08:00:47 +0000
+Subject: [PATCH] Bots: a Stop in a bot's chat stops what its turn started; a
+ typed message answers the newest open card; a thumb on the bot's latest
+ message answers it (0145)
+
+---
+ crates/engine/src/cards.rs               |  78 ++++-
+ crates/engine/src/doc_host.rs            |   4 +-
+ crates/engine/src/reactions.rs           |  10 +-
+ crates/engine/tests/bot_chat_controls.rs | 360 +++++++++++++++++++++++
+ 4 files changed, 435 insertions(+), 17 deletions(-)
+ create mode 100644 crates/engine/tests/bot_chat_controls.rs
+
+diff --git a/crates/engine/src/cards.rs b/crates/engine/src/cards.rs
+index 1da008b0a0ab3159cbd1173860ca1af44f3672aa..56ba5134ae453ee14071ab6e8dbfba215d33d215 100644
+--- a/crates/engine/src/cards.rs
++++ b/crates/engine/src/cards.rs
+@@ -214,6 +214,26 @@ impl Ask {
+             _ => None,
+         }
+     }
++
++    fn waits_for_an_answer(&self) -> bool {
++        matches!(self, Ask::Question { .. } | Ask::Approval { .. })
++    }
++}
++
++fn option_saying(options: &[String], yes: bool) -> Option<&String> {
++    let words: &[&str] = if yes { &["yes", "y", "ok", "sure"] } else { &["no", "n", "nope"] };
++    options.iter().find(|o| {
++        let first = o.trim().split(|c: char| !c.is_alphanumeric()).next().unwrap_or_default();
++        words.iter().any(|w| first.eq_ignore_ascii_case(w))
++    })
++}
++
++fn yes_or_no(words: &str) -> Option<bool> {
++    match words.trim_end_matches(|c: char| c.is_ascii_punctuation()).to_lowercase().as_str() {
++        "yes" | "ok" | "okay" | "approve" => Some(true),
++        "no" | "deny" => Some(false),
++        _ => None,
++    }
+ }
+ 
+ pub fn team_summary(steps: &[crate::team::Step], sections: &[crate::team::Section]) -> String {
+@@ -610,11 +630,7 @@ impl Cards {
+             match &card.ask {
+                 Ask::Approval { .. } => (if yes { Outcome::AllowOnce } else { Outcome::Deny }, None),
+                 Ask::Question { options, .. } => {
+-                    let words: &[&str] = if yes { &["yes", "y", "ok", "sure"] } else { &["no", "n", "nope"] };
+-                    let picked = options.iter().find(|o| {
+-                        let first = o.trim().split(|c: char| !c.is_alphanumeric()).next().unwrap_or_default();
+-                        words.iter().any(|w| first.eq_ignore_ascii_case(w))
+-                    });
++                    let picked = option_saying(options, yes);
+                     let answer = picked.cloned().unwrap_or_else(|| if yes { "Yes" } else { "No" }.to_owned());
+                     (Outcome::Answer, Some(answer))
+                 }
+@@ -625,6 +641,27 @@ impl Cards {
+         self.resolve(resolve).map(|_| true)
+     }
+ 
++    /// A 👍 or 👎 on the bot's latest message answers the chat's newest open
++    /// card when it's an approval or a yes/no question. False otherwise.
++    pub fn answer_newest_by_reaction(&self, chat_id: &str, yes: bool) -> Result<bool, String> {
++        let newest = lock(&self.inner.saved)
++            .cards
++            .iter()
++            .rev()
++            .find(|c| c.chat_id == chat_id && c.state == CardState::Open && c.ask.waits_for_an_answer())
++            .filter(|c| match &c.ask {
++                Ask::Question { options, .. } => {
++                    option_saying(options, true).is_some() && option_saying(options, false).is_some()
++                }
++                _ => true,
++            })
++            .map(|c| c.id.clone());
++        match newest {
++            Some(id) => self.answer_by_reaction(&id, yes),
++            None => Ok(false),
++        }
++    }
++
+     pub fn spawn(self) {
+         let host = self.inner.doc_host.clone();
+         host.spawn_worker(self.run());
+@@ -677,9 +714,10 @@ impl Cards {
+ 
+     /// Called as `chat_id` starts a turn. Background work (a routine's run, a
+     /// message from another bot or chat) makes the approvals it raises expire;
+-    /// a person's message closes the open ones, lifts their denials, and
+-    /// returns what to tell the bot. A wake Zeron wrote keeps what the turn
+-    /// before it was.
++    /// a person's message answers the newest open question with its words,
++    /// or the newest open approval when it says yes or no, skips the other
++    /// open approvals, lifts their denials, and returns what to tell the bot.
++    /// A wake Zeron wrote keeps what the turn before it was.
+     pub fn turn_started(&self, chat_id: &str, prompt: &str, wake: bool) -> Option<String> {
+         let from_elsewhere = zeron_proto::scheduled::run_notice(prompt).is_some()
+             || zeron_proto::agent_messages::agent_message_sender(prompt).is_some();
+@@ -692,7 +730,8 @@ impl Cards {
+         }
+         lock(&self.inner.background).remove(chat_id);
+         lock(&self.inner.made_a_bot).remove(chat_id);
+-        let open = |c: &Card| c.chat_id == chat_id && c.state == CardState::Open && matches!(c.ask, Ask::Approval { .. });
++        let words = zeron_proto::reply::split_reply(prompt).map_or(prompt, |(_, words)| words).trim();
++        let open = |c: &Card| c.chat_id == chat_id && c.state == CardState::Open && c.ask.waits_for_an_answer();
+         let touched = {
+             let saved = lock(&self.inner.saved);
+             saved.denied.iter().any(|r| r.chat_id == chat_id) || saved.cards.iter().any(open)
+@@ -702,14 +741,27 @@ impl Cards {
+         }
+         let told: Vec<String> = self.change(|saved| {
+             saved.denied.retain(|r| r.chat_id != chat_id);
++            let newest = saved.cards.iter().rposition(open);
+             saved
+                 .cards
+                 .iter_mut()
+-                .filter(|c| open(c))
+-                .map(|card| {
+-                    card.state = CardState::Skipped;
++                .enumerate()
++                .filter(|(_, c)| open(c))
++                .filter_map(|(at, card)| {
++                    let taken = newest == Some(at);
++                    card.state = match &card.ask {
++                        Ask::Question { .. } if taken && !words.is_empty() => {
++                            CardState::Answered { answer: words.to_owned() }
++                        }
++                        Ask::Question { .. } => return None,
++                        _ => match yes_or_no(words).filter(|_| taken) {
++                            Some(true) => CardState::Allowed { always: false },
++                            Some(false) => CardState::Denied,
++                            None => CardState::Skipped,
++                        },
++                    };
+                     card.delivered = true;
+-                    card.wake_text()
++                    Some(card.wake_text())
+                 })
+                 .collect()
+         });
+diff --git a/crates/engine/src/doc_host.rs b/crates/engine/src/doc_host.rs
+index 9ff5db7f6ae73b060a4a59ca9c399bb1858df1ac..f60820716cbed45670e013d0352f1230542f64b1 100644
+--- a/crates/engine/src/doc_host.rs
++++ b/crates/engine/src/doc_host.rs
+@@ -7405,7 +7405,9 @@ impl DocHost {
+                         .collect();
+                     sessions.cancel_sent_messages(&handle.chat_id, earlier);
+                 }
+-                let scope = if lock(&self.inner.chats_to_stop_whole).remove(&handle.chat_id) {
++                let asked_whole = lock(&self.inner.chats_to_stop_whole).remove(&handle.chat_id);
++                let a_bots = self.workspace().is_some_and(|ws| ws.bot(&handle.chat_id).is_some());
++                let scope = if asked_whole || a_bots {
+                     StopScope::Whole
+                 } else {
+                     StopScope::TurnIfRunning
+diff --git a/crates/engine/src/reactions.rs b/crates/engine/src/reactions.rs
+index 19a03c670c6b7e54454ec96aac650d1ec0a60bcf..6d4de49ef59547332a048141d784a3c92d2054f1 100644
+--- a/crates/engine/src/reactions.rs
++++ b/crates/engine/src/reactions.rs
+@@ -100,9 +100,13 @@ pub async fn call(
+         return Ok(json!({ "outcome": "noted" }));
+     };
+     let tell = |told: bool| doc.set_reaction_told(&entry.id, &emoji, told).map_err(|e| e.to_string());
+-    if let (Some(cards), Some(card)) = (cards, react.card_id.as_deref())
+-        && cards.answer_by_reaction(card, yes)?
+-    {
++    let latest = entries.iter().rev().find(|e| e.role == MessageRole::Assistant).is_some_and(|e| e.id == entry.id);
++    let answered = match (cards, react.card_id.as_deref()) {
++        (Some(cards), Some(card)) => cards.answer_by_reaction(card, yes)?,
++        (Some(cards), None) if latest => cards.answer_newest_by_reaction(&react.chat_id, yes)?,
++        _ => false,
++    };
++    if answered {
+         tell(true)?;
+         return Ok(json!({ "outcome": "answered" }));
+     }
+diff --git a/crates/engine/tests/bot_chat_controls.rs b/crates/engine/tests/bot_chat_controls.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b0a20a39033299259080f07116ff2cc21a89a997
+--- /dev/null
++++ b/crates/engine/tests/bot_chat_controls.rs
+@@ -0,0 +1,360 @@
++use std::collections::HashMap;
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use async_trait::async_trait;
++use futures::StreamExt;
++use futures::stream::BoxStream;
++use serde_json::{Value, json};
++use tokio::sync::{mpsc, watch};
++
++use zeron_doc::{MessageRole, SessionCommandPayload};
++use zeron_engine::{EngineCore, HarnessRegistry};
++use zeron_harness::{Harness, HarnessError, RunControls};
++use zeron_mcp::{Origin, Tools, Zeron};
++use zeron_proto::{
++    AccessMode, AgentEvent, ChatConfig, ChildKind, DelegatedStatus, DelegatedTaskView, DoneStatus, HarnessId, Model,
++    ReasoningLevel, RunRequest, SandboxLevel, SessionStatus, SteeringMode,
++};
++use zeron_rpc::methods;
++
++#[derive(Default)]
++struct Stage {
++    gates: Mutex<HashMap<String, watch::Sender<bool>>>,
++    prompts: Mutex<Vec<String>>,
++    says: Mutex<String>,
++}
++
++impl Stage {
++    fn gate(&self, name: &str) -> watch::Receiver<bool> {
++        self.gates.lock().unwrap().entry(name.to_owned()).or_insert_with(|| watch::channel(false).0).subscribe()
++    }
++
++    fn open(&self, name: &str) {
++        drop(self.gate(name));
++        self.gates.lock().unwrap()[name].send_replace(true);
++    }
++}
++
++fn done(status: DoneStatus) -> AgentEvent {
++    AgentEvent::Done { status, result: None, error: None, session_id: Some("provider-session".into()) }
++}
++
++struct Scripted {
++    id: HarnessId,
++    stage: Arc<Stage>,
++}
++
++#[async_trait]
++impl Harness for Scripted {
++    fn id(&self) -> HarnessId {
++        self.id
++    }
++    fn display_name(&self) -> &str {
++        "Scripted"
++    }
++    fn supports_steering(&self) -> bool {
++        false
++    }
++    fn steering_mode(&self) -> SteeringMode {
++        SteeringMode::TurnBoundary
++    }
++    fn reasoning_levels(&self) -> &[ReasoningLevel] {
++        &[]
++    }
++    fn deterministic_turn_end(&self) -> bool {
++        true
++    }
++    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
++        Ok(vec![])
++    }
++    async fn run(
++        &self,
++        request: RunRequest,
++        controls: RunControls,
++    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
++        let (tx, rx) = mpsc::channel(16);
++        let stage = self.stage.clone();
++        tokio::spawn(async move {
++            let prompt = request.prompt;
++            stage.prompts.lock().unwrap().push(prompt.clone());
++            let mut reply = stage.says.lock().unwrap().clone();
++            if let Some(name) = prompt.lines().last().and_then(|l| l.strip_prefix("hold ")) {
++                let mut gate = stage.gate(name);
++                tokio::select! {
++                    () = async { drop(gate.wait_for(|open| *open).await) } => {}
++                    _ = controls.interrupt.cancelled() => {
++                        let _ = tx.send(Ok(done(DoneStatus::Interrupted))).await;
++                        return;
++                    }
++                }
++                reply = format!("result {name}");
++            }
++            let _ = tx.send(Ok(AgentEvent::TextDelta { text: reply })).await;
++            let _ = tx.send(Ok(done(DoneStatus::Completed))).await;
++        });
++        Ok(futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|e| (e, rx)) }).boxed())
++    }
++}
++
++fn run_request(harness: HarnessId, prompt: &str) -> RunRequest {
++    RunRequest {
++        system_instructions: None,
++        prompt: prompt.into(),
++        harness: Some(harness),
++        model: None,
++        reasoning: None,
++        model_options: Default::default(),
++        cwd: std::env::temp_dir().display().to_string(),
++        sandbox: SandboxLevel::WorkspaceWrite,
++        auto_approve: false,
++        access: AccessMode::FullAccess,
++        plan: false,
++        code_mode: false,
++        zeron_mcp_only: false,
++        resume: None,
++        attachments: Vec::new(),
++        worktree: None,
++        mcp: None,
++        env: Default::default(),
++        extra_mcp: Vec::new(),
++    }
++}
++
++struct Rig {
++    core: EngineCore,
++    stage: Arc<Stage>,
++}
++
++impl Rig {
++    fn new(dir: &std::path::Path) -> Self {
++        let stage = Arc::new(Stage::default());
++        let registry = HarnessRegistry::new();
++        for id in [HarnessId::Mock, HarnessId::Codex] {
++            registry.register(Arc::new(Scripted { id, stage: stage.clone() }));
++        }
++        let core = EngineCore::assemble(dir, Arc::new(registry), HarnessId::Mock, None).unwrap();
++        core.sessions.set_no_ipc_port();
++        Self { core, stage }
++    }
++
++    async fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
++        zeron_rpc::memory_client(self.core.rpc_service()).call(method, params).await.map_err(|e| e.to_string())
++    }
++
++    async fn create_bot(&self, name: &str) -> String {
++        let reply = self.rpc(methods::CREATE_BOT, json!({ "name": name, "role": "" })).await.unwrap();
++        let chat = reply["bot"]["chatId"].as_str().unwrap().to_owned();
++        self.core.workspace.set_chat_cwd(&chat, &std::env::temp_dir().display().to_string()).unwrap();
++        chat
++    }
++
++    fn tools(&self, chat: &str) -> Tools {
++        let service = zeron_rpc::agent_service(self.core.rpc_service(), chat.to_owned());
++        let origin = Origin { chat_id: Some(chat.to_owned()), ..Default::default() };
++        Tools::new(Arc::new(Zeron::with_client(zeron_rpc::memory_client(service), origin)))
++    }
++
++    fn prompts(&self) -> Vec<String> {
++        self.stage.prompts.lock().unwrap().clone()
++    }
++
++    fn status_of(&self, chat: &str) -> Option<SessionStatus> {
++        self.core.sessions.session_status(chat).map(|s| s.status)
++    }
++
++    async fn until(&self, what: &str, done: impl Fn(&Self) -> bool) {
++        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
++        while !done(self) {
++            assert!(tokio::time::Instant::now() < deadline, "never: {what}\nprompts: {:?}", self.prompts());
++            tokio::time::sleep(Duration::from_millis(10)).await;
++        }
++    }
++
++    async fn idle_after(&self, chat: &str, turns: usize) {
++        self.until(&format!("{turns} turns, then idle"), |r| {
++            r.prompts().len() >= turns && r.status_of(chat) == Some(SessionStatus::Idle)
++        })
++        .await;
++    }
++
++    async fn exchange(&self, chat: &str, words: &str, says: &str) -> String {
++        *self.stage.says.lock().unwrap() = says.to_owned();
++        let turns = self.prompts().len() + 1;
++        self.core.doc_host.queue_message(chat, words, Vec::new()).unwrap();
++        self.idle_after(chat, turns).await;
++        self.latest_reply(chat)
++    }
++
++    fn latest_reply(&self, chat: &str) -> String {
++        let entries = self.core.doc_host.open(chat).unwrap().doc().read_entries().unwrap();
++        entries.into_iter().rev().find(|e| e.role == MessageRole::Assistant).expect("a reply").id
++    }
++
++    async fn card(&self, chat: &str, id: &str) -> Value {
++        let cards = self.rpc(methods::LIST_CARDS, json!({ "chatId": chat })).await.unwrap();
++        cards["cards"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone()
++    }
++
++    async fn ask(&self, chat: &str, question: &str, options: &[&str]) -> String {
++        let asked = self.tools(chat).call("ask_question", json!({ "question": question, "options": options })).await;
++        asked.unwrap()["card_id"].as_str().unwrap().to_owned()
++    }
++
++    async fn ask_approval(&self, chat: &str, action: &str) -> String {
++        let asked = self.tools(chat).call("request_approval", json!({ "action": action })).await;
++        asked.unwrap()["card_id"].as_str().unwrap().to_owned()
++    }
++
++    async fn react(&self, chat: &str, message: &str, emoji: &str) -> Value {
++        let reacted = self.rpc(methods::REACT, json!({ "chatId": chat, "messageId": message, "emoji": emoji, "on": true }));
++        let reacted = reacted.await;
++        reacted.unwrap()["outcome"].clone()
++    }
++}
++
++fn state_of(card: &Value) -> (String, Option<String>) {
++    (card["state"].as_str().unwrap().to_owned(), card["answer"].as_str().map(str::to_owned))
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_stop_in_a_bots_chat_ends_its_turn_and_stops_the_workers_it_started() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.create_bot("Atlas").await;
++    let config = ChatConfig {
++        harness: HarnessId::Codex,
++        model: None,
++        reasoning: None,
++        model_options: Default::default(),
++        sandbox: SandboxLevel::WorkspaceWrite,
++        access: AccessMode::FullAccess,
++        plan: false,
++    };
++    rig.core
++        .workspace
++        .create_chat_hosted(
++            "worker",
++            None,
++            Some(&rig.core.device_id),
++            None,
++            Some(config),
++            Some(std::env::temp_dir().display().to_string()),
++            Some(atlas.clone()),
++            Some(ChildKind::Subagent),
++        )
++        .unwrap();
++    rig.core.doc_host.queue_message(&atlas, "hold main", Vec::new()).unwrap();
++    rig.until("Atlas works", |r| r.status_of(&atlas) == Some(SessionStatus::Working)).await;
++    let message_id = uuid::Uuid::new_v4().to_string();
++    let registered = json!({ "chatId": atlas, "childChatId": "worker", "messageId": message_id, "title": "worker" });
++    rig.rpc(methods::REGISTER_DELEGATED_TASK, registered).await.unwrap();
++    let run = SessionCommandPayload::Run { request: run_request(HarnessId::Codex, "hold worker"), message_id };
++    rig.core.doc_host.queue_command("worker", run).unwrap();
++    rig.until("the worker works", |r| r.status_of("worker") == Some(SessionStatus::Working)).await;
++
++    rig.core.doc_host.queue_command(&atlas, SessionCommandPayload::Interrupt {}).unwrap();
++
++    rig.until("Atlas and its worker stop", |r| {
++        r.status_of(&atlas) == Some(SessionStatus::Idle) && r.status_of("worker") == Some(SessionStatus::Idle)
++    })
++    .await;
++    let row = rig.core.sessions.session_status(&atlas).unwrap();
++    assert_eq!(row.last_turn_outcome.map(|o| o.status), Some(DoneStatus::Interrupted));
++    let tasks: Vec<DelegatedTaskView> =
++        serde_json::from_value(rig.rpc(methods::LIST_DELEGATED_TASKS, json!({ "chatId": atlas })).await.unwrap()).unwrap();
++    assert_eq!(tasks.iter().map(|t| t.task.status).collect::<Vec<_>>(), [DelegatedStatus::Cancelled]);
++    rig.core.shutdown().await;
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn messages_queued_while_a_bot_works_each_run_as_a_turn_of_their_own_in_the_order_sent() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.create_bot("Atlas").await;
++    rig.core.doc_host.queue_message(&atlas, "hold main", Vec::new()).unwrap();
++    rig.until("Atlas works", |r| r.status_of(&atlas) == Some(SessionStatus::Working)).await;
++    for words in ["then the changelog", "then tag it"] {
++        let queued = json!({ "chatId": atlas, "text": words, "holdForTurnEnd": true });
++        rig.rpc(methods::QUEUE_MESSAGE, queued).await.unwrap();
++    }
++    assert_eq!(rig.prompts().len(), 1, "they wait for the turn");
++
++    rig.stage.open("main");
++
++    rig.idle_after(&atlas, 3).await;
++    let ends: Vec<String> = rig.prompts().iter().map(|p| p.lines().last().unwrap_or_default().to_owned()).collect();
++    assert_eq!(ends, ["hold main", "then the changelog", "then tag it"]);
++    rig.core.shutdown().await;
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_typed_message_answers_the_newest_open_question_card_with_its_words() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.create_bot("Atlas").await;
++    rig.exchange(&atlas, "plan the release", "Two things first.").await;
++    let older = rig.ask(&atlas, "Which branch?", &["main", "next"]).await;
++    let newest = rig.ask(&atlas, "Which day?", &[]).await;
++
++    rig.exchange(&atlas, "Tuesday works", "Tuesday it is.").await;
++
++    assert_eq!(state_of(&rig.card(&atlas, &newest).await), ("answered".into(), Some("Tuesday works".into())));
++    assert_eq!(state_of(&rig.card(&atlas, &older).await).0, "open", "only the newest takes it");
++    let told = rig.prompts()[1].clone();
++    assert!(told.contains("The person answered your question \"Which day?\": Tuesday works"), "{told}");
++    rig.exchange(&atlas, "thanks", "Any time.").await;
++    assert_eq!(rig.prompts().len(), 3, "the answer woke nobody: {:?}", rig.prompts());
++    rig.core.shutdown().await;
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_typed_yes_or_no_settles_the_newest_open_approval_and_other_words_skip_it() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.create_bot("Atlas").await;
++    rig.exchange(&atlas, "ship it", "I need your ok.").await;
++
++    let push = rig.ask_approval(&atlas, "git push origin main").await;
++    rig.exchange(&atlas, "Yes!", "Pushing.").await;
++    assert_eq!(state_of(&rig.card(&atlas, &push).await).0, "allowed");
++    assert!(rig.prompts()[1].contains("The person allowed this once: git push origin main"), "{:?}", rig.prompts());
++
++    let delete = rig.ask_approval(&atlas, "delete the release branch").await;
++    rig.exchange(&atlas, "DENY", "Kept it.").await;
++    assert_eq!(state_of(&rig.card(&atlas, &delete).await).0, "denied");
++
++    let wipe = rig.ask_approval(&atlas, "rm -rf dist").await;
++    rig.exchange(&atlas, "no idea, what's in it?", "Build output.").await;
++    assert_eq!(state_of(&rig.card(&atlas, &wipe).await).0, "skipped", "not a yes or a no");
++    rig.core.shutdown().await;
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_thumb_on_the_bots_latest_message_answers_its_open_approval_or_yes_no_question() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.create_bot("Atlas").await;
++    let earlier = rig.exchange(&atlas, "the release", "Notes are drafted.").await;
++    let latest = rig.exchange(&atlas, "and the tag?", "Shall I push the tag?").await;
++    let push = rig.ask_approval(&atlas, "git push --tags").await;
++
++    assert_eq!(rig.react(&atlas, &latest, "👍").await, "answered");
++    assert_eq!(state_of(&rig.card(&atlas, &push).await).0, "allowed");
++    rig.idle_after(&atlas, 3).await;
++
++    let tag = rig.ask(&atlas, "Tag it as v0.4.2?", &["Yes, tag it", "No, wait"]).await;
++    assert_eq!(rig.react(&atlas, &rig.latest_reply(&atlas), "👎").await, "answered");
++    assert_eq!(state_of(&rig.card(&atlas, &tag).await), ("answered".into(), Some("No, wait".into())));
++    rig.idle_after(&atlas, 4).await;
++
++    let latest = rig.exchange(&atlas, "build it too", "On which runner?").await;
++    let pick = rig.ask(&atlas, "Which runner?", &["arm64", "x64"]).await;
++    rig.react(&atlas, &latest, "👍").await;
++    assert_eq!(state_of(&rig.card(&atlas, &pick).await).0, "open", "not a yes/no question");
++
++    let notes = rig.ask_approval(&atlas, "publish the notes").await;
++    rig.react(&atlas, &earlier, "👍").await;
++    assert_eq!(state_of(&rig.card(&atlas, &notes).await).0, "open", "only the latest message answers");
++    rig.core.shutdown().await;
++}
+-- 
+2.50.1
+

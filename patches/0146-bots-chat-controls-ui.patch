@@ -1,0 +1,928 @@
+From 0188af90fb171909026c1ca4cfdabf2ed0ca67e3 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Tue, 15 Dec 2026 08:00:47 +0000
+Subject: [PATCH] Bots: Stop in the bot chat's head and composer, steer or
+ queue while it works, queued messages, a Stopped line (0146)
+
+---
+ apps/zgx/src/chat.rs                          |   6 +
+ apps/zgx/ui/chat_fixture.luau                 |  49 +++++++
+ apps/zgx/ui/ds/composer.luau                  |  34 ++++-
+ apps/zgx/ui/ds/locale_en.luau                 |  10 ++
+ apps/zgx/ui/ds/send_modes.luau                | 113 +++++++++++++++
+ apps/zgx/ui/ds/transcript.luau                |  12 ++
+ apps/zgx/ui/locales/en.json                   |  17 ++-
+ apps/zgx/ui/locales/zh-Hans.json              |  17 ++-
+ apps/zgx/ui/screens/bots/stop_pill.luau       |  56 ++++++++
+ apps/zgx/ui/screens/chat/composer.luau        |  29 +++-
+ apps/zgx/ui/screens/chat/session.luau         |   4 +
+ apps/zgx/ui/screens/settings/prefs.luau       |   3 +
+ apps/zgx/ui/screens/shell/page.luau           |  14 +-
+ apps/zgx/ui/templates/zeron-v2/.base.json     |   4 +-
+ .../zeron-v2/screens/chat/composer.luau       |  27 +++-
+ apps/zgx/ui/tests/bot_chat_controls.test.luau | 136 ++++++++++++++++++
+ apps/zgx/ui/tests/bot_sends.test.luau         |   5 +-
+ 17 files changed, 506 insertions(+), 30 deletions(-)
+ create mode 100644 apps/zgx/ui/ds/send_modes.luau
+ create mode 100644 apps/zgx/ui/screens/bots/stop_pill.luau
+ create mode 100644 apps/zgx/ui/tests/bot_chat_controls.test.luau
+
+diff --git a/apps/zgx/src/chat.rs b/apps/zgx/src/chat.rs
+index 15fe76ec366d6cfe1c421d1ecb88728def88e240..9c18702e40d4be01983d86901395b56bd8db918d 100644
+--- a/apps/zgx/src/chat.rs
++++ b/apps/zgx/src/chat.rs
+@@ -7558,6 +7558,8 @@ fn session_value(chats: &Chats, open: &Open, offline: bool, sending: bool) -> Va
+         ("plan", Value::Bool(config["plan"].as_bool() == Some(true))),
+         ("running", Value::Bool(live)),
+         ("background_running", Value::Bool(background_running)),
++        ("waiting_on_work", Value::Bool(!session["waiting"].is_null())),
++        ("stopped", Value::Bool(stopped_by_hand(live, &session["lastTurnOutcome"]))),
+         ("steers_at_tool_boundary", Value::Bool(chats.takes_at_tool_boundary(harness))),
+         ("context", open.context.map(Value::Num).unwrap_or(Value::Nil)),
+         ("context_tokens", open.context_usage.0.map(Value::Num).unwrap_or(Value::Nil)),
+@@ -7867,6 +7869,10 @@ fn stale(updated: &Json) -> bool {
+     seconds(updated).is_some_and(|at| now_seconds() - at > STALE_SECONDS)
+ }
+ 
++fn stopped_by_hand(live: bool, outcome: &Json) -> bool {
++    !live && outcome["status"].as_str() == Some("interrupted") && outcome["resumes"].as_bool() != Some(true)
++}
++
+ /// Whether marking `chat` seen at `now` changes anything a viewport reads
+ /// from it (`session`: its live state, or null). Every reader of a chat's
+ /// `lastSeenAt` compares it with one of three stamps (zeron_proto's status
+diff --git a/apps/zgx/ui/chat_fixture.luau b/apps/zgx/ui/chat_fixture.luau
+index 62d859e92329cd8bf3378e5b742c0c7c9274c91c..cc24714437fa4b0b4a61ce3e5be385e56031c689 100644
+--- a/apps/zgx/ui/chat_fixture.luau
++++ b/apps/zgx/ui/chat_fixture.luau
+@@ -3078,6 +3078,40 @@ ui.command {
+ 	end,
+ }
+ ui.command { id = "bot_turn", title = "A bot runs the tests", run = function() bot_turn(true) end }
++ui.command {
++	id = "bot_turn_stopped",
++	title = "The bot's turn was stopped",
++	run = function()
++		local n = store.messages:len()
++		store.messages:set_key({ n, "streaming" }, false)
++		publish("s1", { running = false, stopped = true })
++		publish_row("s1", nil, nil)
++	end,
++}
++ui.command {
++	id = "bot_enter_steers",
++	title = "Enter steers a working bot, as it does at first",
++	run = function()
++		require("@app/screens/settings/prefs").bot_send_mode:set("steer")
++	end,
++}
++ui.command {
++	id = "bot_has_queued",
++	title = "Two messages wait for the bot's turn to end",
++	run = function()
++		publish("s1", { queue = { { id = "bq1", text = "Then run the linter" }, { id = "bq2", text = "Then tag it" } } })
++	end,
++}
++ui.command {
++	id = "bot_waits_on_teammates",
++	title = "The bot's turn ended, and it waits on its teammates",
++	run = function()
++		local n = store.messages:len()
++		store.messages:set_key({ n, "streaming" }, false)
++		publish("s1", { running = false, waiting_on_work = true })
++		publish_row("s1", "waiting", nil)
++	end,
++}
+ ui.command { id = "bot_turn_not_a_bot", title = "A normal chat runs the tests", run = function() bot_turn(false) end }
+ ui.command {
+ 	id = "bot_reply_starts",
+@@ -3658,6 +3692,20 @@ ui.command {
+ 	end,
+ }
+ 
++local function chat_head(): Node
++	return ui.row {
++		absolute = true,
++		right = ui.raw(12, "clear of the window's edge"),
++		top = ui.raw(6, "in the title bar's strip"),
++		require("@app/screens/bots/stop_pill") {
++			chat = function(): string?
++				local s = store.session:get()
++				return s and s.id
++			end,
++		},
++	}
++end
++
+ return ui.overlay {
+ 	w_full = true,
+ 	h_full = true,
+@@ -3684,6 +3732,7 @@ return ui.overlay {
+ 	require("@app/screens/scheduled/dialog").view(),
+ 	require("@app/screens/bots/thread").view(),
+ 	require("@app/screens/scheduled/actions").view(),
++	chat_head(),
+ 	-- In the title bar's strip, what a drag may come from: the files pane's
+ 	-- files (their paths), and something else (a sidebar section).
+ 	ui.row {
+diff --git a/apps/zgx/ui/ds/composer.luau b/apps/zgx/ui/ds/composer.luau
+index fa5972922b429b8bd77f31f45d71542d7b429d81..fa750a42fd827d1ec23bb0652aa0214df8880089 100644
+--- a/apps/zgx/ui/ds/composer.luau
++++ b/apps/zgx/ui/ds/composer.luau
+@@ -61,6 +61,7 @@ local ComposerMotion = require("@self/composer_motion")
+ local EditorMenu = require("@self/editor_menu")
+ local ComposerAtoms = require("@self/composer_atoms")
+ local WorkIn = require("@self/work_in")
++local SendModes = require("@self/send_modes")
+ local list_of, on_cloud, NO_PROJECT = WorkIn.list_of, WorkIn.on_cloud, WorkIn.NO_PROJECT
+ type Project = WorkIn.Project
+ 
+@@ -117,6 +118,9 @@ export type Props = {
+ 	-- queues what is typed.
+ 	running: State<boolean>?,
+ 	background_running: State<boolean>?,
++	-- While it runs, what is typed steers it or waits for its next turn:
++	-- `on_send`'s second argument is true for the way that isn't `mode()`.
++	send_modes: { shown: () -> boolean, mode: () -> SendModes.Mode, on_mode: (mode: SendModes.Mode) -> () }?,
+ 	-- What the agent may do unasked: "supervised", "edits", "auto" or
+ 	-- "full"; and plan mode (explore and propose before changing anything).
+ 	access: State<string?>?,
+@@ -868,6 +872,10 @@ local Composer = ui.component(function(props: Props): Node
+ 		local working = (running ~= nil and running:get()) or (props.background_running ~= nil and props.background_running:get())
+ 		return working and not has_text() and not has_cargo() and not asking() and not dictating()
+ 	end
++	local function choosing(): boolean
++		local modes = props.send_modes
++		return modes ~= nil and modes.shown() and running ~= nil and running:get() and not asking()
++	end
+ 
+ 	-- Mentions at the caret.
+ 	local m = mentions.use {
+@@ -1248,7 +1256,12 @@ local Composer = ui.component(function(props: Props): Node
+ 			size = "sm",
+ 			icon = true,
+ 			label = function()
+-				return locale.s(if running and running:get() then "ds.composer.queue_message" else "ds.composer.send_message")
++				if not (running and running:get()) then
++					return locale.s("ds.composer.send_message")
++				end
++				local modes = props.send_modes
++				local steers = modes ~= nil and modes.shown() and modes.mode() == "steer"
++				return locale.s(if steers then "ds.composer.steer_message" else "ds.composer.queue_message")
+ 			end,
+ 			disabled = function()
+ 				return disabled() or access_blocked() or not (has_text() or has_cargo() or dictating())
+@@ -1995,11 +2008,30 @@ local Composer = ui.component(function(props: Props): Node
+ 			end, ui.row {
+ 				items = "center",
+ 				gap = "$space.2",
++				if props.send_modes
++					then ui.show(function()
++						return choosing() and has_text()
++					end, SendModes.Hint { mode = props.send_modes.mode })
++					else nil,
+ 				if spoken then spoken.mic() else mic,
+ 				ui.show(stopping, stop_button),
+ 				ui.show(function()
+ 					return not stopping()
+ 				end, send_button),
++				if props.send_modes
++					then ui.show(function()
++						return choosing() and not stopping()
++					end, SendModes.Chevron {
++						mode = props.send_modes.mode,
++						on_mode = props.send_modes.on_mode,
++						on_send = function(mode: SendModes.Mode)
++							send(mode ~= (props.send_modes :: any).mode())
++						end,
++						disabled = function(): boolean
++							return disabled() or access_blocked() or not (has_text() or has_cargo())
++						end,
++					})
++					else nil,
+ 			}),
+ 		},
+ 		-- Files over it: the pill says what a drop does, over everything, as
+diff --git a/apps/zgx/ui/ds/locale_en.luau b/apps/zgx/ui/ds/locale_en.luau
+index c688128993b28dc8d57e833a8f39b9766073cdc2..958c0e9907fd02811e99d4440ea9834b8b447d88 100644
+--- a/apps/zgx/ui/ds/locale_en.luau
++++ b/apps/zgx/ui/ds/locale_en.luau
+@@ -539,6 +539,15 @@ return {
+ 	["ds.composer.context.capacity"] = "{n} token capacity",
+ 	["ds.composer.context.waiting"] = "Waiting for context usage",
+ 	["ds.composer.context.unreported"] = "Context usage not reported by this agent yet",
++	["ds.composer.steer_message"] = "Steer",
++	["ds.composer.send_modes.label"] = "Send options",
++	["ds.composer.send_modes.steer"] = "Steer",
++	["ds.composer.send_modes.queue"] = "Queue",
++	["ds.composer.send_modes.steer_now"] = "Steer now",
++	["ds.composer.send_modes.steer_detail"] = "Joins what it's doing now",
++	["ds.composer.send_modes.queue_now"] = "Add to queue",
++	["ds.composer.send_modes.queue_detail"] = "Sent once it finishes",
++	["ds.composer.send_modes.enter_queues"] = "Enter queues instead",
+ 	["ds.markdown.fit_content"] = "Fit content",
+ 	["ds.markdown.copy_code"] = "Copy code",
+ 	["ds.markdown.copied"] = "Copied",
+@@ -670,6 +679,7 @@ return {
+ 	["ds.transcript.new"] = "New",
+ 	["ds.transcript.new_messages"] = "{n, plural, one {# new message} other {# new messages}}",
+ 	["ds.transcript.dismiss_new"] = "Dismiss",
++	["ds.transcript.stopped"] = "Stopped",
+ 	["ds.bot_chat.working_face"] = "{bot} is working",
+ 	["ds.bot_chat.today"] = "Today {time}",
+ 	["ds.bot_chat.yesterday"] = "Yesterday {time}",
+diff --git a/apps/zgx/ui/ds/send_modes.luau b/apps/zgx/ui/ds/send_modes.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b1ee1305cb0228f17d84ae3b99eb68e930064f8
+--- /dev/null
++++ b/apps/zgx/ui/ds/send_modes.luau
+@@ -0,0 +1,113 @@
++--   SendModes.Hint { mode }                       "↵ Steer · Ctrl↵ Queue", the default first
++--   SendModes.Chevron { mode, on_mode, on_send }  beside Send: both ways to send, and
++--                                                 which one Enter takes
++--
++-- While a bot works, a message can steer what it's doing now or wait in
++-- the queue for its next turn. Enter takes `mode()`; Ctrl+Enter the other.
++
++local Button = require("@self/button")
++local Icon = require("@self/icon")
++local Kbd = require("@self/kbd")
++local Menu = require("@self/menu")
++local locale = require("@self/locale")
++
++export type Mode = "steer" | "queue"
++
++local M = {}
++
++local function key_of(mode: Mode, default: Mode): string
++	return if mode == default then "enter" else "cmd+enter"
++end
++
++local function other(mode: Mode): Mode
++	return if mode == "steer" then "queue" else "steer"
++end
++
++function M.Hint(props: { mode: () -> Mode }): Node
++	return ui.presence(props.mode, function(default: Mode): Node
++		local function part(mode: Mode): (Node, Node)
++			return Kbd { keys = key_of(mode, default), look = "plain", size = "sm", tone = "quiet" },
++				ui.text { locale.t(`ds.composer.send_modes.{mode}`) }
++		end
++		local a, b = part(default)
++		local c, d = part(other(default))
++		return ui.row {
++			class = "send-modes-hint",
++			items = "center",
++			gap = "$space.1",
++			shrink = 0,
++			text_size = "$font.size.xs",
++			color = "$text.tertiary",
++			a,
++			b,
++			ui.text { "·", literal = true },
++			c,
++			d,
++		}
++	end)
++end
++
++export type ChevronProps = {
++	mode: () -> Mode,
++	on_mode: (mode: Mode) -> (),
++	on_send: (mode: Mode) -> (),
++	disabled: (() -> boolean)?,
++}
++
++M.Chevron = ui.component(function(props: ChevronProps): Node
++	local open = ui.use_state(false)
++	local anchor = Button {
++		class = "send-modes",
++		tone = "ghost",
++		shape = "pill",
++		size = "sm",
++		icon = true,
++		label = locale.t("ds.composer.send_modes.label"),
++		on_click = function()
++			open:set(not open:peek())
++		end,
++		Icon { name = "alt-arrow-down", size = 14 },
++	}
++	local function row(mode: Mode): Node
++		return Menu.Row {
++			label = locale.t(`ds.composer.send_modes.{mode}_now`),
++			description = locale.t(`ds.composer.send_modes.{mode}_detail`),
++			shortcut = key_of(mode, props.mode()),
++			role = "menuitem",
++			disabled = props.disabled ~= nil and props.disabled(),
++			on_click = function()
++				open:set(false)
++				props.on_send(mode)
++			end,
++		}
++	end
++	return ui.popover(Menu.panel {
++		class = "send-modes-menu",
++		open = open,
++		anchor = anchor,
++		label = locale.s("ds.composer.send_modes.label"),
++		placement = { side = "top", align = "end", offset = 6 },
++		w = 260,
++		build = function()
++			return ui.column {
++				Menu.Group { row(props.mode()), row(other(props.mode())) },
++				Menu.Rule {},
++				Menu.Group {
++					Menu.Row {
++						label = locale.t("ds.composer.send_modes.enter_queues"),
++						checked = function(): boolean
++							return props.mode() == "queue"
++						end,
++						role = "menuitemcheckbox",
++						on_click = function()
++							open:set(false)
++							props.on_mode(other(props.mode()))
++						end,
++					},
++				},
++			}
++		end,
++	})
++end)
++
++return M
+diff --git a/apps/zgx/ui/ds/transcript.luau b/apps/zgx/ui/ds/transcript.luau
+index 9d5814e025b842c3f34bd139f26ea54d95b309a7..b486544815dfaf6c96ce1dfddbe60c0f10f1c4d7 100644
+--- a/apps/zgx/ui/ds/transcript.luau
++++ b/apps/zgx/ui/ds/transcript.luau
+@@ -249,6 +249,8 @@ export type Props = {
+ 	open_sender: ((chat: string, title: string) -> ())?,
+ 	-- A message of a bot's chat clicked: its id.
+ 	on_pick: ((id: string) -> ())?,
++	-- A bot's last turn was stopped: a quiet "Stopped" under the last message.
++	stopped: (() -> boolean)?,
+ 	-- What pressing a line of messages with a bot does: opens the thread
+ 	-- between this bot and that one, view only.
+ 	open_bot_thread: ((chat: string) -> ())?,
+@@ -4161,6 +4163,15 @@ local function Transcript(props: Props): Node
+ 			}
+ 		end, { w_full = true, exit = if motion.reduced_now() then nil else { opacity = 0, duration = DIVIDER_FADE_MS, ease = "outQuad" } })
+ 	end
++	local function stopped_line(id: string): Node
++		return ui.show(function(): boolean
++			local n = messages:len()
++			local last = if n > 0 then messages:at(n) else nil
++			return talking() and props.stopped ~= nil and props.stopped() and last ~= nil and last.id == id
++		end, function(): Node
++			return BotChat.Event { class = "bot-stopped", parts = { BotChat.EventWords(locale.s("ds.transcript.stopped")) } }
++		end)
++	end
+ 	local function ring_of(id: string): Node
+ 		return ui.presence(function(): string?
+ 			return if ringed:get() == id then "ring" else nil
+@@ -4477,6 +4488,7 @@ local function Transcript(props: Props): Node
+ 							return if b then Character.hue(b.look.color) else nil
+ 						end), said } else said
+ 					end, { w_full = true }),
++				stopped_line(m.id),
+ 				ring_of(m.id),
+ 			},
+ 			ui.show(function(): boolean
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 630c774034125c2b3fa5e9b8d5f92a74d1750fd7..77c41ab7ee31b207c9d4e389bfd0c368e99e4d00 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -681,6 +681,17 @@
+         "capacity": "{n} token capacity",
+         "waiting": "Waiting for context usage",
+         "unreported": "Context usage not reported by this agent yet"
++      },
++      "steer_message": "Steer",
++      "send_modes": {
++        "label": "Send options",
++        "steer": "Steer",
++        "queue": "Queue",
++        "steer_now": "Steer now",
++        "steer_detail": "Joins what it's doing now",
++        "queue_now": "Add to queue",
++        "queue_detail": "Sent once it finishes",
++        "enter_queues": "Enter queues instead"
+       }
+     },
+     "markdown": {
+@@ -838,7 +849,8 @@
+       },
+       "new": "New",
+       "new_messages": "{n, plural, one {# new message} other {# new messages}}",
+-      "dismiss_new": "Dismiss"
++      "dismiss_new": "Dismiss",
++      "stopped": "Stopped"
+     },
+     "bot_chat": {
+       "working_face": "{bot} is working",
+@@ -4887,6 +4899,7 @@
+       "delete_title": "Delete",
+       "delete_detail": "Its chat and its memory notes are deleted. This can't be undone.",
+       "delete": "Delete"
+-    }
++    },
++    "stop": "Stop"
+   }
+ }
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index a300005e6d140632f00508e9aaa67513edeea001..de3af5141a555336cfbe2d973b90feeea586f4b7 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -681,6 +681,17 @@
+         "capacity": "容量 {n} tokens",
+         "waiting": "正在等待上下文用量",
+         "unreported": "此智能体尚未报告上下文用量"
++      },
++      "steer_message": "引导",
++      "send_modes": {
++        "label": "发送选项",
++        "steer": "引导",
++        "queue": "排队",
++        "steer_now": "立即引导",
++        "steer_detail": "加入它正在做的事",
++        "queue_now": "加入队列",
++        "queue_detail": "完成后发送",
++        "enter_queues": "回车改为排队"
+       }
+     },
+     "markdown": {
+@@ -838,7 +849,8 @@
+       },
+       "new": "新",
+       "new_messages": "{n, plural, other {# 条新消息}}",
+-      "dismiss_new": "关闭"
++      "dismiss_new": "关闭",
++      "stopped": "已停止"
+     },
+     "bot_chat": {
+       "working_face": "{bot} 正在工作",
+@@ -4887,6 +4899,7 @@
+       "delete_title": "删除",
+       "delete_detail": "它的聊天和记忆笔记会被删除，且无法撤销。",
+       "delete": "删除"
+-    }
++    },
++    "stop": "停止"
+   }
+ }
+diff --git a/apps/zgx/ui/screens/bots/stop_pill.luau b/apps/zgx/ui/screens/bots/stop_pill.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..edad8361ae173f35539eedd1ae463039abc2242b
+--- /dev/null
++++ b/apps/zgx/ui/screens/bots/stop_pill.luau
+@@ -0,0 +1,56 @@
++--   StopPill { chat }   in a bot chat's head while the bot works (or waits on
++--                       its teammates): a square and "Stop", which stops it
++--                       and everything it started
++
++local bots = require("@account/bots")
++local sessions = require("@account/sessions")
++local store = require("@app/screens/chat/store")
++
++local function works(chat_id: string?): boolean
++	local chat = sessions.chat(chat_id)
++	local status = chat and chat.status
++	return status == "working" or status == "waiting"
++end
++
++local function a_bots(chat_id: string?): boolean
++	for _, bot in bots.now:get() do
++		if bot.chatId == chat_id then
++			return true
++		end
++	end
++	return false
++end
++
++return function(props: { chat: () -> string? }): Node
++	return ui.show(function(): boolean
++		local id = props.chat()
++		return a_bots(id) and works(id)
++	end, ui.button {
++		id = "bot-stop",
++		label = ui.t("bots.stop"),
++		pointer_events = "auto",
++		h = "$space.6",
++		px = "$space.3",
++		gap = "$space.2",
++		items = "center",
++		rounded = "$radius.full",
++		border = 1,
++		border_color = "$border",
++		hover = { bg = "$hover" },
++		active = { bg = "$pressed" },
++		cursor = "pointer",
++		on_click = function()
++			local id = props.chat()
++			if id then
++				store.interrupt(id)
++			end
++		end,
++		ui.div { w = 8, h = 8, rounded = ui.raw(2, "the stop glyph's corner"), bg = "$text.primary" },
++		ui.text {
++			ui.t("bots.stop"),
++			text_size = "$font.size.sm",
++			weight = "$font.weight.medium",
++			color = "$text.primary",
++		},
++	})
++end
+diff --git a/apps/zgx/ui/screens/chat/composer.luau b/apps/zgx/ui/screens/chat/composer.luau
+index b63409f4958edcd41932410fb21a29b441e84644..f32832fcba2b60f2d8989adb7f08dd1ad87e0c68 100644
+--- a/apps/zgx/ui/screens/chat/composer.luau
++++ b/apps/zgx/ui/screens/chat/composer.luau
+@@ -606,9 +606,6 @@ local function Composer(): Node
+ 		local id = session_id:get()
+ 		return id ~= nil and bot_speaker.of(id) ~= nil
+ 	end)
+-	local stoppable = ui.computed(function(): boolean
+-		return running:get() and not in_bot:get()
+-	end)
+ 	-- What the agent asks, and which of a question's options are chosen
+ 	-- (fresh for each question); its queue, todos and tasks. (The same as
+ 	-- a split pane's composer shows them: screens/chat/asks.)
+@@ -671,7 +668,7 @@ local function Composer(): Node
+ 	local background_running = ui.computed(function(): boolean
+ 		local s = open()
+ 		if in_bot:get() then
+-			return false
++			return s ~= nil and s.waiting_on_work == true
+ 		end
+ 		if s ~= nil and s.background_running == true then
+ 			return true
+@@ -778,7 +775,10 @@ local function Composer(): Node
+ 		local out: { any } = {}
+ 		local now = machine.now()
+ 		local bot = in_bot:get()
+-		for _, q in if bot then {} else queue:get() do
++		for _, q in queue:get() do
++			if bot and store.messages:index_of("id", q.id) ~= nil then
++				continue
++			end
+ 			if q.at and now - q.at > CloudMachine.LONG_WAIT then
+ 				local row = table.clone(q)
+ 				row.age = CloudMachine.age_words(now - q.at)
+@@ -1112,9 +1112,13 @@ local function Composer(): Node
+ 				Held.add(id, { id = store.new_id(), at = os.time(), text = words, req = req })
+ 				return
+ 			end
+-			if running:peek() and in_bot:peek() then
++			local bot_steers = (prefs.bot_send_mode:peek() == "steer") ~= (steer == true)
++			if running:peek() and in_bot:peek() and bot_steers then
+ 				req.steer_at_tool_boundary = true
+ 				req.in_place = true
++			elseif running:peek() and in_bot:peek() then
++				deliver(nil)
++				return
+ 			elseif running:peek() then
+ 				req.steer_at_tool_boundary = steer or nil
+ 				deliver(nil)
+@@ -1465,7 +1469,18 @@ local function Composer(): Node
+ 			expanded = shown_new,
+ 			snap = snap,
+ 			menus_below = shown_new,
+-			running = stoppable,
++			running = running,
++			send_modes = {
++				shown = function(): boolean
++					return in_bot:get()
++				end,
++				mode = function(): "steer" | "queue"
++					return prefs.bot_send_mode:get()
++				end,
++				on_mode = function(mode: "steer" | "queue")
++					prefs.bot_send_mode:set(mode)
++				end,
++			},
+ 			background_running = background_running,
+ 			access = access,
+ 			access_auto = function(): boolean
+diff --git a/apps/zgx/ui/screens/chat/session.luau b/apps/zgx/ui/screens/chat/session.luau
+index f362b50649ac5edf89a5c6420378c5b4a6f8b242..82e76fed804cfb155b249a59c18c776869e1498d 100644
+--- a/apps/zgx/ui/screens/chat/session.luau
++++ b/apps/zgx/ui/screens/chat/session.luau
+@@ -431,6 +431,10 @@ local function Session(id: Id?): Node
+ 								bot_activity.pick(s, id)
+ 							end
+ 						end,
++						stopped = function(): boolean
++							local s = store.session:get()
++							return s ~= nil and s.stopped == true
++						end,
+ 						-- An unfinished turn whose host is gone says so, not
+ 						-- its working word (screens/chat/turn_state).
+ 						turn_state = TurnGlue.of(function(): any
+diff --git a/apps/zgx/ui/screens/settings/prefs.luau b/apps/zgx/ui/screens/settings/prefs.luau
+index 583e4e0ee7d16d664d80fd28e7ff1ce4e46318f2..ff4db16984dd12bda7296bdb1dbab306a08668b8 100644
+--- a/apps/zgx/ui/screens/settings/prefs.luau
++++ b/apps/zgx/ui/screens/settings/prefs.luau
+@@ -6,6 +6,8 @@
+ --   local prefs = require("@app/screens/settings/prefs")
+ --   prefs.send_with:get()           "enter" | "mod_enter" (⌘↩ sends, ↩ breaks a line)
+ --   prefs.escape_stops:get()        Escape stops the running agent (no dialog or menu open)
++--   prefs.bot_send_mode:get()       "steer" | "queue": what ↵ does while a bot works
++--                                   (⌘↩ the other)
+ --   prefs.close_panel_with_last_tab:get()  closing the panel's last tab closes it too
+ --   prefs.compact_transcript:get()  thinking and tool calls folded in a transcript
+ --   prefs.open_links:get()          "zeron" | "external": a web link in a chat opens in
+@@ -41,6 +43,7 @@ M.dictation_model = ui.persist("settings_dictation_model", "")
+ -- at once, -1 while Zeron is open.
+ M.dictation_keep = ui.persist("settings_dictation_keep", 300)
+ M.escape_stops = ui.persist("settings_escape_stops", false)
++M.bot_send_mode = ui.persist("settings_bot_send_mode", "steer")
+ -- Whether closing a panel's last tab closes the panel too (off: it stays
+ -- open on its home). On by default: an empty panel is one nobody's using.
+ M.close_panel_with_last_tab = ui.persist("settings_close_panel_with_last_tab", true)
+diff --git a/apps/zgx/ui/screens/shell/page.luau b/apps/zgx/ui/screens/shell/page.luau
+index dc266b869f13f2c08a3a331a498050975f35be6c..02e9ea6963fd45c7542dc68a88d8ee290e1c3d05 100644
+--- a/apps/zgx/ui/screens/shell/page.luau
++++ b/apps/zgx/ui/screens/shell/page.luau
+@@ -19,6 +19,7 @@ local locale = require("@ds/locale")
+ local route = require("@app/screens/shell/route")
+ local new_bot = require("@app/screens/bots/dialog")
+ local TitlePill = require("@app/screens/bots/title_pill")
++local StopPill = require("@app/screens/bots/stop_pill")
+ local shell_view = require("@app/screens/shell/view")
+ local fit = require("@app/screens/shell/fit")
+ local sessions = require("@account/sessions")
+@@ -359,6 +360,10 @@ return function(props: Props): Node
+ 		end
+ 		return nil
+ 	end)
++	local function open_chat_id(): string?
++		local c = open_chat:get()
++		return if c then c.id else nil
++	end
+ 	local has_chat = ui.computed(function(): boolean
+ 		return open_chat:get() ~= nil
+ 	end)
+@@ -578,12 +583,9 @@ return function(props: Props): Node
+ 						text_size = "$font.size.sm",
+ 					},
+ 				},
+-				TitlePill {
+-					chat = function(): string?
+-						local c = open_chat:get()
+-						return if c then c.id else nil
+-					end,
+-				},
++				TitlePill { chat = open_chat_id },
++				ui.div { grow = 1 },
++				StopPill { chat = open_chat_id },
+ 			}
+ 		)
+ 	)
+diff --git a/apps/zgx/ui/templates/zeron-v2/.base.json b/apps/zgx/ui/templates/zeron-v2/.base.json
+index d80d90c6d3432498cb2438f0b606919499e7e041..f5bed304dce680509079af6e44a8c5884773e7ef 100644
+--- a/apps/zgx/ui/templates/zeron-v2/.base.json
++++ b/apps/zgx/ui/templates/zeron-v2/.base.json
+@@ -1,10 +1,10 @@
+ {
+   "ds/sidebar.luau": "2c1b4ccef576c992",
+   "ds/tokens.luau": "d88495014cc2f74a",
+-  "screens/chat/composer.luau": "b70da0db9eb437c9",
++  "screens/chat/composer.luau": "1b80ae2a4e21921b",
+   "screens/chat/lane_tab.luau": "d742331bf6416672",
+   "screens/panel/init.luau": "946f33eba049db51",
+   "screens/shell/init.luau": "a537b2952cca2cfb",
+-  "screens/shell/page.luau": "43ad4c7b50c69755",
++  "screens/shell/page.luau": "4e45ce26ff1c897d",
+   "screens/shell/view.luau": "95dec891b31add1d"
+ }
+diff --git a/apps/zgx/ui/templates/zeron-v2/screens/chat/composer.luau b/apps/zgx/ui/templates/zeron-v2/screens/chat/composer.luau
+index 3c7cc8a46e7643ccc53e29b04db2681cb71da0bd..2023d028e93371119e1adb6a85201c4fa819368c 100644
+--- a/apps/zgx/ui/templates/zeron-v2/screens/chat/composer.luau
++++ b/apps/zgx/ui/templates/zeron-v2/screens/chat/composer.luau
+@@ -586,9 +586,6 @@ local function Composer(): Node
+ 		local id = session_id:get()
+ 		return id ~= nil and bot_speaker.of(id) ~= nil
+ 	end)
+-	local stoppable = ui.computed(function(): boolean
+-		return running:get() and not in_bot:get()
+-	end)
+ 	-- What the agent asks, and which of a question's options are chosen
+ 	-- (fresh for each question); its queue, todos and tasks (screens/chat/asks).
+ 	-- A line above it: one of its own (a send that failed), else the
+@@ -730,7 +727,10 @@ local function Composer(): Node
+ 		local out: { any } = {}
+ 		local now = machine.now()
+ 		local bot = in_bot:get()
+-		for _, q in if bot then {} else queue:get() do
++		for _, q in queue:get() do
++			if bot and store.messages:index_of("id", q.id) ~= nil then
++				continue
++			end
+ 			if q.at and now - q.at > CloudMachine.LONG_WAIT then
+ 				local row = table.clone(q)
+ 				row.age = CloudMachine.age_words(now - q.at)
+@@ -1064,9 +1064,13 @@ local function Composer(): Node
+ 				Held.add(id, { id = store.new_id(), at = os.time(), text = words, req = req })
+ 				return
+ 			end
+-			if running:peek() and in_bot:peek() then
++			local bot_steers = (prefs.bot_send_mode:peek() == "steer") ~= (steer == true)
++			if running:peek() and in_bot:peek() and bot_steers then
+ 				req.steer_at_tool_boundary = true
+ 				req.in_place = true
++			elseif running:peek() and in_bot:peek() then
++				deliver(nil)
++				return
+ 			elseif running:peek() then
+ 				req.steer_at_tool_boundary = steer or nil
+ 				deliver(nil)
+@@ -1410,7 +1414,18 @@ local function Composer(): Node
+ 			expanded = shown_new,
+ 			snap = snap,
+ 			menus_below = shown_new,
+-			running = stoppable,
++			running = running,
++			send_modes = {
++				shown = function(): boolean
++					return in_bot:get()
++				end,
++				mode = function(): "steer" | "queue"
++					return prefs.bot_send_mode:get()
++				end,
++				on_mode = function(mode: "steer" | "queue")
++					prefs.bot_send_mode:set(mode)
++				end,
++			},
+ 			access = access,
+ 			access_auto = function(): boolean
+ 				return store.offers_auto(model:get())
+diff --git a/apps/zgx/ui/tests/bot_chat_controls.test.luau b/apps/zgx/ui/tests/bot_chat_controls.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..4c71a955b452f0a83b702ad01b49641ff43949bc
+--- /dev/null
++++ b/apps/zgx/ui/tests/bot_chat_controls.test.luau
+@@ -0,0 +1,136 @@
++local function mounted(...: string): any
++	local app = mount("chat_fixture.luau")
++	app:resize(1200, 900)
++	app:frames(30)
++	for _, command in { ... } do
++		app:command(command)
++		app:frames(30)
++	end
++	return app
++end
++
++local function chat(...: string): any
++	local app = mounted("bot_enter_steers")
++	for _, command in { ... } do
++		app:command(command)
++		app:frames(30)
++	end
++	return app
++end
++
++local function typed(app: any, words: string)
++	app:type('role:textbox "Message"', words)
++	app:frames(20)
++end
++
++local function enter(app: any)
++	app:click('role:textbox "Message"')
++	app:key("Enter")
++	app:frames(20)
++end
++
++local function choose(app: any, item: string)
++	app:click('role:button "Send options"')
++	app:frames(20)
++	app:click(item)
++	app:frames(20)
++end
++
++test("bot controls: while a bot works, its chat's head shows Stop, which stops it, and goes once it has stopped", function()
++	local app = chat("bot_turn")
++	expect(app:tree("#bot-stop")).to_contain("Stop")
++	app:click("#bot-stop")
++	app:frames(10)
++	expect(app:state("calls")).to_contain("interrupt:s1")
++	app:command("bot_turn_stopped")
++	app:frames(30)
++	expect(app:has("#bot-stop")).to_be(false)
++end)
++
++test("bot controls: a normal chat's head has no Stop of its own", function()
++	local app = chat("bot_turn_not_a_bot")
++	expect(app:has("#bot-stop")).to_be(false)
++end)
++
++test("bot controls: Send is Stop while the field is empty, and Steer once something is typed", function()
++	local app = chat("bot_turn")
++	expect(app:count('role:button "Stop"')).to_be(2)
++	typed(app, "Check logout too")
++	expect(app:count('role:button "Stop"')).to_be(1)
++	expect(app:has('role:button "Steer"')).to_be(true)
++	app:click('role:button "Steer"')
++	app:frames(20)
++	expect(app:state("calls")).to_contain("steer:Check logout too")
++end)
++
++test("bot controls: a bot waiting on its teammates can be stopped from the head and the composer", function()
++	local app = chat("bot_turn", "bot_waits_on_teammates")
++	expect(app:count('role:button "Stop"')).to_be(2)
++	app:click("#bot-stop")
++	app:frames(10)
++	expect(app:state("calls")).to_contain("interrupt:s1")
++end)
++
++test("bot controls: the field says Enter steers and Ctrl+Enter queues, and Ctrl+Enter queues", function()
++	local app = chat("bot_turn")
++	expect(app:has(".send-modes-hint")).to_be(false)
++	typed(app, "Then tag it")
++	local hint = app:tree(".send-modes-hint")
++	local steer, queue = string.find(hint, "Steer", 1, true), string.find(hint, "Queue", 1, true)
++	expect(steer ~= nil and queue ~= nil and (steer :: number) < (queue :: number)).to_be(true)
++	app:key("cmd+Enter")
++	app:frames(20)
++	expect(app:state("calls")).to_contain("send:s1:Then tag it")
++	expect(app:state("calls")).never.to_contain("steer:Then tag it")
++end)
++
++test("bot controls: the menu beside Send sends either way, and makes Enter queue until it's swapped back", function()
++	local app = chat("bot_turn")
++	typed(app, "Then run the linter")
++	choose(app, 'role:menuitem "Add to queue"')
++	expect(app:state("calls")).to_contain("send:s1:Then run the linter")
++	expect(app:state("calls")).never.to_contain("steer:Then run the linter")
++
++	typed(app, "Then tag it")
++	choose(app, 'role:menuitemcheckbox "Enter queues instead"')
++	local hint = app:tree(".send-modes-hint")
++	expect((string.find(hint, "Queue", 1, true) :: number) < (string.find(hint, "Steer", 1, true) :: number)).to_be(true)
++	enter(app)
++	expect(app:state("calls")).to_contain("send:s1:Then tag it")
++	expect(app:state("calls")).never.to_contain("steer:Then tag it")
++
++	typed(app, "Check logout too")
++	choose(app, 'role:menuitemcheckbox "Enter queues instead"')
++	enter(app)
++	expect(app:state("calls")).to_contain("steer:Check logout too")
++end)
++
++test("bot controls: the choice of what Enter does is kept for the next time", function()
++	local app = chat("bot_turn")
++	typed(app, "Then tag it")
++	choose(app, 'role:menuitemcheckbox "Enter queues instead"')
++	local again = mounted("bot_turn")
++	typed(again, "Then run the linter")
++	again:key("Enter")
++	again:frames(20)
++	expect(again:state("calls")).to_contain("send:s1:Then run the linter")
++	expect(again:state("calls")).never.to_contain("steer:Then run the linter")
++end)
++
++test("bot controls: queued messages wait above the composer in the order sent, each with Edit and Remove", function()
++	local app = chat("bot_turn", "bot_has_queued")
++	app:click('role:button "Open Queued"')
++	app:frames(30)
++	for _, row in { 'role:listitem "1. Then run the linter"', 'role:listitem "2. Then tag it"' } do
++		expect(app:has(`{row} >> role:button "Edit"`)).to_be(true)
++		expect(app:has(`{row} >> role:button "Remove"`)).to_be(true)
++	end
++end)
++
++test("bot controls: a stopped turn leaves a quiet Stopped line under the last message", function()
++	local app = chat("bot_turn")
++	expect(app:has(".bot-stopped")).to_be(false)
++	app:command("bot_turn_stopped")
++	app:frames(30)
++	expect(app:tree(".bot-stopped")).to_contain("Stopped")
++end)
+diff --git a/apps/zgx/ui/tests/bot_sends.test.luau b/apps/zgx/ui/tests/bot_sends.test.luau
+index 35f6614c5d703be5d772e5664280f67f1b17eeaf..767e75dbef31bf8e0220b3e3bf0cae3b1e24d761 100644
+--- a/apps/zgx/ui/tests/bot_sends.test.luau
++++ b/apps/zgx/ui/tests/bot_sends.test.luau
+@@ -13,21 +13,18 @@ local function send(app: any, words: string)
+ 	app:frames(30)
+ end
+ 
+-test("a message sent while the bot works goes at once, steering it, with no queue and no Stop", function()
++test("a message sent while the bot works goes at once, steering it, with no queue", function()
+ 	local app = chat("bot_turn")
+-	expect(app:has('role:button "Stop"')).to_be(false)
+ 	send(app, "Check logout too")
+ 	expect(app:state("calls")).to_contain("send:s1:Check logout too")
+ 	expect(app:state("calls")).to_contain("steer:Check logout too")
+ 	expect(app:tree("#transcript")).to_contain("Check logout too")
+ 	expect(app:tree()).never.to_contain("Queued")
+-	expect(app:has('role:button "Stop"')).to_be(false)
+ 	expect(app:has(".send-state")).to_be(false)
+ 	app:command("bot_send_delivered")
+ 	app:frames(30)
+ 	expect(app:tree("#transcript")).to_contain("Check logout too")
+ 	expect(app:has(".send-state")).to_be(false)
+-	expect(app:has('role:button "Stop"')).to_be(false)
+ end)
+ 
+ test("the owner's message says Sending until the host has it, then reads like any other", function()
+-- 
+2.50.1
+
