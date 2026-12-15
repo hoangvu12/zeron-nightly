@@ -1,0 +1,1843 @@
+From e594fef7b7cbc4f1210d26142ba030b4f396e6e4 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Tue, 15 Dec 2026 07:03:04 +0000
+Subject: [PATCH] Bots: group chats in the app: the group row with its faces,
+ who said what, who is typing, queued jobs, the group panel (0162)
+
+---
+ apps/zgx/src/chat.rs                      |  72 ++++++++
+ apps/zgx/src/main.rs                      |   2 +
+ apps/zgx/src/plugins/preview.rs           |   2 +
+ apps/zgx/src/rooms.rs                     |  30 +++
+ apps/zgx/ui/account/rooms.luau            |  72 ++++++++
+ apps/zgx/ui/app.luau                      |   1 +
+ apps/zgx/ui/chat_fixture.luau             |  81 ++++++++
+ apps/zgx/ui/ds/bot_chat.luau              |  78 +++++++-
+ apps/zgx/ui/ds/locale_en.luau             |   6 +
+ apps/zgx/ui/ds/session_row.luau           |  77 ++++++++
+ apps/zgx/ui/ds/tokens.luau                |   2 +-
+ apps/zgx/ui/ds/transcript.luau            |  49 ++++-
+ apps/zgx/ui/locales/en.json               |  25 ++-
+ apps/zgx/ui/locales/zh-Hans.json          |  25 ++-
+ apps/zgx/ui/rooms_stub.luau               |  61 +++++++
+ apps/zgx/ui/screens/bots/dialog.luau      |   1 +
+ apps/zgx/ui/screens/bots/library.luau     |  14 +-
+ apps/zgx/ui/screens/bots/panel.luau       | 213 +++++++++++++++++++++-
+ apps/zgx/ui/screens/bots/room.luau        |  98 ++++++++++
+ apps/zgx/ui/screens/bots/room_dialog.luau | 117 ++++++++++++
+ apps/zgx/ui/screens/chat/session.luau     |  11 +-
+ apps/zgx/ui/screens/shell/sidebar.luau    |  67 ++++++-
+ apps/zgx/ui/shell_fixture.luau            |  15 ++
+ apps/zgx/ui/tests/rooms.test.luau         | 169 +++++++++++++++++
+ 24 files changed, 1262 insertions(+), 26 deletions(-)
+ create mode 100644 apps/zgx/src/rooms.rs
+ create mode 100644 apps/zgx/ui/account/rooms.luau
+ create mode 100644 apps/zgx/ui/rooms_stub.luau
+ create mode 100644 apps/zgx/ui/screens/bots/room.luau
+ create mode 100644 apps/zgx/ui/screens/bots/room_dialog.luau
+ create mode 100644 apps/zgx/ui/tests/rooms.test.luau
+
+diff --git a/apps/zgx/src/chat.rs b/apps/zgx/src/chat.rs
+index 15fe76ec366d6cfe1c421d1ecb88728def88e240..5563accdb34341db5d8c63bb5e73930da5487f94 100644
+--- a/apps/zgx/src/chat.rs
++++ b/apps/zgx/src/chat.rs
+@@ -5887,9 +5887,52 @@ fn wake_row(id: &str) -> Value {
+     Value::record([("id", Value::from(id)), ("role", Value::from("wake")), ("text", Value::from(""))])
+ }
+ 
++fn queued_row(entry: &Json, id: &str, bot: &str) -> Option<Value> {
++    let queued: zeron_proto::room::QueuedJob = serde_json::from_str(&entry_text(entry)).ok()?;
++    Some(Value::record([
++        ("id", Value::from(id)),
++        ("role", Value::from("queued")),
++        (
++            "queue",
++            Value::record([
++                ("to", Value::from(bot)),
++                ("waiting_for", Value::from(queued.waiting_for.as_str())),
++                ("position", Value::Num(queued.position as f64)),
++                ("of", Value::Num(queued.of as f64)),
++            ]),
++        ),
++        ("text", Value::from("")),
++    ]))
++}
++
++fn room_card_row(entry: &Json, id: &str, card: &str) -> Value {
++    let created = entry["createdAt"].as_f64().unwrap_or(0.) / 1000.;
++    let text = entry_text(entry);
++    let blocks = [
++        Value::record([("id", Value::from("t0")), ("kind", Value::from("text")), ("text", Value::from(text.as_str()))]),
++        Value::record([("id", Value::from(id)), ("kind", Value::from("bot_card")), ("card", Value::from(card))]),
++    ];
++    Value::record([
++        ("id", Value::from(id)),
++        ("role", Value::from("assistant")),
++        ("text", Value::from(text.as_str())),
++        ("tools", Value::List(Vec::new().into())),
++        ("blocks", Value::List(blocks.to_vec().into())),
++        ("streaming", Value::Bool(false)),
++        ("started", Value::Num(created)),
++    ])
++}
++
+ /// An entry as ds/transcript's message; nil for one it doesn't show.
+ pub(crate) fn message(entry: &Json, model: Option<&str>) -> Option<Value> {
++    use zeron_proto::room::RoomEntry;
+     let id = entry["id"].as_str()?;
++    if let Some((RoomEntry::Queued, bot)) = RoomEntry::of_entry(id) {
++        return queued_row(entry, id, bot);
++    }
++    if let Some(card) = zeron_proto::room::card_of_entry(id) {
++        return Some(room_card_row(entry, id, card));
++    }
+     match entry["role"].as_str()? {
+         "user" => {
+             let text = entry["parts"]
+@@ -6015,6 +6058,9 @@ pub(crate) fn message(entry: &Json, model: Option<&str>) -> Option<Value> {
+             if let Some(model) = model {
+                 fields.push(("model", Value::from(model)));
+             }
++            if let Some((RoomEntry::Said, bot)) = RoomEntry::of_entry(id) {
++                fields.push(("speaker", Value::from(bot)));
++            }
+             // Its time and words to copy once it has settled, as the
+             // shipping app's strip under a reply ("No timestamp hover
+             // mid-stream").
+@@ -10057,6 +10103,32 @@ mod tests {
+         assert!(message(&seat_card, None).is_none(), "a seat's card line in its bot's chat");
+     }
+ 
++    #[test]
++    fn a_groups_entries_name_the_bot_that_spoke_the_job_that_waits_and_the_card_it_raised() {
++        use zeron_proto::room::{RoomEntry, card_entry_id};
++        let entry = |id: String, role: &str, text: &str| {
++            json!({ "id": id, "role": role, "status": "complete", "createdAt": 1_000_000.0,
++                    "parts": [{ "kind": "text", "id": "t0", "text": text }] })
++        };
++        let said = message(&entry(RoomEntry::Said.entry_id("kai", 3), "assistant", "Copy is ready."), None).unwrap();
++        assert_eq!(said.field("role"), Some(&Value::from("assistant")));
++        assert_eq!(said.field("speaker"), Some(&Value::from("kai")));
++        assert_eq!(said.field("text"), Some(&Value::from("Copy is ready.")));
++        let waiting = r#"{"waitingFor":"kai","position":2,"of":3}"#;
++        let queued = message(&entry(RoomEntry::Queued.entry_id("rin", 4), "system", waiting), None).unwrap();
++        assert_eq!(queued.field("role"), Some(&Value::from("queued")));
++        let queue = queued.field("queue").unwrap();
++        assert_eq!(queue.field("to"), Some(&Value::from("rin")));
++        assert_eq!(queue.field("waiting_for"), Some(&Value::from("kai")));
++        assert_eq!(queue.field("position"), Some(&Value::Num(2.)));
++        assert_eq!(queue.field("of"), Some(&Value::Num(3.)));
++        let card = message(&entry(card_entry_id("k7"), "system", "Asked in the group \"Launch\""), None).unwrap();
++        let blocks = card.field("blocks").unwrap().list();
++        assert_eq!(blocks[0].field("text"), Some(&Value::from("Asked in the group \"Launch\"")));
++        assert_eq!(blocks[1].field("kind"), Some(&Value::from("bot_card")));
++        assert_eq!(blocks[1].field("card"), Some(&Value::from("k7")));
++    }
++
+     #[test]
+     fn messages_between_bots_are_lines_never_bubbles() {
+         use zeron_proto::bot_messages::{Heard, with_messages};
+diff --git a/apps/zgx/src/main.rs b/apps/zgx/src/main.rs
+index f5fd3b18b4a59662178077bd5498d6bde2e1432f..71c661bf1a1f521b1c74f345f7c8dff3215ea177 100644
+--- a/apps/zgx/src/main.rs
++++ b/apps/zgx/src/main.rs
+@@ -58,6 +58,7 @@ mod links;
+ mod pasted;
+ mod math;
+ mod bots;
++mod rooms;
+ mod mcp;
+ mod menu_bar;
+ mod mermaid;
+@@ -904,6 +905,7 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
+         projects::install(&host);
+         scheduled::install(&host);
+         bots::install(&host);
++        rooms::install(&host);
+         // A session's files (src/files.rs): the files pane and editor.
+         files::install(cx, &host);
+         // The composer's `/` commands and `$` skills, from the engine.
+diff --git a/apps/zgx/src/plugins/preview.rs b/apps/zgx/src/plugins/preview.rs
+index 4d656cae649497bd121d03aec512b5cf26d62973..2962acba2096f5f509c67ed26631ad81f33fb006 100644
+--- a/apps/zgx/src/plugins/preview.rs
++++ b/apps/zgx/src/plugins/preview.rs
+@@ -101,6 +101,8 @@ pub const BLOCKED: &[&str] = &[
+     "scheduled.delete",
+     "scheduled.run",
+     "bots.create",
++    "rooms.create",
++    "rooms.edit",
+     "bots.file",
+     "bots.create_section",
+     "bots.rename_section",
+diff --git a/apps/zgx/src/rooms.rs b/apps/zgx/src/rooms.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae21162fafc3df7edd92d72414544e9297977c2b
+--- /dev/null
++++ b/apps/zgx/src/rooms.rs
+@@ -0,0 +1,30 @@
++//!   rooms.list                                     `{ rooms }`
++//!   rooms.create { name, members }                 `{ room }`, its chat made on this device
++//!   rooms.edit { chatId, name?, members?, sideBySide? }  `{ room }`
++
++use zgx_script::{ScriptHost, Value};
++
++use crate::engine;
++use crate::plugins::{json_value, value_json};
++
++async fn on(method: &str, arg: Value) -> Result<Value, String> {
++    let reply = engine::get().call(method, value_json(&arg)).await?;
++    Ok(json_value(&reply))
++}
++
++fn change(host: &ScriptHost, action: &str, method: &'static str, allowed: fn() -> Result<(), String>) {
++    host.async_action(action, move |arg| {
++        let allowed = allowed();
++        async move {
++            allowed?;
++            on(method, arg).await
++        }
++    });
++}
++
++pub fn install(host: &ScriptHost) {
++    host.async_action("rooms.list", |arg| on("ListRooms", arg));
++    use crate::plugins::preview::refuse;
++    change(host, "rooms.create", "CreateRoom", || refuse("rooms.create"));
++    change(host, "rooms.edit", "EditRoom", || refuse("rooms.edit"));
++}
+diff --git a/apps/zgx/ui/account/rooms.luau b/apps/zgx/ui/account/rooms.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..6363bf758b71b6931741c8d9e69b1c8963090176
+--- /dev/null
++++ b/apps/zgx/ui/account/rooms.luau
+@@ -0,0 +1,72 @@
++local M = {}
++
++export type Room = {
++	chatId: string,
++	name: string,
++	members: { string },
++	seats: { [string]: string },
++	sideBySide: boolean,
++	createdAt: number,
++}
++
++M.MIN_MEMBERS = 2
++M.MAX_MEMBERS = 8
++
++M.now = ui.state("rooms", {} :: { Room })
++
++function M.refresh()
++	ui.call("rooms.list", {}):after(function(listing: any)
++		if type(listing) == "table" then
++			M.now:set(listing.rooms or {})
++		end
++	end, function() end)
++end
++
++local watching = false
++function M.watch()
++	if watching then
++		return
++	end
++	watching = true
++	M.refresh()
++	ui.every(5000, M.refresh)
++end
++
++function M.of(chat_id: string): Room?
++	for _, room in M.now:get() do
++		if room.chatId == chat_id then
++			return room
++		end
++	end
++	return nil
++end
++
++function M.group_and_seat_chats(): { [string]: boolean }
++	local out: { [string]: boolean } = {}
++	for _, room in M.now:get() do
++		out[room.chatId] = true
++		for _, seat in room.seats do
++			out[seat] = true
++		end
++	end
++	return out
++end
++
++local function refreshed(call: any): any
++	call:after(M.refresh, function() end)
++	return call
++end
++
++function M.create(name: string, members: { string }): any
++	return refreshed(ui.call("rooms.create", { name = name, members = members }))
++end
++
++export type Changes = { name: string?, members: { string }?, sideBySide: boolean? }
++
++function M.edit(chat_id: string, changes: Changes): any
++	local args: { [string]: any } = table.clone(changes) :: any
++	args.chatId = chat_id
++	return refreshed(ui.call("rooms.edit", args))
++end
++
++return M
+diff --git a/apps/zgx/ui/app.luau b/apps/zgx/ui/app.luau
+index cf1aa164c74df807540eb4e746d50e104bb04295..74611b2c92a484410fb0cd5959f26c459ccf6903 100644
+--- a/apps/zgx/ui/app.luau
++++ b/apps/zgx/ui/app.luau
+@@ -34,6 +34,7 @@ if ui.shared("window", "onboarding"):peek() == "main" then
+ 	require("@app/screens/plugins")
+ 	require("@account/scheduled").watch()
+ 	require("@account/bots").watch()
++	require("@account/rooms").watch()
+ 	require("@account/cards").watch()
+ 	local shell = require("@app/screens/shell")
+ 	return shell()
+diff --git a/apps/zgx/ui/chat_fixture.luau b/apps/zgx/ui/chat_fixture.luau
+index 62d859e92329cd8bf3378e5b742c0c7c9274c91c..cc52b985b0c6437d1f4d4713dd5fefd015709ff1 100644
+--- a/apps/zgx/ui/chat_fixture.luau
++++ b/apps/zgx/ui/chat_fixture.luau
+@@ -3217,6 +3217,87 @@ ui.command {
+ 		publish_row("s1", "working", nil)
+ 	end,
+ }
++local function room_seat(bot: string, status: string?)
++	local now = table.clone(sessions.now:peek() :: any)
++	local chats = {}
++	for _, c in now.chats or {} do
++		if c.id ~= `seat-{bot}` then
++			table.insert(chats, c)
++		end
++	end
++	table.insert(chats, { id = `seat-{bot}`, title = "", parent = "s1", device = "mac", status = status, updated = os.time(), created = 1 })
++	now.chats = chats
++	sessions.now:set(now)
++end
++ui.command {
++	id = "room_chat",
++	title = "The group Launch: Kai and Rin answered, Mo and Zed too",
++	run = function()
++		local bots = require("@account/bots") :: any
++		local rooms = require("@account/rooms") :: any
++		bots.now:set({
++			{ chatId = "kai", name = "Kai", role = "", createdAt = 1, color = "violet" },
++			{ chatId = "rin", name = "Rin", role = "", createdAt = 2, color = "teal" },
++			{ chatId = "mo", name = "Mo", role = "", createdAt = 3, color = "amber" },
++			{ chatId = "zed", name = "Zed", role = "", createdAt = 4, color = "pink" },
++		})
++		local seats = { kai = "seat-kai", rin = "seat-rin", mo = "seat-mo", zed = "seat-zed" }
++		rooms.now:set({ { chatId = "s1", name = "Launch", members = { "kai", "rin", "mo", "zed" }, seats = seats, sideBySide = false, createdAt = 1 } })
++		for bot in seats do
++			room_seat(bot, nil)
++		end
++		store.messages:push { id = "rm-q", role = "user", text = "Ready to launch?", copy = "Ready to launch?" }
++		store.messages:push { id = "rm-k", role = "assistant", speaker = "kai", text = "Copy is ready.", copy = "Copy is ready.", blocks = { { id = "rm-kt", kind = "text", text = "Copy is ready." } } }
++		store.messages:push { id = "rm-r", role = "assistant", speaker = "rin", text = "Tests pass.", copy = "Tests pass.", blocks = { { id = "rm-rt", kind = "text", text = "Tests pass." } } }
++	end,
++}
++ui.command {
++	id = "room_rin_works",
++	title = "Rin starts working in the group",
++	run = function()
++		room_seat("rin", "working")
++	end,
++}
++ui.command {
++	id = "room_kai_works",
++	title = "Kai starts working in the group",
++	run = function()
++		room_seat("kai", "working")
++	end,
++}
++ui.command {
++	id = "room_all_work",
++	title = "Mo and Zed work in the group too",
++	run = function()
++		room_seat("mo", "working")
++		room_seat("zed", "working")
++	end,
++}
++ui.command {
++	id = "room_jobs_queue",
++	title = "Kai hands jobs to Rin and Mo; Kai works first",
++	run = function()
++		room_seat("kai", "working")
++		store.messages:push { id = "room.queued.rin.1", role = "queued", queue = { to = "rin", waiting_for = "kai", position = 2, of = 3 }, text = "" }
++		store.messages:push { id = "room.queued.mo.2", role = "queued", queue = { to = "mo", waiting_for = "kai", position = 3, of = 3 }, text = "" }
++	end,
++}
++ui.command {
++	id = "room_kai_hands_on",
++	title = "Kai answers and Rin starts her job",
++	run = function()
++		store.messages:push { id = "rm-k2", role = "assistant", speaker = "kai", text = "Handed over.", copy = "Handed over.", blocks = { { id = "rm-k2t", kind = "text", text = "Handed over." } } }
++		room_seat("kai", nil)
++		room_seat("rin", "working")
++	end,
++}
++ui.command {
++	id = "room_rin_done",
++	title = "Rin is done",
++	run = function()
++		room_seat("rin", nil)
++	end,
++}
+ ui.command {
+ 	id = "bot_handover",
+ 	title = "Atlas, in /work/atlas, hands over the nightly log and a report",
+diff --git a/apps/zgx/ui/ds/bot_chat.luau b/apps/zgx/ui/ds/bot_chat.luau
+index 1220d975623b5bde9164dc939a6469735c26fcef..ab53ddf5ec8e150bd7cd5298fab37efc455b46f6 100644
+--- a/apps/zgx/ui/ds/bot_chat.luau
++++ b/apps/zgx/ui/ds/bot_chat.luau
+@@ -389,7 +389,83 @@ M.Stack = ui.component(function(props: StackProps): Node
+ 	})
+ end)
+ 
+-function M.EventWords(text: string): Node
++local TYPING_FACE = 22
++local TYPING_OVERLAP = TYPING_FACE * 0.35
++
++function M.typing_words(names: { string }): string
++	local n = #names
++	if n == 1 then
++		return locale.s("ds.transcript.typing_one", { a = names[1] })
++	elseif n == 2 then
++		return locale.s("ds.transcript.typing_two", { a = names[1], b = names[2] })
++	elseif n == 3 then
++		return locale.s("ds.transcript.typing_three", { a = names[1], b = names[2], c = names[3] })
++	end
++	return locale.s("ds.transcript.typing_many", { n = tostring(n) })
++end
++
++M.Typing = ui.component(function(props: { whos: () -> { Who } }): Node
++	local shown = ui.use_state(props.whos())
++	ui.effect(function()
++		shown:set(props.whos())
++	end)
++	local function names(): { string }
++		local out: { string } = {}
++		for _, who in props.whos() do
++			table.insert(out, who.name)
++		end
++		return out
++	end
++	return ui.row {
++		class = "room-typing",
++		role = "status",
++		w_full = true,
++		gap = "$space.2",
++		items = "center",
++		pt = "$space.2",
++		ui.row {
++			role = "img",
++			label = function(): string
++				return table.concat(names(), ", ")
++			end,
++			items = "center",
++			shrink = 0,
++			pl = ui.raw(TYPING_OVERLAP, "the first face's overlap given back"),
++			ui.each(shown, function(who: Who): Node
++				return ui.div {
++					ml = ui.raw(-TYPING_OVERLAP, "a stack's faces overlap"),
++					face(function(): Character.Look
++						return who.look or Character.look(who.id, nil, nil)
++					end, who.id, TYPING_FACE, "working"),
++				}
++			end, {
++				key = function(who: Who): string
++					return who.id
++				end,
++				items = "center",
++			}),
++		},
++		shimmer(function(): string
++			return M.typing_words(names())
++		end),
++	}
++end)
++
++function M.Speaker(who: Who): Node
++	return ui.row {
++		class = "room-speaker",
++		gap = "$space.1",
++		items = "center",
++		min_w = 0,
++		pb = "$space.1",
++		text_size = "$font.size.sm",
++		color = "$text.secondary",
++		chip_face(who),
++		name_text(who.name),
++	}
++end
++
++function M.EventWords(text: string | () -> string): Node
+ 	return ui.text { text, literal = true, shrink = 0, color = "$text.secondary" }
+ end
+ 
+diff --git a/apps/zgx/ui/ds/locale_en.luau b/apps/zgx/ui/ds/locale_en.luau
+index c688128993b28dc8d57e833a8f39b9766073cdc2..fa7c98aab8adfe85a4e91ce4e83330c9fd3b5cbc 100644
+--- a/apps/zgx/ui/ds/locale_en.luau
++++ b/apps/zgx/ui/ds/locale_en.luau
+@@ -391,6 +391,12 @@ return {
+ 	["ds.sidebar.working"] = "Working",
+ 	["ds.sidebar.asleep"] = "Asleep",
+ 	["ds.sidebar.new_bot"] = "New bot",
++	["ds.transcript.queued"] = "Queued · waiting for {bot} ({position} of {of})",
++	["ds.transcript.typing_many"] = "{n} bots are typing…",
++	["ds.transcript.typing_three"] = "{a}, {b} and {c} are typing…",
++	["ds.transcript.typing_two"] = "{a} and {b} are typing…",
++	["ds.transcript.typing_one"] = "{a} is typing…",
++	["ds.sidebar.new_group"] = "New group",
+ 	["ds.sidebar.unassigned"] = "Unassigned",
+ 	["ds.sidebar.more_unread"] = "Unread",
+ 	["ds.sidebar.waiting_for_you"] = "Waiting for you: {text}",
+diff --git a/apps/zgx/ui/ds/session_row.luau b/apps/zgx/ui/ds/session_row.luau
+index 8987f01ebbd012ac97e9398142e2cf27ef8c1364..d2faa2b42f3d9bfeafbfcc6204e480774324e8cf 100644
+--- a/apps/zgx/ui/ds/session_row.luau
++++ b/apps/zgx/ui/ds/session_row.luau
+@@ -81,8 +81,11 @@ export type Session = {
+ 	pr: { number: number, state: string?, title: string? }?,
+ 	character: Character.Look?,
+ 	star: string?,
++	members: Members?,
+ }
+ 
++export type Members = { looks: { Character.Look }, more: number, label: string }
++
+ function M.line(text: Node, ...: Node?): Node
+ 	local parts: ContainerProps = {
+ 		w_full = true,
+@@ -173,6 +176,77 @@ local function harness_mark(cur: () -> Session, strong: () -> boolean): Node
+ 	}
+ end
+ 
++local STACK = { { 0, 0 }, { 0.4, 0 }, { 0.2, 0.4 } }
++local STACK_FACE = 0.6
++
++function M.members(cur: () -> Session, size: number): Node
++	local face = size * STACK_FACE
++	local faces: { [any]: any } = {
++		role = "img",
++		label = function(): string
++			local m = cur().members
++			return if m then m.label else ""
++		end,
++		relative = true,
++		w = size,
++		h = size,
++		shrink = 0,
++	}
++	for i, at in STACK do
++		local function look(): Character.Look?
++			local m = cur().members
++			return m and m.looks[i]
++		end
++		table.insert(faces, ui.show(function(): boolean
++			return look() ~= nil
++		end, ui.div {
++			absolute = true,
++			left = at[1] * size,
++			top = at[2] * size,
++			w = face,
++			h = face,
++			CharacterView.Still {
++				look = function(): Character.Look
++					return look() or Character.look(cur().id, nil, nil)
++				end,
++				state = function(): Character.State
++					return "idle"
++				end,
++				size = face,
++				seed = Character.seed_of(`{cur().id}{i}`),
++			},
++		}))
++	end
++	table.insert(faces, ui.show(function(): boolean
++		local m = cur().members
++		return m ~= nil and m.more > 0
++	end, ui.row {
++		class = "members-more",
++		absolute = true,
++		right = 0,
++		bottom = 0,
++		h = face * 0.7,
++		px = "$space.1",
++		items = "center",
++		rounded = "$radius.full",
++		bg = "$zeron.secondary.bg",
++		border = 1,
++		border_color = "$border.subtle",
++		aria_hidden = true,
++		ui.text {
++			function(): string
++				local m = cur().members
++				return if m then `+{m.more}` else ""
++			end,
++			literal = true,
++			tabular = true,
++			text_size = "$font.size.xs",
++			color = "$text.secondary",
++		},
++	}))
++	return ui.div(faces)
++end
++
+ function M.mark(cur: () -> Session, strong: () -> boolean): Node
+ 	local function bot(): boolean
+ 		return cur().character ~= nil
+@@ -197,6 +271,9 @@ end
+ -- A bot's face at `size`, its badge cut into its bottom right: a green dot
+ -- while it works, else the primary's star.
+ function M.face(cur: () -> Session, size: number): Node
++	if cur().members then
++		return M.members(cur, size)
++	end
+ 	local function badge(): Character.Badge?
+ 		return Character.badge_of(cur().star ~= nil, cur().status)
+ 	end
+diff --git a/apps/zgx/ui/ds/tokens.luau b/apps/zgx/ui/ds/tokens.luau
+index 206b4c1cb745c3916a69bf0eec34764651978d66..b52942f904d9cf2b368f445b6072ffea73325662 100644
+--- a/apps/zgx/ui/ds/tokens.luau
++++ b/apps/zgx/ui/ds/tokens.luau
+@@ -44,7 +44,7 @@ local function bot_face_tokens(dark: boolean): { [string]: any }
+ 	end
+ 	inks.bubble = bubble
+ 	inks.chat = { measure = 1000, radius = 18, tail = 6, pad = { x = 12, y = 7 }, line = 21, wash = "alpha({text.primary}, 0.06)", emoji = { size = 36, line = 44 } }
+-	inks.panel = { head = 60, button = 36, back = 28, face = 76, name = { size = 17, line = 24 }, tab = 26, row = 30, gap = 22, fade = "alpha({zeron.inset.bg}, 0)" }
++	inks.panel = { head = 60, button = 36, back = 28, face = 76, stack = 48, member = 22, name = { size = 17, line = 24 }, tab = 26, row = 30, gap = 22, fade = "alpha({zeron.inset.bg}, 0)" }
+ 	inks.badge = { star = "#ffb20f", glyph = "#ffffff", edge = "#00000024", working = if dark then "#3ad07a" else "#22bf62" }
+ 	return inks
+ end
+diff --git a/apps/zgx/ui/ds/transcript.luau b/apps/zgx/ui/ds/transcript.luau
+index 9d5814e025b842c3f34bd139f26ea54d95b309a7..84dfb91315ac57df2248596c9eb9ff1679de74e2 100644
+--- a/apps/zgx/ui/ds/transcript.luau
++++ b/apps/zgx/ui/ds/transcript.luau
+@@ -73,6 +73,8 @@ local motion = require("@self/motion")
+ local locale = require("@self/locale")
+ 
+ export type Tool = Activity.Tool
++export type Queue = { to: string, waiting_for: string, position: number, of: number }
++
+ export type Message = {
+ 	id: string,
+ 	-- A person's, a reply, the seam where the chat moved to another
+@@ -85,7 +87,9 @@ export type Message = {
+ 	-- ("scheduled": a scheduled task's run, its `title` and when it was
+ 	-- `sent`, in seconds: a pill on the person's side, its prompt folded.)
+ 	-- ("bot": messages from other bots that woke this one: its `bots` lines.)
+-	role: "user" | "assistant" | "switch" | "wake" | "compaction" | "scheduled" | "bot",
++	role: "user" | "assistant" | "switch" | "wake" | "compaction" | "scheduled" | "bot" | "queued",
++	speaker: string?,
++	queue: Queue?,
+ 	-- Messages between this bot and others, as centred lines: over a
+ 	-- person's bubble, the ones held for its turn.
+ 	bots: { BotLine }?,
+@@ -265,6 +269,8 @@ export type Props = {
+ 	open_page: ((title: string, markdown: string) -> ())?,
+ 	speaker: ((bot: string) -> { name: string, look: Character.Look }?)?,
+ 	bot: (() -> BotChat.Bot?)?,
++	room_working: (() -> { BotChat.Who })?,
++	room_queued_line: ((message: string) -> string?)?,
+ 	-- The step the bot's session publishes (nil between steps).
+ 	bot_step: (() -> BotStep?)?,
+ 	talk: (() -> boolean)?,
+@@ -4227,6 +4233,24 @@ local function Transcript(props: Props): Node
+ 		local function last(): boolean
+ 			return index:get() == count:get()
+ 		end
++		local function said_by(): () -> BotChat.Bot?
++			local speaker = props.speaker
++			if not (m.speaker and speaker) then
++				return bot_now
++			end
++			return function(): BotChat.Bot?
++				return speaker(m.speaker :: string) or bot_now()
++			end
++		end
++		local function speaker_row(): Node?
++			local who = if m.speaker and props.speaker then props.speaker(m.speaker) else nil
++			local i = index:peek()
++			local prev = if i > 1 then messages:at(i - 1) else nil
++			if not who or (prev and prev.speaker == m.speaker) then
++				return nil
++			end
++			return BotChat.Speaker { id = m.speaker :: string, name = who.name, look = who.look }
++		end
+ 		local inner = ui.ref()
+ 		local outer = ui.ref()
+ 		local row_w: number? = nil
+@@ -4415,6 +4439,18 @@ local function Transcript(props: Props): Node
+ 						end
+ 					end,
+ 				if m.role == "switch" then seam(m)
++					elseif m.role == "queued" then ui.show(function(): boolean
++						return props.room_queued_line ~= nil and props.room_queued_line(m.id) ~= nil
++					end, function(): Node
++						return BotChat.Event {
++							class = "room-queued",
++							parts = {
++								BotChat.EventWords(function(): string
++									return if props.room_queued_line then props.room_queued_line(m.id) or "" else ""
++								end),
++							},
++						}
++					end)
+ 					elseif m.role == "wake" then ui.column {
+ 						w_full = true,
+ 						provide = { message = m.id },
+@@ -4461,7 +4497,7 @@ local function Transcript(props: Props): Node
+ 					else ui.presence(function(): string
+ 						return if bot_now() then "bot" else "plain"
+ 					end, function(kind: string): Node
+-						local said = reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = props.open_link, link_menu = props.link_menu, link_chip = props.link_chip, open_subagent = props.on_open_subagent, chat_of = props.chat_of, open_chat = props.open_sender, open_bot_thread = props.open_bot_thread, scheduled_line = props.scheduled_line, edit_scheduled = props.edit_scheduled, routine = props.routine, workers = props.workers, open_worker = props.open_worker, stop_worker = props.stop_worker, open_page = props.open_page, speaker = props.speaker, bot = if kind == "bot" then bot_now else nil, bot_step = props.bot_step, bot_card = props.bot_card, event_card = props.event_card, device_name = props.device_name, find = find_for, actions = if kind == "bot"
++						local said = reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = props.open_link, link_menu = props.link_menu, link_chip = props.link_chip, open_subagent = props.on_open_subagent, chat_of = props.chat_of, open_chat = props.open_sender, open_bot_thread = props.open_bot_thread, scheduled_line = props.scheduled_line, edit_scheduled = props.edit_scheduled, routine = props.routine, workers = props.workers, open_worker = props.open_worker, stop_worker = props.stop_worker, open_page = props.open_page, speaker = props.speaker, bot = if kind == "bot" then said_by() else nil, bot_step = props.bot_step, bot_card = props.bot_card, event_card = props.event_card, device_name = props.device_name, find = find_for, actions = if kind == "bot"
+ 							then function(part: Part?): Node
+ 								return talk_actions(state, hovered, function(): (string, string)
+ 									local b = bot_now()
+@@ -4475,9 +4511,16 @@ local function Transcript(props: Props): Node
+ 						return if kind == "bot" then ui.column { w_full = true, date_row(index, state), unread_row(m.id, function(): string?
+ 							local b = bot_now()
+ 							return if b then Character.hue(b.look.color) else nil
+-						end), said } else said
++						end), if kind == "bot" then speaker_row() else nil, said } else said
+ 					end, { w_full = true }),
+ 				ring_of(m.id),
++				if props.room_working
++					then ui.show(function(): boolean
++						return last() and #(props.room_working :: () -> { BotChat.Who })() > 0
++					end, function(): Node
++						return BotChat.Typing { whos = props.room_working :: () -> { BotChat.Who } }
++					end)
++					else nil,
+ 			},
+ 			ui.show(function(): boolean
+ 				return times:get() > 0 and time_of(state:get()) ~= nil
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 630c774034125c2b3fa5e9b8d5f92a74d1750fd7..e641b439c50cf37c4e48080683f1989713bdcc24 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -511,7 +511,8 @@
+       "waiting_for_you": "Waiting for you: {text}",
+       "waiting": "Waiting for you",
+       "unread": "Unread",
+-      "account_menu": "Account"
++      "account_menu": "Account",
++      "new_group": "New group"
+     },
+     "git": {
+       "pull_request": "Pull request",
+@@ -838,7 +839,12 @@
+       },
+       "new": "New",
+       "new_messages": "{n, plural, one {# new message} other {# new messages}}",
+-      "dismiss_new": "Dismiss"
++      "dismiss_new": "Dismiss",
++      "typing_one": "{a} is typing…",
++      "typing_two": "{a} and {b} are typing…",
++      "typing_three": "{a}, {b} and {c} are typing…",
++      "typing_many": "{n} bots are typing…",
++      "queued": "Queued · waiting for {bot} ({position} of {of})"
+     },
+     "bot_chat": {
+       "working_face": "{bot} is working",
+@@ -4888,5 +4894,20 @@
+       "delete_detail": "Its chat and its memory notes are deleted. This can't be undone.",
+       "delete": "Delete"
+     }
++  },
++  "rooms": {
++    "faces_more": "{names} and {n} more",
++    "new_title": "New group",
++    "create": "Create group",
++    "couldnt_create": "Couldn't create the group",
++    "couldnt_save": "Couldn't save the group",
++    "name": "Name",
++    "members": "Members",
++    "need_two": "A group needs at least two bots. Make another bot first.",
++    "make_group": "Make a group instead",
++    "add_member": "Add a bot",
++    "remove_member": "Remove {bot}",
++    "side_by_side": "Run jobs side by side",
++    "side_by_side_hint": "Jobs bots hand each other here run at once, not one at a time"
+   }
+ }
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index a300005e6d140632f00508e9aaa67513edeea001..f455c29496fb88ec91b88cce8dc0a4164beda289 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -511,7 +511,8 @@
+       "waiting_for_you": "等你处理：{text}",
+       "waiting": "在等你",
+       "unread": "未读",
+-      "account_menu": "账户"
++      "account_menu": "账户",
++      "new_group": "新建群组"
+     },
+     "git": {
+       "pull_request": "拉取请求",
+@@ -838,7 +839,12 @@
+       },
+       "new": "新",
+       "new_messages": "{n, plural, other {# 条新消息}}",
+-      "dismiss_new": "关闭"
++      "dismiss_new": "关闭",
++      "typing_one": "{a} 正在输入…",
++      "typing_two": "{a} 和 {b} 正在输入…",
++      "typing_three": "{a}、{b} 和 {c} 正在输入…",
++      "typing_many": "{n} 个机器人正在输入…",
++      "queued": "排队中 · 等待 {bot}（第 {position} 个，共 {of} 个）"
+     },
+     "bot_chat": {
+       "working_face": "{bot} 正在工作",
+@@ -4888,5 +4894,20 @@
+       "delete_detail": "它的聊天和记忆笔记会被删除，且无法撤销。",
+       "delete": "删除"
+     }
++  },
++  "rooms": {
++    "faces_more": "{names} 等 {n} 个",
++    "new_title": "新建群组",
++    "create": "创建群组",
++    "couldnt_create": "无法创建群组",
++    "couldnt_save": "无法保存群组",
++    "name": "名称",
++    "members": "成员",
++    "need_two": "群组至少需要两个机器人。请先再创建一个机器人。",
++    "make_group": "改为创建群组",
++    "add_member": "添加机器人",
++    "remove_member": "移除 {bot}",
++    "side_by_side": "同时运行任务",
++    "side_by_side_hint": "机器人在这里互相交给的任务同时运行，而不是逐个运行"
+   }
+ }
+diff --git a/apps/zgx/ui/rooms_stub.luau b/apps/zgx/ui/rooms_stub.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b01b3584deda78fa17bea100f79d6b5b16f9e5d
+--- /dev/null
++++ b/apps/zgx/ui/rooms_stub.luau
+@@ -0,0 +1,61 @@
++local rooms = require("@account/rooms") :: any
++
++local calls = ui.state("rooms_calls", "")
++local said: { string } = {}
++
++local function described(changes: { [string]: any }): string
++	local keys: { string } = {}
++	for key in changes do
++		table.insert(keys, key)
++	end
++	table.sort(keys)
++	local out: { string } = {}
++	for _, key in keys do
++		local value = changes[key]
++		table.insert(out, `{key}={if type(value) == "table" then table.concat(value, " ") else tostring(value)}`)
++	end
++	return table.concat(out, ";")
++end
++
++local function answered(value: any): any
++	return {
++		after = function(_, ok: (any) -> (), _fail: ((any) -> ())?)
++			ui.after(0, function()
++				ok(value)
++			end)
++		end,
++	}
++end
++
++local function note(what: string)
++	table.insert(said, what)
++	calls:set(table.concat(said, ","))
++end
++
++rooms.refresh = function() end
++
++rooms.create = function(name: string, members: { string }): any
++	note(`create:{name}:{table.concat(members, " ")}`)
++	local seats: { [string]: string } = {}
++	for _, bot in members do
++		seats[bot] = `seat-new-{bot}`
++	end
++	local room = { chatId = "g-new", name = name, members = members, seats = seats, sideBySide = false, createdAt = 2 }
++	rooms.now:push(room)
++	return answered({ room = room })
++end
++
++rooms.edit = function(chat_id: string, changes: { [string]: any }): any
++	note(`edit:{chat_id}:{described(changes)}`)
++	local all = table.clone(rooms.now:peek())
++	for i, room in all do
++		if room.chatId == chat_id then
++			all[i] = table.clone(room)
++			for key, value in changes do
++				all[i][key] = value
++			end
++		end
++	end
++	rooms.now:set(all)
++	return answered({})
++end
+diff --git a/apps/zgx/ui/screens/bots/dialog.luau b/apps/zgx/ui/screens/bots/dialog.luau
+index c5a70840071f875658780b4a5259ca63188fea5c..d40e31df7558b129508fac87a9b4ba55d84dd943 100644
+--- a/apps/zgx/ui/screens/bots/dialog.luau
++++ b/apps/zgx/ui/screens/bots/dialog.luau
+@@ -286,6 +286,7 @@ local function create_step(): Node
+ 				end,
+ 				on_click = create,
+ 			},
++			ds.Link { locale.s("rooms.make_group"), size = "sm", on_click = require("./room_dialog").open },
+ 		},
+ 		ui.column {
+ 			w_full = true,
+diff --git a/apps/zgx/ui/screens/bots/library.luau b/apps/zgx/ui/screens/bots/library.luau
+index 47f669710f34383f15a6956970923117c5144a5c..82fb3fe3f2b38d79c3f60837a91c0e5a201ba6c6 100644
+--- a/apps/zgx/ui/screens/bots/library.luau
++++ b/apps/zgx/ui/screens/bots/library.luau
+@@ -9,6 +9,7 @@ local Icon = require("@ds/icon")
+ local FileIcon = require("@ds/file_icons")
+ local Handover = require("@ds/handover")
+ local bots = require("@account/bots")
++local rooms = require("@account/rooms")
+ local sessions = require("@account/sessions")
+ local route = require("@app/screens/shell/route")
+ local boundary = require("@app/screens/shell/boundary")
+@@ -278,8 +279,12 @@ M.Library = ui.component(function(props: { chat: string }): Node
+ 		end)
+ 	end
+ 
++	local function remembers(): boolean
++		return rooms.of(props.chat) == nil
++	end
++
+ 	ui.on_mount(function()
+-		if bots.memory:peek() ~= nil then
++		if remembers() and bots.memory:peek() ~= nil then
+ 			read_memory()
+ 		end
+ 		read_groups()
+@@ -290,9 +295,14 @@ M.Library = ui.component(function(props: { chat: string }): Node
+ 		w_full = true,
+ 		gap = "$space.1",
+ 		ui.presence(function(): any
++			if not remembers() then
++				return "none"
++			end
+ 			return if bots.memory:get() == nil then "off" else memory:get() or false
+ 		end, function(m: any): Node
+-			if m == "off" then
++			if m == "none" then
++				return ui.div {}
++			elseif m == "off" then
+ 				return ui.column { w_full = true, heading("bots.library.memory"), MemoryOff() }
+ 			elseif m == "failed" then
+ 				return Failed("bots.memory.couldnt_read", read_memory)
+diff --git a/apps/zgx/ui/screens/bots/panel.luau b/apps/zgx/ui/screens/bots/panel.luau
+index 7e2b3a0df2eb5614796ed4f0ebfb92da592c3e9b..a51f3fa520aa95705e91c96db6a947d147625ed0 100644
+--- a/apps/zgx/ui/screens/bots/panel.luau
++++ b/apps/zgx/ui/screens/bots/panel.luau
+@@ -1,4 +1,3 @@
+---   Panel.is_bot(chat_id)   whether the chat is a bot's
+ --   Panel.show_file(chat_id, path, at?)  a file in the bot's panel, pushed
+ --                           over its tabs until its back arrow
+ --   Panel.Tab { chat }      the bot's panel
+@@ -10,6 +9,8 @@ local Menu = require("@ds/menu")
+ local motion = require("@ds/motion")
+ local status = require("@ds/status")
+ local bots = require("@account/bots")
++local rooms = require("@account/rooms")
++local speaker = require("@app/screens/bots/speaker")
+ local sessions = require("@account/sessions")
+ local scheduled = require("@account/scheduled")
+ local store = require("@app/screens/chat/store")
+@@ -40,12 +41,16 @@ local function bot_of(chat_id: string): bots.Bot?
+ end
+ 
+ function M.is_bot(chat_id: string): boolean
+-	return bot_of(chat_id) ~= nil
++	return bot_of(chat_id) ~= nil or rooms.of(chat_id) ~= nil
+ end
+ 
+ local function name_of(chat_id: string): string
+ 	local bot = bot_of(chat_id)
+-	return if bot then bot.name else ""
++	if bot then
++		return bot.name
++	end
++	local room = rooms.of(chat_id)
++	return if room then room.name else ""
+ end
+ 
+ local function look_of(chat_id: string): Character.Look
+@@ -149,9 +154,9 @@ local function Face(chat_id: string, size: number, alive: boolean?): Node
+ 	}
+ end
+ 
+-local function failed(err: any)
++local function failed(title: string, err: any)
+ 	ds.toast.show {
+-		title = locale.s("bots.couldnt_save"),
++		title = locale.s(title),
+ 		body = if type(err) == "table" then err.message else tostring(err),
+ 		tone = "danger",
+ 	}
+@@ -163,23 +168,39 @@ local function edit(chat_id: string, changes: { [string]: any }, undo: (() -> ()
+ 		if undo then
+ 			undo()
+ 		end
+-		failed(err)
++		failed("bots.couldnt_save", err)
+ 	end)
+ 	return call
+ end
+ 
++local function room_edit(chat_id: string, changes: rooms.Changes, undo: (() -> ())?): any
++	local call = rooms.edit(chat_id, changes)
++	call:after(function() end, function(err: any)
++		if undo then
++			undo()
++		end
++		failed("rooms.couldnt_save", err)
++	end)
++	return call
++end
++
++local function said_by(bot: string?, fallback: string): string
++	local who = if bot then speaker.of(bot) else nil
++	return if who then who.name else fallback
++end
++
+ local function markdown_of(chat_id: string): string?
+ 	local session = store.session:peek()
+ 	if not session or session.id ~= chat_id then
+ 		return nil
+ 	end
+-	local bot = name_of(chat_id)
++	local title = name_of(chat_id)
+ 	local you = locale.s("ds.transcript.you")
+-	local parts = { `# {bot}` }
++	local parts = { `# {title}` }
+ 	for _, m in store.messages:peek() do
+ 		local text = m.copy or m.text
+ 		if (m.role == "user" or m.role == "assistant") and text ~= "" then
+-			table.insert(parts, `**{if m.role == "user" then you else bot}**\n\n{text}`)
++			table.insert(parts, `**{if m.role == "user" then you else said_by(m.speaker, title)}**\n\n{text}`)
+ 		end
+ 	end
+ 	return table.concat(parts, "\n\n")
+@@ -431,7 +452,53 @@ local InPlace = ui.component(function(props: InPlaceProps): Node
+ 	end, { w_full = true })
+ end)
+ 
++local function members_of(chat_id: string): { string }
++	local room = rooms.of(chat_id)
++	return if room then room.members else {}
++end
++
++local ROOM_FACES = 3
++
++local function RoomHero(chat_id: string): Node
++	local function shown(): { string }
++		return { table.unpack(members_of(chat_id), 1, math.min(ROOM_FACES, #members_of(chat_id))) }
++	end
++	return ui.column {
++		id = "bot-header",
++		w_full = true,
++		items = "center",
++		gap = "$space.4",
++		ui.presence(function(): string
++			return table.concat(shown(), " ")
++		end, function(key: string): Node
++			local faces: { [any]: any } = { items = "center", gap = "$space.1" }
++			for bot in string.gmatch(key, "%S+") do
++				table.insert(faces, Face(bot, panel_size("stack")))
++			end
++			return ui.row(faces)
++		end),
++		InPlace {
++			node_id = "bot-name",
++			field = "rooms.name",
++			value = function(): string
++				return name_of(chat_id)
++			end,
++			empty = "",
++			save = function(name: string): any
++				return if name ~= "" then room_edit(chat_id, { name = name }) else nil
++			end,
++			text_size = "$zeron.bot.panel.name.size",
++			line_height = "$zeron.bot.panel.name.line",
++			weight = "$font.weight.medium",
++			color = "$text.primary",
++		},
++	}
++end
++
+ local function Hero(chat_id: string): Node
++	if rooms.of(chat_id) then
++		return RoomHero(chat_id)
++	end
+ 	local function bot_field(field: string): string
+ 		local bot = bot_of(chat_id) :: any
+ 		return if bot then bot[field] or "" else ""
+@@ -923,6 +990,128 @@ local function Actions(chat_id: string): Node
+ 	})
+ end
+ 
++local function MemberRow(chat_id: string, bot: string): Node
++	local name = said_by(bot, bot)
++	return ui.row {
++		class = "room-member",
++		w_full = true,
++		min_h = "$zeron.bot.panel.row",
++		items = "center",
++		gap = "$space.2",
++		px = "$space.2",
++		Face(bot, panel_size("member")),
++		ui.text { name, literal = true, grow = 1, truncate = true, min_w = 0, text_size = "$font.size.md", color = "$text.primary" },
++		ds.IconButton {
++			icon = "close",
++			label = locale.s("rooms.remove_member", { bot = name }),
++			size = "sm",
++			tone = "quiet",
++			disabled = function(): boolean
++				return #members_of(chat_id) <= rooms.MIN_MEMBERS
++			end,
++			on_click = function()
++				local kept: { string } = {}
++				for _, member in members_of(chat_id) do
++					if member ~= bot then
++						table.insert(kept, member)
++					end
++				end
++				room_edit(chat_id, { members = kept })
++			end,
++		},
++	}
++end
++
++local AddMember = ui.component(function(props: { chat: string }): Node
++	local open = ui.use_state(false)
++	local function others(): { bots.Bot }
++		local members = members_of(props.chat)
++		local out: { bots.Bot } = {}
++		for _, bot in bots.now:get() do
++			if not table.find(members, bot.chatId) then
++				table.insert(out, bot)
++			end
++		end
++		return out
++	end
++	local button = Row {
++		label = ui.t("rooms.add_member"),
++		name = locale.s("rooms.add_member"),
++		disabled = function(): boolean
++			return #others() == 0 or #members_of(props.chat) >= rooms.MAX_MEMBERS
++		end,
++		on_click = function()
++			open:toggle()
++		end,
++	}
++	return ui.popover(Menu.panel {
++		class = "room-add-menu",
++		open = open,
++		anchor = button,
++		label = locale.s("rooms.add_member"),
++		placement = { side = "bottom", align = "start", offset = 6 },
++		build = function()
++			local rows: { [any]: any } = {}
++			for _, bot in others() do
++				table.insert(rows, Menu.Row {
++					lead = Face(bot.chatId, panel_size("member")),
++					label = bot.name,
++					role = "menuitem",
++					on_click = function()
++						open:set(false)
++						local members = table.clone(members_of(props.chat))
++						table.insert(members, bot.chatId)
++						room_edit(props.chat, { members = members })
++					end,
++				})
++			end
++			return Menu.Group(rows)
++		end,
++	})
++end)
++
++local RoomDetails = ui.component(function(props: { chat: string }): Node
++	local chat_id = props.chat
++	local side_by_side = ui.use_state(false)
++	ui.effect(function()
++		local room = rooms.of(chat_id)
++		side_by_side:set(room ~= nil and room.sideBySide)
++	end)
++	return ui.column {
++		id = "room-details",
++		w_full = true,
++		gap = "$zeron.bot.panel.gap",
++		Group("room-members", "rooms.members", ui.presence(function(): string
++			return table.concat(members_of(chat_id), " ")
++		end, function(key: string): Node
++			local rows: { any } = {}
++			for bot in string.gmatch(key, "%S+") do
++				table.insert(rows, MemberRow(chat_id, bot))
++			end
++			table.insert(rows, AddMember { chat = chat_id })
++			return Card(rows)
++		end, { w_full = true })),
++		Group("room-settings", nil, Card {
++			Row {
++				label = ui.t("rooms.side_by_side"),
++				hint = function(): string
++					return locale.s("rooms.side_by_side_hint")
++				end,
++				control = ds.Switch {
++					value = side_by_side,
++					label = locale.s("rooms.side_by_side"),
++					size = "sm",
++					on_change = function(on: boolean)
++						room_edit(chat_id, { sideBySide = on }, function()
++							side_by_side:set(not on)
++						end)
++					end,
++				},
++			},
++		}),
++	}
++end)
++
+ local Details = ui.component(function(props: { chat: string }): Node
+ 	local chat_id = props.chat
+ 	ui.effect(function()
+@@ -949,7 +1138,11 @@ local TABS = {
+ 
+ local function TabRow(chat_id: string): Node
+ 	local pills: { Node } = {}
++	local room = rooms.of(chat_id) ~= nil
+ 	for _, tab in TABS do
++		if room and tab.value == "activity" then
++			continue
++		end
+ 		local function selected(): boolean
+ 			return Activity.tab_of(chat_id) == tab.value
+ 		end
+@@ -1006,7 +1199,7 @@ local Tabs = ui.component(function(props: { chat: string }): Node
+ 					return if M.is_bot(props.chat) then Activity.tab_of(props.chat) else nil
+ 				end, function(tab: string?): Node
+ 					if tab == "details" then
+-						return Details { chat = props.chat }
++						return if rooms.of(props.chat) then RoomDetails { chat = props.chat } else Details { chat = props.chat }
+ 					elseif tab == "activity" then
+ 						return Activity.Tab { chat = props.chat }
+ 					elseif tab == "library" then
+diff --git a/apps/zgx/ui/screens/bots/room.luau b/apps/zgx/ui/screens/bots/room.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..739ad89c4fee4656ad2df8fa70f5b3c001001258
+--- /dev/null
++++ b/apps/zgx/ui/screens/bots/room.luau
+@@ -0,0 +1,98 @@
++local rooms = require("@account/rooms")
++local sessions = require("@account/sessions")
++local speaker = require("./speaker")
++local Character = require("@ds/character")
++local locale = require("@ds/locale")
++
++local M = {}
++
++export type Member = { id: string, name: string, look: Character.Look }
++
++local first_seen: { [string]: { string } } = {}
++
++function M.working(chat_id: string?): { Member }
++	local room = if chat_id then rooms.of(chat_id) else nil
++	if not room then
++		return {}
++	end
++	local status: { [string]: string? } = {}
++	for _, c in sessions.now:get().chats or {} do
++		status[c.id] = c.status
++	end
++	local function works(bot: string): boolean
++		return status[room.seats[bot] or ""] == "working"
++	end
++	local order: { string } = {}
++	for _, bot in first_seen[room.chatId] or {} do
++		if works(bot) then
++			table.insert(order, bot)
++		end
++	end
++	for _, bot in room.members do
++		if works(bot) and not table.find(order, bot) then
++			table.insert(order, bot)
++		end
++	end
++	first_seen[room.chatId] = order
++	local out: { Member } = {}
++	for _, bot in order do
++		local who = speaker.of(bot)
++		if who then
++			table.insert(out, who)
++		end
++	end
++	return out
++end
++
++export type Row = { id: string, speaker: string?, queue: { to: string, waiting_for: string, position: number, of: number }? }
++
++function M.queued_line(chat_id: string?, list: { Row }, id: string): string?
++	local room = if chat_id then rooms.of(chat_id) else nil
++	if not room then
++		return nil
++	end
++	local seat_working: { [string]: boolean } = {}
++	for _, c in sessions.now:get().chats or {} do
++		seat_working[c.id] = c.status == "working"
++	end
++	local ahead: string? = nil
++	for at, m in list do
++		local queue = m.queue
++		if queue then
++			local bot = queue.to
++			local answered = false
++			for later = at + 1, #list do
++				if list[later].speaker == bot then
++					answered = true
++					break
++				end
++			end
++			if m.id == id then
++				if answered or seat_working[room.seats[bot] or ""] then
++					return nil
++				end
++				local waiting = speaker.of(ahead or queue.waiting_for)
++				return locale.s("ds.transcript.queued", {
++					bot = if waiting then waiting.name else "",
++					position = tostring(queue.position),
++					of = tostring(queue.of),
++				})
++			end
++			if not answered and seat_working[room.seats[bot] or ""] then
++				ahead = bot
++			end
++		end
++	end
++	return nil
++end
++
++function M.as_bot(chat_id: string?): { name: string, look: Character.Look }?
++	local room = if chat_id then rooms.of(chat_id) else nil
++	if not room then
++		return nil
++	end
++	local first = speaker.of(room.members[1] or "")
++	return { name = room.name, look = if first then first.look else Character.look(room.chatId, nil, nil) }
++end
++
++return M
+diff --git a/apps/zgx/ui/screens/bots/room_dialog.luau b/apps/zgx/ui/screens/bots/room_dialog.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..c916c574a82193a1544d055a664da8c353f1ade4
+--- /dev/null
++++ b/apps/zgx/ui/screens/bots/room_dialog.luau
+@@ -0,0 +1,117 @@
++local ds = require("@ds")
++local locale = require("@ds/locale")
++local bots = require("@account/bots")
++local rooms = require("@account/rooms")
++local route = require("@app/screens/shell/route")
++
++local M = {}
++
++local open = ui.state("room_dialog_open", false)
++local name = ui.state("room_dialog_name", "")
++local members = ui.state("room_dialog_members", {} :: { string })
++local busy = ui.state("room_dialog_busy", false)
++
++function M.open()
++	name:set("")
++	members:set({})
++	busy:set(false)
++	open:set(true)
++end
++
++local function picked(chat_id: string): boolean
++	return table.find(members:get(), chat_id) ~= nil
++end
++
++local function pick(chat_id: string, on: boolean)
++	local now = table.clone(members:peek())
++	local at = table.find(now, chat_id)
++	if on and not at and #now < rooms.MAX_MEMBERS then
++		table.insert(now, chat_id)
++	elseif not on and at then
++		table.remove(now, at)
++	end
++	members:set(now)
++end
++
++local function field(label_key: string, child: Node): Node
++	return ui.column {
++		w_full = true,
++		gap = "$space.1",
++		ui.text { ui.t(label_key), text_size = "$font.size.sm", weight = "$font.weight.medium", color = "$text.secondary" },
++		child,
++	}
++end
++
++local function create()
++	busy:set(true)
++	rooms.create(name:get(), members:get()):after(function(reply: any)
++		busy:set(false)
++		open:set(false)
++		route.open_session(reply.room.chatId)
++	end, function(err: any)
++		busy:set(false)
++		ds.toast.show {
++			title = locale.s("rooms.couldnt_create"),
++			body = if type(err) == "table" then err.message else tostring(err),
++			tone = "danger",
++		}
++	end)
++end
++
++local function member_boxes(): Node
++	return ui.each(bots.now, function(bot: bots.Bot): Node
++		return ds.Checkbox {
++			label = bot.name,
++			value = function(): boolean
++				return picked(bot.chatId)
++			end,
++			on_change = function(on: boolean)
++				pick(bot.chatId, on)
++			end,
++		}
++	end, {
++		key = function(bot: bots.Bot): string
++			return bot.chatId
++		end,
++		w_full = true,
++		gap = "$space.1",
++	})
++end
++
++function M.view(): Node
++	return ds.Dialog {
++		open = open,
++		size = "md",
++		title = function(): string
++			return locale.s("rooms.new_title")
++		end,
++		confirm = {
++			label = function(): string
++				return locale.s("rooms.create")
++			end,
++			keep_open = true,
++			busy = function(): boolean
++				return busy:get()
++			end,
++			disabled = function(): boolean
++				local n = #members:get()
++				return string.match(name:get(), "%S") == nil or n < rooms.MIN_MEMBERS or n > rooms.MAX_MEMBERS
++			end,
++			on_click = create,
++		},
++		build = function(): Node
++			return ui.column {
++				id = "room-dialog",
++				w_full = true,
++				gap = "$space.4",
++				field("rooms.name", ds.TextField { value = name, name = locale.s("rooms.name"), w_full = true, autofocus = true }),
++				field("rooms.members", member_boxes()),
++				ui.show(function(): boolean
++					return #bots.now:get() < rooms.MIN_MEMBERS
++				end, ui.text { ui.t("rooms.need_two"), text_size = "$font.size.sm", color = "$text.tertiary", wrap = true, w_full = true }),
++			}
++		end,
++	}
++end
++
++return M
+diff --git a/apps/zgx/ui/screens/chat/session.luau b/apps/zgx/ui/screens/chat/session.luau
+index f362b50649ac5edf89a5c6420378c5b4a6f8b242..56fbb17c7392d8d5db5195fba5337f038bcfbc45 100644
+--- a/apps/zgx/ui/screens/chat/session.luau
++++ b/apps/zgx/ui/screens/chat/session.luau
+@@ -13,6 +13,7 @@ local scheduled_actions = require("@app/screens/scheduled/actions")
+ local bot_workers = require("@app/screens/bots/workers")
+ local bot_activity = require("@app/screens/bots/activity")
+ local bot_speaker = require("@app/screens/bots/speaker")
++local bot_room = require("@app/screens/bots/room")
+ local bot_library = require("@app/screens/bots/library")
+ local bot_sends = require("@app/screens/bots/sends")
+ local forwarding = require("@app/screens/chat/forward")
+@@ -354,7 +355,13 @@ local function Session(id: Id?): Node
+ 						speaker = bot_speaker.of,
+ 						bot = function(): any
+ 							local s = which()
+-							return if s then bot_speaker.of(s) else nil
++							return if s then bot_speaker.of(s) or bot_room.as_bot(s) else nil
++						end,
++						room_working = function(): any
++							return bot_room.working(which())
++						end,
++						room_queued_line = function(message: string): string?
++							return bot_room.queued_line(which(), store.messages:get(), message)
+ 						end,
+ 						bot_step = function(): any
+ 							local s = which()
+@@ -367,7 +374,7 @@ local function Session(id: Id?): Node
+ 						end,
+ 						talk = function(): boolean
+ 							local s = which()
+-							return s ~= nil and bot_speaker.of(s) ~= nil
++							return s ~= nil and (bot_speaker.of(s) ~= nil or bot_room.as_bot(s) ~= nil)
+ 						end,
+ 						on_reply = shared.reply_to,
+ 						reactions = function(): any
+diff --git a/apps/zgx/ui/screens/shell/sidebar.luau b/apps/zgx/ui/screens/shell/sidebar.luau
+index cf0fcb06dd8aa4b03d98d6db704627a94f29f9dd..7a80f222fe875a79a70b9631f492811ea73a632d 100644
+--- a/apps/zgx/ui/screens/shell/sidebar.luau
++++ b/apps/zgx/ui/screens/shell/sidebar.luau
+@@ -14,6 +14,9 @@ local sessions = require("@account/sessions")
+ local project_calls = require("@account/projects")
+ local scheduled = require("@account/scheduled")
+ local bots = require("@account/bots")
++local rooms = require("@account/rooms")
++local SessionRow = require("@ds/session_row")
++local room_dialog = require("@app/screens/bots/room_dialog")
+ local Character = require("@ds/character")
+ local CharacterView = require("@ds/character_view")
+ local suggestions = require("@app/screens/bots/suggestions")
+@@ -629,6 +632,49 @@ local function stable_look_of(bot: bots.Bot): Character.Look
+ 	return look
+ end
+ 
++local stable_members: { [string]: SessionRow.Members } = {}
++local function members_of(room: rooms.Room, chats: { [string]: sessions.Chat }): SessionRow.Members?
++	local by_id: { [string]: bots.Bot } = {}
++	for _, bot in bots.now:get() do
++		by_id[bot.chatId] = bot
++	end
++	local working, resting = {}, {}
++	for _, member in room.members do
++		local bot = by_id[member]
++		if bot then
++			local seat = chats[room.seats[member] or ""]
++			table.insert(if seat and seat.status == "working" then working else resting, bot)
++		end
++	end
++	table.move(resting, 1, #resting, #working + 1, working)
++	if #working == 0 then
++		return nil
++	end
++	local looks, names, keys = {}, {}, {}
++	for i, bot in working do
++		if i <= 3 then
++			local look = stable_look_of(bot)
++			table.insert(looks, look)
++			table.insert(names, bot.name)
++			table.insert(keys, `{bot.chatId}:{look.shape}:{look.color}`)
++		end
++	end
++	local more = #working - #looks
++	local key = `{room.chatId}\0{table.concat(keys, ",")}\0{more}`
++	local was = stable_members[key]
++	if was then
++		return was
++	end
++	local listed = table.concat(names, ", ")
++	local members: SessionRow.Members = {
++		looks = looks,
++		more = more,
++		label = if more > 0 then locale.s("rooms.faces_more", { names = listed, n = tostring(more) }) else listed,
++	}
++	stable_members[key] = members
++	return members
++end
++
+ local function asked_with_cards(): { [string]: string }
+ 	local asked = table.clone(asks:get())
+ 	local open = cards.open()
+@@ -674,6 +720,15 @@ local bot_groups = ui.computed(function(): { ds.SidebarBotGroup }
+ 			table.insert((bot.sectionId and by_section[bot.sectionId] or unassigned).sessions, row)
+ 		end
+ 	end
++	for _, room in rooms.now:get() do
++		local c = chats[room.chatId]
++		local members = c and members_of(room, chats)
++		local row = members and row_of(c, room.name, nil, asked, names, members.looks[1], nil, nil, nil)
++		if row then
++			(row :: any).members = members
++			table.insert(unassigned.sessions, row)
++		end
++	end
+ 	return out
+ end)
+ 
+@@ -683,6 +738,7 @@ local WAITS_ON_YOU: { [string]: boolean } = { input = true, approval = true }
+ local waiting = ui.computed(function(): Waiting
+ 	local asked = asked_with_cards()
+ 	local bot_ids = bots.ids()
++	local hidden = rooms.group_and_seat_chats()
+ 	local out: Waiting = { bots = 0, chats = 0 }
+ 	for _, c in sessions.now:get().chats do
+ 		local status = ASKED[asked[c.id] or ""] or c.status
+@@ -693,9 +749,9 @@ local waiting = ui.computed(function(): Waiting
+ 		if not WAITS_ON_YOU[status or ""] then
+ 			continue
+ 		end
+-		if bot_ids[c.id] then
++		if bot_ids[c.id] or rooms.of(c.id) then
+ 			out.bots += 1
+-		else
++		elseif not hidden[c.id] then
+ 			out.chats += 1
+ 		end
+ 	end
+@@ -828,6 +884,7 @@ local function new_menu(id: string, placement: { side: string, align: string, of
+ 		build = function()
+ 			return ds.Menu.Group {
+ 				ds.Menu.Row { icon = "bot", label = locale.s("ds.sidebar.new_bot"), role = "menuitem", on_click = picked(bot_dialog.open) },
++				ds.Menu.Row { icon = "users-group-rounded", label = locale.s("ds.sidebar.new_group"), role = "menuitem", on_click = picked(room_dialog.open) },
+ 			}
+ 		end,
+ 	})
+@@ -933,8 +990,9 @@ local projects = ui.computed(function(): { ds.SidebarProject }
+ 		end
+ 	end
+ 	local bot_ids = bots.ids()
++	local in_rooms = rooms.group_and_seat_chats()
+ 	for _, c in now.chats do
+-		if bot_ids[c.id] then
++		if bot_ids[c.id] or in_rooms[c.id] then
+ 			continue
+ 		end
+ 		if just and not (just_group and c.project and by[c.project] == just_group) then
+@@ -2210,6 +2268,8 @@ end
+ local function rename_session(id: string, title: string)
+ 	if bots.ids()[id] then
+ 		bots.edit(id, { name = title })
++	elseif rooms.of(id) then
++		rooms.edit(id, { name = title })
+ 	else
+ 		sessions.rename(id, string.sub(title, 1, 200))
+ 	end
+@@ -2407,6 +2467,7 @@ M.Sidebar = ui.component(function(props: Props): Node
+ 	table.insert(holder, scheduled_dialog.view())
+ 	table.insert(holder, scheduled_actions.view())
+ 	table.insert(holder, bot_dialog.view())
++	table.insert(holder, room_dialog.view())
+ 	table.insert(holder, bot_thread.view())
+ 	table.insert(holder, BotMenu.view())
+ 	return ui.div(holder)
+diff --git a/apps/zgx/ui/shell_fixture.luau b/apps/zgx/ui/shell_fixture.luau
+index 8fcfc6f2e267cd66e9e821ef0e20e3f0c115ce2b..679ac0a8591e393b630daffad781fd69d9a0299d 100644
+--- a/apps/zgx/ui/shell_fixture.luau
++++ b/apps/zgx/ui/shell_fixture.luau
+@@ -135,6 +135,7 @@ end
+ require("./settings_stub")
+ require("./scheduled_stub")
+ require("./bots_stub")
++require("./rooms_stub")
+ require("./cards_stub")
+ 
+ -- No window chrome to restyle headless, and no chat to open (the chat
+@@ -1934,6 +1935,20 @@ ui.command { id = "fixture.bot_sidebar", title = "Fixture: the Bots side, tiles
+ 	})
+ 	publish()
+ end }
++ui.command { id = "fixture.rooms", title = "Fixture: the group Launch, Patchy and Relay working in it", menu = "Fixture", run = function()
++	local rooms = require("@account/rooms") :: any
++	local now = os.time()
++	local members = { "c1", "c2", "c3", "c4", "c6" }
++	local seats = {}
++	for _, bot in members do
++		seats[bot] = `seat-{bot}`
++		local working = bot == "c4" or bot == "c6"
++		table.insert(model.chats, { id = `seat-{bot}`, title = "", parent = "g1", updated = now - 5, device = "box", created = now - DAY, agent = "claude", status = if working then "working" else nil })
++	end
++	rooms.now:set({ { chatId = "g1", name = "Launch", members = members, seats = seats, sideBySide = false, createdAt = 1 } })
++	table.insert(model.chats, { id = "g1", title = "Launch", preview = "Copy is ready.", updated = now - 20, device = "box", created = now - DAY, status = "working" })
++	publish()
++end }
+ ui.command { id = "fixture.bot_main_only", title = "Fixture: the Bots side with only the main bot", menu = "Fixture", run = function()
+ 	local bots = require("@account/bots") :: any
+ 	bots.sections:set({})
+diff --git a/apps/zgx/ui/tests/rooms.test.luau b/apps/zgx/ui/tests/rooms.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..2936fe780e3235016c1a526873eca08fc6fdf23a
+--- /dev/null
++++ b/apps/zgx/ui/tests/rooms.test.luau
+@@ -0,0 +1,169 @@
++local SIDE = "#sidebar"
++local TABS = "#sidebar-tabs"
++
++local function open(): any
++	local app = mount("shell_fixture.luau")
++	app:resize(1200, 900)
++	app:frames(30)
++	app:command("fixture.bot_sidebar")
++	app:command("fixture.rooms")
++	app:frames(30)
++	return app
++end
++
++local function side(app: any, name: string)
++	app:click(`{TABS} >> role:radio "{name}"`)
++	app:frames(30)
++end
++
++local function shown(tree: string): string
++	local out: { string } = {}
++	for line in tree:gmatch("[^\n]+") do
++		if not line:find(" hidden", 1, true) then
++			table.insert(out, line)
++		end
++	end
++	return table.concat(out, "\n")
++end
++
++test("a group sits with the bots, its members' faces working ones first then +N, and nowhere on the Chats side", function()
++	local app = open()
++	side(app, "Bots")
++	local tree = shown(app:tree(SIDE))
++	expect(tree:find('"Launch"', 1, true) ~= nil).to_be(true)
++	expect(app:has(`{SIDE} >> role:img "Patchy, Relay, Atlas and 2 more"`)).to_be(true)
++	side(app, "Chats")
++	tree = shown(app:tree(SIDE))
++	expect(tree:find('"Launch"', 1, true)).to_be_nil()
++	expect(tree:find("seat-", 1, true)).to_be_nil()
++end)
++
++local function in_room(): any
++	local app = mount("chat_fixture.luau")
++	app:resize(1200, 900)
++	app:frames(30)
++	app:command("room_chat")
++	app:frames(60)
++	return app
++end
++
++test("in a group each reply is its bot's, with its name", function()
++	local app = in_room()
++	expect(app:has('.room-speaker >> "Kai"')).to_be(true)
++	expect(app:has('.room-speaker >> "Rin"')).to_be(true)
++	local tree = app:tree("#transcript")
++	local kai, rin = tree:find("Kai", 1, true), tree:find("Rin", 1, true)
++	expect(kai ~= nil and rin ~= nil and kai < (tree:find("Copy is ready.", 1, true) :: number)).to_be(true)
++	expect(rin < (tree:find("Tests pass.", 1, true) :: number)).to_be(true)
++end)
++
++test("the working line stacks the faces of the bots at work in the order they started, then counts past three", function()
++	local app = in_room()
++	expect(app:has(".room-typing")).to_be(false)
++	app:command("room_rin_works")
++	app:frames(10)
++	app:command("room_kai_works")
++	app:frames(30)
++	expect(app:tree(".room-typing")).to_contain("Rin and Kai are typing…")
++	expect(app:has(`.room-typing >> role:img "Rin, Kai"`)).to_be(true)
++	app:command("room_all_work")
++	app:frames(30)
++	expect(app:tree(".room-typing")).to_contain("4 bots are typing…")
++	app:command("room_rin_done")
++	app:frames(30)
++	expect(app:tree(".room-typing")).to_contain("Kai, Mo and Zed are typing…")
++end)
++
++test("a job handed to a busy group waits in line and says for whom, until its bot starts", function()
++	local app = in_room()
++	app:command("room_jobs_queue")
++	app:frames(30)
++	expect(app:has('.room-queued >> "Queued · waiting for Kai (2 of 3)"')).to_be(true)
++	expect(app:has('.room-queued >> "Queued · waiting for Kai (3 of 3)"')).to_be(true)
++	app:command("room_kai_hands_on")
++	app:frames(30)
++	expect(app:has('.room-queued >> "Queued · waiting for Kai (2 of 3)"')).to_be(false)
++	expect(app:has('.room-queued >> "Queued · waiting for Rin (3 of 3)"')).to_be(true)
++end)
++
++local function group_panel(): any
++	local app = open()
++	side(app, "Bots")
++	app:click(`#shell-sidebar >> role:button "Launch"`)
++	app:frames(20)
++	app:click('#titlebar >> role:button "Panel"')
++	expect(app:wait("#room-members", { timeout_ms = 15000 })).to_be(true)
++	app:frames(30)
++	return app
++end
++
++local function rooms_calls(app: any): string
++	return app:state("rooms_calls") or ""
++end
++
++test("a group's panel lists its bots, adds and removes them, and keeps at least two", function()
++	local app = group_panel()
++	expect(app:has('#bot-header >> role:button "Launch"')).to_be(true)
++	for _, name in { "Atlas", "Scout", "Lint", "Patchy", "Relay" } do
++		expect(app:has(`#room-members >> "{name}"`)).to_be(true)
++	end
++	app:click('#room-members >> role:button "Remove Lint"')
++	app:frames(20)
++	expect(rooms_calls(app)).to_be("edit:g1:members=c1 c2 c4 c6")
++	expect(app:has('#room-members >> "Lint"')).to_be(false)
++	app:click('#room-members >> role:button "Add a bot"')
++	app:frames(20)
++	app:click('role:menuitem "Ame"')
++	app:frames(20)
++	expect(rooms_calls(app)).to_contain("edit:g1:members=c1 c2 c4 c6 c5")
++	for _, name in { "Ame", "Relay", "Scout" } do
++		app:click(`#room-members >> role:button "Remove {name}"`)
++		app:frames(20)
++	end
++	expect(rooms_calls(app)).to_contain("edit:g1:members=c1 c4")
++	expect(app:has('#room-members >> "Patchy"')).to_be(true)
++	expect(app:tree('#room-members >> role:button "Remove Atlas"')).to_contain("disabled")
++	app:click('#room-details >> role:switch "Run jobs side by side"')
++	app:frames(20)
++	expect(rooms_calls(app)).to_contain("edit:g1:sideBySide=true")
++end)
++
++test("a group's panel has the Library of what its bots handed over, and no memory or Activity", function()
++	local app = group_panel()
++	expect(app:has('#bot-panel >> role:tab "Activity"')).to_be(false)
++	app:click('#bot-panel >> role:tab "Library"')
++	expect(app:wait("#library-handed-over", { timeout_ms = 5000 })).to_be(true)
++	expect(app:has("#library-memory")).to_be(false)
++	expect(app:tree("#bot-library")).never.to_contain("Memory")
++end)
++
++local function make_group(app: any)
++	expect(app:wait("#room-dialog", { timeout_ms = 5000 })).to_be(true)
++	app:fill('#room-dialog >> role:textbox "Name"', "Ship")
++	app:click('#room-dialog >> role:checkbox "Scout"')
++	app:click('#room-dialog >> role:checkbox "Lint"')
++	app:frames(10)
++	app:click('role:button "Create group"')
++	app:frames(30)
++	expect(rooms_calls(app)).to_be("create:Ship:c2 c3")
++	expect(app:tree("#room-dialog"):match("^[^\n]*")).to_contain(" hidden")
++end
++
++test("a group is made from New group in the sidebar's menu, or from Make a group instead on the New bot page", function()
++	local app = open()
++	side(app, "Bots")
++	app:click("#sidebar-new")
++	app:frames(30)
++	app:click('role:menuitem "New group"')
++	app:frames(30)
++	make_group(app)
++	app = open()
++	side(app, "Bots")
++	app:click("#sidebar-new")
++	app:frames(30)
++	app:click('role:menuitem "New bot"')
++	app:frames(30)
++	app:click('#new-bot-page >> "Make a group instead"')
++	app:frames(30)
++	make_group(app)
++end)
+-- 
+2.50.1
+
