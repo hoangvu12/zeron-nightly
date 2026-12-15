@@ -1,0 +1,1670 @@
+From 13387976a5181f522d1e3c9dcd29caecb065b448 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Tue, 15 Dec 2026 10:02:34 +0000
+Subject: [PATCH 1/2] Bots: approval levels with a daily sending allowance,
+ cards answered from the banner, toasts on Windows, quiet hours (0155)
+
+---
+ Cargo.lock                           |  44 ++++-
+ Cargo.toml                           |   1 +
+ crates/doc/src/registry.rs           |   2 +-
+ crates/doc/src/registry/bots.rs      |  37 ++++
+ crates/engine/src/bots.rs            |  59 +++++-
+ crates/engine/src/cards.rs           | 138 +++++++++++++-
+ crates/engine/src/desktop_notify.rs  | 139 +++++++++++---
+ crates/engine/src/lib.rs             |   4 +-
+ crates/engine/tests/bot_approvals.rs |  70 +++++++
+ crates/engine/tests/bot_cards.rs     |  52 +++++-
+ crates/engine/tests/bot_secrets.rs   |   2 +-
+ crates/mcp/src/tools/cards.rs        |  14 +-
+ crates/notify/Cargo.toml             |   8 +
+ crates/notify/src/lib.rs             | 263 ++++++++++++++++++++++++---
+ crates/notify/src/quiet.rs           | 109 +++++++++++
+ crates/notify/src/windows_toast.rs   |  80 ++++++++
+ 16 files changed, 948 insertions(+), 74 deletions(-)
+ create mode 100644 crates/notify/src/quiet.rs
+ create mode 100644 crates/notify/src/windows_toast.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 64ded303f3fe616c1b2a89954fab7cd09c39383b..ce7113b67d859ac5e8e3feed7517b9f8076b5370 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -809,6 +809,16 @@ dependencies = [
+  "windows-link 0.2.1",
+ ]
+ 
++[[package]]
++name = "chrono-tz"
++version = "0.10.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a6139a8597ed92cf816dfb33f5dd6cf0bb93a6adc938f11039f371bc5bcd26c3"
++dependencies = [
++ "chrono",
++ "phf 0.12.1",
++]
++
+ [[package]]
+ name = "ciborium"
+ version = "0.2.2"
+@@ -1527,7 +1537,7 @@ version = "0.4.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "415b6ec780d34dcf624666747194393603d0373b7141eef01d12ee58881507d9"
+ dependencies = [
+- "phf",
++ "phf 0.11.3",
+ ]
+ 
+ [[package]]
+@@ -4374,7 +4384,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "1fd6780a80ae0c52cc120a26a1a42c1ae51b247a253e4e06113d23d2c2edd078"
+ dependencies = [
+  "phf_macros",
+- "phf_shared",
++ "phf_shared 0.11.3",
++]
++
++[[package]]
++name = "phf"
++version = "0.12.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "913273894cec178f401a31ec4b656318d95473527be05c0752cc41cdc32be8b7"
++dependencies = [
++ "phf_shared 0.12.1",
+ ]
+ 
+ [[package]]
+@@ -4383,7 +4402,7 @@ version = "0.11.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "3c80231409c20246a13fddb31776fb942c38553c51e871f8cbd687a4cfb5843d"
+ dependencies = [
+- "phf_shared",
++ "phf_shared 0.11.3",
+  "rand 0.8.7",
+ ]
+ 
+@@ -4394,7 +4413,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "f84ac04429c13a7ff43785d75ad27569f2951ce0ffd30a3321230db2fc727216"
+ dependencies = [
+  "phf_generator",
+- "phf_shared",
++ "phf_shared 0.11.3",
+  "proc-macro2",
+  "quote",
+  "syn 2.0.119",
+@@ -4409,6 +4428,15 @@ dependencies = [
+  "siphasher",
+ ]
+ 
++[[package]]
++name = "phf_shared"
++version = "0.12.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "06005508882fb681fd97892ecff4b7fd0fee13ef1aa569f8695dae7ab9099981"
++dependencies = [
++ "siphasher",
++]
++
+ [[package]]
+ name = "pin-project-lite"
+ version = "0.2.17"
+@@ -6082,7 +6110,7 @@ dependencies = [
+  "cfg-if",
+  "libc",
+  "psm",
+- "windows-sys 0.60.2",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -8846,9 +8874,15 @@ dependencies = [
+ name = "zeron-notify"
+ version = "0.3.23"
+ dependencies = [
++ "chrono",
++ "chrono-tz",
++ "iana-time-zone",
+  "objc",
++ "serde_json",
+  "sha2",
+  "tracing",
++ "windows 0.62.2",
++ "windows-registry",
+ ]
+ 
+ [[package]]
+diff --git a/Cargo.toml b/Cargo.toml
+index a3ebda7523458ac0b7d86b2ec9ce6d4dd74d1e89..5f952321e77fb3413a3f87bfb4e7be37a4225a55 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -124,6 +124,7 @@ tracing = "0.1"
+ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ clap = { version = "4", features = ["derive"] }
+ chrono = { version = "0.4", features = ["serde"] }
++chrono-tz = "0.10"
+ sha2 = "0.10"
+ zip = { version = "7.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+ notify = "7"
+diff --git a/crates/doc/src/registry.rs b/crates/doc/src/registry.rs
+index 839d4dff1ccefcadca9da2e2fe8c53f567a99754..d9cb22d8f13c51e2e18659cdeb9f9a5ca707c2e2 100644
+--- a/crates/doc/src/registry.rs
++++ b/crates/doc/src/registry.rs
+@@ -46,7 +46,7 @@ pub const KIND_SIDEBAR_PINS: &str = "sidebarPins";
+ /// A repository's name and icon, shared by its copies; see `repository_looks`.
+ pub const KIND_REPOSITORY_LOOKS: &str = "repositoryLooks";
+ mod bots;
+-pub use bots::{Bot, BotDefaults, BotEdit, BotSection, BotSetup, KIND_BOTS};
++pub use bots::{ApprovalLevel, Bot, BotDefaults, BotEdit, BotSection, BotSetup, KIND_BOTS};
+ mod bot_messages;
+ pub use bot_messages::{BotMessage, KIND_BOT_MESSAGES};
+ mod cloud_agents;
+diff --git a/crates/doc/src/registry/bots.rs b/crates/doc/src/registry/bots.rs
+index b9984601816a9505e2d8012105a1c57f423f9a45..7bc7d2cfce1fcd696297ec74c1da47fd25559306 100644
+--- a/crates/doc/src/registry/bots.rs
++++ b/crates/doc/src/registry/bots.rs
+@@ -15,6 +15,9 @@ const TITLE: &str = "title";
+ const SHAPE: &str = "shape";
+ const COLOR: &str = "color";
+ const NOTIFICATIONS: &str = "notifications";
++const FYI: &str = "fyi";
++const APPROVAL: &str = "approval";
++const SEND_ALLOWANCE: &str = "sendAllowance";
+ const HIDDEN: &str = "hidden";
+ const UNREAD: &str = "unread";
+ const CREATED_AT: &str = "createdAt";
+@@ -33,6 +36,15 @@ pub enum BotSetup {
+     Ask,
+     Done,
+ }
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub enum ApprovalLevel {
++    AskFirst,
++    #[default]
++    Usual,
++    Trusted,
++}
++
+ const NEW_BOTS: &str = "newBots";
+ const DEFAULT_FIELDS: [&str; 5] = ["harness", "model", "reasoning", "deviceId", "spaceId"];
+ 
+@@ -49,6 +61,12 @@ pub struct Bot {
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub color: Option<String>,
+     pub notifications: bool,
++    #[serde(default = "yes")]
++    pub fyi: bool,
++    #[serde(default)]
++    pub approval: ApprovalLevel,
++    #[serde(default)]
++    pub send_allowance: Option<u32>,
+     pub created_at: i64,
+     pub memory_folder: String,
+     #[serde(default)]
+@@ -64,6 +82,10 @@ pub struct Bot {
+     pub unread: bool,
+ }
+ 
++fn yes() -> bool {
++    true
++}
++
+ #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(rename_all = "camelCase")]
+ pub struct BotDefaults {
+@@ -82,6 +104,9 @@ pub struct BotEdit<'a> {
+     pub shape: Option<&'a str>,
+     pub color: Option<&'a str>,
+     pub notifications: Option<bool>,
++    pub fyi: Option<bool>,
++    pub approval: Option<ApprovalLevel>,
++    pub send_allowance: Option<Option<u32>>,
+     pub hidden: Option<bool>,
+     pub unread: Option<bool>,
+     pub last_prompt: Option<&'a str>,
+@@ -122,6 +147,9 @@ impl RegistryDoc {
+             shape: Some(text(row, SHAPE)).filter(|shape| !shape.is_empty()),
+             color: Some(text(row, COLOR)).filter(|color| !color.is_empty()),
+             notifications: row.fields.get(NOTIFICATIONS).and_then(Value::as_bool).unwrap_or(true),
++            fyi: row.fields.get(FYI).and_then(Value::as_bool).unwrap_or(true),
++            approval: row.fields.get(APPROVAL).cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default(),
++            send_allowance: row.fields.get(SEND_ALLOWANCE).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()),
+             created_at: number(row, CREATED_AT),
+             primary: primary == Some(row.id.as_str()),
+             memory_folder: Some(text(row, MEMORY_FOLDER)).filter(|folder| !folder.is_empty()).unwrap_or_else(|| row.id.clone()),
+@@ -193,6 +221,9 @@ impl RegistryDoc {
+             (ROLE, json!(bot.role)),
+             (TITLE, json!(bot.title)),
+             (NOTIFICATIONS, json!(bot.notifications)),
++            (FYI, json!(bot.fyi)),
++            (APPROVAL, json!(bot.approval)),
++            (SEND_ALLOWANCE, json!(bot.send_allowance)),
+             (CREATED_AT, json!(bot.created_at)),
+             (MEMORY_FOLDER, json!(bot.memory_folder)),
+         ]);
+@@ -271,6 +302,9 @@ impl RegistryDoc {
+             (SHAPE, edit.shape.map(|v| json!(v))),
+             (COLOR, edit.color.map(|v| json!(v))),
+             (NOTIFICATIONS, edit.notifications.map(|v| json!(v))),
++            (FYI, edit.fyi.map(|v| json!(v))),
++            (APPROVAL, edit.approval.map(|v| json!(v))),
++            (SEND_ALLOWANCE, edit.send_allowance.map(|v| json!(v))),
+             (HIDDEN, edit.hidden.map(|v| json!(v))),
+             (UNREAD, edit.unread.map(|v| json!(v))),
+             (LAST_PROMPT, edit.last_prompt.map(|v| json!(v))),
+@@ -348,6 +382,9 @@ mod tests {
+             shape: None,
+             color: None,
+             notifications: true,
++            fyi: true,
++            approval: ApprovalLevel::Usual,
++            send_allowance: None,
+             created_at: 1,
+             memory_folder: chat_id.into(),
+             primary: false,
+diff --git a/crates/engine/src/bots.rs b/crates/engine/src/bots.rs
+index e02d94797e1b4d0267dc606805d3becf20740563..9f203647fb9c70173843fe76ffd5eb3dd77cf93c 100644
+--- a/crates/engine/src/bots.rs
++++ b/crates/engine/src/bots.rs
+@@ -1,6 +1,6 @@
+ use serde::Deserialize;
+ use serde_json::{Value, json};
+-use zeron_doc::{Bot, BotDefaults, BotEdit, BotSetup};
++use zeron_doc::{ApprovalLevel, Bot, BotDefaults, BotEdit, BotSetup};
+ use zeron_proto::{AccessMode, ChatConfig, SandboxLevel};
+ use zeron_proto::scheduled::NOTHING_TO_REPORT;
+ use zeron_rpc::methods;
+@@ -61,6 +61,10 @@ struct Edit {
+     role: Option<String>,
+     title: Option<String>,
+     notifications: Option<bool>,
++    fyi: Option<bool>,
++    approval: Option<ApprovalLevel>,
++    #[serde(default, deserialize_with = "present")]
++    send_allowance: Option<Option<u32>>,
+     hidden: Option<bool>,
+     unread: Option<bool>,
+     device_id: Option<String>,
+@@ -68,10 +72,12 @@ struct Edit {
+     space_id: Option<Option<String>>,
+ }
+ 
+-fn present<'de, D: serde::Deserializer<'de>>(given: D) -> Result<Option<Option<String>>, D::Error> {
+-    Option::<String>::deserialize(given).map(Some)
++fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(given: D) -> Result<Option<Option<T>>, D::Error> {
++    Option::<T>::deserialize(given).map(Some)
+ }
+ 
++const MAX_SEND_ALLOWANCE: u32 = 100;
++
+ #[derive(Deserialize)]
+ #[serde(rename_all = "camelCase")]
+ struct File {
+@@ -251,6 +257,9 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+                 shape: None,
+                 color: None,
+                 notifications: edit.notifications,
++                fyi: edit.fyi,
++                approval: edit.approval,
++                send_allowance: edit.send_allowance,
+                 hidden: edit.hidden,
+                 unread: edit.unread,
+                 last_prompt: None,
+@@ -261,6 +270,14 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+             if let Some(space) = &edit.space_id {
+                 work_in(workspace, &edit.chat_id, space.as_deref())?;
+             }
++            if let Some(Some(n)) = edit.send_allowance
++                && !(1..=MAX_SEND_ALLOWANCE).contains(&n)
++            {
++                return Err(format!("A daily allowance is 1 to {MAX_SEND_ALLOWANCE} sends"));
++            }
++            if let Some(level) = edit.approval {
++                ask_first(workspace, &edit.chat_id, level == ApprovalLevel::AskFirst)?;
++            }
+             workspace.edit_bot(&edit.chat_id, &changes)?;
+             if let Some(name) = name {
+                 workspace.rename_chat(&edit.chat_id, name).map_err(|e| e.to_string())?;
+@@ -298,6 +315,9 @@ pub(crate) fn create(workspace: &WorkspaceHost, new: NewBot) -> Result<Bot, Stri
+         shape: look(new.shape),
+         color: look(new.color),
+         notifications: true,
++        fyi: true,
++        approval: ApprovalLevel::default(),
++        send_allowance: None,
+         created_at: crate::now_ms(),
+         primary: false,
+         hidden: false,
+@@ -388,6 +408,12 @@ pub fn refuse_delete(workspace: &WorkspaceHost, chat_id: &str) -> Result<(), Str
+     }
+ }
+ 
++fn ask_first(workspace: &WorkspaceHost, chat_id: &str, on: bool) -> Result<(), String> {
++    let Some(mut config) = workspace.chat_config(chat_id) else { return Ok(()) };
++    config.access = if on { AccessMode::Supervised } else { AccessMode::FullAccess };
++    workspace.set_chat_config(chat_id, &config).map(|_| ()).map_err(|e| e.to_string())
++}
++
+ fn move_to(workspace: &WorkspaceHost, chat_id: &str, device: &str) -> Result<(), String> {
+     let chat = workspace.chat(chat_id).map_err(|e| e.to_string())?.ok_or("No such bot")?;
+     if chat.device_id == device {
+@@ -428,6 +454,31 @@ pub(crate) fn hello_prompt(set_up_by: Option<&str>) -> String {
+     wake_message(&WakeNotice { kind: WakeKind::Report, tasks: Vec::new(), open: 0 }, &body)
+ }
+ 
++fn approval_line(bot: &Bot) -> String {
++    let level = match bot.approval {
++        ApprovalLevel::AskFirst => {
++            "the person asked you to ask first: request_approval before anything that changes something, sends, \
++             deletes or pays, and expect your agent to ask before commands and file edits too"
++        }
++        ApprovalLevel::Usual => {
++            "reads and safe edits in your own work run without asking; request_approval before a change outside it \
++             (a push, a deploy, an install), a send, a delete or a payment"
++        }
++        ApprovalLevel::Trusted => {
++            "you're trusted: changes run without asking, but request_approval before a send, a delete or a payment"
++        }
++    };
++    let sends = match bot.send_allowance {
++        Some(n) => format!(" Sends on the person's behalf may run without asking up to {n} a day."),
++        None => String::new(),
++    };
++    format!(
++        "Approvals: {level}. Name the sort (change, send, delete, payment) in each request: Zeron decides from the \
++         person's settings whether it asks, so always call it rather than deciding yourself. Never ask to read or \
++         look something up.{sends}"
++    )
++}
++
+ pub fn instructions(workspace: &WorkspaceHost, chat_id: &str) -> Option<String> {
+     let bot = workspace.bot(chat_id)?;
+     let mut text = format!(
+@@ -449,6 +500,8 @@ pub fn instructions(workspace: &WorkspaceHost, chat_id: &str) -> Option<String>
+          file reads, commands or bookkeeping.",
+         bot.name
+     );
++    text.push_str("\n\n");
++    text.push_str(&approval_line(&bot));
+     if !bot.role.is_empty() {
+         text.push_str("\n\nYour role, as the person wrote it:\n\n");
+         text.push_str(&bot.role);
+diff --git a/crates/engine/src/cards.rs b/crates/engine/src/cards.rs
+index 1da008b0a0ab3159cbd1173860ca1af44f3672aa..c34ed8b726e64ca032ed6f1d275774ac209f41f1 100644
+--- a/crates/engine/src/cards.rs
++++ b/crates/engine/src/cards.rs
+@@ -13,6 +13,17 @@ use crate::{new_id, now_ms};
+ 
+ const RETRY: Duration = Duration::from_secs(2);
+ 
++/// What an approval asks for, which the bot's approval level weighs.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub enum Sort {
++    #[default]
++    Change,
++    Send,
++    Delete,
++    Payment,
++}
++
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+ #[serde(tag = "kind", rename_all = "camelCase")]
+ pub enum Ask {
+@@ -30,6 +41,8 @@ pub enum Ask {
+         detail: Option<String>,
+         #[serde(default, skip_serializing_if = "Option::is_none")]
+         always_key: Option<String>,
++        #[serde(default)]
++        sort: Sort,
+     },
+     #[serde(rename_all = "camelCase")]
+     Secret {
+@@ -198,6 +211,69 @@ struct Saved {
+     always_allowed: Vec<Rule>,
+     #[serde(default)]
+     denied: Vec<Rule>,
++    #[serde(default)]
++    sent: Vec<Sent>,
++}
++
++#[derive(Clone, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++struct Sent {
++    chat_id: String,
++    day: String,
++    count: u32,
++}
++
++impl Saved {
++    fn sent_on(&self, chat_id: &str, day: &str) -> u32 {
++        self.sent.iter().find(|s| s.chat_id == chat_id && s.day == day).map_or(0, |s| s.count)
++    }
++}
++
++fn today() -> String {
++    chrono::Local::now().date_naive().to_string()
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
++#[serde(rename_all = "camelCase")]
++enum Unasked {
++    Trusted,
++    Allowance,
++}
++
++fn unasked_reason(level: zeron_doc::ApprovalLevel, sort: Sort, allowance: Option<u32>, sent_today: u32) -> Option<Unasked> {
++    use zeron_doc::ApprovalLevel::*;
++    match (level, sort) {
++        (AskFirst, _) | (_, Sort::Delete | Sort::Payment) | (Usual, Sort::Change) => None,
++        (Trusted, Sort::Change) => Some(Unasked::Trusted),
++        (_, Sort::Send) => allowance.filter(|n| sent_today < *n).map(|_| Unasked::Allowance),
++    }
++}
++
++const BANNER_OPTIONS: usize = 3;
++const BANNER_ACTION: &str = "card:";
++
++fn banner_action(card_id: &str, pick: &str) -> zeron_notify::Action {
++    let label = match pick {
++        "allowOnce" => "Approve".to_owned(),
++        "deny" => "Deny".to_owned(),
++        option => option.to_owned(),
++    };
++    zeron_notify::Action { id: format!("{BANNER_ACTION}{card_id}:{pick}"), label }
++}
++
++fn banner_actions(card: &Card) -> Vec<zeron_notify::Action> {
++    match &card.ask {
++        Ask::Approval { .. } => vec![banner_action(&card.id, "allowOnce"), banner_action(&card.id, "deny")],
++        Ask::Question { options, .. } if options.len() <= BANNER_OPTIONS => options
++            .iter()
++            .enumerate()
++            .map(|(ix, option)| zeron_notify::Action {
++                id: format!("{BANNER_ACTION}{}:{ix}", card.id),
++                label: option.clone(),
++            })
++            .collect(),
++        _ => Vec::new(),
++    }
+ }
+ 
+ #[derive(Clone, PartialEq, Serialize, Deserialize)]
+@@ -236,7 +312,7 @@ pub fn team_summary(steps: &[crate::team::Step], sections: &[crate::team::Sectio
+ 
+ const EXPIRY: Duration = Duration::from_secs(30 * 60);
+ 
+-type Poster = Box<dyn Fn(&str, &str, Option<&str>) + Send + Sync>;
++type Poster = Box<dyn Fn(zeron_notify::Banner) + Send + Sync>;
+ 
+ #[derive(Clone)]
+ pub struct Cards {
+@@ -305,6 +381,7 @@ struct Resolve {
+     card_id: String,
+     outcome: Outcome,
+     answer: Option<String>,
++    option: Option<usize>,
+     value: Option<String>,
+     title: Option<String>,
+     body: Option<String>,
+@@ -400,7 +477,7 @@ impl Cards {
+                 Ask::DeleteBot { bot } => format!("Delete {}?", bot.name),
+                 _ => "Apply a change to your team?".to_owned(),
+             };
+-            (lock(&self.inner.poster))(&bot.name, &format!("Waiting for you: {asked}"), Some(chat_id));
++            self.post(&bot.name, &format!("Waiting for you: {asked}"), chat_id, Vec::new());
+         }
+         self.change(|saved| saved.cards.push(card.clone()));
+         card
+@@ -423,7 +500,7 @@ impl Cards {
+     }
+ 
+     #[doc(hidden)]
+-    pub fn set_poster(&self, poster: impl Fn(&str, &str, Option<&str>) + Send + Sync + 'static) {
++    pub fn set_poster(&self, poster: impl Fn(zeron_notify::Banner) + Send + Sync + 'static) {
+         *lock(&self.inner.poster) = Box::new(poster);
+     }
+ 
+@@ -468,7 +545,8 @@ impl Cards {
+                     .iter()
+                     .filter(|r| of.chat_id.as_ref().is_none_or(|chat| &r.chat_id == chat))
+                     .collect();
+-                Ok(json!({ "rules": rules }))
++                let sent_today = of.chat_id.as_deref().map(|chat| saved.sent_on(chat, &today()));
++                Ok(json!({ "rules": rules, "sentToday": sent_today }))
+             }
+             methods::REMOVE_APPROVAL_RULE => {
+                 let rule: Rule = parsed(params)?;
+@@ -504,6 +582,24 @@ impl Cards {
+                 }));
+             }
+         }
++        if let Ask::Approval { sort, .. } = &ask {
++            let day = today();
++            let sent = lock(&self.inner.saved).sent_on(&bot.chat_id, &day);
++            if let Some(why) = unasked_reason(bot.approval, *sort, bot.send_allowance, sent) {
++                let mut reply = json!({ "allowed": true, "auto": why });
++                if *sort == Sort::Send {
++                    self.change(|saved| {
++                        saved.sent.retain(|s| s.day == day);
++                        match saved.sent.iter_mut().find(|s| s.chat_id == bot.chat_id) {
++                            Some(s) => s.count += 1,
++                            None => saved.sent.push(Sent { chat_id: bot.chat_id.clone(), day: day.clone(), count: 1 }),
++                        }
++                    });
++                    reply["leftToday"] = json!(bot.send_allowance.map(|n| n.saturating_sub(sent + 1)));
++                }
++                return Ok(reply);
++            }
++        }
+         let expires_at = (matches!(ask, Ask::Approval { .. }) && from_background)
+             .then(|| now_ms() + lock(&self.inner.expiry).as_millis() as i64);
+         let card = Card {
+@@ -522,7 +618,7 @@ impl Cards {
+             Ask::Secret { .. } | Ask::Draft { .. } | Ask::Team { .. } | Ask::DeleteBot { .. } => None,
+         };
+         if let (true, Some(asked)) = (bot.notifications, asked) {
+-            (lock(&self.inner.poster))(&bot.name, &format!("Waiting for you: {asked}"), Some(&card.chat_id));
++            self.post(&bot.name, &format!("Waiting for you: {asked}"), &card.chat_id, banner_actions(&card));
+         }
+         let id = card.id.clone();
+         self.change(|saved| saved.cards.push(card));
+@@ -538,8 +634,9 @@ impl Cards {
+         self.change(|saved| {
+             let card = saved.cards.iter_mut().find(|c| c.id == resolve.card_id).ok_or("No such card")?;
+             let state = match (&mut card.ask, &card.state, resolve.outcome) {
+-                (Ask::Question { .. }, CardState::Open | CardState::Dismissed, Outcome::Answer) => {
+-                    let answer = resolve.answer.as_deref().map(str::trim).unwrap_or_default();
++                (Ask::Question { options, .. }, CardState::Open | CardState::Dismissed, Outcome::Answer) => {
++                    let picked = resolve.option.and_then(|ix| options.get(ix)).map(String::as_str);
++                    let answer = picked.or(resolve.answer.as_deref()).map(str::trim).unwrap_or_default();
+                     if answer.is_empty() {
+                         return Err("An answer needs words".to_owned());
+                     }
+@@ -621,10 +718,35 @@ impl Cards {
+                 _ => return Ok(false),
+             }
+         };
+-        let resolve = Resolve { card_id: card_id.to_owned(), outcome, answer, value: None, title: None, body: None };
++        let resolve =
++            Resolve { card_id: card_id.to_owned(), outcome, answer, option: None, value: None, title: None, body: None };
+         self.resolve(resolve).map(|_| true)
+     }
+ 
++    /// A banner's button pressed (`card:<id>:<allowOnce|deny|option index>`):
++    /// the card settles as that click in its chat would.
++    pub fn answer_from_banner(&self, action: &str) -> Result<Value, String> {
++        let (card, pick) = action
++            .strip_prefix(BANNER_ACTION)
++            .and_then(|rest| rest.rsplit_once(':'))
++            .ok_or("Not a card's button")?;
++        let params = match pick.parse::<usize>() {
++            Ok(option) => json!({ "cardId": card, "outcome": "answer", "option": option }),
++            Err(_) => json!({ "cardId": card, "outcome": pick }),
++        };
++        self.resolve(parsed(params)?)
++    }
++
++    fn post(&self, title: &str, body: &str, chat_id: &str, actions: Vec<zeron_notify::Action>) {
++        let banner = zeron_notify::Banner {
++            title: title.to_owned(),
++            body: body.to_owned(),
++            target: Some(chat_id.to_owned()),
++            actions,
++        };
++        (lock(&self.inner.poster))(banner);
++    }
++
+     pub fn spawn(self) {
+         let host = self.inner.doc_host.clone();
+         host.spawn_worker(self.run());
+diff --git a/crates/engine/src/desktop_notify.rs b/crates/engine/src/desktop_notify.rs
+index aaf64c2c7eb1a3727adb9a8f86c01ffa78cbee3b..55b31920446212b53a7dc05e8275435f3ce622ba 100644
+--- a/crates/engine/src/desktop_notify.rs
++++ b/crates/engine/src/desktop_notify.rs
+@@ -205,6 +205,7 @@ struct Prefs {
+     enabled: bool,
+     background_only: bool,
+     agent_updates: bool,
++    quiet: Option<zeron_notify::QuietHours>,
+ }
+ 
+ impl Prefs {
+@@ -226,10 +227,23 @@ impl Prefs {
+             enabled: flag("notificationsEnabled"),
+             background_only: flag("notificationsBackgroundOnly"),
+             agent_updates: flag("agentUpdateNotifications"),
++            quiet: zeron_notify::QuietHours::of_settings(value),
+         }
+     }
+ }
+ 
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) struct BotNotify {
++    pub silenced: bool,
++    pub needs_you_only: bool,
++}
++
++impl BotNotify {
++    fn mutes(self, ping: Ping, quiet: bool) -> bool {
++        self.silenced || (ping == Ping::Done && (self.needs_you_only || quiet))
++    }
++}
++
+ /// What a banner asked for by something other than a session (a plugin's,
+ /// through `PostNotification`) came to: shown, or why not.
+ pub(crate) fn asked_outcome(
+@@ -252,17 +266,11 @@ pub(crate) fn asked_outcome(
+ /// A banner asked for (a plugin's): shown as the engine's own are, under
+ /// the same Settings (`notificationsEnabled`, "only when in the
+ /// background"), clicking it opening `target` (a session). What it came to.
+-pub(crate) fn post_asked(
+-    data_dir: &Path,
+-    focus: &ViewportFocus,
+-    title: &str,
+-    body: &str,
+-    target: Option<&str>,
+-) -> &'static str {
++pub(crate) fn post_asked(data_dir: &Path, focus: &ViewportFocus, banner: zeron_notify::Banner) -> &'static str {
+     let prefs = Prefs::read(data_dir);
+     let outcome = asked_outcome(prefs.enabled, prefs.background_only, focus.any(), enabled());
+     if outcome == "posted" {
+-        zeron_notify::post(title, body, target);
++        zeron_notify::post_banner(banner);
+     }
+     outcome
+ }
+@@ -291,7 +299,13 @@ pub(crate) fn post_for(
+         return "paced";
+     }
+     let target = session.filter(|s| !s.is_empty() && s.len() <= 200);
+-    post_asked(data_dir, focus, title, &body, target)
++    let banner = zeron_notify::Banner {
++        title: title.to_owned(),
++        body,
++        target: target.map(str::to_owned),
++        actions: Vec::new(),
++    };
++    post_asked(data_dir, focus, banner)
+ }
+ 
+ /// Whether one more banner from a source may show, given when its last
+@@ -363,7 +377,9 @@ fn top_level_of<'a>(chat: &'a Chat, chats: &'a [Chat]) -> &'a Chat {
+     top
+ }
+ 
+-fn nested_banner(chat: &Chat, chats: &[Chat], ping: Ping) -> (String, String, String) {
++type Due = (String, String, String, Ping);
++
++fn nested_banner(chat: &Chat, chats: &[Chat], ping: Ping) -> Due {
+     let name = |c: &Chat| c.title.clone().unwrap_or_else(|| "New session".into());
+     let parent = chat
+         .parent_chat_id
+@@ -378,6 +394,7 @@ fn nested_banner(chat: &Chat, chats: &[Chat], ping: Ping) -> (String, String, St
+         name(top),
+         format!("{}, from {from}", body(ping)),
+         top.id.clone(),
++        ping,
+     )
+ }
+ 
+@@ -387,7 +404,7 @@ struct Notifier {
+     device: String,
+     focus: ViewportFocus,
+     post: Post,
+-    muted: Box<dyn Fn(&str) -> bool + Send>,
++    bots: Box<dyn Fn(&str) -> Option<BotNotify> + Send>,
+     baselines: HashMap<String, SessionNotificationState>,
+     /// Finishes waiting to stand ([`DONE_SETTLE`]): chat → its title and
+     /// when it rings.
+@@ -403,7 +420,7 @@ impl Notifier {
+             device,
+             focus,
+             post,
+-            muted: Box::new(|_| false),
++            bots: Box::new(|_| None),
+             baselines: HashMap::new(),
+             settling: HashMap::new(),
+             connectivity: ConnectivityNotificationState::default(),
+@@ -464,7 +481,7 @@ impl Notifier {
+                         self.settling
+                             .insert(session.chat_id.clone(), (title, now + DONE_SETTLE));
+                     }
+-                    _ => due.push((title, body(ping).to_owned(), session.chat_id.clone())),
++                    _ => due.push((title, body(ping).to_owned(), session.chat_id.clone(), ping)),
+                 }
+             }
+         }
+@@ -488,18 +505,20 @@ impl Notifier {
+             .into_iter()
+             .filter_map(|chat| {
+                 let (title, _) = self.settling.remove(&chat)?;
+-                Some((title, body(Ping::Done).to_owned(), chat))
++                Some((title, body(Ping::Done).to_owned(), chat, Ping::Done))
+             })
+             .collect();
+         self.post_due(due);
+     }
+ 
+-    fn post_due(&mut self, mut due: Vec<(String, String, String)>) {
+-        due.retain(|(_, _, chat_id)| !(self.muted)(chat_id));
+-        if due.is_empty() || self.allowed().is_none() {
++    fn post_due(&mut self, mut due: Vec<Due>) {
++        if due.is_empty() {
+             return;
+         }
+-        for (title, body, chat_id) in due {
++        let Some(prefs) = self.allowed() else { return };
++        let quiet = prefs.quiet.is_some_and(|quiet| quiet.hold_at(chrono::Utc::now()));
++        due.retain(|(_, _, chat_id, ping)| !(self.bots)(chat_id).is_some_and(|bot| bot.mutes(*ping, quiet)));
++        for (title, body, chat_id, _) in due {
+             tracing::info!(chat = %chat_id, body, "desktop banner");
+             (self.post)(&title, &body, Some(&chat_id));
+         }
+@@ -566,6 +585,10 @@ impl Notifier {
+ /// Watch this engine's sessions, connectivity and agent updates and post
+ /// banners for them until the runtime shuts down.
+ pub(crate) fn spawn(core: &crate::EngineCore, data_dir: PathBuf) -> tokio::task::JoinHandle<()> {
++    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
++        let (id, name) = zeron_notify::windows_identity(&data_dir, &PathBuf::from(local).join("Zeron"));
++        zeron_notify::set_windows_identity(&id, &name);
++    }
+     let mut sessions = core
+         .workspace
+         .merged_sessions_watch(core.sessions.watch_sessions());
+@@ -579,7 +602,13 @@ pub(crate) fn spawn(core: &crate::EngineCore, data_dir: PathBuf) -> tokio::task:
+         Box::new(zeron_notify::post),
+     );
+     let workspace = core.workspace.clone();
+-    notifier.muted = Box::new(move |chat| workspace.bot(chat).is_some_and(|bot| !bot.notifications));
++    notifier.bots = Box::new(move |chat| workspace.bot(chat).map(|bot| BotNotify { silenced: !bot.notifications, needs_you_only: !bot.fyi }));
++    let cards = core.cards.clone();
++    zeron_notify::on_action(move |action| {
++        if let Err(error) = cards.answer_from_banner(&action) {
++            tracing::warn!(%error, action, "a banner's button didn't settle its card");
++        }
++    });
+     tokio::spawn(async move {
+         const UPDATE_DEBOUNCE: Duration = Duration::from_secs(1);
+         // Seed every baseline silently.
+@@ -844,7 +873,8 @@ mod tests {
+             Prefs {
+                 enabled: true,
+                 background_only: true,
+-                agent_updates: true
++                agent_updates: true,
++                quiet: None,
+             }
+         );
+         let value = serde_json::json!({
+@@ -857,7 +887,8 @@ mod tests {
+             Prefs {
+                 enabled: false,
+                 background_only: false,
+-                agent_updates: true
++                agent_updates: true,
++                quiet: None,
+             }
+         );
+     }
+@@ -1014,7 +1045,7 @@ mod tests {
+     fn a_bot_with_notifications_off_never_banners_and_the_others_still_do() {
+         let dir = tempfile::tempdir().unwrap();
+         let (mut notifier, posted, _) = notifier(dir.path());
+-        notifier.muted = Box::new(|chat| chat == "quiet-bot");
++        notifier.bots = Box::new(|chat| (chat == "quiet-bot").then_some(BotNotify { silenced: true, needs_you_only: false }));
+         let chats = [
+             chat("quiet-bot", "Patchy", None),
+             chat("its-side", "Side", Some("quiet-bot")),
+@@ -1043,6 +1074,70 @@ mod tests {
+         );
+     }
+ 
++    fn quiet_now(dir: &Path) {
++        let now = chrono::Utc::now();
++        let clock = |at: chrono::DateTime<chrono::Utc>| at.format("%H:%M").to_string();
++        let settings = serde_json::json!({
++            "quietHours": true,
++            "quietFrom": clock(now - chrono::Duration::hours(1)),
++            "quietTo": clock(now + chrono::Duration::hours(1)),
++            "quietTimeZone": "UTC",
++        });
++        std::fs::write(dir.join("ui-settings.json"), settings.to_string()).unwrap();
++    }
++
++    fn finish_and_ask(notifier: &mut Notifier, chats: &[Chat], ids: &[&str]) {
++        let now = chrono::Utc::now();
++        let rows = |turn: &str| ids.iter().map(|id| session(id, Some(turn), now)).collect::<Vec<_>>();
++        notifier.sessions(&rows("t1"), chats, now);
++        notifier.sessions(&rows("t2"), chats, now);
++        notifier.flush(now + DONE_SETTLE);
++        let mut asking: Vec<Session> = ids.iter().map(|id| working(id, Some("t2"), now)).collect();
++        notifier.sessions(&asking, chats, now);
++        for row in &mut asking {
++            row.status = zeron_proto::SessionStatus::AwaitingInput;
++        }
++        notifier.sessions(&asking, chats, now);
++    }
++
++    #[test]
++    fn quiet_hours_hold_a_bot_s_reports_but_not_what_needs_you() {
++        let dir = tempfile::tempdir().unwrap();
++        quiet_now(dir.path());
++        let (mut notifier, posted, _) = notifier(dir.path());
++        notifier.bots = Box::new(|chat| (chat == "bot").then_some(BotNotify { silenced: false, needs_you_only: false }));
++        let chats = [chat("bot", "Atlas", None), chat("plain", "Fix the build", None)];
++        finish_and_ask(&mut notifier, &chats, &["bot", "plain"]);
++        let posted: Vec<(String, String)> = posted.lock().unwrap().iter().map(|(t, b, _)| (t.clone(), b.clone())).collect();
++        assert_eq!(
++            posted,
++            [
++                ("Fix the build".to_owned(), "Run finished".to_owned()),
++                ("Atlas".to_owned(), "Waiting on your input".to_owned()),
++                ("Fix the build".to_owned(), "Waiting on your input".to_owned()),
++            ],
++            "a plain chat isn't a bot: quiet hours are the bots'"
++        );
++    }
++
++    #[test]
++    fn a_bot_that_only_tells_you_what_needs_you_rings_for_that_alone() {
++        let dir = tempfile::tempdir().unwrap();
++        let (mut notifier, posted, _) = notifier(dir.path());
++        notifier.bots = Box::new(|chat| Some(BotNotify { silenced: false, needs_you_only: chat == "needs-me" }));
++        let chats = [chat("needs-me", "Scout", None), chat("everything", "Atlas", None)];
++        finish_and_ask(&mut notifier, &chats, &["needs-me", "everything"]);
++        let posted: Vec<(String, String)> = posted.lock().unwrap().iter().map(|(t, b, _)| (t.clone(), b.clone())).collect();
++        assert_eq!(
++            posted,
++            [
++                ("Atlas".to_owned(), "Run finished".to_owned()),
++                ("Scout".to_owned(), "Waiting on your input".to_owned()),
++                ("Atlas".to_owned(), "Waiting on your input".to_owned()),
++            ]
++        );
++    }
++
+     #[test]
+     fn a_question_or_failure_rings_at_once() {
+         let dir = tempfile::tempdir().unwrap();
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index 20a9080880c4a42e438eb0c0cb127b292fe13b6b..228a6e59656cc0086871c515b257d0340276be91 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -588,8 +588,8 @@ impl EngineCore {
+                 data_dir.join(bot_secrets::DIR),
+                 workspace.clone(),
+                 doc_host.clone(),
+-                Box::new(move |title, body, chat| {
+-                    desktop_notify::post_asked(&data_dir, &focus, title, body, chat);
++                Box::new(move |banner| {
++                    desktop_notify::post_asked(&data_dir, &focus, banner);
+                 }),
+             )
+         };
+diff --git a/crates/engine/tests/bot_approvals.rs b/crates/engine/tests/bot_approvals.rs
+index eb43337d1af69e28f4c473c44d34ecc5d3aa08df..b255cdfefb8a011e8196e340241045e5145bd075 100644
+--- a/crates/engine/tests/bot_approvals.rs
++++ b/crates/engine/tests/bot_approvals.rs
+@@ -382,3 +382,73 @@ async fn deleting_a_bot_with_no_cards_removes_its_approval_rules() {
+     assert_eq!(rig.rules(None).await, [json!({ "chatId": rig.atlas, "key": "git push" })], "Atlas keeps its own");
+     rig.core.sessions.shutdown().await;
+ }
++
++impl Rig {
++    async fn set(&self, changes: Value) -> Value {
++        let mut params = changes;
++        params["chatId"] = json!(self.atlas);
++        self.rpc(methods::EDIT_BOT, params).await.unwrap()["bot"].clone()
++    }
++
++    async fn ask(&self, action: &str, sort: &str) -> Value {
++        self.tools(&self.atlas).call("request_approval", json!({ "action": action, "sort": sort })).await.unwrap()
++    }
++
++    fn access(&self) -> AccessMode {
++        self.core.workspace.chat_config(&self.atlas).unwrap().access
++    }
++}
++
++#[tokio::test]
++async fn each_approval_level_asks_or_runs_as_set() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path()).await;
++    let asks = |reply: &Value| reply["card_id"].is_string();
++    let runs = |reply: &Value, why: &str| reply["allowed"] == true && reply["auto"] == why && reply.get("card_id").is_none();
++
++    assert_eq!(rig.set(json!({})).await["approval"], "usual", "a new bot is on the usual level");
++    for (sort, action) in [("change", "git push origin main"), ("send", "email Lan"), ("delete", "drop the table"), ("payment", "buy the domain")] {
++        assert!(asks(&rig.ask(action, sort).await), "usual asks before a {sort}");
++    }
++
++    assert_eq!(rig.set(json!({ "approval": "trusted" })).await["approval"], "trusted");
++    assert!(runs(&rig.ask("deploy the docs", "change").await, "trusted"));
++    assert!(asks(&rig.ask("email Lan again", "send").await), "sending asks every time unless allowed a daily amount");
++    assert!(asks(&rig.ask("rm -rf old-builds", "delete").await));
++    assert!(asks(&rig.ask("renew the domain", "payment").await));
++    assert_eq!(rig.access(), AccessMode::FullAccess);
++
++    rig.set(json!({ "approval": "askFirst", "sendAllowance": 5 })).await;
++    assert_eq!(rig.access(), AccessMode::Supervised, "ask me first makes its agent ask before commands and edits");
++    assert!(asks(&rig.ask("format the readme", "change").await));
++    assert!(asks(&rig.ask("post the notes", "send").await), "ask me first asks for everything, allowance or not");
++
++    rig.set(json!({ "approval": "usual" })).await;
++    assert_eq!(rig.access(), AccessMode::FullAccess);
++    let untyped = rig.tools(&rig.atlas).call("request_approval", json!({ "action": "git push --tags" })).await.unwrap();
++    assert!(asks(&untyped), "no sort is a change: {untyped}");
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn the_daily_sending_allowance_counts_down_and_then_asks() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path()).await;
++    let refused = rig.rpc(methods::EDIT_BOT, json!({ "chatId": rig.atlas, "sendAllowance": 0 })).await;
++    assert!(refused.unwrap_err().contains("1 to 100"));
++
++    assert_eq!(rig.set(json!({ "sendAllowance": 2 })).await["sendAllowance"], 2);
++    let first = rig.ask("email Lan", "send").await;
++    assert_eq!((&first["allowed"], &first["auto"], &first["leftToday"]), (&json!(true), &json!("allowance"), &json!(1)), "{first}");
++    assert_eq!(rig.ask("message Minh", "send").await["leftToday"], 0);
++    let third = rig.ask("post the update", "send").await;
++    assert!(third["card_id"].is_string(), "the day's allowance is spent: {third}");
++    assert!(rig.ask("delete the draft", "delete").await["card_id"].is_string(), "an allowance is for sends only");
++    let reply = rig.rpc(methods::LIST_APPROVAL_RULES, json!({ "chatId": rig.atlas })).await.unwrap();
++    assert_eq!(reply["sentToday"], 2);
++    assert_eq!(rig.needs_you().await, 2);
++
++    assert!(rig.set(json!({ "sendAllowance": null })).await.get("sendAllowance").is_none_or(Value::is_null));
++    assert!(rig.ask("email Lan once more", "send").await["card_id"].is_string(), "back to asking every time");
++    rig.core.sessions.shutdown().await;
++}
+diff --git a/crates/engine/tests/bot_cards.rs b/crates/engine/tests/bot_cards.rs
+index 614ba0247ba6885685275acc3d44c2236b50ea6f..44534b9daf7a42c68437bf948090bc6be8ad536f 100644
+--- a/crates/engine/tests/bot_cards.rs
++++ b/crates/engine/tests/bot_cards.rs
+@@ -64,11 +64,13 @@ impl Harness for OneShot {
+ }
+ 
+ type Posted = Arc<Mutex<Vec<(String, String, Option<String>)>>>;
++type Buttons = Arc<Mutex<Vec<Vec<zeron_notify::Action>>>>;
+ 
+ struct Rig {
+     core: EngineCore,
+     prompts: Arc<Prompts>,
+     posted: Posted,
++    buttons: Buttons,
+ }
+ 
+ impl Rig {
+@@ -79,11 +81,13 @@ impl Rig {
+         let core = EngineCore::assemble(dir, Arc::new(registry), HarnessId::Mock, None).unwrap();
+         core.sessions.set_no_ipc_port();
+         let posted = Posted::default();
+-        let sink = posted.clone();
+-        core.cards.set_poster(move |title: &str, body: &str, target: Option<&str>| {
+-            sink.lock().unwrap().push((title.to_owned(), body.to_owned(), target.map(str::to_owned)));
++        let buttons = Buttons::default();
++        let (sink, pressed) = (posted.clone(), buttons.clone());
++        core.cards.set_poster(move |banner: zeron_notify::Banner| {
++            pressed.lock().unwrap().push(banner.actions);
++            sink.lock().unwrap().push((banner.title, banner.body, banner.target));
+         });
+-        Self { core, prompts, posted }
++        Self { core, prompts, posted, buttons }
+     }
+ 
+     async fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
+@@ -314,3 +318,43 @@ async fn an_action_needed_card_waits_in_needs_you_and_each_outcome_wakes_the_bot
+     assert!(resolve(&token, "send").await.unwrap_err().contains("already"));
+     rig.core.sessions.shutdown().await;
+ }
++
++#[tokio::test]
++async fn a_banner_s_buttons_answer_its_card_as_a_click_in_the_chat_would() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let atlas = rig.create_bot("Atlas").await;
++    let tools = rig.tools(&atlas);
++    let push = tools.call("request_approval", json!({ "action": "git push origin main" })).await.unwrap();
++    let pick = tools.call("ask_question", json!({ "question": "Which branch?", "options": ["main", "next", "beta"] })).await.unwrap();
++    tools
++        .call("ask_question", json!({ "question": "Which day?", "options": ["Mon", "Tue", "Wed", "Thu"] }))
++        .await
++        .unwrap();
++
++    let buttons = rig.buttons.lock().unwrap().clone();
++    let labels = |ix: usize| buttons[ix].iter().map(|a| a.label.clone()).collect::<Vec<_>>();
++    assert_eq!(labels(0), ["Approve", "Deny"]);
++    assert_eq!(labels(1), ["main", "next", "beta"]);
++    assert!(buttons[2].is_empty(), "four options don't fit on a banner: it opens the chat instead");
++
++    rig.core.cards.answer_from_banner(&buttons[0][1].id).unwrap();
++    rig.core.cards.answer_from_banner(&buttons[1][1].id).unwrap();
++    assert_eq!(rig.card(&atlas, &push["card_id"]).await["state"], "denied");
++    let answered = rig.card(&atlas, &pick["card_id"]).await;
++    assert_eq!((&answered["state"], &answered["answer"]), (&json!("answered"), &json!("next")));
++    assert!(rig.woken_with("denied this: git push origin main").await.contains("[Zeron card"));
++    assert!(rig.woken_with("\"Which branch?\": next").await.contains("[Zeron card"));
++
++    let again = rig.core.cards.answer_from_banner(&buttons[0][0].id);
++    assert!(again.unwrap_err().contains("already answered"), "a second press, or one after a click, changes nothing");
++    assert_eq!(rig.card(&atlas, &push["card_id"]).await["state"], "denied");
++    rig.core.sessions.shutdown().await;
++}
++
++impl Rig {
++    async fn card(&self, chat: &str, id: &Value) -> Value {
++        let listed = self.rpc(methods::LIST_CARDS, json!({ "chatId": chat })).await.unwrap();
++        listed["cards"].as_array().unwrap().iter().find(|c| &c["id"] == id).cloned().unwrap()
++    }
++}
+diff --git a/crates/engine/tests/bot_secrets.rs b/crates/engine/tests/bot_secrets.rs
+index c213650de7ffd314a2545bb18a3e1c35d7335008..630dfc6d9944b7cb1265011ecc503e82cfbfbab7 100644
+--- a/crates/engine/tests/bot_secrets.rs
++++ b/crates/engine/tests/bot_secrets.rs
+@@ -182,7 +182,7 @@ impl Rig {
+         core.sessions.set_no_ipc_port();
+         let posted = Posted::default();
+         let sink = posted.clone();
+-        core.cards.set_poster(move |_: &str, body: &str, _: Option<&str>| sink.lock().unwrap().push(body.to_owned()));
++        core.cards.set_poster(move |banner: zeron_notify::Banner| sink.lock().unwrap().push(banner.body));
+         Self { core, ledger, posted }
+     }
+ 
+diff --git a/crates/mcp/src/tools/cards.rs b/crates/mcp/src/tools/cards.rs
+index aca421acbd3922b60b693350744423dea18e08bf..099f9c2d7b2468b28483722288267f0932c2136d 100644
+--- a/crates/mcp/src/tools/cards.rs
++++ b/crates/mcp/src/tools/cards.rs
+@@ -23,7 +23,9 @@ Only in a bot's chat. Ask the person to allow something before you do it (a push
+ for them), as a card with Allow once / Always allow / Deny. Returns at once; the decision comes later as a new \
+ message in this chat, headed [Zeron card …]. Don't do the action until it says allowed. Always allow covers every \
+ action of the sort you name in `always_key` (or this exact action without one): then it returns allowed at once. \
+-After a deny it returns denied at once until the person sends you a new message: don't ask again before that.";
++After a deny it returns denied at once until the person sends you a new message: don't ask again before that. \
++Say its `sort`: your approval level may let it run without a card, and then it returns allowed at once with `auto` \
++(and, for a send, how many sends are `leftToday`).";
+ 
+ const SECRET_DESCRIPTION: &str = "\
+ Only in a bot's chat. Ask the person for a secret (a token, a password, an API key) as a card with a masked \
+@@ -66,7 +68,12 @@ pub(super) fn catalog() -> Vec<ToolDef> {
+                 "properties": {
+                     "action": text("What you want to do, exactly (a command, or a sentence)."),
+                     "detail": text("A line under it: where, and what it changes."),
+-                    "always_key": text("The sort of action this is (\"git push\"), for an Always allow that covers every one of that sort.")
++                    "always_key": text("The sort of action this is (\"git push\"), for an Always allow that covers every one of that sort."),
++                    "sort": {
++                        "type": "string",
++                        "enum": ["change", "send", "delete", "payment"],
++                        "description": "change: alters something (a push, a deploy, an install); send: goes out for the person (an email, a message, a post); delete: removes something for good; payment: spends money."
++                    }
+                 },
+                 "required": ["action"]
+             }),
+@@ -135,7 +142,8 @@ impl Tools {
+             json!({ "kind": "question", "question": question, "detail": text("detail"), "options": options })
+         } else if tool == REQUEST_APPROVAL {
+             let action = text("action").ok_or("Say what you want to do")?;
+-            json!({ "kind": "approval", "action": action, "detail": text("detail"), "alwaysKey": text("always_key") })
++            let sort = text("sort").unwrap_or("change");
++            json!({ "kind": "approval", "action": action, "detail": text("detail"), "alwaysKey": text("always_key"), "sort": sort })
+         } else {
+             let name = text("name").ok_or("Name the secret")?;
+             json!({ "kind": "secret", "name": name, "usedBy": text("used_by") })
+diff --git a/crates/notify/Cargo.toml b/crates/notify/Cargo.toml
+index 74e690603b83bdfd346968ecffda39c7774af005..6b7029badf6bdedde4633e99ef2b4faf20f12016 100644
+--- a/crates/notify/Cargo.toml
++++ b/crates/notify/Cargo.toml
+@@ -6,8 +6,16 @@ license.workspace = true
+ publish.workspace = true
+ 
+ [dependencies]
++chrono.workspace = true
++chrono-tz.workspace = true
++iana-time-zone = "0.1"
++serde_json.workspace = true
+ sha2.workspace = true
+ tracing.workspace = true
+ 
++[target.'cfg(windows)'.dependencies]
++windows = { version = "0.62", features = ["Foundation", "Data_Xml_Dom", "UI_Notifications", "Win32_System_Com", "Win32_System_WinRT"] }
++windows-registry = "0.5"
++
+ [target.'cfg(target_os = "macos")'.dependencies]
+ objc = "0.2"
+diff --git a/crates/notify/src/lib.rs b/crates/notify/src/lib.rs
+index cf97c0b00f528ab39e048da24fd548aa53d1d6cf..4e9abb2c9331b4877f0dbdf1eb6c143ef5c86689 100644
+--- a/crates/notify/src/lib.rs
++++ b/crates/notify/src/lib.rs
+@@ -17,9 +17,10 @@
+ //!   name and icon. Machines without the app installed fall back to
+ //!   `osascript`, attributed to Script Editor (cosmetics only).
+ //! - Linux: `notify-send` (libnotify's CLI, present on every mainstream
+-//!   desktop).
+-//! - Windows: no-op for now — toasts require a registered AppUserModelID
+-//!   (an installer concern); the app's chime still covers it.
++//!   desktop); a banner's buttons through `--action`, waited on.
++//! - Windows: a toast under the AppUserModelID [`set_windows_identity`]
++//!   registers for this user; its buttons and clicks come back to the
++//!   posting process.
+ //! - `ZERON_DISABLE_NOTIFICATIONS` env kill-switch (callers also check the
+ //!   `notificationsEnabled` setting);
+ //! - failures are logged and swallowed — a missing notifier must never
+@@ -30,6 +31,11 @@
+ 
+ 
+ pub mod links;
++pub mod quiet;
++#[cfg(windows)]
++mod windows_toast;
++
++pub use quiet::{QuietHours, time_zones};
+ 
+ use std::sync::Mutex;
+ 
+@@ -58,20 +64,95 @@ pub fn link_target(url: &str) -> Option<&str> {
+ type ClickHandler = Box<dyn Fn(String) + Send>;
+ 
+ static CLICK: Mutex<Option<ClickHandler>> = Mutex::new(None);
++static ACTION: Mutex<Option<ClickHandler>> = Mutex::new(None);
++
++/// A button on a banner: `id` comes back to [`on_action`]'s handler when it
++/// is pressed.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Action {
++    pub id: String,
++    pub label: String,
++}
++
++/// A desktop banner: clicking it opens `target` (a chat id, or
++/// [`AGENT_UPDATES_TARGET`]); its `actions` are buttons, where the platform
++/// has them (Linux and Windows).
++#[derive(Debug, Clone, Default, PartialEq, Eq)]
++pub struct Banner {
++    pub title: String,
++    pub body: String,
++    pub target: Option<String>,
++    pub actions: Vec<Action>,
++}
+ 
+ /// Post a desktop banner, optionally linked to `target` (a chat id, or
+ /// [`AGENT_UPDATES_TARGET`]). Any thread. Silently a no-op when disabled or
+ /// no notifier is available.
+ pub fn post(title: &str, body: &str, target: Option<&str>) {
++    post_banner(Banner {
++        title: title.to_owned(),
++        body: body.to_owned(),
++        target: target.map(str::to_owned),
++        actions: Vec::new(),
++    });
++}
++
++/// [`post`] with buttons.
++pub fn post_banner(banner: Banner) {
+     if std::env::var_os(DISABLE_ENV).is_some() {
+         return;
+     }
+-    post_impl(title, body, target);
++    post_impl(banner);
++}
++
++/// Route banner buttons: `handler` receives the pressed [`Action`]'s id.
++/// Replaces any previous handler.
++pub fn on_action(handler: impl Fn(String) + Send + 'static) {
++    *ACTION
++        .lock()
++        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(handler));
++}
++
++#[cfg(any(target_os = "linux", windows))]
++fn acted(id: String) {
++    if let Some(handler) = ACTION
++        .lock()
++        .unwrap_or_else(std::sync::PoisonError::into_inner)
++        .as_ref()
++    {
++        handler(id);
++    }
++}
++
++/// The AppUserModelID and display name toasts carry for an engine keeping
++/// its data in `data_dir`: the app's own (`sh.zeron.app`, "Zeron") for the
++/// default folder, and one of its own for any other, so a second engine
++/// (a test one, with its own folder) never takes over the app's.
++pub fn windows_identity(data_dir: &std::path::Path, default_dir: &std::path::Path) -> (String, String) {
++    let key = |dir: &std::path::Path| dir.to_string_lossy().trim_end_matches(['/', '\\']).to_lowercase();
++    if key(data_dir) == key(default_dir) {
++        return ("sh.zeron.app".to_owned(), "Zeron".to_owned());
++    }
++    use sha2::Digest;
++    let digest = sha2::Sha256::digest(key(data_dir).as_bytes());
++    let hash: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
++    let path = data_dir.to_string_lossy();
++    let folder = path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().filter(|name| !name.is_empty()).unwrap_or(&hash);
++    (format!("sh.zeron.app.{hash}"), format!("Zeron ({folder})"))
++}
++
++/// Registers `id` with `name` for this user and posts toasts under it.
++/// Call before the first [`post`]; a no-op off Windows.
++pub fn set_windows_identity(id: &str, name: &str) {
++    #[cfg(windows)]
++    windows_toast::set_identity(id, name);
++    #[cfg(not(windows))]
++    let _ = (id, name);
+ }
+ 
+ /// Route banner clicks: `handler` receives the clicked banner's target.
+-/// Replaces any previous handler. Only the native macOS path reports clicks
+-/// (osascript and notify-send banners can't).
++/// Replaces any previous handler. macOS's native banners and Windows toasts
++/// report clicks (osascript and notify-send banners can't).
+ pub fn on_click(handler: impl Fn(String) + Send + 'static) {
+     *CLICK
+         .lock()
+@@ -80,8 +161,7 @@ pub fn on_click(handler: impl Fn(String) + Send + 'static) {
+     on_main(|| unsafe { macos::install_delegate() });
+ }
+ 
+-/// Only the macOS delegate reports clicks.
+-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
++#[cfg(any(target_os = "macos", windows))]
+ fn clicked(target: String) {
+     if let Some(handler) = CLICK
+         .lock()
+@@ -148,8 +228,8 @@ fn on_main(work: impl FnOnce() + Send + 'static) {
+ }
+ 
+ #[cfg(target_os = "macos")]
+-fn post_impl(title: &str, body: &str, target: Option<&str>) {
+-    let (title, body, target) = (title.to_owned(), body.to_owned(), target.map(str::to_owned));
++fn post_impl(banner: Banner) {
++    let Banner { title, body, target, .. } = banner;
+     on_main(move || {
+         if unsafe { macos::post_user_notification(&title, &body, target.as_deref()) } {
+             return;
+@@ -441,26 +521,101 @@ fn applescript_escape(text: &str) -> String {
+ }
+ 
+ #[cfg(target_os = "linux")]
+-fn post_impl(title: &str, body: &str, _target: Option<&str>) {
+-    let (title, body) = (title.to_string(), body.to_string());
++fn post_impl(banner: Banner) {
+     std::thread::spawn(move || {
+-        // `--` ends option parsing: session titles are model-generated, so a
+-        // `-`-leading one must land as the summary, not as a flag.
+-        let result = std::process::Command::new("notify-send")
+-            .args(["--app-name=Zeron", "--", &title, &body])
+-            .stdout(std::process::Stdio::null())
+-            .stderr(std::process::Stdio::null())
+-            .status();
+-        match result {
+-            Ok(status) if status.success() => {}
+-            Ok(status) => tracing::debug!(?status, "notify-send failed"),
+-            Err(err) => tracing::debug!(error = %err, "notify-send unavailable"),
++        if !banner.actions.is_empty() {
++            match notify_send(&banner, true) {
++                Some(pressed) => {
++                    if let Some(id) = pressed_action(&banner, &pressed) {
++                        acted(id);
++                    }
++                    return;
++                }
++                None => tracing::debug!("notify-send has no buttons here; posting without them"),
++            }
+         }
++        notify_send(&banner, false);
+     });
+ }
+ 
+-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+-fn post_impl(_title: &str, _body: &str, _target: Option<&str>) {}
++/// With `buttons`, notify-send waits for the banner to close and prints the
++/// pressed action's key.
++#[cfg(target_os = "linux")]
++fn notify_send(banner: &Banner, buttons: bool) -> Option<String> {
++    let mut command = std::process::Command::new("notify-send");
++    command.arg("--app-name=Zeron");
++    if buttons {
++        command.arg("--wait");
++        for (ix, action) in banner.actions.iter().enumerate() {
++            command.arg(format!("--action={ix}={}", action.label));
++        }
++    }
++    // `--` ends option parsing: session titles are model-generated, so a
++    // `-`-leading one must land as the summary, not as a flag.
++    let result = command
++        .args(["--", &banner.title, &banner.body])
++        .stdin(std::process::Stdio::null())
++        .stderr(std::process::Stdio::null())
++        .output();
++    match result {
++        Ok(output) if output.status.success() => Some(String::from_utf8_lossy(&output.stdout).into_owned()),
++        Ok(output) => {
++            tracing::debug!(status = ?output.status, "notify-send failed");
++            None
++        }
++        Err(err) => {
++            tracing::debug!(error = %err, "notify-send unavailable");
++            None
++        }
++    }
++}
++
++#[cfg(any(target_os = "linux", test))]
++fn pressed_action(banner: &Banner, printed: &str) -> Option<String> {
++    let ix: usize = printed.trim().parse().ok()?;
++    banner.actions.get(ix).map(|action| action.id.clone())
++}
++
++#[cfg(any(windows, test))]
++const ACT: &str = "act:";
++
++#[cfg(any(windows, test))]
++fn escape(text: &str) -> String {
++    text.replace('&', "&amp;")
++        .replace('<', "&lt;")
++        .replace('>', "&gt;")
++        .replace('"', "&quot;")
++        .replace('\'', "&apos;")
++}
++
++#[cfg(any(windows, test))]
++fn toast_xml(banner: &Banner) -> String {
++    let actions: String = banner
++        .actions
++        .iter()
++        .map(|action| {
++            format!(
++                r#"<action content="{}" arguments="{}" activationType="foreground"/>"#,
++                escape(&action.label),
++                escape(&format!("{ACT}{}", action.id))
++            )
++        })
++        .collect();
++    let actions = if actions.is_empty() { String::new() } else { format!("<actions>{actions}</actions>") };
++    format!(
++        r#"<toast launch="open" activationType="foreground"><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text></binding></visual>{actions}</toast>"#,
++        escape(&banner.title),
++        escape(&banner.body)
++    )
++}
++
++#[cfg(windows)]
++fn post_impl(banner: Banner) {
++    windows_toast::post(banner);
++}
++
++#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
++fn post_impl(_banner: Banner) {}
+ 
+ #[cfg(test)]
+ mod tests {
+@@ -477,6 +632,64 @@ mod tests {
+         assert_eq!(applescript_escape("two\nlines\r\n"), "two lines  ");
+     }
+ 
++    #[test]
++    fn a_pressed_button_is_known_by_the_key_notify_send_prints() {
++        let banner = Banner {
++            title: "Atlas".into(),
++            body: "Waiting for you: git push".into(),
++            target: Some("chat-1".into()),
++            actions: vec![
++                Action { id: "card:k1:allowOnce".into(), label: "Approve".into() },
++                Action { id: "card:k1:deny".into(), label: "Deny".into() },
++            ],
++        };
++        assert_eq!(pressed_action(&banner, "1\n").as_deref(), Some("card:k1:deny"));
++        assert_eq!(pressed_action(&banner, "0").as_deref(), Some("card:k1:allowOnce"));
++        assert_eq!(pressed_action(&banner, ""), None, "closed without a press");
++        assert_eq!(pressed_action(&banner, "7"), None);
++    }
++
++    #[test]
++    fn a_toast_says_what_the_banner_does_with_its_buttons_and_nothing_more() {
++        let banner = Banner {
++            title: "Atlas & co".into(),
++            body: "Waiting for you: rm -rf <build>".into(),
++            target: Some("chat-1".into()),
++            actions: vec![
++                Action { id: "card:k1:allowOnce".into(), label: "Approve".into() },
++                Action { id: "card:k1:deny".into(), label: "Deny \"it\"".into() },
++            ],
++        };
++        let xml = toast_xml(&banner);
++        assert!(xml.contains("<text>Atlas &amp; co</text><text>Waiting for you: rm -rf &lt;build&gt;</text>"), "{xml}");
++        assert!(xml.contains(r#"<action content="Approve" arguments="act:card:k1:allowOnce" activationType="foreground"/>"#), "{xml}");
++        assert!(xml.contains(r#"content="Deny &quot;it&quot;""#), "{xml}");
++        let plain = toast_xml(&Banner { actions: Vec::new(), ..banner });
++        assert!(!plain.contains("<actions>"), "{plain}");
++    }
++
++    #[test]
++    fn a_test_engine_s_toasts_never_take_the_app_s_identity() {
++        use std::path::Path;
++        let default = Path::new(r"C:\Users\me\AppData\Local\Zeron");
++        assert_eq!(
++            windows_identity(default, default),
++            ("sh.zeron.app".to_owned(), "Zeron".to_owned())
++        );
++        assert_eq!(
++            windows_identity(Path::new(r"c:\users\me\appdata\local\zeron\"), default).0,
++            "sh.zeron.app",
++            "the same folder, however it's written"
++        );
++        let (test_id, test_name) = windows_identity(Path::new(r"D:\zeron-test"), default);
++        assert_ne!(test_id, "sh.zeron.app");
++        assert!(test_id.starts_with("sh.zeron.app."), "{test_id}");
++        assert_eq!(test_name, "Zeron (zeron-test)");
++        let (other_id, _) = windows_identity(Path::new(r"E:\zeron-test"), default);
++        assert_ne!(other_id, test_id, "two test engines keep apart too");
++        assert_eq!(windows_identity(Path::new(r"D:\zeron-test"), default).0, test_id, "stable across starts");
++    }
++
+     #[test]
+     fn links_round_trip_their_target() {
+         assert_eq!(link("chat-1"), "zeron://notification/chat-1");
+diff --git a/crates/notify/src/quiet.rs b/crates/notify/src/quiet.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3501383f833805ee4ac43572324f7a8d869bfcbf
+--- /dev/null
++++ b/crates/notify/src/quiet.rs
+@@ -0,0 +1,109 @@
++use chrono::{DateTime, NaiveTime, Utc};
++use serde_json::Value;
++
++pub const ON: &str = "quietHours";
++pub const FROM: &str = "quietFrom";
++pub const TO: &str = "quietTo";
++pub const TIME_ZONE: &str = "quietTimeZone";
++
++pub const DEFAULT_FROM: &str = "23:00";
++pub const DEFAULT_TO: &str = "07:00";
++
++/// The person's quiet hours, from the app's `ui-settings.json`: while they
++/// hold, reports and finished turns arrive without a banner or a sound, and
++/// what needs the person (a question, an approval, a failure) still rings.
++/// Times are the person's wall clock in `zone`, this computer's when unset.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct QuietHours {
++    from: NaiveTime,
++    to: NaiveTime,
++    zone: Option<chrono_tz::Tz>,
++}
++
++fn time(text: &str) -> Option<NaiveTime> {
++    NaiveTime::parse_from_str(text, "%H:%M").ok()
++}
++
++impl QuietHours {
++    /// The quiet hours `settings` keep, or None while they're off.
++    pub fn of_settings(settings: Option<&Value>) -> Option<Self> {
++        let settings = settings?;
++        if settings.get(ON).and_then(Value::as_bool) != Some(true) {
++            return None;
++        }
++        let at = |key: &str, default: &str| {
++            settings.get(key).and_then(Value::as_str).and_then(time).or_else(|| time(default))
++        };
++        Some(Self {
++            from: at(FROM, DEFAULT_FROM)?,
++            to: at(TO, DEFAULT_TO)?,
++            zone: settings.get(TIME_ZONE).and_then(Value::as_str).and_then(|zone| zone.parse().ok()),
++        })
++    }
++
++    pub fn hold_at(&self, now: DateTime<Utc>) -> bool {
++        let clock = match self.zone {
++            Some(zone) => now.with_timezone(&zone).time(),
++            None => now.with_timezone(&chrono::Local).time(),
++        };
++        if self.from <= self.to {
++            self.from <= clock && clock < self.to
++        } else {
++            clock >= self.from || clock < self.to
++        }
++    }
++}
++
++/// Every IANA zone name, sorted, and this computer's (None when it can't be
++/// told).
++pub fn time_zones() -> (Vec<&'static str>, Option<String>) {
++    let zones = chrono_tz::TZ_VARIANTS.iter().map(|zone| zone.name()).collect();
++    (zones, iana_time_zone::get_timezone().ok())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::json;
++
++    fn at(utc: &str) -> DateTime<Utc> {
++        utc.parse().unwrap()
++    }
++
++    #[test]
++    fn quiet_hours_hold_overnight_on_the_person_s_clock() {
++        let quiet = QuietHours::of_settings(Some(&json!({ ON: true, TIME_ZONE: "Asia/Ho_Chi_Minh" }))).unwrap();
++        assert!(quiet.hold_at(at("2026-12-15T16:30:00Z")), "23:30 in Ho Chi Minh City");
++        assert!(quiet.hold_at(at("2026-12-15T23:59:00Z")), "06:59 there");
++        assert!(!quiet.hold_at(at("2026-12-16T00:00:00Z")), "07:00 there: over");
++        assert!(!quiet.hold_at(at("2026-12-15T12:00:00Z")), "19:00 there");
++    }
++
++    #[test]
++    fn a_zone_with_daylight_saving_keeps_its_wall_clock() {
++        let quiet = QuietHours::of_settings(Some(
++            &json!({ ON: true, FROM: "22:00", TO: "06:00", TIME_ZONE: "Europe/Berlin" }),
++        ))
++        .unwrap();
++        assert!(quiet.hold_at(at("2026-01-15T21:30:00Z")), "22:30 in winter (UTC+1)");
++        assert!(!quiet.hold_at(at("2026-07-15T19:30:00Z")), "21:30 in summer (UTC+2)");
++        assert!(quiet.hold_at(at("2026-07-15T20:30:00Z")), "22:30 in summer");
++    }
++
++    #[test]
++    fn a_daytime_window_and_off_switch() {
++        let day = QuietHours::of_settings(Some(&json!({ ON: true, FROM: "09:00", TO: "17:00", TIME_ZONE: "UTC" }))).unwrap();
++        assert!(day.hold_at(at("2026-12-15T12:00:00Z")));
++        assert!(!day.hold_at(at("2026-12-15T18:00:00Z")));
++        assert_eq!(QuietHours::of_settings(Some(&json!({ ON: false, TIME_ZONE: "UTC" }))), None);
++        assert_eq!(QuietHours::of_settings(Some(&json!({}))), None, "off until turned on");
++        assert_eq!(QuietHours::of_settings(None), None);
++    }
++
++    #[test]
++    fn every_zone_is_offered_once_in_order() {
++        let (zones, _) = time_zones();
++        assert!(zones.contains(&"Asia/Ho_Chi_Minh") && zones.contains(&"America/New_York"));
++        assert!(zones.windows(2).all(|pair| pair[0] < pair[1]));
++    }
++}
+diff --git a/crates/notify/src/windows_toast.rs b/crates/notify/src/windows_toast.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..22d4ab376a43c3b84ea7f87a06341f960375c5ed
+--- /dev/null
++++ b/crates/notify/src/windows_toast.rs
+@@ -0,0 +1,80 @@
++use std::collections::VecDeque;
++use std::sync::mpsc::{Sender, channel};
++use std::sync::{Mutex, OnceLock};
++
++use windows::Data::Xml::Dom::XmlDocument;
++use windows::Foundation::TypedEventHandler;
++use windows::UI::Notifications::{ToastActivatedEventArgs, ToastNotification, ToastNotificationManager};
++use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
++use windows::core::{HSTRING, IInspectable, Interface};
++
++use super::{ACT, Banner, acted, clicked, toast_xml};
++
++static IDENTITY: OnceLock<String> = OnceLock::new();
++static QUEUE: OnceLock<Mutex<Sender<Banner>>> = OnceLock::new();
++
++/// Toasts kept alive so their buttons still reach this process while they
++/// sit in Action Center.
++const KEPT: usize = 32;
++
++pub(super) fn set_identity(id: &str, name: &str) {
++    let path = format!(r"Software\Classes\AppUserModelId\{id}");
++    match windows_registry::CURRENT_USER.create(&path).and_then(|key| key.set_string("DisplayName", name)) {
++        Ok(()) => {
++            let _ = IDENTITY.set(id.to_owned());
++        }
++        Err(error) => tracing::warn!(%error, id, "toasts couldn't be registered; banners stay off"),
++    }
++}
++
++pub(super) fn post(banner: Banner) {
++    if IDENTITY.get().is_none() {
++        return;
++    }
++    let queue = QUEUE.get_or_init(|| {
++        let (tx, rx) = channel::<Banner>();
++        std::thread::spawn(move || {
++            if let Err(error) = unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
++                tracing::warn!(%error, "toasts unavailable");
++                return;
++            }
++            let mut kept = VecDeque::with_capacity(KEPT);
++            for banner in rx {
++                match show(&banner) {
++                    Ok(toast) => {
++                        if kept.len() == KEPT {
++                            kept.pop_front();
++                        }
++                        kept.push_back(toast);
++                    }
++                    Err(error) => tracing::debug!(%error, "toast failed"),
++                }
++            }
++        });
++        Mutex::new(tx)
++    });
++    let _ = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).send(banner);
++}
++
++fn show(banner: &Banner) -> windows::core::Result<ToastNotification> {
++    let id = IDENTITY.get().map(String::as_str).unwrap_or_default();
++    let doc = XmlDocument::new()?;
++    doc.LoadXml(&HSTRING::from(toast_xml(banner)))?;
++    let toast = ToastNotification::CreateToastNotification(&doc)?;
++    let target = banner.target.clone();
++    toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(move |_, args| {
++        let args = args.ok()?.cast::<ToastActivatedEventArgs>()?;
++        let said = args.Arguments()?.to_string();
++        match said.strip_prefix(ACT) {
++            Some(action) => acted(action.to_owned()),
++            None => {
++                if let Some(target) = &target {
++                    clicked(target.clone());
++                }
++            }
++        }
++        Ok(())
++    }))?;
++    ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(id))?.Show(&toast)?;
++    Ok(toast)
++}
+-- 
+2.50.1
+
