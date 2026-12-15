@@ -1,0 +1,1502 @@
+From b0f42a3cba0cd0c1d3b5f89e2aa89e26297721a4 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Tue, 15 Dec 2026 11:29:39 +0000
+Subject: [PATCH 1/2] nightly: bots work as a team: one thread per pair, a lead
+ waits for teammates and resumes once, no ping-pong, team_activity for
+ rundowns (0159)
+
+---
+ apps/zgx/src/chat.rs                | 117 +++++--
+ crates/engine/src/bot_messages.rs   | 154 +++++++++-
+ crates/engine/src/bots.rs           |  22 +-
+ crates/engine/src/cards.rs          |   3 +-
+ crates/engine/src/delegation.rs     |   8 +
+ crates/engine/src/lib.rs            |   1 +
+ crates/engine/src/rpc.rs            |  18 +-
+ crates/engine/src/rpc/agent_gate.rs |  22 ++
+ crates/engine/src/sessions.rs       |   3 +-
+ crates/engine/src/team_activity.rs  | 114 +++++++
+ crates/engine/src/workspace_host.rs |   3 +-
+ crates/engine/tests/bot_messages.rs |   1 +
+ crates/engine/tests/bot_teamwork.rs | 452 ++++++++++++++++++++++++++++
+ crates/engine/tests/bots.rs         |  13 +-
+ crates/harness/src/claude/mod.rs    |  44 +--
+ crates/mcp/src/tools.rs             |   2 +
+ crates/mcp/src/tools/bots.rs        |  58 +++-
+ crates/proto/src/bot_messages.rs    |  10 +-
+ crates/rpc/src/lib.rs               |   2 +
+ crates/rpc/src/server.rs            |   3 +-
+ 20 files changed, 964 insertions(+), 86 deletions(-)
+ create mode 100644 crates/engine/src/team_activity.rs
+ create mode 100644 crates/engine/tests/bot_teamwork.rs
+
+diff --git a/apps/zgx/src/chat.rs b/apps/zgx/src/chat.rs
+index 15fe76ec366d6cfe1c421d1ecb88728def88e240..e268b01931ac0dd28d6533ac9f2ea72298249613 100644
+--- a/apps/zgx/src/chat.rs
++++ b/apps/zgx/src/chat.rs
+@@ -5830,33 +5830,59 @@ impl Subagents {
+     }
+ }
+ 
+-fn bot_lines(said: impl IntoIterator<Item = (&'static str, String, Option<String>)>) -> Value {
+-    let mut runs: Vec<(&str, String, Option<String>, usize)> = Vec::new();
+-    for (dir, name, chat) in said {
++struct Said {
++    dir: &'static str,
++    name: String,
++    chat: Option<String>,
++    text: String,
++}
++
++fn bot_lines(said: impl IntoIterator<Item = Said>) -> Value {
++    let mut runs: Vec<(&str, Said, Vec<(&str, String)>)> = Vec::new();
++    for s in said {
+         match runs.last_mut() {
+-            Some(run) if run.1 == name && run.2 == chat => {
+-                run.0 = if run.0 == dir { dir } else { "both" };
+-                run.3 += 1;
++            Some(run) if run.1.name == s.name && run.1.chat == s.chat => {
++                run.0 = if run.0 == s.dir { s.dir } else { "both" };
++                run.2.push((s.dir, s.text));
+             }
+-            _ => runs.push((dir, name, chat, 1)),
++            _ => runs.push((s.dir, Said { text: String::new(), ..s }, vec![(s.dir, s.text)])),
+         }
+     }
+-    let lines = runs.into_iter().map(|(dir, name, chat, n)| {
++    let lines = runs.into_iter().map(|(dir, first, said)| {
++        let said = said.into_iter().map(|(dir, text)| Value::record([("dir", Value::from(dir)), ("text", Value::from(text.as_str()))]));
+         Value::record([
+             ("dir", Value::from(dir)),
+-            ("name", Value::from(name.as_str())),
+-            ("chat", chat.map_or(Value::Nil, |c| Value::from(c.as_str()))),
+-            ("n", Value::Num(n as f64)),
++            ("name", Value::from(first.name.as_str())),
++            ("chat", first.chat.map_or(Value::Nil, |c| Value::from(c.as_str()))),
++            ("n", Value::Num(said.len() as f64)),
++            ("said", Value::List(said.collect::<Vec<_>>().into())),
+         ])
+     });
+     Value::List(lines.collect::<Vec<_>>().into())
+ }
+ 
+ fn heard_lines(heard: &[zeron_proto::bot_messages::Heard]) -> Value {
+-    bot_lines(heard.iter().map(|h| ("from", h.from.clone(), Some(h.from_chat_id.clone()))))
++    bot_lines(heard.iter().map(|h| Said { dir: "from", name: h.from.clone(), chat: Some(h.from_chat_id.clone()), text: h.text.clone() }))
+ }
+ 
+-fn messaged_bot(part: &Json) -> Option<(String, Option<String>)> {
++fn replied_lines(notice: &zeron_proto::delegation::WakeNotice, body: &str) -> Value {
++    bot_lines(notice.tasks.iter().map(|task| Said {
++        dir: "replied",
++        name: task.title.clone(),
++        chat: Some(task.chat_id.clone()),
++        text: result_in(body, &task.task_id).unwrap_or_default(),
++    }))
++}
++
++fn result_in(body: &str, task: &str) -> Option<String> {
++    let at = body.find(&format!("<result task=\"{task}\""))?;
++    let rest = &body[at..];
++    let rest = &rest[rest.find(">\n")? + 2..];
++    let text = &rest[..rest.find("\n</result>")?];
++    Some(text.replace("<\\/result>", "</result>").replace("<\\result", "<result"))
++}
++
++fn messaged_bot(part: &Json) -> Option<Said> {
+     let call = &part["call"];
+     let name = call["tool"].as_str().or(call["name"].as_str())?;
+     if part["kind"].as_str() != Some("tool") || name.rsplit("__").next() != Some("message_bot") {
+@@ -5869,22 +5895,24 @@ fn messaged_bot(part: &Json) -> Option<(String, Option<String>)> {
+     };
+     let to = &sent["to"];
+     let named = to["name"].as_str().or(call["input"]["target"].as_str())?;
+-    Some((named.to_owned(), to["chatId"].as_str().map(str::to_owned)))
++    Some(Said {
++        dir: "to",
++        name: named.to_owned(),
++        chat: to["chatId"].as_str().map(str::to_owned),
++        text: call["input"]["text"].as_str().unwrap_or_default().to_owned(),
++    })
+ }
+ 
+ fn messaged_block(parts: &mut Vec<&Json>) -> Option<Value> {
+     let first = parts.first()?;
+     let id = format!("b:{}", first["id"].as_str().unwrap_or_default());
+-    let lines = bot_lines(parts.drain(..).filter_map(messaged_bot).map(|(name, chat)| ("to", name, chat)));
++    let lines = bot_lines(parts.drain(..).filter_map(messaged_bot));
+     Some(Value::record([("id", Value::from(id.as_str())), ("kind", Value::from("bots")), ("bots", lines)]))
+ }
+ 
+-/// Zeron's wake of a chat that delegated (`role = "wake"`): nobody's words,
+-/// and nothing to show of what came back (the agent goes on with it, as with
+-/// a native subagent's return). A row only so the working line has somewhere
+-/// to be while its turn starts.
+-fn wake_row(id: &str) -> Value {
+-    Value::record([("id", Value::from(id)), ("role", Value::from("wake")), ("text", Value::from(""))])
++fn wake_row(id: &str, notice: &zeron_proto::delegation::WakeNotice, body: &str) -> Value {
++    let replies = if notice.kind == zeron_proto::delegation::WakeKind::Results { replied_lines(notice, body) } else { Value::Nil };
++    Value::record([("id", Value::from(id)), ("role", Value::from("wake")), ("text", Value::from("")), ("bots", replies)])
+ }
+ 
+ /// An entry as ds/transcript's message; nil for one it doesn't show.
+@@ -5909,8 +5937,8 @@ pub(crate) fn message(entry: &Json, model: Option<&str>) -> Option<Value> {
+             }
+             // What a chat's children came to, as Zeron woke it with: a row of
+             // its own, never the person's bubble (its words are the agent's).
+-            if zeron_proto::delegation::wake_notice(&text).is_some() {
+-                return Some(wake_row(id));
++            if let Some((notice, body)) = zeron_proto::delegation::wake_notice(&text) {
++                return Some(wake_row(id, &notice, body));
+             }
+             let (bots, text) = match zeron_proto::bot_messages::messages_in(&text) {
+                 Some((heard, prompt)) => (Some(heard_lines(&heard)), prompt.to_owned()),
+@@ -10060,18 +10088,21 @@ mod tests {
+     #[test]
+     fn messages_between_bots_are_lines_never_bubbles() {
+         use zeron_proto::bot_messages::{Heard, with_messages};
+-        let heard = |text: &str| Heard { from: "Scout".into(), from_chat_id: "b2".into(), text: text.into() };
++        let heard = |text: &str| Heard { from: "Scout".into(), from_chat_id: "b2".into(), text: text.into(), waits: false };
+         let user = |text: String| json!({ "id": "u1", "role": "user", "parts": [{ "kind": "text", "text": text }] });
+         let lines = |row: &Value| crate::plugins::value_json(row.field("bots").unwrap());
+ 
+         let woke = message(&user(with_messages(&[heard("Done.")], "")), None).unwrap();
+         assert_eq!(woke.field("role"), Some(&Value::from("bot")));
+-        assert_eq!(lines(&woke), json!([{ "dir": "from", "name": "Scout", "chat": "b2", "n": 1 }]));
++        assert_eq!(lines(&woke), json!([{ "dir": "from", "name": "Scout", "chat": "b2", "n": 1, "said": [{ "dir": "from", "text": "Done." }] }]));
+ 
+         let held = message(&user(with_messages(&[heard("One."), heard("Two.")], "What's new?")), None).unwrap();
+         assert_eq!(held.field("role"), Some(&Value::from("user")));
+         assert_eq!(held.field("text"), Some(&Value::from("What's new?")));
+-        assert_eq!(lines(&held), json!([{ "dir": "from", "name": "Scout", "chat": "b2", "n": 2 }]));
++        assert_eq!(
++            lines(&held),
++            json!([{ "dir": "from", "name": "Scout", "chat": "b2", "n": 2, "said": [{ "dir": "from", "text": "One." }, { "dir": "from", "text": "Two." }] }])
++        );
+ 
+         let call = |id: &str, target: &str, output: Json| {
+             json!({ "kind": "tool", "id": id, "resolved": true, "output": output.to_string(),
+@@ -10089,14 +10120,44 @@ mod tests {
+         assert_eq!(
+             blocks[0]["bots"],
+             json!([
+-                { "dir": "to", "name": "Lint", "chat": "b3", "n": 1 },
+-                { "dir": "to", "name": "Scout", "chat": "b2", "n": 2 },
++                { "dir": "to", "name": "Lint", "chat": "b3", "n": 1, "said": [{ "dir": "to", "text": "hi" }] },
++                { "dir": "to", "name": "Scout", "chat": "b2", "n": 2, "said": [{ "dir": "to", "text": "hi" }, { "dir": "to", "text": "hi" }] },
+             ])
+         );
+         assert_eq!(blocks[1]["kind"], "text");
+         assert_eq!(blocks.as_array().unwrap().len(), 2, "no tool group for them: {blocks}");
+     }
+ 
++    #[test]
++    fn a_teammates_result_in_its_leads_wake_is_a_replied_line_with_its_words() {
++        use zeron_proto::delegation::{DelegatedStatus, WakeItem, WakeKind, WakeNotice, quoted_result, wake_message};
++        let item = |task: &str, chat: &str, title: &str| WakeItem {
++            task_id: task.into(),
++            chat_id: chat.into(),
++            device_id: "box".into(),
++            title: title.into(),
++            harness: zeron_proto::HarnessId::ClaudeCode,
++            status: DelegatedStatus::Completed,
++        };
++        let said = "WhatsApp: 2 unread.\nThe <result> tag is quoted.";
++        let body = format!(
++            "1 task you delegated settled.\n\n<result task=\"t1\" chat=\"b3\" status=\"completed\" title=\"Kai\">\n{}\n</result>\n\nCarry on.",
++            quoted_result(said)
++        );
++        let wake = |kind| {
++            let notice = WakeNotice { kind, tasks: vec![item("t1", "b3", "Kai")], open: 0 };
++            let entry = json!({ "id": "w1", "role": "user", "parts": [{ "kind": "text", "text": wake_message(&notice, &body) }] });
++            message(&entry, None).unwrap()
++        };
++        let results = wake(WakeKind::Results);
++        assert_eq!(results.field("role"), Some(&Value::from("wake")));
++        assert_eq!(
++            crate::plugins::value_json(results.field("bots").unwrap()),
++            json!([{ "dir": "replied", "name": "Kai", "chat": "b3", "n": 1, "said": [{ "dir": "replied", "text": said }] }])
++        );
++        assert_eq!(wake(WakeKind::Question).field("bots"), Some(&Value::Nil));
++    }
++
+     #[test]
+     fn an_agents_schedule_task_is_a_card_of_its_own() {
+         let saved = json!({ "scheduled_task_id": "t1", "title": "Morning triage", "schedule": "weekdays at 08:00",
+diff --git a/crates/engine/src/bot_messages.rs b/crates/engine/src/bot_messages.rs
+index a2a47610f16d0fa9f86629361d68109cebdc8470..04c7af30534845c7fcc3bcbb49ba096a8b9caf19 100644
+--- a/crates/engine/src/bot_messages.rs
++++ b/crates/engine/src/bot_messages.rs
+@@ -1,10 +1,13 @@
+ use serde::Deserialize;
+ use serde_json::{Value, json};
+ use zeron_doc::BotMessage;
++use zeron_proto::{Session, SessionStatus};
+ use zeron_proto::bot_messages::{Heard, messages_in, with_messages};
+ use zeron_proto::chat_mentions::{chat_mention_links, chat_mention_prompt, split_chats};
+ use zeron_rpc::methods;
+ 
++use crate::doc_host::DocHost;
++use crate::sessions::SessionsEngine;
+ use crate::workspace_host::WorkspaceHost;
+ 
+ pub fn handles(method: &str) -> bool {
+@@ -18,6 +21,8 @@ struct Send {
+     target: String,
+     text: String,
+     wake: bool,
++    #[serde(default)]
++    wait: bool,
+ }
+ 
+ #[derive(Deserialize)]
+@@ -27,7 +32,13 @@ struct Thread {
+     with: String,
+ }
+ 
+-pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Value, String> {
++pub fn call(
++    workspace: &WorkspaceHost,
++    sessions: &SessionsEngine,
++    doc_host: &DocHost,
++    method: &str,
++    params: Value,
++) -> Result<Value, String> {
+     if method == methods::BOT_THREAD {
+         let thread: Thread = serde_json::from_value(params).map_err(|e| e.to_string())?;
+         return Ok(json!({ "messages": workspace.bot_thread(&thread.chat_id, &thread.with) }));
+@@ -49,19 +60,141 @@ pub fn call(workspace: &WorkspaceHost, method: &str, params: Value) -> Result<Va
+         Some(bot) => bot.name,
+         None => workspace.chat(&send.chat_id).ok().flatten().and_then(|c| c.title).unwrap_or_else(|| "A chat".into()),
+     };
++    let thread = workspace.bot_thread(&send.chat_id, &target.chat_id);
++    let rows = workspace.merged_sessions(&sessions.watch_sessions());
++    if same_ask_unanswered(&thread, &rows, &send.chat_id, &target.chat_id, text) {
++        return Ok(json!({
++            "to": { "chatId": target.chat_id, "name": target.name },
++            "wake": false,
++            "ignored": true,
++            "note": format!("{} is already on this same message from you: nothing was sent.", target.name),
++        }));
++    }
++    if workspace.bot(&send.chat_id).is_some() {
++        within_hourly_cap(&thread, &target.name, crate::now_ms())?;
++    }
++    let progress = sessions.delegations().waits_on(&target.chat_id, &send.chat_id);
++    let wake = (send.wake || send.wait) && !progress;
+     let message = BotMessage {
+         id: crate::new_id(),
+         from_chat_id: send.chat_id,
+         from_name,
+         to_chat_id: target.chat_id.clone(),
+         text: text.to_owned(),
+-        wake: send.wake,
++        wake,
+         sent_at: crate::now_ms(),
+-        delivered: send.wake,
++        delivered: wake || progress,
+     };
++    if send.wait && !progress {
++        register_reply_task(workspace, &rows, sessions, doc_host, &message, &target.name)?;
++    }
+     workspace.send_bot_message(&message)?;
+-    let prompt = with_messages(&[heard(&message)], "");
+-    Ok(json!({ "message": message, "to": { "chatId": target.chat_id, "name": target.name }, "prompt": prompt }))
++    let prompt = with_messages(&[heard(&message, send.wait)], "");
++    let mut reply = json!({
++        "message": message,
++        "to": { "chatId": target.chat_id, "name": target.name },
++        "prompt": prompt,
++        "wake": wake,
++        "waiting": send.wait && !progress,
++    });
++    if progress {
++        reply["note"] = json!(format!(
++            "{} is waiting for your result, not for updates: this is kept in your thread and doesn't reach it. \
++             Finish the work and put everything it needs in your final reply, which goes back to it by itself.",
++            target.name
++        ));
++    }
++    Ok(reply)
++}
++
++const HOURLY_CAP: usize = 20;
++const HOUR_MS: i64 = 60 * 60 * 1000;
++
++fn within_hourly_cap(thread: &[BotMessage], with: &str, now: i64) -> Result<(), String> {
++    let recent: Vec<i64> = thread.iter().map(|m| m.sent_at).filter(|at| now - at < HOUR_MS).collect();
++    if recent.len() < HOURLY_CAP {
++        return Ok(());
++    }
++    let oldest = recent.iter().min().copied().unwrap_or(now);
++    let minutes = ((oldest + HOUR_MS - now) as f64 / 60_000.0).ceil().max(1.0);
++    Err(format!(
++        "You and {with} have sent each other {HOURLY_CAP} messages in the last hour, the most Zeron allows between \
++         two bots, so a back-and-forth can't run on. You can message {with} again in {minutes} minutes. Until then, \
++         go on with what you have, or tell the person what you need."
++    ))
++}
++
++fn same_ask_unanswered(thread: &[BotMessage], rows: &[Session], from: &str, to: &str, text: &str) -> bool {
++    let Some(last) = thread.iter().rev().find(|m| m.from_chat_id == from && m.wake && same_words(&m.text, text)) else {
++        return false;
++    };
++    let Some(row) = rows.iter().find(|s| s.chat_id == to) else {
++        return false;
++    };
++    let answered = row.last_turn_outcome.as_ref().is_some_and(|o| o.finished_at.timestamp_millis() >= last.sent_at);
++    row.status != SessionStatus::Idle && !answered
++}
++
++fn same_words(a: &str, b: &str) -> bool {
++    let words = |text: &str| -> Vec<String> {
++        text.split_whitespace()
++            .map(|w| w.trim_matches(|c: char| c.is_ascii_punctuation()).to_lowercase())
++            .filter(|w| !w.is_empty())
++            .collect()
++    };
++    words(a) == words(b)
++}
++
++fn register_reply_task(
++    workspace: &WorkspaceHost,
++    rows: &[Session],
++    sessions: &SessionsEngine,
++    doc_host: &DocHost,
++    message: &BotMessage,
++    name: &str,
++) -> Result<(), String> {
++    let child = workspace
++        .chat(&message.to_chat_id)
++        .map_err(|e| e.to_string())?
++        .ok_or_else(|| format!("{name} has no chat"))?;
++    sessions.delegations().register(crate::delegation::NewTask {
++        parent_chat_id: message.from_chat_id.clone(),
++        parent_turn_id: crate::delegation::current_turn(doc_host, &message.from_chat_id),
++        target_device_id: child.device_id.clone(),
++        message_id: message.id.clone(),
++        harness: child.config.as_ref().map_or_else(|| doc_host.harness_for(&child.id), |c| c.harness),
++        model: child.config.as_ref().and_then(|c| c.model.clone()),
++        title: name.to_owned(),
++        mode: zeron_proto::DelegationMode::Async,
++        completion_wake: zeron_proto::CompletionWake::SettledOnly,
++        baseline: crate::delegation::baseline_of(rows, &child),
++        child_chat_id: child.id,
++    })?;
++    Ok(())
++}
++
++pub fn only_messages_from(workspace: &WorkspaceHost, from: &str, to: &str, text: &str) -> bool {
++    let Some((messages, "")) = messages_in(text) else {
++        return false;
++    };
++    if workspace.bot(from).is_none() {
++        return false;
++    }
++    let thread = workspace.bot_thread(from, to);
++    !messages.is_empty()
++        && messages.iter().all(|heard| {
++            heard.from_chat_id == from
++                && thread.iter().any(|m| m.from_chat_id == from && m.from_name == heard.from && m.text == heard.text)
++        })
++}
++
++pub fn bot_waiting_on_asker(workspace: &WorkspaceHost, sessions: &SessionsEngine, params: &Value) -> Option<String> {
++    if params["kind"] != "question" {
++        return None;
++    }
++    let chat = params["chatId"].as_str()?;
++    let delegations = sessions.delegations();
++    workspace.bots().into_iter().find(|bot| delegations.waits_on(&bot.chat_id, chat)).map(|bot| bot.name)
+ }
+ 
+ pub fn deliver_held(workspace: &WorkspaceHost, chat_id: &str, prompt: &str) -> Option<String> {
+@@ -69,11 +202,16 @@ pub fn deliver_held(workspace: &WorkspaceHost, chat_id: &str, prompt: &str) -> O
+     if held.is_empty() {
+         return None;
+     }
+-    Some(with_messages(&held.iter().map(heard).collect::<Vec<_>>(), prompt))
++    Some(with_messages(&held.iter().map(|m| heard(m, false)).collect::<Vec<_>>(), prompt))
+ }
+ 
+-fn heard(message: &BotMessage) -> Heard {
+-    Heard { from: message.from_name.clone(), from_chat_id: message.from_chat_id.clone(), text: message.text.clone() }
++fn heard(message: &BotMessage, waits: bool) -> Heard {
++    Heard {
++        from: message.from_name.clone(),
++        from_chat_id: message.from_chat_id.clone(),
++        text: message.text.clone(),
++        waits,
++    }
+ }
+ 
+ pub struct Mention {
+diff --git a/crates/engine/src/bots.rs b/crates/engine/src/bots.rs
+index e02d94797e1b4d0267dc606805d3becf20740563..33613f9ac09b813c6fd32543d6c201e4bff74e14 100644
+--- a/crates/engine/src/bots.rs
++++ b/crates/engine/src/bots.rs
+@@ -439,14 +439,20 @@ pub fn instructions(workspace: &WorkspaceHost, chat_id: &str) -> Option<String>
+          what you found, and the person is notified. A routine can also run when other chats finish a turn, fail \
+          one or wait for the person (schedule type chatEvent, on chosen chats or projects): its run message names \
+          the chat.\n\n\
+-         Progress: the person reads your words as they arrive, so keep them posted without noise. With your \
+-         first tool call, send a one-line acknowledgement of what you're taking on. After about 15 seconds of \
+-         work, say in one line what they'll get and in what form (a fix and a pull request, a short report, a \
+-         table). Then one short line per milestone, a real piece done and what's next, such as \"Fix is in. \
+-         Running the tests, then I'll ask Lint to review.\", and finally the result. Call set_status with a few \
+-         words on what you're doing when you start and at each change of phase, in the same step as that \
+-         phase's first tool call: your status line shows the work, so never narrate individual tool calls, \
+-         file reads, commands or bookkeeping.",
++         Progress: the person reads your words as they arrive. For work that takes more than a few seconds, \
++         say once, in one short line, what you're doing and what they'll get (\"Asking Kai to check WhatsApp, \
++         I'll send you the summary.\"); a quick question just gets its answer. Then nothing until the result, and \
++         say each result once: never a second message that restates it in other words. Call set_status with a \
++         few words on what you're doing when you start and at each change of phase, in the same step as that \
++         phase's first tool call: your status line shows the work, so never narrate tool calls, file reads, \
++         commands or bookkeeping.\n\n\
++         Teammates: hand work to another bot with message_bot and wait: true, every piece in one go, then end \
++         your turn. You show as waiting for your teammates and are woken once, with all their results together; \
++         answer the person then, once, without repeating what you said before. A bot message marked \
++         \"waits\": true is a teammate handing you work: do it, then end your turn with the result in a line or \
++         two (what you did, what you found, anything left open), with no preamble. That reply goes back to it \
++         by itself, so don't message it your result or your progress; if you need something from it, end with \
++         the question in that reply.",
+         bot.name
+     );
+     if !bot.role.is_empty() {
+diff --git a/crates/engine/src/cards.rs b/crates/engine/src/cards.rs
+index 1da008b0a0ab3159cbd1173860ca1af44f3672aa..45338cd32943d6978a995cd1f6c9ad5d30eb9daa 100644
+--- a/crates/engine/src/cards.rs
++++ b/crates/engine/src/cards.rs
+@@ -682,7 +682,8 @@ impl Cards {
+     /// before it was.
+     pub fn turn_started(&self, chat_id: &str, prompt: &str, wake: bool) -> Option<String> {
+         let from_elsewhere = zeron_proto::scheduled::run_notice(prompt).is_some()
+-            || zeron_proto::agent_messages::agent_message_sender(prompt).is_some();
++            || zeron_proto::agent_messages::agent_message_sender(prompt).is_some()
++            || zeron_proto::bot_messages::only_bot_messages(prompt);
+         if from_elsewhere {
+             lock(&self.inner.background).insert(chat_id.to_owned());
+             return None;
+diff --git a/crates/engine/src/delegation.rs b/crates/engine/src/delegation.rs
+index 60568293eaa4353c0e44d93a7890469551f61100..a6dc4ad31fdef875fb26ebb41603ebe93c1e2a13 100644
+--- a/crates/engine/src/delegation.rs
++++ b/crates/engine/src/delegation.rs
+@@ -247,6 +247,14 @@ impl Delegations {
+         })
+     }
+ 
++    /// `parent` waits for `child`'s result.
++    pub fn waits_on(&self, parent: &str, child: &str) -> bool {
++        lock(&self.inner.state)
++            .tasks
++            .iter()
++            .any(|t| t.parent_chat_id == parent && t.child_chat_id == child && t.is_open())
++    }
++
+     /// The parent's own tasks, oldest first.
+     pub fn of_parent(&self, parent: &str) -> Vec<DelegatedTask> {
+         lock(&self.inner.state)
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index 20a9080880c4a42e438eb0c0cb127b292fe13b6b..8fe083a45ddcd17a3fd56cad00063bef4c78f9eb 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -49,6 +49,7 @@ mod memory_tidy;
+ pub mod cards;
+ mod reactions;
+ pub mod team;
++mod team_activity;
+ pub mod change_requests;
+ pub mod chat_search;
+ mod chat2_checkpoint;
+diff --git a/crates/engine/src/rpc.rs b/crates/engine/src/rpc.rs
+index bd736cd8e47295c9b853ac43ebd95cec68f99b71..aa60de99c6d2feea4acb1391ca9336960e8cb4d1 100644
+--- a/crates/engine/src/rpc.rs
++++ b/crates/engine/src/rpc.rs
+@@ -4078,6 +4078,15 @@ impl RpcService for EngineRpc {
+         }
+         if crate::cards::handles(method) {
+             let cards = self.cards.as_ref().ok_or_else(|| RpcError::Failed("Bot cards aren't kept here".into()))?;
++            if method == methods::RAISE_CARD
++                && let Some(lead) = crate::bot_messages::bot_waiting_on_asker(&self.workspace, &self.sessions, &params)
++            {
++                return Err(RpcError::Failed(format!(
++                    "{lead} asked for this work, so your question goes to {lead}, not the person. Do what you can \
++                     without the answer, then end your turn with the question in your final reply: it goes back to \
++                     {lead}, who answers or asks the person."
++                )));
++            }
+             return cards.call(method, params).map(RpcReply::Value).map_err(RpcError::Failed);
+         }
+         if crate::reactions::handles(method) {
+@@ -4086,8 +4095,15 @@ impl RpcService for EngineRpc {
+                 .map(RpcReply::Value)
+                 .map_err(RpcError::Failed);
+         }
++        if method == methods::TEAM_ACTIVITY {
++            let rows = self.workspace.merged_sessions(&self.sessions.watch_sessions());
++            let routines = self.scheduler.as_ref().map(|scheduler| &scheduler.store);
++            return crate::team_activity::read(&self.workspace, &rows, routines, self.cards.as_ref(), params)
++                .map(RpcReply::Value)
++                .map_err(RpcError::Failed);
++        }
+         if crate::bot_messages::handles(method) {
+-            let reply = crate::bot_messages::call(&self.workspace, method, params).map_err(RpcError::Failed)?;
++            let reply = crate::bot_messages::call(&self.workspace, &self.sessions, &self.doc_host, method, params).map_err(RpcError::Failed)?;
+             return Ok(RpcReply::Value(reply));
+         }
+         if method == methods::DUPLICATE_BOT {
+diff --git a/crates/engine/src/rpc/agent_gate.rs b/crates/engine/src/rpc/agent_gate.rs
+index eb150908f7722c356f15b169e6311d7fc858bb30..78ea1ab344d240cf70bb96ce0b9c3a15d3cf938d 100644
+--- a/crates/engine/src/rpc/agent_gate.rs
++++ b/crates/engine/src/rpc/agent_gate.rs
+@@ -126,6 +126,12 @@ impl EngineRpc {
+         let calling = chat.as_deref().map(|id| self.calling(id, &chats));
+         let background = self.sessions.async_delegation().enabled();
+         let attributed = |target: &str, text: &str| {
++            if calling
++                .as_ref()
++                .is_some_and(|c| crate::bot_messages::only_messages_from(&self.workspace, &c.id, target, text))
++            {
++                return text.to_owned();
++            }
+             let delegated = background
+                 && calling.as_ref().is_some_and(|c| {
+                     chats.iter().any(|chat| {
+@@ -159,6 +165,22 @@ impl EngineRpc {
+             }
+             return Ok(params);
+         }
++        let target = params["chatId"].as_str().unwrap_or_default();
++        let text = match method {
++            methods::QUEUE_MESSAGE => params["text"].as_str(),
++            _ => params["command"]["request"]["prompt"].as_str().or(params["command"]["prompt"].as_str()),
++        };
++        if let (Some(c), Some(text)) = (calling.as_ref(), text)
++            && self.workspace.bot(&c.id).is_some()
++            && let Some(bot) = self.workspace.bot(target)
++            && !crate::bot_messages::only_messages_from(&self.workspace, &c.id, target, text)
++        {
++            return Err(refused(format!(
++                "{} is a bot: message it with message_bot (wait: true to hand it work), so your messages stay in \
++                 one thread and the person sees them as one line",
++                bot.name
++            )));
++        }
+         match method {
+             methods::MUTATE => match params["op"].as_str().unwrap_or_default() {
+                 "createChat" => {
+diff --git a/crates/engine/src/sessions.rs b/crates/engine/src/sessions.rs
+index 92738ef85ee6a3f3425af6e1db6d92a57a8d905e..77bb93fe4f828457939b23d5ce51aeba5f9b9a5b 100644
+--- a/crates/engine/src/sessions.rs
++++ b/crates/engine/src/sessions.rs
+@@ -2554,7 +2554,8 @@ impl SessionsEngine {
+         message_id: Option<String>,
+         issued_at: i64,
+     ) -> Result<SteerOutcome, EngineError> {
+-        let from_another_chat = zeron_proto::agent_messages::agent_message_sender(prompt).is_some();
++        let from_another_chat = zeron_proto::agent_messages::agent_message_sender(prompt).is_some()
++            || zeron_proto::bot_messages::only_bot_messages(prompt);
+         if !from_another_chat
+             && self.steer_stops_tool(chat_id)
+             && self.stop_turn_keeping_runtime(chat_id).await
+diff --git a/crates/engine/src/team_activity.rs b/crates/engine/src/team_activity.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f454101908adc46d79b1094304b867e7d72110b5
+--- /dev/null
++++ b/crates/engine/src/team_activity.rs
+@@ -0,0 +1,114 @@
++use std::collections::BTreeMap;
++use std::sync::{Mutex, PoisonError};
++
++use serde::Deserialize;
++use serde_json::{Value, json};
++use zeron_proto::scheduled::{RunStatus, ScheduledTask, Target};
++use zeron_proto::{DoneStatus, Session};
++use zeron_rpc::methods;
++
++use crate::cards::Cards;
++use crate::scheduled::ScheduledTaskStore;
++use crate::workspace_host::WorkspaceHost;
++
++const FIRST_READ_MS: i64 = 24 * 60 * 60 * 1000;
++
++static LAST_READ: Mutex<BTreeMap<String, i64>> = Mutex::new(BTreeMap::new());
++
++#[derive(Deserialize)]
++#[serde(rename_all = "camelCase")]
++struct Read {
++    chat_id: String,
++    since: Option<i64>,
++}
++
++pub fn read(
++    workspace: &WorkspaceHost,
++    rows: &[Session],
++    routines: Option<&ScheduledTaskStore>,
++    cards: Option<&Cards>,
++    params: Value,
++) -> Result<Value, String> {
++    let read: Read = serde_json::from_value(params).map_err(|e| e.to_string())?;
++    workspace.bot(&read.chat_id).ok_or("Only a bot reads its team's activity")?;
++    let now = crate::now_ms();
++    let since = {
++        let mut last = LAST_READ.lock().unwrap_or_else(PoisonError::into_inner);
++        let since = read.since.or_else(|| last.get(&read.chat_id).copied()).unwrap_or(now - FIRST_READ_MS);
++        last.insert(read.chat_id.clone(), now);
++        since
++    };
++    let tasks = routines.map(ScheduledTaskStore::tasks).unwrap_or_default();
++    let mut stuck = Vec::new();
++    let mut rest = Vec::new();
++    let mut quiet = Vec::new();
++    for bot in workspace.bots().into_iter().filter(|b| b.chat_id != read.chat_id) {
++        let runs = runs_since(&tasks, &bot.chat_id, since);
++        let questions = open_questions(cards, &bot.chat_id);
++        let turn = rows
++            .iter()
++            .find(|s| s.chat_id == bot.chat_id)
++            .and_then(|s| s.last_turn_outcome.as_ref())
++            .filter(|o| o.finished_at.timestamp_millis() >= since);
++        if runs.is_empty() && questions.is_empty() && turn.is_none() {
++            quiet.push(bot.name);
++            continue;
++        }
++        let failed = turn.is_some_and(|o| o.status == DoneStatus::Errored) || runs.iter().any(|r| r["status"] == "failed");
++        let mut entry = json!({ "name": bot.name, "chatId": bot.chat_id, "runs": runs, "openQuestions": questions });
++        if let Some(turn) = turn {
++            entry["lastTurn"] = json!({ "at": turn.finished_at, "status": turn.status });
++            let chat = workspace.chat(&bot.chat_id).ok().flatten();
++            entry["lastReply"] = json!(chat.and_then(|c| c.last_message_preview));
++        }
++        if failed || !questions_empty(&entry) {
++            stuck.push(entry);
++        } else {
++            rest.push(entry);
++        }
++    }
++    stuck.extend(rest);
++    Ok(json!({ "since": since, "bots": stuck, "quiet": quiet }))
++}
++
++fn questions_empty(entry: &Value) -> bool {
++    entry["openQuestions"].as_array().is_none_or(Vec::is_empty)
++}
++
++fn runs_since(tasks: &[ScheduledTask], chat: &str, since: i64) -> Vec<Value> {
++    tasks
++        .iter()
++        .filter(|t| matches!(&t.target, Target::Chat { chat_id } if chat_id == chat))
++        .flat_map(|t| t.runs.iter().map(move |run| (t, run)))
++        .filter(|(_, run)| run.started_at.unwrap_or(run.slot) >= since && !run.test)
++        .map(|(task, run)| {
++            let status = match run.status {
++                RunStatus::Completed => "completed",
++                RunStatus::Failed => "failed",
++                RunStatus::Held | RunStatus::Running => "running",
++                RunStatus::Skipped => "skipped",
++                RunStatus::Missed => "missed",
++            };
++            json!({
++                "title": task.title,
++                "status": status,
++                "at": run.started_at.unwrap_or(run.slot),
++                "answer": run.answer,
++                "reason": run.reason,
++            })
++        })
++        .collect()
++}
++
++fn open_questions(cards: Option<&Cards>, chat: &str) -> Vec<String> {
++    let Some(listing) = cards.and_then(|c| c.call(methods::LIST_CARDS, json!({ "chatId": chat, "open": true })).ok()) else {
++        return Vec::new();
++    };
++    listing["cards"]
++        .as_array()
++        .into_iter()
++        .flatten()
++        .filter_map(|card| ["question", "action", "name", "title"].iter().find_map(|k| card[*k].as_str()))
++        .map(str::to_owned)
++        .collect()
++}
+diff --git a/crates/engine/src/workspace_host.rs b/crates/engine/src/workspace_host.rs
+index add44cf52827ecb28b782b60bab1863925d7be78..0ede011719c71e7b193cc834318dd93d1c7538ec 100644
+--- a/crates/engine/src/workspace_host.rs
++++ b/crates/engine/src/workspace_host.rs
+@@ -1242,7 +1242,8 @@ impl WorkspaceHost {
+     pub fn note_bot_prompt(&self, chat_id: &str, prompt: &str) {
+         let not_the_person = zeron_proto::delegation::wake_notice(prompt).is_some()
+             || zeron_proto::scheduled::run_notice(prompt).is_some()
+-            || zeron_proto::agent_messages::agent_message_sender(prompt).is_some();
++            || zeron_proto::agent_messages::agent_message_sender(prompt).is_some()
++            || zeron_proto::bot_messages::only_bot_messages(prompt);
+         if not_the_person || self.bot(chat_id).is_none() {
+             return;
+         }
+diff --git a/crates/engine/tests/bot_messages.rs b/crates/engine/tests/bot_messages.rs
+index 3e0f83383c275129b0a6c5de58a7cf855358305f..f226e10e4992d9266f4ebc47f0aec00c5763ce39 100644
+--- a/crates/engine/tests/bot_messages.rs
++++ b/crates/engine/tests/bot_messages.rs
+@@ -304,6 +304,7 @@ async fn an_at_mention_from_a_normal_chat_reaches_the_bot_naming_that_chat() {
+             from: "Release notes".into(),
+             from_chat_id: notes.clone(),
+             text: "@Atlas can you check the changelog? Thanks @Atlas".into(),
++            waits: false,
+         }]
+     );
+     assert_eq!(rig.prompts_holding("can you check the changelog?"), 2, "the chat's own agent, and Atlas once");
+diff --git a/crates/engine/tests/bot_teamwork.rs b/crates/engine/tests/bot_teamwork.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..72cb7aa6783d3ec909d0a7d30e27e9b33eaaed6e
+--- /dev/null
++++ b/crates/engine/tests/bot_teamwork.rs
+@@ -0,0 +1,452 @@
++use std::collections::HashMap;
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use async_trait::async_trait;
++use futures::StreamExt;
++use futures::stream::BoxStream;
++use serde_json::{Value, json};
++use tokio::sync::{mpsc, watch};
++
++use zeron_doc::SessionCommandPayload;
++use zeron_engine::delegation::Timing;
++use zeron_engine::{EngineCore, HarnessRegistry};
++use zeron_harness::{Harness, HarnessError, RunControls};
++use zeron_mcp::{Origin, Tools, Zeron};
++use zeron_proto::delegation::wake_notice;
++use zeron_proto::{
++    AccessMode, AgentEvent, ChatConfig, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SandboxLevel,
++    SessionStatus, SteeringMode,
++};
++use zeron_rpc::methods;
++
++#[derive(Default)]
++struct Stage {
++    gates: Mutex<HashMap<String, watch::Sender<bool>>>,
++    prompts: Mutex<Vec<String>>,
++}
++
++impl Stage {
++    fn gate(&self, name: &str) -> watch::Receiver<bool> {
++        self.gates.lock().unwrap().entry(name.to_owned()).or_insert_with(|| watch::channel(false).0).subscribe()
++    }
++
++    fn open(&self, name: &str) {
++        drop(self.gate(name));
++        self.gates.lock().unwrap()[name].send_replace(true);
++    }
++}
++
++struct Scripted(Arc<Stage>);
++
++enum Script {
++    Hold(String),
++    Fail,
++    Done,
++}
++
++impl Script {
++    fn of(prompt: &str) -> Self {
++        if let Some(rest) = prompt.split("hold ").nth(1) {
++            Script::Hold(rest.chars().take_while(char::is_ascii_alphanumeric).collect())
++        } else if prompt.contains("fail now") {
++            Script::Fail
++        } else {
++            Script::Done
++        }
++    }
++}
++
++fn done() -> AgentEvent {
++    AgentEvent::Done { status: DoneStatus::Completed, result: None, error: None, session_id: Some("provider-session".into()) }
++}
++
++#[async_trait]
++impl Harness for Scripted {
++    fn id(&self) -> HarnessId {
++        HarnessId::Mock
++    }
++    fn display_name(&self) -> &str {
++        "Scripted"
++    }
++    fn supports_steering(&self) -> bool {
++        false
++    }
++    fn steering_mode(&self) -> SteeringMode {
++        SteeringMode::TurnBoundary
++    }
++    fn reasoning_levels(&self) -> &[ReasoningLevel] {
++        &[]
++    }
++    fn deterministic_turn_end(&self) -> bool {
++        true
++    }
++    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
++        Ok(vec![])
++    }
++    async fn run(
++        &self,
++        request: RunRequest,
++        controls: RunControls,
++    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
++        let stage = self.0.clone();
++        stage.prompts.lock().unwrap().push(request.prompt.clone());
++        let (tx, rx) = mpsc::channel(8);
++        tokio::spawn(async move {
++            let reply = match Script::of(&request.prompt) {
++                Script::Hold(name) => {
++                    let mut gate = stage.gate(&name);
++                    tokio::select! {
++                        () = async { drop(gate.wait_for(|open| *open).await) } => {}
++                        () = controls.interrupt.cancelled() => {
++                            let _ = tx.send(Ok(AgentEvent::Done { status: DoneStatus::Interrupted, result: None, error: None, session_id: None })).await;
++                            return;
++                        }
++                    }
++                    format!("result {name}")
++                }
++                Script::Fail => {
++                    let _ = tx.send(Ok(AgentEvent::Done { status: DoneStatus::Errored, result: None, error: Some("boom".into()), session_id: None })).await;
++                    return;
++                }
++                Script::Done => "done".to_owned(),
++            };
++            let _ = tx.send(Ok(AgentEvent::TextDelta { text: reply })).await;
++            let _ = tx.send(Ok(done())).await;
++        });
++        Ok(futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|e| (e, rx)) }).boxed())
++    }
++}
++
++fn mock_config() -> ChatConfig {
++    ChatConfig {
++        harness: HarnessId::Mock,
++        model: None,
++        reasoning: None,
++        model_options: Default::default(),
++        sandbox: SandboxLevel::WorkspaceWrite,
++        access: AccessMode::FullAccess,
++        plan: false,
++    }
++}
++
++fn run_request(prompt: &str) -> RunRequest {
++    RunRequest {
++        system_instructions: None,
++        prompt: prompt.into(),
++        harness: Some(HarnessId::Mock),
++        model: None,
++        reasoning: None,
++        model_options: Default::default(),
++        cwd: std::env::temp_dir().display().to_string(),
++        sandbox: SandboxLevel::WorkspaceWrite,
++        auto_approve: false,
++        access: AccessMode::FullAccess,
++        plan: false,
++        code_mode: false,
++        zeron_mcp_only: false,
++        resume: None,
++        attachments: Vec::new(),
++        worktree: None,
++        mcp: None,
++        env: Default::default(),
++        extra_mcp: Vec::new(),
++    }
++}
++
++struct Rig {
++    core: EngineCore,
++    stage: Arc<Stage>,
++}
++
++impl Rig {
++    fn new(dir: &std::path::Path) -> Self {
++        let stage = Arc::new(Stage::default());
++        let registry = HarnessRegistry::new();
++        registry.register(Arc::new(Scripted(stage.clone())));
++        let core = EngineCore::assemble(dir, Arc::new(registry), HarnessId::Mock, None).unwrap();
++        core.sessions.set_no_ipc_port();
++        core.scheduler.store.set_timing(zeron_engine::scheduled::Timing {
++            tick: Duration::from_millis(100),
++            settle_ms: 300,
++            reattach_ms: 300,
++        });
++        core.sessions.delegations().set_timing(Timing {
++            coalesce: Duration::from_millis(150),
++            question_grace: Duration::from_millis(100),
++            tick: Duration::from_millis(100),
++            reply_local: Duration::from_secs(2),
++            reply_remote: Duration::from_millis(300),
++        });
++        Self { core, stage }
++    }
++
++    async fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
++        zeron_rpc::memory_client(self.core.rpc_service()).call(method, params).await.map_err(|e| e.to_string())
++    }
++
++    async fn bot(&self, name: &str) -> String {
++        let reply = self.rpc(methods::CREATE_BOT, json!({ "name": name, "role": "" })).await.unwrap();
++        let chat = reply["bot"]["chatId"].as_str().unwrap().to_owned();
++        self.core.workspace.set_chat_config(&chat, &mock_config()).unwrap();
++        chat
++    }
++
++    fn tools(&self, chat: &str) -> Tools {
++        let service = zeron_rpc::agent_service(self.core.rpc_service(), chat.into());
++        let origin = Origin { chat_id: Some(chat.into()), ..Default::default() };
++        Tools::new(Arc::new(Zeron::with_client(zeron_rpc::memory_client(service), origin)))
++    }
++
++    async fn message(&self, from: &str, args: Value) -> Result<Value, String> {
++        self.tools(from).call("message_bot", args).await
++    }
++
++    fn send(&self, chat: &str, prompt: &str) {
++        let payload = SessionCommandPayload::Run { request: run_request(prompt), message_id: uuid::Uuid::new_v4().to_string() };
++        self.core.doc_host.queue_command(chat, payload).unwrap();
++    }
++
++    fn status(&self, chat: &str) -> Option<SessionStatus> {
++        self.core.sessions.session_status(chat).map(|s| s.status)
++    }
++
++    fn waiting(&self, chat: &str) -> bool {
++        self.core.sessions.session_status(chat).is_some_and(|s| s.status == SessionStatus::Idle && s.waiting.is_some())
++    }
++
++    fn prompts_with(&self, text: &str) -> Vec<String> {
++        self.stage.prompts.lock().unwrap().iter().filter(|p| p.contains(text)).cloned().collect()
++    }
++
++    async fn until(&self, what: &str, done: impl Fn(&Self) -> bool) {
++        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
++        while !done(self) {
++            assert!(tokio::time::Instant::now() < deadline, "never: {what}\nprompts: {:#?}", self.stage.prompts.lock().unwrap());
++            tokio::time::sleep(Duration::from_millis(10)).await;
++        }
++    }
++
++    async fn lead_working(&self, lead: &str) {
++        self.send(lead, "hold lead");
++        self.until("the lead works", |r| r.status(lead) == Some(SessionStatus::Working)).await;
++    }
++
++    fn wakes(&self) -> Vec<String> {
++        self.stage.prompts.lock().unwrap().iter().filter(|p| wake_notice(p).is_some()).cloned().collect()
++    }
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_lead_waiting_on_two_teammates_resumes_once_with_both_results() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let ame = rig.bot("Ame").await;
++    let kai = rig.bot("Kai").await;
++    let rin = rig.bot("Rin").await;
++    rig.lead_working(&ame).await;
++    for (to, gate) in [("Kai", "kai"), ("Rin", "rin")] {
++        let sent = rig.message(&ame, json!({ "target": to, "text": format!("hold {gate}"), "wake": true, "wait": true })).await.unwrap();
++        assert_eq!(sent["waiting"], true, "{sent}");
++    }
++    rig.stage.open("lead");
++    rig.until("Ame waits for its teammates", |r| r.waiting(&ame)).await;
++    rig.until("both teammates work", |r| {
++        r.status(&kai) == Some(SessionStatus::Working) && r.status(&rin) == Some(SessionStatus::Working)
++    })
++    .await;
++    let asked = rig.prompts_with("hold kai").remove(0);
++    let (heard, _) = zeron_proto::bot_messages::messages_in(&asked).unwrap_or_else(|| panic!("not a bot message: {asked}"));
++    assert!(heard[0].waits && heard[0].from == "Ame", "{heard:?}");
++
++    rig.stage.open("kai");
++    rig.until("Kai is done", |r| r.status(&kai) == Some(SessionStatus::Idle)).await;
++    tokio::time::sleep(Duration::from_millis(600)).await;
++    assert!(rig.wakes().is_empty(), "one result in, one to go: no wake yet");
++    assert!(rig.waiting(&ame));
++
++    rig.stage.open("rin");
++    rig.until("Ame is woken", |r| !r.wakes().is_empty()).await;
++    rig.until("Ame's wake turn ends", |r| r.status(&ame) == Some(SessionStatus::Idle) && !r.waiting(&ame)).await;
++    tokio::time::sleep(Duration::from_millis(400)).await;
++    let wakes = rig.wakes();
++    assert_eq!(wakes.len(), 1, "{wakes:#?}");
++    assert!(wakes[0].contains("result kai") && wakes[0].contains("result rin"), "{}", wakes[0]);
++    assert_eq!(rig.prompts_with("result kai").len(), 1, "Kai's result isn't sent to Ame a second time");
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_teammates_progress_never_wakes_the_lead_waiting_on_it() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let ame = rig.bot("Ame").await;
++    let kai = rig.bot("Kai").await;
++    rig.lead_working(&ame).await;
++    rig.message(&ame, json!({ "target": "Kai", "text": "hold kai", "wait": true })).await.unwrap();
++    rig.stage.open("lead");
++    rig.until("Kai works for Ame", |r| r.status(&kai) == Some(SessionStatus::Working) && r.waiting(&ame)).await;
++
++    let progress = "No desktop app, so I'm checking the web version";
++    let sent = rig.message(&kai, json!({ "target": "Ame", "text": progress, "wake": true })).await.unwrap();
++    assert_eq!(sent["woken"], false, "{sent}");
++    let note = sent["note"].as_str().unwrap_or_default();
++    assert!(note.contains("final reply"), "the sender is told what reaches Ame: {sent}");
++    tokio::time::sleep(Duration::from_millis(400)).await;
++    assert!(rig.prompts_with(progress).is_empty(), "Ame isn't woken by progress");
++    assert!(rig.waiting(&ame));
++    let thread = rig.rpc(methods::BOT_THREAD, json!({ "chatId": ame, "with": kai })).await.unwrap();
++    assert_eq!(thread["messages"].as_array().map(Vec::len), Some(2), "it's kept in their thread: {thread}");
++
++    rig.stage.open("kai");
++    rig.until("Ame is woken", |r| !r.wakes().is_empty()).await;
++    rig.until("Ame's wake turn ends", |r| r.status(&ame) == Some(SessionStatus::Idle) && !r.waiting(&ame)).await;
++    let wakes = rig.wakes();
++    assert_eq!(wakes.len(), 1, "{wakes:#?}");
++    assert!(wakes[0].contains("result kai") && !wakes[0].contains(progress), "{}", wakes[0]);
++    assert!(rig.prompts_with(progress).is_empty(), "nor told it later");
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn the_same_ask_again_while_the_first_is_live_is_ignored() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let ame = rig.bot("Ame").await;
++    let kai = rig.bot("Kai").await;
++    rig.message(&ame, json!({ "target": "Kai", "text": "hold kai and check WhatsApp", "wake": true })).await.unwrap();
++    rig.until("Kai works", |r| r.status(&kai) == Some(SessionStatus::Working)).await;
++
++    let again = rig.message(&ame, json!({ "target": "kai", "text": "  Hold Kai and check WhatsApp. ", "wake": true })).await.unwrap();
++    assert_eq!(again["ignored"], true, "{again}");
++    assert_eq!(again["woken"], false, "{again}");
++    let other = rig.message(&ame, json!({ "target": "Kai", "text": "and Telegram too", "wake": true })).await.unwrap();
++    assert_eq!(other["woken"], true, "a different ask goes in: {other}");
++
++    rig.stage.open("kai");
++    rig.until("Kai is done", |r| r.status(&kai) == Some(SessionStatus::Idle) && !r.prompts_with("Telegram").is_empty()).await;
++    assert_eq!(rig.prompts_with("check WhatsApp").len(), 1);
++    let thread = rig.rpc(methods::BOT_THREAD, json!({ "chatId": ame, "with": kai })).await.unwrap();
++    assert_eq!(thread["messages"].as_array().map(Vec::len), Some(2), "the repeat isn't kept: {thread}");
++
++    let later = rig.message(&ame, json!({ "target": "Kai", "text": "Check WhatsApp", "wake": true })).await.unwrap();
++    assert_eq!(later["woken"], true, "once answered, the same words are a new ask: {later}");
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn two_bots_get_twenty_messages_an_hour_and_the_sender_is_told_why_it_waits() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let ame = rig.bot("Ame").await;
++    let kai = rig.bot("Kai").await;
++    rig.bot("Rin").await;
++    for n in 0..10 {
++        rig.message(&ame, json!({ "target": "Kai", "text": format!("note {n}") })).await.unwrap();
++        rig.message(&kai, json!({ "target": "Ame", "text": format!("reply {n}") })).await.unwrap();
++    }
++    let refused = rig.message(&ame, json!({ "target": "Kai", "text": "one more" })).await.unwrap_err();
++    assert!(refused.contains("20 messages") && refused.contains("hour"), "{refused}");
++    assert!(refused.contains("minute"), "it says how long to wait: {refused}");
++    let thread = rig.rpc(methods::BOT_THREAD, json!({ "chatId": ame, "with": kai })).await.unwrap();
++    assert_eq!(thread["messages"].as_array().map(Vec::len), Some(20));
++    rig.message(&ame, json!({ "target": "Rin", "text": "another pair has its own count" })).await.unwrap();
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_teammates_question_goes_to_the_lead_not_the_person() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let ame = rig.bot("Ame").await;
++    let kai = rig.bot("Kai").await;
++    rig.message(&ame, json!({ "target": "Kai", "text": "hold kai", "wait": true })).await.unwrap();
++    rig.until("Kai works for Ame", |r| r.status(&kai) == Some(SessionStatus::Working)).await;
++
++    let asked = rig.tools(&kai).call("ask_question", json!({ "question": "Which Gmail account?" })).await.unwrap_err();
++    assert!(asked.contains("Ame") && asked.contains("final reply"), "{asked}");
++    let cards = rig.rpc(methods::LIST_CARDS, json!({ "chatId": kai })).await.unwrap();
++    assert_eq!(cards["cards"].as_array().map(Vec::len), Some(0), "nothing waits on the person: {cards}");
++
++    rig.stage.open("kai");
++    rig.until("Kai is done", |r| r.status(&kai) == Some(SessionStatus::Idle)).await;
++    let own = rig.tools(&kai).call("ask_question", json!({ "question": "Anything else today?" })).await;
++    assert!(own.is_ok(), "its own questions still go to the person: {own:?}");
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn a_bot_messages_another_bot_only_through_message_bot() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let ame = rig.bot("Ame").await;
++    let kai = rig.bot("Kai").await;
++    let sent = rig.tools(&kai).call("send_message", json!({ "chat": ame, "text": "Here's the summary", "peer": true })).await;
++    let refused = sent.unwrap_err();
++    assert!(refused.contains("message_bot"), "{refused}");
++    assert!(rig.prompts_with("Here's the summary").is_empty());
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_long_report_reaches_the_other_bot_whole() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let ame = rig.bot("Ame").await;
++    let kai = rig.bot("Kai").await;
++    let report: String = (0..200)
++        .map(|n| format!("- Chat {n}: last message yesterday, read, nothing waiting on you. 😀\n"))
++        .collect::<String>()
++        + "Overall the inbox is read. END-OF-REPORT";
++    assert!(report.chars().count() > 10_000);
++
++    rig.message(&kai, json!({ "target": "Ame", "text": report, "wake": true })).await.unwrap();
++    rig.until("Ame hears it", |r| !r.prompts_with("END-OF-REPORT").is_empty() && r.status(&ame) == Some(SessionStatus::Idle)).await;
++    let heard = rig.prompts_with("END-OF-REPORT").remove(0);
++    let (messages, _) = zeron_proto::bot_messages::messages_in(&heard).unwrap();
++    assert_eq!(messages[0].text, report.trim());
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn team_activity_lists_what_the_other_bots_did_blockers_first_and_then_only_whats_new() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let ame = rig.bot("Ame").await;
++    let kai = rig.bot("Kai").await;
++    let rin = rig.bot("Rin").await;
++    let routine = |bot: &str, title: &str, prompt: &str| {
++        let tools = rig.tools(bot);
++        let args = json!({ "title": title, "prompt": prompt, "schedule": { "type": "every", "minutes": 60 } });
++        async move { tools.call("schedule_task", args).await.unwrap()["scheduled_task_id"].as_str().unwrap().to_owned() }
++    };
++    let sweep = routine(&kai, "Inbox sweep", "sweep the inbox").await;
++    let build = routine(&rin, "Nightly build", "fail now").await;
++    for (bot, id) in [(&kai, &sweep), (&rin, &build)] {
++        rig.rpc(methods::RUN_SCHEDULED_TASK, json!({ "id": id })).await.unwrap();
++        rig.until("the run ends", |r| {
++            r.core.scheduler.store.tasks().iter().any(|t| t.id == *id && t.runs.last().is_some_and(|run| !run.status.is_open()))
++                && r.status(bot).is_some_and(|s| s != SessionStatus::Working)
++        })
++        .await;
++    }
++    rig.tools(&rin).call("ask_question", json!({ "question": "Which repo should the build use?" })).await.unwrap();
++
++    let read = rig.tools(&ame).call("team_activity", json!({})).await.unwrap();
++    let bots = read["bots"].as_array().unwrap_or_else(|| panic!("{read}"));
++    let names: Vec<&str> = bots.iter().map(|b| b["name"].as_str().unwrap()).collect();
++    assert_eq!(names, ["Rin", "Kai"], "blockers first, and not the reader: {read}");
++    assert_eq!(bots[0]["openQuestions"], json!(["Which repo should the build use?"]), "{read}");
++    assert_eq!(bots[0]["runs"][0]["title"], "Nightly build");
++    assert_eq!(bots[0]["runs"][0]["status"], "failed");
++    assert_eq!(bots[1]["runs"][0]["title"], "Inbox sweep");
++    assert_eq!(bots[1]["runs"][0]["status"], "completed");
++    assert_eq!(bots[1]["runs"][0]["answer"], "done");
++
++    let again = rig.tools(&ame).call("team_activity", json!({})).await.unwrap();
++    let names: Vec<&str> = again["bots"].as_array().unwrap().iter().map(|b| b["name"].as_str().unwrap()).collect();
++    assert_eq!(names, ["Rin"], "since the last read: only the question still waiting on the person: {again}");
++    assert!(again["bots"][0]["runs"].as_array().is_none_or(Vec::is_empty), "{again}");
++    assert_eq!(again["quiet"], json!(["Kai"]), "{again}");
++    rig.core.sessions.shutdown().await;
++}
+diff --git a/crates/engine/tests/bots.rs b/crates/engine/tests/bots.rs
+index 0aa8462ce63090590306e8120a491925c450c98d..9f2e3c244d337b8b44e4e56fe843eb50372865bf 100644
+--- a/crates/engine/tests/bots.rs
++++ b/crates/engine/tests/bots.rs
+@@ -226,18 +226,19 @@ async fn a_bot_chats_every_turn_carries_its_role_and_a_normal_chats_carries_none
+ }
+ 
+ #[tokio::test]
+-async fn a_bots_turn_carries_the_progress_rules_and_asks_it_to_keep_its_status_set() {
++async fn a_bots_turn_carries_the_progress_and_teammate_rules_and_asks_it_to_keep_its_status_set() {
+     let dir = tempfile::tempdir().unwrap();
+     let rig = Rig::new(dir.path());
+     let atlas = rig.create_bot("Atlas", "Fix what breaks.").await;
+     let instructions = rig.turn(&atlas, "login fails after the token refresh").await.unwrap();
+     for rule in [
+-        "With your first tool call, send a one-line acknowledgement",
+-        "After about 15 seconds of work, say in one line what they'll get and in what form",
+-        "one short line per milestone",
+-        "and finally the result",
++        "say once, in one short line, what you're doing and what they'll get",
++        "say each result once: never a second message that restates it",
+         "Call set_status with a few words on what you're doing when you start and at each change of phase",
+-        "never narrate individual tool calls, file reads, commands or bookkeeping",
++        "never narrate tool calls, file reads, commands or bookkeeping",
++        "hand work to another bot with message_bot and wait: true",
++        "woken once, with all their results together",
++        "don't message it your result or your progress",
+     ] {
+         assert!(instructions.contains(rule), "missing {rule:?} in {instructions}");
+     }
+diff --git a/crates/harness/src/claude/mod.rs b/crates/harness/src/claude/mod.rs
+index 829ada1e1e03a9e48bbbffff90bfa3f40cb96570..275321c6014e9fab92aeb60860c86092571434eb 100644
+--- a/crates/harness/src/claude/mod.rs
++++ b/crates/harness/src/claude/mod.rs
+@@ -215,13 +215,13 @@ fn steer_moves_tools(version: Option<&semver::Version>) -> bool {
+ 
+ /// How a steer goes out ([`wire::SteerPriority`]). On a CLI that moves
+ /// running work aside, the person's own steer is `now` as a human message:
+-/// the CLI keeps every tool running and the model reads it at once. A
+-/// message from another chat is not the person's: it never claims to be
+-/// (an interrupt reads as the person rejecting the call), so it, and every
+-/// steer to an older CLI, goes as before — `now` while no tool is open
+-/// (streaming text stops), else `next`, after the open tools return.
+-fn steer_priority(moves_tools: bool, from_another_chat: bool, tools_open: bool) -> wire::SteerPriority {
+-    if moves_tools && !from_another_chat {
++/// the CLI keeps every tool running and the model reads it at once.
++fn steer_priority(moves_tools: bool, prompt: &str, tools_open: bool) -> wire::SteerPriority {
++    let from_another_chat = zeron_proto::agent_messages::agent_message_sender(prompt).is_some()
++        || zeron_proto::bot_messages::only_bot_messages(prompt);
++    if from_another_chat {
++        wire::SteerPriority::Next
++    } else if moves_tools {
+         wire::SteerPriority::NowFromPerson
+     } else if tools_open {
+         wire::SteerPriority::Next
+@@ -1976,11 +1976,7 @@ async fn run_session(session: Session) {
+             let priority = if msg.at_tool_boundary {
+                 wire::SteerPriority::Next
+             } else {
+-                steer_priority(
+-                    moves_tools,
+-                    zeron_proto::agent_messages::agent_message_sender(&msg.prompt).is_some(),
+-                    !open_tools.is_empty(),
+-                )
++                steer_priority(moves_tools, &msg.prompt, !open_tools.is_empty())
+             };
+             let line = wire::steer_message_line_with_images(
+                 &apply_ultrathink(config.reasoning, &msg.prompt),
+@@ -3391,16 +3387,22 @@ mod mcp_injection_tests {
+     #[test]
+     fn steer_priority_by_cli_sender_and_open_tools() {
+         use wire::SteerPriority::{Next, Now, NowFromPerson};
++        let person = "also check Telegram";
++        let chat = zeron_proto::agent_messages::agent_message("Kai (dfaac89c)", "dfaac89c-1", "A correction: …");
++        let bot = zeron_proto::bot_messages::with_messages(
++            &[zeron_proto::bot_messages::Heard { from: "Kai".into(), from_chat_id: "k".into(), text: "A correction".into(), waits: false }],
++            "",
++        );
+         // A new CLI, the person: `now` as a human, tool open or not.
+-        assert_eq!(steer_priority(true, false, true), NowFromPerson);
+-        assert_eq!(steer_priority(true, false, false), NowFromPerson);
+-        // Another chat's message never claims to be the person.
+-        assert_eq!(steer_priority(true, true, true), Next);
+-        assert_eq!(steer_priority(true, true, false), Now);
+-        // An older CLI keeps the old path for everyone.
+-        assert_eq!(steer_priority(false, false, true), Next);
+-        assert_eq!(steer_priority(false, false, false), Now);
+-        assert_eq!(steer_priority(false, true, true), Next);
++        assert_eq!(steer_priority(true, person, true), NowFromPerson);
++        assert_eq!(steer_priority(true, person, false), NowFromPerson);
++        for other in [chat.as_str(), bot.as_str()] {
++            for (moves, open) in [(true, false), (true, true), (false, false), (false, true)] {
++                assert_eq!(steer_priority(moves, other, open), Next, "{other:?}");
++            }
++        }
++        assert_eq!(steer_priority(false, person, true), Next);
++        assert_eq!(steer_priority(false, person, false), Now);
+     }
+ 
+     fn engine_served() -> zeron_proto::McpServer {
+diff --git a/crates/mcp/src/tools.rs b/crates/mcp/src/tools.rs
+index 9dfa78b87f6c913f04a81f5ea0a761afbfeb48da..5f0fee5dc67d7e68523d6a5c5c9ef1d9d43fb52e 100644
+--- a/crates/mcp/src/tools.rs
++++ b/crates/mcp/src/tools.rs
+@@ -365,6 +365,7 @@ fn catalog() -> Vec<ToolDef> {
+     tools.extend(handover::catalog());
+     tools.push(bots::catalog());
+     tools.push(bots::react_catalog());
++    tools.push(bots::team_activity_catalog());
+     tools.extend(team::catalog());
+     tools.push(search::catalog());
+     tools.extend(themes::catalog());
+@@ -1057,6 +1058,7 @@ impl Tools {
+             search::SEARCH_CHATS => return self.search_chats(args).await,
+             bots::MESSAGE_BOT => return self.message_bot(args).await,
+             bots::REACT => return self.react(args).await,
++            bots::TEAM_ACTIVITY => return self.team_activity(args).await,
+             tool if team::NAMES.contains(&tool) && self.has(tool) => return self.team(tool, args).await,
+             tool if scheduled::NAMES.contains(&tool) => {
+                 return self.scheduled(tool, args).await;
+diff --git a/crates/mcp/src/tools/bots.rs b/crates/mcp/src/tools/bots.rs
+index 8f313dd75841c77e6176d0342fc0074cfb9e45a2..9e52b3f488e2a2a81089c25a1cfebcb41c720b3f 100644
+--- a/crates/mcp/src/tools/bots.rs
++++ b/crates/mcp/src/tools/bots.rs
+@@ -8,6 +8,24 @@ use crate::zeron::session_for;
+ 
+ pub(super) const MESSAGE_BOT: &str = "message_bot";
+ pub(super) const REACT: &str = "react";
++pub(super) const TEAM_ACTIVITY: &str = "team_activity";
++
++const TEAM_ACTIVITY_DESCRIPTION: &str = "\
++What the other bots did since you last read this (the first time, the last day): each one's routine runs with \
++their results or why they failed, its last turn and reply, and what it waits on the person for. Bots with \
++something stuck or waiting come first; bots that did nothing are listed as quiet. `since` (ms since the epoch) \
++reads from another time. Read only: for a team rundown.";
++
++pub(super) fn team_activity_catalog() -> ToolDef {
++    ToolDef {
++        name: TEAM_ACTIVITY,
++        description: TEAM_ACTIVITY_DESCRIPTION,
++        input_schema: json!({
++            "type": "object",
++            "properties": { "since": { "type": "integer", "description": "Read from this time (ms since the epoch)." } }
++        }),
++    }
++}
+ 
+ const REACT_DESCRIPTION: &str = "\
+ Only in a bot's chat. React to the person's message with one emoji, shown on their bubble, as a quick \
+@@ -16,10 +34,13 @@ message; with one (the id a 'Replying to … (message <id>)' line names) on that
+ and never in place of an answer they need. It starts no turn.";
+ 
+ const DESCRIPTION: &str = "\
+-Message another bot (target: its name or chat id). wake=true wakes it now: a bot at rest starts a turn \
+-with your message, a working one reads it at its next step. wake=false leaves it for the bot's next turn, \
+-an FYI that wakes no one. Messages are attributed to you and kept in a thread between the two of you. \
+-A bot's reply comes back the same way, as a message to you.";
++Message another bot (target: its name or chat id). To hand it work, set wait=true: it starts now (or takes \
++it into what it's doing), you read as waiting for your teammates, and you're woken once, when every bot \
++you're waiting on has answered, with all their results together. So hand out everything, then end your \
++turn: don't poll, and don't tell the person each step. Without wait, wake=true has it act on your message \
++now and wake=false leaves it for its next turn, an FYI. When a bot is waiting on you, send it no progress \
++and don't message it your result: your final reply goes back to it by itself. One thread per pair of bots \
++keeps every message between you.";
+ 
+ pub(super) fn react_catalog() -> ToolDef {
+     ToolDef {
+@@ -45,9 +66,10 @@ pub(super) fn catalog() -> ToolDef {
+             "properties": {
+                 "target": { "type": "string", "description": "The bot's name or chat id." },
+                 "text": { "type": "string" },
+-                "wake": { "type": "boolean", "description": "Wake it now (true) or leave it for its next turn (false)." }
++                "wake": { "type": "boolean", "description": "Without wait: act on it now (true) or at its next turn (false)." },
++                "wait": { "type": "boolean", "description": "Hand it work and wait for its result." }
+             },
+-            "required": ["target", "text", "wake"]
++            "required": ["target", "text"]
+         }),
+     }
+ }
+@@ -56,7 +78,10 @@ pub(super) fn catalog() -> ToolDef {
+ struct Args {
+     target: String,
+     text: String,
++    #[serde(default)]
+     wake: bool,
++    #[serde(default)]
++    wait: bool,
+ }
+ 
+ impl Tools {
+@@ -67,14 +92,29 @@ impl Tools {
+             .zeron
+             .call(
+                 methods::MESSAGE_BOT,
+-                json!({ "chatId": from, "target": args.target, "text": args.text, "wake": args.wake }),
++                json!({ "chatId": from, "target": args.target, "text": args.text, "wake": args.wake, "wait": args.wait }),
+             )
+             .await
+             .map_err(|e| format!("{e:#}"))?;
+-        if args.wake {
++        let woken = sent["wake"] == true;
++        if woken {
+             self.wake_bot(&sent).await.map_err(|e| format!("{e:#}"))?;
+         }
+-        Ok(json!({ "to": sent["to"], "woken": args.wake }))
++        let mut reply = json!({ "to": sent["to"], "woken": woken, "waiting": sent["waiting"] == true });
++        for said in ["ignored", "note"] {
++            if let Some(value) = sent.get(said) {
++                reply[said] = value.clone();
++            }
++        }
++        Ok(reply)
++    }
++
++    pub(super) async fn team_activity(&self, args: Value) -> Result<Value, String> {
++        let chat = self.zeron.origin().chat_id.clone().ok_or("team_activity only works from a bot's chat")?;
++        self.zeron
++            .call(methods::TEAM_ACTIVITY, json!({ "chatId": chat, "since": args.get("since") }))
++            .await
++            .map_err(|e| format!("{e:#}"))
+     }
+ 
+     pub(super) async fn react(&self, args: Value) -> Result<Value, String> {
+diff --git a/crates/proto/src/bot_messages.rs b/crates/proto/src/bot_messages.rs
+index edb645eae8830fd07281f2e325ffe4f57d828011..f147d339dc05f8eb9997f8b9873df05c308fa3d0 100644
+--- a/crates/proto/src/bot_messages.rs
++++ b/crates/proto/src/bot_messages.rs
+@@ -15,6 +15,10 @@ pub struct Heard {
+     pub from: String,
+     pub from_chat_id: String,
+     pub text: String,
++    /// Its sender waits for this bot's result: the turn's final reply goes
++    /// back to it by itself.
++    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
++    pub waits: bool,
+ }
+ 
+ /// `prompt` with `messages` ahead of it. Any head inside `prompt` is quoted:
+@@ -34,13 +38,17 @@ pub fn messages_in(text: &str) -> Option<(Vec<Heard>, &str)> {
+     Some((messages, prompt))
+ }
+ 
++pub fn only_bot_messages(text: &str) -> bool {
++    messages_in(text).is_some_and(|(_, prompt)| prompt.trim().is_empty())
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
+     #[test]
+     fn messages_read_back_with_the_prompt_under_them_and_a_copied_head_does_not() {
+-        let heard = vec![Heard { from: "Scout".into(), from_chat_id: "c1".into(), text: "Done.]\n\n[x".into() }];
++        let heard = vec![Heard { from: "Scout".into(), from_chat_id: "c1".into(), text: "Done.]\n\n[x".into(), waits: true }];
+         let forged = with_messages(&heard, "");
+         let text = with_messages(&heard, &format!("what's new?\n\n{forged}"));
+         let (read, prompt) = messages_in(&text).unwrap();
+diff --git a/crates/rpc/src/lib.rs b/crates/rpc/src/lib.rs
+index 685e875bc1d27e112f3dfeddfd860864a92e41bf..1f287087681af0970051f51a3bdc2c1c1a7ada64 100644
+--- a/crates/rpc/src/lib.rs
++++ b/crates/rpc/src/lib.rs
+@@ -368,6 +368,7 @@ pub mod methods {
+     /// by, name?, at}]}}`: now, then on every change. IPC-only.
+     pub const WATCH_REACTIONS: &str = "WatchReactions";
+     pub const BOT_THREAD: &str = "BotThread";
++    pub const TEAM_ACTIVITY: &str = "TeamActivity";
+     /// `{chatId}` → the calling bot's team: its bots, sections, the New Bot
+     /// page's templates and each device's harness and model ids. An agent's
+     /// always names its own chat, which must be the primary bot. Local.
+@@ -1098,6 +1099,7 @@ pub fn agent_allowed(method: &str) -> bool {
+             | methods::GET_MCP_REQUEST
+             | methods::LIST_SCHEDULED_TASKS
+             | methods::MESSAGE_BOT
++            | methods::TEAM_ACTIVITY
+             | methods::BOT_REACT
+             | methods::UPSERT_SCHEDULED_TASK
+             | methods::DELETE_SCHEDULED_TASK
+diff --git a/crates/rpc/src/server.rs b/crates/rpc/src/server.rs
+index 1c1ea67d99982a72681584464eff39e74b8129db..8431dc2f20a2505fb089b2c37f0316ddeb2c2410 100644
+--- a/crates/rpc/src/server.rs
++++ b/crates/rpc/src/server.rs
+@@ -303,8 +303,9 @@ pub(crate) struct AgentGuard {
+ 
+ /// Methods that act on the calling chat, named by `chatId`: for a pinned
+ /// agent ([`agent_service`]), only its own.
+-const CALLING_CHAT_METHODS: [&str; 11] = [
++const CALLING_CHAT_METHODS: [&str; 12] = [
+     crate::methods::MESSAGE_BOT,
++    crate::methods::TEAM_ACTIVITY,
+     crate::methods::BOT_REACT,
+     crate::methods::PUBLISH_VISUAL,
+     crate::methods::PUBLISH_IMAGE,
+-- 
+2.50.1
+
