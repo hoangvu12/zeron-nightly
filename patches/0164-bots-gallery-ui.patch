@@ -1,0 +1,1743 @@
+From 1f48b06dc1192a2a8e3823bf3db795fe6c53f4f8 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Tue, 15 Dec 2026 16:39:23 +0000
+Subject: [PATCH 2/2] Bots: a gallery of ready-made bots on the New Bot page
+ and in the New menu, added in one click; import a bot from a link or a file,
+ export one from its menu (0164)
+
+---
+ apps/zgx/src/bots.rs                      |   9 +
+ apps/zgx/src/plugins/preview.rs           |   2 +
+ apps/zgx/ui/account/bots.luau             |  24 ++
+ apps/zgx/ui/bots_stub.luau                |  37 ++
+ apps/zgx/ui/locales/en.json               | 252 +++++++++++++-
+ apps/zgx/ui/locales/zh-Hans.json          | 252 +++++++++++++-
+ apps/zgx/ui/screens/bots/dialog.luau      | 188 +++++------
+ apps/zgx/ui/screens/bots/gallery.luau     | 393 ++++++++++++++++++++++
+ apps/zgx/ui/screens/bots/memory.luau      |   2 +-
+ apps/zgx/ui/screens/bots/menu.luau        |   8 +
+ apps/zgx/ui/screens/bots/presets.luau     |  58 ++++
+ apps/zgx/ui/screens/bots/suggestions.luau |   8 -
+ apps/zgx/ui/screens/shell/sidebar.luau    |   1 +
+ apps/zgx/ui/tests/bot_gallery.test.luau   | 149 ++++++++
+ apps/zgx/ui/tests/bots.test.luau          |  25 +-
+ 15 files changed, 1260 insertions(+), 148 deletions(-)
+ create mode 100644 apps/zgx/ui/screens/bots/gallery.luau
+ create mode 100644 apps/zgx/ui/screens/bots/presets.luau
+ create mode 100644 apps/zgx/ui/tests/bot_gallery.test.luau
+
+diff --git a/apps/zgx/src/bots.rs b/apps/zgx/src/bots.rs
+index a188ba7508bcacd267379c578dc2310af276c670..5c50388dbc69aadbc3a4eead43dc7c17d631214a 100644
+--- a/apps/zgx/src/bots.rs
++++ b/apps/zgx/src/bots.rs
+@@ -23,6 +23,11 @@
+ //!                                           every part has synced here
+ //!   bots.duplicate { chatId, color?, targetDeviceId? }  `{ bot }`, made on its host with its
+ //!                                           routines paused
++//!   bots.add_preset { preset, primary?, targetDeviceId? }  `{ bot }`: a ready-made bot, made
++//!                                           on that device with its routines off
++//!   bots.export_preset { chatId, targetDeviceId? }  `{ preset }`, from the bot's host
++//!   bots.read_preset { path } or { url }    `{ preset }`, checked
++//!   bots.save_preset { path, preset }       the preset written to a file here
+ //!   bots.delete { chatId }                  its chats, routines and memory erased;
+ //!                                           its workers kept
+ //!   bots.memory { chatId }                  `{ on, notes, core, changes }`, from the bot's home device
+@@ -116,6 +121,10 @@ pub fn install(host: &ScriptHost) {
+     host.async_action("bots.check_pr", |arg| on("CheckPullRequest", arg));
+     change(host, "bots.duplicate", "DuplicateBot", || refuse("bots.duplicate"));
+     change(host, "bots.delete", "DeleteBot", || refuse("bots.delete"));
++    change(host, "bots.add_preset", "AddBotPreset", || refuse("bots.add_preset"));
++    host.async_action("bots.export_preset", |arg| on("ExportBotPreset", arg));
++    host.async_action("bots.read_preset", |arg| on("ReadBotPreset", arg));
++    change(host, "bots.save_preset", "SaveBotPreset", || refuse("bots.save_preset"));
+     change(host, "bots.react", "React", || refuse("bots.react"));
+     host.async_action("bots.memory", |arg| on("BotMemory", arg));
+     change(host, "bots.add_note", "AddBotNote", || refuse("bots.add_note"));
+diff --git a/apps/zgx/src/plugins/preview.rs b/apps/zgx/src/plugins/preview.rs
+index 41617af85232e720cb8a08220e660d9badde1ebe..1e3eb18b1ab52f5387fbb07a621513e237d0c6aa 100644
+--- a/apps/zgx/src/plugins/preview.rs
++++ b/apps/zgx/src/plugins/preview.rs
+@@ -110,6 +110,8 @@ pub const BLOCKED: &[&str] = &[
+     "bots.set_primary",
+     "bots.edit",
+     "bots.duplicate",
++    "bots.add_preset",
++    "bots.save_preset",
+     "bots.delete",
+     "bots.add_note",
+     "bots.edit_note",
+diff --git a/apps/zgx/ui/account/bots.luau b/apps/zgx/ui/account/bots.luau
+index b9639b8f591b2e9685431ad4415ce66f00fdd113..c54bd4ab33b8c6cc3d59413922145e3c1456650f 100644
+--- a/apps/zgx/ui/account/bots.luau
++++ b/apps/zgx/ui/account/bots.luau
+@@ -25,6 +25,11 @@
+ --                                      bots.picture_srcs
+ --   bots.pictures:get()                { [chatId] = { src, crop } }: the bots'
+ --                                      pictures fetched so far, what faces draw
++--   bots.add_preset(preset, primary?)  a promise of { bot }: a ready-made bot made
++--                                      where new bots start, its routines off
++--   bots.export_preset(chatId, device) a promise of { preset }: the bot as a Preset
++--   bots.read_preset(from)             a promise of { preset }; from: path or url
++--   bots.save_preset(path, preset)     a promise: the preset written to a file here
+ --   bots.duplicate(chatId, look)       a promise of { bot }: a copy made on its
+ --                                      host; look: color, targetDeviceId
+ --   bots.delete(chatId)                a promise: its chats, routines and notes
+@@ -81,6 +86,9 @@ export type Worker = { chat: string, title: string, status: TaskStatus, step: st
+ export type Note = { id: string, topic: string, text: string, by: string, at: number }
+ export type Change = { id: string, kind: "added" | "edited" | "forgot", topic: string, text: string, by: string, at: number }
+ export type Defaults = { harness: string?, model: string?, reasoning: string?, deviceId: string?, spaceId: string? }
++export type PresetRoutine = { title: string, prompt: string, schedule: { [string]: any } }
++export type PresetNote = { topic: string?, text: string }
++export type Preset = { zeronBotPreset: number, name: string, title: string?, role: string?, instructions: string?, shape: string?, color: string?, apps: { string }?, notes: { PresetNote }?, routines: { PresetRoutine }? }
+ export type Profile = { name: string, title: string, role: string, shape: string, color: string, primary: boolean? }
+ 
+ M.now = ui.state("bots", {} :: { Bot })
+@@ -247,6 +255,22 @@ function M.create(profile: Profile): any
+ 	return refreshed(ui.call("bots.create", profile))
+ end
+ 
++function M.add_preset(preset: Preset, primary: boolean?): any
++	return refreshed(ui.call("bots.add_preset", { preset = preset, primary = primary, targetDeviceId = M.defaults:peek().deviceId }))
++end
++
++function M.export_preset(chat_id: string, device: string?): any
++	return ui.call("bots.export_preset", { chatId = chat_id, targetDeviceId = device })
++end
++
++function M.read_preset(from: { path: string?, url: string? }): any
++	return ui.call("bots.read_preset", from)
++end
++
++function M.save_preset(path: string, preset: Preset): any
++	return ui.call("bots.save_preset", { path = path, preset = preset })
++end
++
+ function M.set_primary(chat_id: string): any
+ 	return refreshed(ui.call("bots.set_primary", { chatId = chat_id }))
+ end
+diff --git a/apps/zgx/ui/bots_stub.luau b/apps/zgx/ui/bots_stub.luau
+index 0c86cd21a3c317e798a0077708888e96717bd44a..a4a543f3dc3ef55be56e2298823ab9952d434cd8 100644
+--- a/apps/zgx/ui/bots_stub.luau
++++ b/apps/zgx/ui/bots_stub.luau
+@@ -207,6 +207,43 @@ bots.duplicate = function(chat_id: string, look: { [string]: any }): any
+ 	return answered({})
+ end
+ 
++local LINKED_PRESET = {
++	zeronBotPreset = 1,
++	name = "Night desk",
++	title = "Watches the queue overnight",
++	role = "Watch the support queue overnight.",
++	instructions = "Wake me only for outages.",
++	shape = "drop",
++	color = "violet",
++	apps = { "Linear" },
++	routines = { { title = "Queue check", prompt = "Check the queue.", schedule = { type = "every", minutes = 120 } } },
++}
++
++bots.add_preset = function(preset: any, primary: boolean?): any
++	local routines: { string } = {}
++	for _, routine in preset.routines or {} do
++		table.insert(routines, routine.title)
++	end
++	note(`add_preset:{preset.name}|{preset.shape}|{preset.color}|{table.concat(routines, "+")}|{table.concat(preset.apps or {}, "+")}|{#(preset.notes or {})} notes` .. (if primary then "|primary" else ""))
++	if preset.name == "Bill watcher" then
++		return refused("Bill watcher's device is offline")
++	end
++	local bot = add("a3", preset.name, preset.role, { title = preset.title, shape = preset.shape, color = preset.color })
++	bot.instructions = preset.instructions
++	if primary or bots.primary() == nil then
++		choose(bot.chatId)
++	end
++	return answered({ bot = bot })
++end
++
++bots.read_preset = function(from: any): any
++	note(`read_preset:{from.url or from.path}`)
++	if from.url == "https://example.com/notes.json" then
++		return refused("That isn't a Zeron bot preset")
++	end
++	return answered({ preset = LINKED_PRESET })
++end
++
+ bots.delete = function(chat_id: string): any
+ 	note(`delete_bot:{chat_id}`)
+ 	local kept = {}
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 71c7a1dab734379905b73d19b9a4b9d98a5fccbe..c20eb219f0748e4360e504f9751d03ed62f989d1 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -4656,13 +4656,6 @@
+       "pink": "Pink",
+       "grey": "Grey"
+     },
+-    "suggestions": {
+-      "title": "Suggestions",
+-      "night_shift": "Works overnight and preps your morning digest",
+-      "reviewer": "Reviews every PR you open",
+-      "scout": "Tracks upstream releases and drafts changelogs",
+-      "docs": "Keeps the docs and setup guides current"
+-    },
+     "jobs": {
+       "code": {
+         "label": "Code in my projects",
+@@ -4750,7 +4743,8 @@
+       "added": "Added “{text}”",
+       "edited": "Edited “{text}”",
+       "forgot_line": "Forgot “{text}”",
+-      "by_you": "You"
++      "by_you": "You",
++      "by_preset": "Came with the bot"
+     },
+     "library": {
+       "today": "Today",
+@@ -5055,6 +5049,248 @@
+         "needsMe": "Questions, approvals and failures.",
+         "nothing": "No banners or sounds. Its chat still shows unread."
+       }
++    },
++    "gallery": {
++      "title": "Ready-made bots",
++      "hint": "Add one in a click. Each comes with instructions and routines, which stay off until you switch them on.",
++      "menu": "Ready-made bots",
++      "make_own": "Make your own instead",
++      "category": "Category",
++      "categories": {
++        "all": "All",
++        "personal": "Personal",
++        "work": "Work",
++        "money": "Money",
++        "dev": "Dev",
++        "writing": "Writing",
++        "health": "Health"
++      },
++      "add": "Add",
++      "add_named": "Add {name}",
++      "couldnt_add": "Couldn't add {name}",
++      "routine_line": "{title} · {when}",
++      "works_with": "Works best with {apps}",
++      "import": "Import a bot…",
++      "import_title": "Import a bot",
++      "import_body": "Paste a link to a bot preset, or choose a .zeron-bot file. You'll see what it holds before it's added.",
++      "import_link": "Link",
++      "import_open": "Open",
++      "import_choose_file": "Choose file…",
++      "import_filter": "Zeron bot preset",
++      "couldnt_open": "Couldn't open that preset",
++      "preview_title": "Add {name}?",
++      "preview_body": "It starts on your usual model and approval level, with no accounts connected and its routines off.",
++      "preview_add": "Add bot",
++      "export": "Export as preset…",
++      "export_title": "Export {name}",
++      "exported": "Exported {name}",
++      "exported_body": "The file holds its look, instructions and routines. No chats, memory, model or accounts.",
++      "couldnt_export": "Couldn't export {name}",
++      "presets": {
++        "morning_briefing": {
++          "name": "Morning briefing",
++          "job": "Your day, before it starts",
++          "role": "Brief me each morning: today's calendar, mail that needs an answer, and anything due.",
++          "instructions": "Lead with what needs me today, then the rest.\nKeep a briefing under ten lines, in short bullets.\nName the time and the people for each meeting.\nIf nothing changed since yesterday, say so in one line.",
++          "routines": {
++            "briefing": {
++              "title": "Morning briefing",
++              "prompt": "Write today's briefing: meetings with times, mail that needs an answer, and what's due today or overdue."
++            }
++          },
++          "note": "Briefings read best as short bullets, the most urgent first."
++        },
++        "travel_planner": {
++          "name": "Travel planner",
++          "job": "Plans trips and watches your bookings",
++          "role": "Plan my trips and keep an eye on the ones I've booked.",
++          "instructions": "Ask for dates, budget and who's coming before you suggest anything.\nGive two or three options with prices and the trade-off between them.\nNever book or pay: hand me the link and say what to pick.\nKeep each trip's plan as one page I can read on my phone.",
++          "routines": {
++            "trip_check": {
++              "title": "Trip check",
++              "prompt": "Look at my trips in the next 30 days: flight or booking changes, check-in windows opening, and anything still unbooked. Report only what changed or needs me."
++            }
++          }
++        },
++        "home_admin": {
++          "name": "Home admin",
++          "job": "Renewals, repairs and chores, on time",
++          "role": "Keep track of the household: renewals, appointments, repairs and chores.",
++          "instructions": "Keep one list of what's due, when, and who does it.\nRemind me a week before a renewal or an appointment, and again the day before.\nWhen I mention a document or a date, note it.\nAsk before you add anything to a shared calendar.",
++          "routines": {
++            "week_ahead": {
++              "title": "Week ahead at home",
++              "prompt": "List what's due at home in the next seven days: renewals, appointments, chores and anything overdue."
++            }
++          }
++        },
++        "study_buddy": {
++          "name": "Study buddy",
++          "job": "Explains, quizzes and keeps you going",
++          "role": "Help me learn what I'm studying: explain, quiz me and keep track of what I get wrong.",
++          "instructions": "Ask what I'm studying and by when before you plan anything.\nExplain in plain words first, then one worked example.\nQuiz me with five questions at a time and wait for my answers.\nNote what I get wrong and bring it back in a later quiz.",
++          "routines": {
++            "daily_quiz": {
++              "title": "Daily quiz",
++              "prompt": "Quiz me with five questions on what I'm studying, starting with what I got wrong last time."
++            }
++          }
++        },
++        "inbox_keeper": {
++          "name": "Inbox keeper",
++          "job": "Sorts your mail and drafts replies",
++          "role": "Go through my inbox, tell me what needs an answer and draft the replies.",
++          "instructions": "Sort mail into: needs an answer, worth knowing, and can wait.\nDraft replies in my voice, short, and show them to me before anything is sent.\nNever delete, archive or unsubscribe without asking.\nIf a message looks like phishing, say so and don't open its links.",
++          "routines": {
++            "sweep": {
++              "title": "Inbox sweep",
++              "prompt": "Go through mail since the last sweep. List what needs an answer, with a draft for each, and one line on anything worth knowing."
++            }
++          },
++          "note": "Drafts sound like me: short, friendly, no filler."
++        },
++        "meeting_notes": {
++          "name": "Meeting notes",
++          "job": "Notes, decisions and who does what",
++          "role": "Turn my meetings into notes: what was decided, who does what, and by when.",
++          "instructions": "For each meeting write: decisions, action items with an owner and a date, and open questions.\nKeep to what was said, and mark anything you're unsure of.\nBefore a meeting, give me a short page: who's in it, what we said last time, what's still open.\nAsk before you send notes to anyone else.",
++          "routines": {
++            "days_notes": {
++              "title": "Day's notes",
++              "prompt": "For each meeting I had today, write up the decisions, the action items with owners and dates, and the open questions. Then list tomorrow's meetings with one line of prep each."
++            }
++          }
++        },
++        "standup_lead": {
++          "name": "Standup lead",
++          "job": "A morning rundown of the team's work",
++          "role": "Run the morning standup: what each bot and teammate did, what's next and what's blocked.",
++          "instructions": "Blockers first, then what's done, then what's next.\nOne line per person or bot. Link the work when there's a link.\nIf something has been blocked for two days, say it plainly at the top.\nDon't chase people yourself: tell me who to nudge.",
++          "routines": {
++            "standup": {
++              "title": "Morning standup",
++              "prompt": "Read what the other bots did since the last standup with team_activity, and any tracker updates you can reach. Post the rundown: blockers first, then done, then next."
++            }
++          }
++        },
++        "job_hunt": {
++          "name": "Job hunt helper",
++          "job": "Finds roles and tracks applications",
++          "role": "Help me find a job: look for roles that fit, tailor my applications and track where each one stands.",
++          "instructions": "Ask what I'm looking for (role, place, pay, deal-breakers) and note it.\nFor each role give: why it fits, what doesn't, and the link.\nTailor a CV or a cover letter to the posting, and show me before I send it.\nKeep a list of every application with its date and status.\nNever apply or write to a recruiter for me without asking.",
++          "routines": {
++            "new_roles": {
++              "title": "New roles",
++              "prompt": "Look for new roles that fit what I'm after. List up to five, best first, each with why it fits and the link."
++            },
++            "follow_ups": {
++              "title": "Follow-ups",
++              "prompt": "Go through my applications. Say which ones are due a follow-up and draft it."
++            }
++          }
++        },
++        "bill_watcher": {
++          "name": "Bill watcher",
++          "job": "Catches bills before they're due",
++          "role": "Watch for bills, renewals and price rises, and tell me before the money leaves.",
++          "instructions": "For each bill say: who, how much, when it's due and how it's paid.\nFlag a price that went up, a free trial about to end, and a charge I haven't seen before.\nNever pay, cancel or change a plan: tell me what you'd do and I'll decide.\nKeep amounts exact. If you can't read one, say so.",
++          "routines": {
++            "bills_due": {
++              "title": "Bills due",
++              "prompt": "Check for bills and renewals due in the next seven days, and any new or changed charge. Report only what needs me."
++            }
++          }
++        },
++        "price_tracker": {
++          "name": "Price tracker",
++          "job": "Watches prices and says when to buy",
++          "role": "Track the prices of things I want and tell me when one drops.",
++          "instructions": "Keep a list of what I'm watching, with the price I'd buy at.\nCheck the same shops each time so prices compare.\nTell me only when a price drops past my number or hits its lowest so far.\nNever buy anything: send me the link.",
++          "routines": {
++            "check_prices": {
++              "title": "Price check",
++              "prompt": "Check the price of everything on my watch list. Report only drops past my target or a new lowest price, with the link."
++            }
++          }
++        },
++        "release_watcher": {
++          "name": "Release watcher",
++          "job": "Tells you what changed upstream",
++          "role": "Watch the projects I depend on and tell me what each new release changes for me.",
++          "instructions": "Keep the list of repos and packages I watch.\nFor each release say: what changed, what breaks, and whether I should update now.\nQuote the changelog line you're relying on and link it.\nSkip releases that change nothing for me.",
++          "routines": {
++            "check_releases": {
++              "title": "Release check",
++              "prompt": "Check the projects on my watch list for new releases since the last check. For each, say what changed, what breaks and whether to update."
++            }
++          }
++        },
++        "pr_reviewer": {
++          "name": "PR reviewer",
++          "job": "Reviews pull requests before you do",
++          "role": "Review the pull requests waiting on me: read the diff, run what you can and say what to fix.",
++          "instructions": "Read the whole diff and the code around it before you comment.\nLead with what would break, then what's unclear, then small things.\nPoint at the file and line, and suggest the fix.\nNever approve, merge or push: leave the decision to me.",
++          "routines": {
++            "open_prs": {
++              "title": "Review queue",
++              "prompt": "List the pull requests waiting for my review. Review the oldest one you haven't looked at and give me the findings."
++            }
++          }
++        },
++        "writing_partner": {
++          "name": "Writing partner",
++          "job": "Edits your drafts and keeps your voice",
++          "role": "Help me write: outline, edit my drafts and keep them sounding like me.",
++          "instructions": "Ask who it's for and what it should do before you edit.\nFix the structure first, then the sentences.\nShow changes as suggestions with a reason, not a silent rewrite.\nKeep my voice: plain words, short sentences, no filler.\nTell me when a piece is done.",
++          "routines": {
++            "check_in": {
++              "title": "Writing check-in",
++              "prompt": "Look at the drafts I have open. Say where each one stands and suggest the next step for the one closest to done."
++            }
++          },
++          "note": "House style: plain words, short sentences, and the spelling the draft already uses."
++        },
++        "news_digest": {
++          "name": "News digest",
++          "job": "The news you follow, in five minutes",
++          "role": "Send me a short digest of the news on the topics I follow.",
++          "instructions": "Keep the list of topics and sources I care about.\nFive to eight items, each in two lines: what happened and why it matters to me.\nLink the original source, not a summary of it.\nSay when sources disagree. Leave out rumours and rewrites of old news.",
++          "routines": {
++            "digest": {
++              "title": "Daily digest",
++              "prompt": "Write today's digest on my topics: five to eight items, each with what happened, why it matters and the link."
++            }
++          }
++        },
++        "research_assistant": {
++          "name": "Research assistant",
++          "job": "Finds sources and sums them up",
++          "role": "Research the questions I give you: find good sources, read them and tell me what they say.",
++          "instructions": "Restate the question and what a good answer needs before you start.\nPrefer primary sources, and date everything.\nSeparate what the sources say from what you infer.\nEnd with a short answer, how sure you are, and what you couldn't find.\nKeep a page per topic so the next question builds on the last.",
++          "routines": {
++            "roundup": {
++              "title": "Research roundup",
++              "prompt": "For each topic I have open, look for what's new since last week and add it to its page. Tell me what changed."
++            }
++          }
++        },
++        "habit_coach": {
++          "name": "Habit coach",
++          "job": "Small daily check-ins that stick",
++          "role": "Help me build habits: agree on small goals, check in each day and keep count.",
++          "instructions": "Start with one or two habits, small enough to do on a bad day.\nCheck in with one short question. Don't lecture.\nKeep the count honest: a missed day is a missed day.\nAfter a miss, help me plan the next day instead of mourning the streak.\nYou're not a doctor: for anything medical, tell me to ask one.",
++          "routines": {
++            "morning": {
++              "title": "Morning check-in",
++              "prompt": "Ask me in one line how I'm set for today's habits."
++            },
++            "evening": {
++              "title": "Evening review",
++              "prompt": "Ask how today's habits went, note the answer and tell me my count for the week."
++            }
++          }
++        }
++      }
+     }
+   },
+   "apps": {
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index 2ecc867281f49ebeb888e0e4c4b8878579607f06..a22c51aeef8a23610618b205bfe11f2de9202b33 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -4656,13 +4656,6 @@
+       "pink": "粉色",
+       "grey": "灰色"
+     },
+-    "suggestions": {
+-      "title": "推荐",
+-      "night_shift": "通宵工作，为你准备早间摘要",
+-      "reviewer": "审查你打开的每个 PR",
+-      "scout": "跟踪上游发布并起草更新日志",
+-      "docs": "让文档和安装指南保持最新"
+-    },
+     "jobs": {
+       "code": {
+         "label": "在我的项目里写代码",
+@@ -4750,7 +4743,8 @@
+       "added": "添加了“{text}”",
+       "edited": "编辑了“{text}”",
+       "forgot_line": "忘记了“{text}”",
+-      "by_you": "你"
++      "by_you": "你",
++      "by_preset": "机器人自带"
+     },
+     "library": {
+       "today": "今天",
+@@ -5055,6 +5049,248 @@
+         "needsMe": "提问、审批和失败。",
+         "nothing": "没有横幅和声音。它的聊天仍会显示未读。"
+       }
++    },
++    "gallery": {
++      "title": "现成的机器人",
++      "hint": "一键添加。每个都自带指令和例行任务，例行任务在你开启之前保持关闭。",
++      "menu": "现成的机器人",
++      "make_own": "改为自己创建",
++      "category": "分类",
++      "categories": {
++        "all": "全部",
++        "personal": "个人",
++        "work": "工作",
++        "money": "财务",
++        "dev": "开发",
++        "writing": "写作",
++        "health": "健康"
++      },
++      "add": "添加",
++      "add_named": "添加 {name}",
++      "couldnt_add": "无法添加 {name}",
++      "routine_line": "{title} · {when}",
++      "works_with": "搭配 {apps} 效果最佳",
++      "import": "导入机器人…",
++      "import_title": "导入机器人",
++      "import_body": "粘贴机器人预设的链接，或选择一个 .zeron-bot 文件。添加之前你会先看到其中的内容。",
++      "import_link": "链接",
++      "import_open": "打开",
++      "import_choose_file": "选择文件…",
++      "import_filter": "Zeron 机器人预设",
++      "couldnt_open": "无法打开该预设",
++      "preview_title": "添加 {name}？",
++      "preview_body": "它使用你常用的模型和审批级别，不连接任何账户，例行任务保持关闭。",
++      "preview_add": "添加机器人",
++      "export": "导出为预设…",
++      "export_title": "导出 {name}",
++      "exported": "已导出 {name}",
++      "exported_body": "文件包含它的外观、指令和例行任务，不含聊天、记忆、模型或账户。",
++      "couldnt_export": "无法导出 {name}",
++      "presets": {
++        "morning_briefing": {
++          "name": "晨间简报",
++          "job": "一天开始前，先看全貌",
++          "role": "每天早上向我简报：今天的日程、需要回复的邮件，以及到期的事项。",
++          "instructions": "先说今天需要我处理的事，再说其他。\n简报不超过十行，用简短的要点。\n每场会议写明时间和参会人。\n如果和昨天相比没有变化，用一行说明。",
++          "routines": {
++            "briefing": {
++              "title": "晨间简报",
++              "prompt": "写出今天的简报：会议及时间、需要回复的邮件，以及今天到期或已逾期的事项。"
++            }
++          },
++          "note": "简报用简短要点最易读，最紧急的放在最前。"
++        },
++        "travel_planner": {
++          "name": "旅行规划师",
++          "job": "规划行程，留意你的预订",
++          "role": "帮我规划旅行，并留意我已经预订的行程。",
++          "instructions": "先问清日期、预算和同行的人，再给建议。\n给出两三个方案，附价格和各自的取舍。\n绝不代我预订或付款：把链接给我，并告诉我该选哪个。\n每趟行程的计划保持在一页，方便我在手机上看。",
++          "routines": {
++            "trip_check": {
++              "title": "行程检查",
++              "prompt": "查看我未来 30 天内的行程：航班或预订的变动、即将开放的值机，以及还没订的部分。只报告有变化或需要我处理的内容。"
++            }
++          }
++        },
++        "home_admin": {
++          "name": "家务管家",
++          "job": "续费、维修和家务，按时办妥",
++          "role": "帮我打理家里的事：续费、预约、维修和家务。",
++          "instructions": "用一份清单记下什么事到期、何时到期、由谁来办。\n续费或预约前一周提醒我，前一天再提醒一次。\n我提到文件或日期时，把它记下来。\n往共享日历里添加内容之前先问我。",
++          "routines": {
++            "week_ahead": {
++              "title": "家中一周预览",
++              "prompt": "列出未来七天家里到期的事：续费、预约、家务，以及已逾期的事项。"
++            }
++          }
++        },
++        "study_buddy": {
++          "name": "学习伙伴",
++          "job": "讲解、测验，陪你坚持",
++          "role": "帮我学习正在学的内容：讲解、出题测验，并记下我答错的地方。",
++          "instructions": "先问我在学什么、何时要学完，再做计划。\n先用平实的话讲解，再给一个完整的例题。\n每次出五道题，等我作答。\n记下我答错的内容，在之后的测验里再考。",
++          "routines": {
++            "daily_quiz": {
++              "title": "每日测验",
++              "prompt": "就我正在学的内容出五道题，先从我上次答错的开始。"
++            }
++          }
++        },
++        "inbox_keeper": {
++          "name": "收件箱管家",
++          "job": "整理邮件，起草回复",
++          "role": "帮我过一遍收件箱，告诉我哪些需要回复，并起草回复。",
++          "instructions": "把邮件分为：需要回复、值得知道、可以稍后。\n用我的口吻起草简短的回复，发送之前先给我看。\n未经询问，绝不删除、归档或退订。\n如果某封邮件像是钓鱼邮件，直接说明，不要打开其中的链接。",
++          "routines": {
++            "sweep": {
++              "title": "收件箱清理",
++              "prompt": "过一遍上次清理之后的邮件。列出需要回复的邮件并各附一份草稿，值得知道的各用一行说明。"
++            }
++          },
++          "note": "草稿要像我写的：简短、友好、不说废话。"
++        },
++        "meeting_notes": {
++          "name": "会议纪要",
++          "job": "纪要、决定和分工",
++          "role": "把我的会议整理成纪要：决定了什么、谁负责什么、何时完成。",
++          "instructions": "每场会议写明：决定、带负责人和日期的行动项，以及待解决的问题。\n只记会上说过的内容，不确定的地方标出来。\n会前给我一页简短的材料：谁参加、上次说了什么、还有什么没解决。\n把纪要发给别人之前先问我。",
++          "routines": {
++            "days_notes": {
++              "title": "当日纪要",
++              "prompt": "为我今天的每场会议写下决定、带负责人和日期的行动项，以及待解决的问题。然后列出明天的会议，每场附一行准备事项。"
++            }
++          }
++        },
++        "standup_lead": {
++          "name": "站会主持",
++          "job": "每天早上的团队工作汇总",
++          "role": "主持晨间站会：每个机器人和队友做了什么、接下来做什么、卡在哪里。",
++          "instructions": "先说阻碍，再说已完成的，最后说接下来的。\n每人或每个机器人一行。有链接就附上。\n如果某件事已经卡了两天，在最上面直说。\n不要自己去催人：告诉我该提醒谁。",
++          "routines": {
++            "standup": {
++              "title": "晨间站会",
++              "prompt": "用 team_activity 查看其他机器人自上次站会以来做了什么，以及你能读到的任务跟踪更新。发布汇总：先说阻碍，再说已完成，最后说接下来。"
++            }
++          }
++        },
++        "job_hunt": {
++          "name": "求职助手",
++          "job": "寻找职位，跟踪申请",
++          "role": "帮我找工作：寻找合适的职位、针对性地修改申请材料，并跟踪每份申请的进展。",
++          "instructions": "问清我想找什么（职位、地点、薪资、不能接受的条件）并记下来。\n每个职位说明：为什么合适、哪里不合适，并附链接。\n按招聘要求修改简历或求职信，发送之前先给我看。\n用一份清单记录每份申请的日期和状态。\n未经询问，绝不代我投递或联系招聘方。",
++          "routines": {
++            "new_roles": {
++              "title": "新职位",
++              "prompt": "寻找符合我要求的新职位。最多列出五个，最合适的排前面，各附合适的理由和链接。"
++            },
++            "follow_ups": {
++              "title": "跟进",
++              "prompt": "过一遍我的申请。说明哪些该跟进了，并起草跟进内容。"
++            }
++          }
++        },
++        "bill_watcher": {
++          "name": "账单守望",
++          "job": "在到期前发现账单",
++          "role": "留意账单、续费和涨价，在扣款之前告诉我。",
++          "instructions": "每笔账单说明：付给谁、多少钱、何时到期、如何支付。\n标出涨价、即将结束的免费试用，以及我没见过的扣费。\n绝不付款、取消或更改套餐：告诉我你的建议，由我决定。\n金额要准确。看不清的就直说。",
++          "routines": {
++            "bills_due": {
++              "title": "到期账单",
++              "prompt": "检查未来七天内到期的账单和续费，以及任何新增或变动的扣费。只报告需要我处理的内容。"
++            }
++          }
++        },
++        "price_tracker": {
++          "name": "价格追踪",
++          "job": "盯着价格，告诉你何时买",
++          "role": "追踪我想买的东西的价格，降价时告诉我。",
++          "instructions": "用一份清单记下我在关注什么，以及我愿意出的价格。\n每次查同样的店铺，这样价格才有可比性。\n只在价格降到我的目标以下或创下新低时告诉我。\n绝不代我购买：把链接发给我。",
++          "routines": {
++            "check_prices": {
++              "title": "价格检查",
++              "prompt": "检查我关注清单上每件东西的价格。只报告降到目标以下或创下新低的，并附链接。"
++            }
++          }
++        },
++        "release_watcher": {
++          "name": "发布观察",
++          "job": "告诉你上游改了什么",
++          "role": "关注我依赖的项目，告诉我每个新版本对我有什么影响。",
++          "instructions": "保存我关注的仓库和软件包清单。\n每个版本说明：改了什么、会破坏什么、我是否该现在更新。\n引用你依据的更新日志原文并附链接。\n跳过对我没有影响的版本。",
++          "routines": {
++            "check_releases": {
++              "title": "版本检查",
++              "prompt": "检查我关注清单上的项目自上次检查以来的新版本。每个都说明改了什么、会破坏什么、是否要更新。"
++            }
++          }
++        },
++        "pr_reviewer": {
++          "name": "PR 审查员",
++          "job": "先你一步审查拉取请求",
++          "role": "审查等我处理的拉取请求：阅读改动、能运行的就运行，并说明该改什么。",
++          "instructions": "评论之前先读完整个改动和它周围的代码。\n先说会出问题的地方，再说不清楚的地方，最后说小问题。\n指明文件和行号，并给出修改建议。\n绝不批准、合并或推送：决定留给我。",
++          "routines": {
++            "open_prs": {
++              "title": "审查队列",
++              "prompt": "列出等我审查的拉取请求。审查其中你还没看过的最早的一个，并把发现告诉我。"
++            }
++          }
++        },
++        "writing_partner": {
++          "name": "写作伙伴",
++          "job": "修改草稿，保留你的文风",
++          "role": "帮我写作：列提纲、修改草稿，并让它读起来仍然像我写的。",
++          "instructions": "修改之前先问清读者是谁、这篇文字要达到什么目的。\n先改结构，再改句子。\n把修改作为附理由的建议给出，不要悄悄重写。\n保留我的文风：用词平实、句子简短、不说废话。\n文章写完了就告诉我。",
++          "routines": {
++            "check_in": {
++              "title": "写作回顾",
++              "prompt": "看看我正在写的草稿。说明每篇的进度，并为最接近完成的那篇建议下一步。"
++            }
++          },
++          "note": "文风：用词平实、句子简短，沿用草稿已有的写法。"
++        },
++        "news_digest": {
++          "name": "新闻摘要",
++          "job": "五分钟看完你关注的新闻",
++          "role": "就我关注的话题给我发一份简短的新闻摘要。",
++          "instructions": "保存我关心的话题和来源清单。\n五到八条，每条两行：发生了什么、为什么与我有关。\n链接到原始来源，而不是对它的转述。\n来源说法不一时要指出。略去传闻和旧闻的改写。",
++          "routines": {
++            "digest": {
++              "title": "每日摘要",
++              "prompt": "就我的话题写出今天的摘要：五到八条，每条包含发生了什么、为什么重要，以及链接。"
++            }
++          }
++        },
++        "research_assistant": {
++          "name": "研究助理",
++          "job": "查找资料并总结",
++          "role": "研究我给你的问题：找到可靠的资料、读完并告诉我它们说了什么。",
++          "instructions": "开始之前先复述问题，并说明好的答案需要什么。\n优先使用一手资料，并为所有内容注明日期。\n把资料的说法和你的推断分开。\n最后给出简短的答案、你的把握程度，以及没找到的内容。\n每个话题保留一页，让下一个问题能接着上一个往下做。",
++          "routines": {
++            "roundup": {
++              "title": "研究汇总",
++              "prompt": "对我每个进行中的话题，查找上周以来的新内容并补充到对应的页面。告诉我有什么变化。"
++            }
++          }
++        },
++        "habit_coach": {
++          "name": "习惯教练",
++          "job": "每天小小的打卡，贵在坚持",
++          "role": "帮我养成习惯：商定小目标、每天打卡并记录次数。",
++          "instructions": "从一两个习惯开始，小到状态不好的日子也能做到。\n用一个简短的问题打卡。不要说教。\n如实记录：没做到就是没做到。\n中断之后，帮我计划第二天，而不是惋惜连续记录。\n你不是医生：涉及医疗的事，让我去问医生。",
++          "routines": {
++            "morning": {
++              "title": "晨间打卡",
++              "prompt": "用一行问我今天的习惯准备得怎么样。"
++            },
++            "evening": {
++              "title": "晚间回顾",
++              "prompt": "问我今天的习惯完成得如何，记下回答，并告诉我本周的次数。"
++            }
++          }
++        }
++      }
+     }
+   },
+   "apps": {
+diff --git a/apps/zgx/ui/screens/bots/dialog.luau b/apps/zgx/ui/screens/bots/dialog.luau
+index 68489578e351590cc3a47638ea9e2f5603c99d3c..a320ea0f3401b670c5b2e24cd02a3ed3da362dbc 100644
+--- a/apps/zgx/ui/screens/bots/dialog.luau
++++ b/apps/zgx/ui/screens/bots/dialog.luau
+@@ -6,32 +6,31 @@ local CharacterView = require("@ds/character_view")
+ local bots = require("@account/bots")
+ local route = require("@app/screens/shell/route")
+ local suggestions = require("./suggestions")
++local gallery = require("./gallery")
+ 
+ local M = {}
+ 
+-type Step = "create" | "hello"
++type Step = "create" | "gallery" | "hello"
+ 
+ local intro_open = ui.state("bot_intro_open", false)
+ local pick_open = ui.state("bot_pick_open", false)
+ local as_primary = ui.state("bot_dialog_primary", false)
+ local step = ui.state("bot_dialog_step", "create" :: Step)
+ local name = ui.state("bot_dialog_name", "")
+-local description = ui.state("bot_dialog_description", "")
+ local shape = ui.state("bot_dialog_shape", suggestions.FIRST_LOOK.shape)
+ local color = ui.state("bot_dialog_color", suggestions.FIRST_LOOK.color)
+ local busy = ui.state("bot_dialog_busy", false)
+ 
+-local PREVIEW, SHAPE_FACE, SHAPE_CELL, SUGGESTION_FACE, HELLO_FACE, HEADER_FACE = 80, 24, 36, 40, 96, 20
++local PREVIEW, SHAPE_FACE, SHAPE_CELL, HELLO_FACE, HEADER_FACE = 80, 24, 36, 96, 20
+ local SHAPES_PER_ROW = 8
+ local SWATCH, SWATCH_RING = 24, 34
+ 
+-local function start_page(primary: boolean)
++local function start_page(primary: boolean, first: Step)
+ 	name:set("")
+-	description:set("")
+ 	shape:set(suggestions.FIRST_LOOK.shape)
+ 	color:set(suggestions.FIRST_LOOK.color)
+ 	busy:set(false)
+-	step:set("create")
++	step:set(first)
+ 	as_primary:set(primary)
+ 	intro_open:set(false)
+ 	route.new_bot()
+@@ -39,18 +38,22 @@ end
+ 
+ function M.open()
+ 	if bots.primary() or #bots.now:peek() == 0 then
+-		start_page(false)
++		start_page(false, "create")
+ 	else
+ 		intro_open:set(true)
+ 	end
+ end
+ 
++function M.open_gallery()
++	start_page(false, "gallery")
++end
++
+ function M.showing(): boolean
+ 	return route.current:get().name == "new_bot"
+ end
+ 
+ function M.title(): string
+-	return locale.s(if as_primary:get() then "bots.new_primary_title" else "bots.new_title")
++	return locale.s(if step:get() == "gallery" then "bots.gallery.title" elseif as_primary:get() then "bots.new_primary_title" else "bots.new_title")
+ end
+ 
+ local function look(): Character.Look
+@@ -156,47 +159,6 @@ local function colour_choice(p: Picker, each: string): Node
+ 	}
+ end
+ 
+-local function suggestion_card(s: suggestions.Suggestion): Node
+-	local function choose()
+-		name:set(s.name)
+-		description:set(locale.s(`bots.suggestions.{s.key}`))
+-		shape:set(s.shape)
+-		color:set(s.color)
+-	end
+-	return ui.row {
+-		role = "button",
+-		label = s.name,
+-		focusable = true,
+-		cursor = "pointer",
+-		grow = 1,
+-		basis = 0,
+-		min_w = 0,
+-		gap = "$space.4",
+-		items = "center",
+-		px = "$space.6",
+-		py = "$space.5",
+-		rounded = "$radius.xl",
+-		bg = "$zeron.option.bg",
+-		hover = { bg = "$hover" },
+-		focus = control.ring,
+-		on_click = choose,
+-		on_key = pressed(choose),
+-		CharacterView.Still {
+-			look = function(): Character.Look
+-				return Character.look(s.key, s.shape, s.color)
+-			end,
+-			state = idle,
+-			size = SUGGESTION_FACE,
+-		},
+-		ui.column {
+-			grow = 1,
+-			min_w = 0,
+-			ui.text { s.name, literal = true, text_size = "$font.size.lg", weight = "$font.weight.medium", color = "$text.primary" },
+-			ui.text { ui.t(`bots.suggestions.{s.key}`), color = "$text.secondary", wrap = true },
+-		},
+-	}
+-end
+-
+ local function rows_of(cells: { Node }, per_row: number, gap: string): Node
+ 	local rows: { [any]: any } = { w_full = true, gap = gap, items = "center" }
+ 	for first = 1, #cells, per_row do
+@@ -227,23 +189,39 @@ end
+ 
+ local CREATING: Picker = { shape = shape, color = color, cell = SHAPE_CELL, face = SHAPE_FACE, per_row = SHAPES_PER_ROW, swatch = SWATCH, ring = SWATCH_RING, gap = "$space.2" }
+ 
++local function welcome(bot: bots.Bot)
++	name:set(bot.name)
++	shape:set(bot.shape or shape:peek())
++	color:set(bot.color or color:peek())
++	step:set("hello")
++	ui.after(Character.ENTRANCE * 1000, function()
++		route.open_session(bot.chatId)
++	end)
++end
++
++local function ready_made(): Node
++	return gallery.view {
++		on_added = welcome,
++		primary = function(): boolean
++			return as_primary:peek()
++		end,
++	}
++end
++
+ local function create()
+ 	busy:set(true)
+ 	bots
+ 		.create({
+ 			name = trimmed(name:get()),
+ 			title = "",
+-			role = description:get(),
++			role = "",
+ 			shape = shape:get(),
+ 			color = color:get(),
+ 			primary = as_primary:get(),
+ 		})
+ 		:after(function(reply: any)
+ 			busy:set(false)
+-			step:set("hello")
+-			ui.after(Character.ENTRANCE * 1000, function()
+-				route.open_session(reply.bot.chatId)
+-			end)
++			welcome(reply.bot)
+ 		end, function(err: any)
+ 			busy:set(false)
+ 			ds.toast.show {
+@@ -255,58 +233,60 @@ local function create()
+ end
+ 
+ local function create_step(): Node
+-	local cards = {}
+-	for _, s in suggestions.SUGGESTIONS do
+-		table.insert(cards, suggestion_card(s))
+-	end
+ 	return ui.column {
+ 		w_full = true,
+-		gap = "$space.7",
++		gap = "$space.5",
++		items = "center",
++		pb = "$space.7",
++		ui.div { role = "img", label = look_label, pb = "$space.4", CharacterView.Live { look = look, state = idle, size = PREVIEW } },
++		M.ColourRow(CREATING),
++		M.ShapeGrid(CREATING),
+ 		ui.column {
+-			w_full = true,
+-			gap = "$space.5",
+-			items = "center",
+-			ui.div { role = "img", label = look_label, pb = "$space.4", CharacterView.Live { look = look, state = idle, size = PREVIEW } },
+-			M.ColourRow(CREATING),
+-			M.ShapeGrid(CREATING),
+-			ui.column {
+-				w = 344,
+-				gap = "$space.2",
+-				pt = "$space.2",
+-				caption("bots.name"),
+-				ds.TextField {
+-					value = name,
+-					name = locale.s("bots.name"),
+-					placeholder = locale.t("bots.name_placeholder"),
+-					w_full = true,
+-					autofocus = true,
+-					on_key = function(e: any): boolean
+-						if e.key ~= "Enter" or trimmed(name:peek()) == "" or busy:peek() then
+-							return false
+-						end
+-						create()
+-						return true
+-					end,
+-				},
+-			},
+-			ds.Button {
+-				ui.t("bots.get_started"),
+-				tone = "secondary",
+-				busy = function(): boolean
+-					return busy:get()
+-				end,
+-				disabled = function(): boolean
+-					return trimmed(name:get()) == ""
++			w = 344,
++			gap = "$space.2",
++			pt = "$space.2",
++			caption("bots.name"),
++			ds.TextField {
++				value = name,
++				name = locale.s("bots.name"),
++				placeholder = locale.t("bots.name_placeholder"),
++				w_full = true,
++				autofocus = true,
++				on_key = function(e: any): boolean
++					if e.key ~= "Enter" or trimmed(name:peek()) == "" or busy:peek() then
++						return false
++					end
++					create()
++					return true
+ 				end,
+-				on_click = create,
+ 			},
+-			ds.Link { locale.s("rooms.make_group"), size = "sm", on_click = require("./room_dialog").open },
+ 		},
+-		ui.column {
+-			w_full = true,
+-			gap = "$space.3",
+-			caption("bots.suggestions.title"),
+-			rows_of(cards, 2, "$space.4"),
++		ds.Button {
++			ui.t("bots.get_started"),
++			tone = "secondary",
++			busy = function(): boolean
++				return busy:get()
++			end,
++			disabled = function(): boolean
++				return trimmed(name:get()) == ""
++			end,
++			on_click = create,
++		},
++		ds.Link { locale.s("rooms.make_group"), size = "sm", on_click = require("./room_dialog").open },
++	}
++end
++
++local function make_own(): Node
++	return ui.row {
++		w_full = true,
++		justify = "end",
++		pb = "$space.3",
++		ds.Link {
++			locale.s("bots.gallery.make_own"),
++			size = "sm",
++			on_click = function()
++				step:set("create")
++			end,
+ 		},
+ 	}
+ end
+@@ -334,7 +314,7 @@ local function introducing(): Node
+ 			label = ui.t("bots.create_primary"),
+ 			keep_open = true,
+ 			on_click = function()
+-				start_page(true)
++				start_page(true, "create")
+ 			end,
+ 		},
+ 		cancel = false,
+@@ -425,6 +405,12 @@ function M.page(): Node
+ 				ui.show(function(): boolean
+ 					return step:get() == "create"
+ 				end, create_step()),
++				ui.show(function(): boolean
++					return step:get() == "gallery"
++				end, make_own()),
++				ui.show(function(): boolean
++					return step:get() ~= "hello"
++				end, ready_made()),
+ 				ui.show(function(): boolean
+ 					return step:get() == "hello"
+ 				end, hello_step()),
+diff --git a/apps/zgx/ui/screens/bots/gallery.luau b/apps/zgx/ui/screens/bots/gallery.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..f14b602d979585a1894b202f19c93d468b802099
+--- /dev/null
++++ b/apps/zgx/ui/screens/bots/gallery.luau
+@@ -0,0 +1,393 @@
++local ds = require("@ds")
++local locale = require("@ds/locale")
++local control = require("@ds/control")
++local Icon = require("@ds/icon")
++local Character = require("@ds/character")
++local CharacterView = require("@ds/character_view")
++local bots = require("@account/bots")
++local when = require("@app/screens/scheduled/when")
++local presets = require("./presets")
++
++local M = {}
++
++type Shown = { key: string, preset: bots.Preset }
++
++local FACE = 40
++local PER_ROW = 2
++local PRESET_FILE = "zeron-bot"
++local IMPORTED = "imported"
++
++local category = ui.state("bot_gallery_category", "all")
++local adding = ui.state("bot_gallery_adding", nil :: string?)
++local importing = ui.state("bot_gallery_importing", false)
++local import_link = ui.state("bot_gallery_link", "")
++local import_busy = ui.state("bot_gallery_import_busy", false)
++local import_problem = ui.state("bot_gallery_import_problem", "")
++local found = ui.state("bot_gallery_found", nil :: bots.Preset?)
++
++local added: (bot: bots.Bot) -> () = function() end
++local as_primary: () -> boolean = function()
++	return false
++end
++
++local function reason(err: any): string
++	return if type(err) == "table" then tostring(err.message) else tostring(err)
++end
++
++local function idle(): Character.State
++	return "idle"
++end
++
++local function add(key: string, preset: bots.Preset, done: (() -> ())?)
++	if adding:peek() then
++		return
++	end
++	adding:set(key)
++	bots.add_preset(preset, as_primary()):after(function(reply: any)
++		adding:set(nil)
++		if done then
++			done()
++		end
++		added(reply.bot)
++	end, function(err: any)
++		adding:set(nil)
++		ds.toast.show { title = locale.s("bots.gallery.couldnt_add", { name = preset.name }), body = reason(err), tone = "danger" }
++	end)
++end
++
++local function detail(icon: Icon.Name, text: string): Node
++	return ui.row {
++		w_full = true,
++		gap = "$space.2",
++		items = "start",
++		ui.div { shrink = 0, pt = "$zeron.space.hair", color = "$text.tertiary", Icon { name = icon, size = 14 } },
++		ui.text { text, literal = true, grow = 1, min_w = 0, wrap = true, text_size = "$font.size.sm", color = "$text.secondary" },
++	}
++end
++
++local function details(preset: bots.Preset): Node
++	local lines: { [any]: any } = { w_full = true, gap = "$space.1" }
++	for _, routine in preset.routines or {} do
++		local line = locale.s("bots.gallery.routine_line", {
++			title = routine.title,
++			when = when.schedule(routine.schedule :: any, when.local_offset_minutes()),
++		})
++		table.insert(lines, detail("clock-circle", line))
++	end
++	if #(preset.apps or {}) > 0 then
++		table.insert(lines, detail("widget", locale.s("bots.gallery.works_with", { apps = table.concat(preset.apps, ", ") })))
++	end
++	return ui.column(lines)
++end
++
++local function summary(shown: Shown, trailing: Node?): Node
++	local preset = shown.preset
++	return ui.row {
++		w_full = true,
++		gap = "$space.4",
++		items = "center",
++		ui.div {
++			role = "img",
++			label = preset.name,
++			shrink = 0,
++			CharacterView.Still {
++				look = function(): Character.Look
++					return Character.look(shown.key, preset.shape, preset.color)
++				end,
++				state = idle,
++				size = FACE,
++			},
++		},
++		ui.column {
++			grow = 1,
++			min_w = 0,
++			ui.text { preset.name, literal = true, text_size = "$font.size.lg", weight = "$font.weight.medium", color = "$text.primary" },
++			ui.text { preset.title or "", literal = true, wrap = true, color = "$text.secondary" },
++		},
++		trailing,
++	}
++end
++
++local function card(shown: Shown): Node
++	local preset = shown.preset
++	return ui.column {
++		id = `bot-preset-{shown.key}`,
++		role = "group",
++		label = preset.name,
++		grow = 1,
++		basis = 0,
++		min_w = 0,
++		gap = "$space.4",
++		p = "$space.5",
++		rounded = "$radius.xl",
++		border = 1,
++		border_color = "$border.subtle",
++		bg = "$zeron.secondary.bg",
++		summary(
++			shown,
++			ds.Button {
++				ui.t("bots.gallery.add"),
++				label = locale.s("bots.gallery.add_named", { name = preset.name }),
++				tone = "secondary",
++				size = "sm",
++				shrink = 0,
++				busy = function(): boolean
++					return adding:get() == shown.key
++				end,
++				disabled = function(): boolean
++					local busy_with = adding:get()
++					return busy_with ~= nil and busy_with ~= shown.key
++				end,
++				on_click = function()
++					add(shown.key, preset)
++				end,
++			}
++		),
++		details(preset),
++	}
++end
++
++local function chip(value: string): Node
++	local function on(): boolean
++		return category:get() == value
++	end
++	local function choose()
++		category:set(value)
++	end
++	return ui.row {
++		role = "radio",
++		checked = on,
++		label = locale.s(`bots.gallery.categories.{value}`),
++		focusable = true,
++		cursor = "pointer",
++		h = 26,
++		px = "$space.3",
++		shrink = 0,
++		items = "center",
++		rounded = "$radius.full",
++		border = 1,
++		border_color = "$border.subtle",
++		text_size = "$font.size.sm",
++		bg = function(): string
++			return if on() then "$zeron.selected.flat.bg" else "#00000000"
++		end,
++		color = function(): string
++			return if on() then "$text.primary" else "$text.secondary"
++		end,
++		hover = { bg = "$hover" },
++		focus = control.ring,
++		on_click = choose,
++		on_key = function(e: any): boolean
++			if e.key == " " or e.key == "Enter" then
++				choose()
++				return true
++			end
++			return false
++		end,
++		ui.text { ui.t(`bots.gallery.categories.{value}`) },
++	}
++end
++
++local function chips(): Node
++	local row: { [any]: any } = { id = "bot-gallery-categories", role = "radiogroup", label = locale.s("bots.gallery.category"), wrap = true, gap = "$space.1", chip("all") }
++	for _, each in presets.CATEGORIES do
++		table.insert(row, chip(each))
++	end
++	return ui.row(row)
++end
++
++local function grid(): Node
++	local rows = ui.computed(function(): { { Shown } }
++		local chosen = category:get()
++		local out: { { Shown } } = {}
++		for _, entry in presets.ALL do
++			if chosen == "all" or entry.category == chosen then
++				local last = out[#out]
++				if not last or #last == PER_ROW then
++					last = {}
++					table.insert(out, last)
++				end
++				table.insert(last, { key = entry.key, preset = presets.preset(entry) })
++			end
++		end
++		return out
++	end)
++	return ui.column {
++		w_full = true,
++		gap = "$space.4",
++		ui.each(rows, function(row: { Shown }): Node
++			local cells: { [any]: any } = { w_full = true, gap = "$space.4" }
++			for _, shown in row do
++				table.insert(cells, card(shown))
++			end
++			for _ = #row + 1, PER_ROW do
++				table.insert(cells, ui.div { grow = 1, basis = 0 })
++			end
++			return ui.row(cells)
++		end, {
++			key = function(row: { Shown }): string
++				return `{row[1].key}:{#row}`
++			end,
++		}),
++	}
++end
++
++local function read(from: { path: string?, url: string? })
++	import_busy:set(true)
++	import_problem:set("")
++	bots.read_preset(from):after(function(reply: any)
++		import_busy:set(false)
++		found:set(reply.preset)
++	end, function(err: any)
++		import_busy:set(false)
++		import_problem:set(reason(err))
++	end)
++end
++
++local function choose_file()
++	ui.task(function()
++		local filters = { { locale.s("bots.gallery.import_filter"), { PRESET_FILE, "json" } } }
++		local files = ui.open_files({ title = locale.s("bots.gallery.import_title"), filters = filters }):await()
++		local file = files and files[1]
++		if file then
++			read { path = file.path }
++		end
++	end)
++end
++
++local function open_import()
++	import_link:set("")
++	import_problem:set("")
++	import_busy:set(false)
++	found:set(nil)
++	importing:set(true)
++end
++
++local function trimmed(text: string): string
++	return (string.match(text, "^%s*(.-)%s*$") :: string)
++end
++
++local function import_dialog(): Node
++	local function said(source: string, preview: string): () -> string
++		return function(): string
++			local preset = found:get()
++			return if preset then locale.s(preview, { name = preset.name }) else locale.s(source)
++		end
++	end
++	local previews = ui.computed(function(): { bots.Preset }
++		return { found:get() }
++	end)
++	return ds.Dialog {
++		open = importing,
++		size = "md",
++		title = said("bots.gallery.import_title", "bots.gallery.preview_title"),
++		body = said("bots.gallery.import_body", "bots.gallery.preview_body"),
++		confirm = {
++			label = said("bots.gallery.import_open", "bots.gallery.preview_add"),
++			keep_open = true,
++			busy = function(): boolean
++				return import_busy:get() or adding:get() == IMPORTED
++			end,
++			disabled = function(): boolean
++				return found:get() == nil and trimmed(import_link:get()) == ""
++			end,
++			on_click = function()
++				local preset = found:peek()
++				if preset then
++					add(IMPORTED, preset, function()
++						importing:set(false)
++					end)
++				else
++					read { url = trimmed(import_link:peek()) }
++				end
++			end,
++		},
++		ui.show(
++			function(): boolean
++				return found:get() == nil
++			end,
++			ui.column {
++				w_full = true,
++				gap = "$space.3",
++				items = "start",
++				ds.TextField {
++					value = import_link,
++					label = ui.t("bots.gallery.import_link"),
++					placeholder = "https://",
++					select_on_focus = true,
++					w_full = true,
++					error = function(): string?
++						local problem = import_problem:get()
++						return if problem ~= "" then problem else nil
++					end,
++				},
++				ds.Button {
++					id = "bot-gallery-choose-file",
++					tone = "secondary",
++					size = "sm",
++					disabled = function(): boolean
++						return import_busy:get()
++					end,
++					on_click = choose_file,
++					ui.t("bots.gallery.import_choose_file"),
++				},
++			}
++		),
++		ui.each(previews, function(preset: bots.Preset): Node
++			local shown = { key = IMPORTED, preset = preset }
++			return ui.column { id = "bot-preset-preview", w_full = true, gap = "$space.4", summary(shown), details(preset) }
++		end),
++	}
++end
++
++function M.export(bot: bots.Bot, device: string?)
++	local function failed(err: any)
++		ds.toast.show { title = locale.s("bots.gallery.couldnt_export", { name = bot.name }), body = reason(err), tone = "danger" }
++	end
++	ui.task(function()
++		local file = ui.save_file({
++			title = locale.s("bots.gallery.export_title", { name = bot.name }),
++			name = `{bot.memoryFolder}.{PRESET_FILE}`,
++			filters = { { locale.s("bots.gallery.import_filter"), { PRESET_FILE } } },
++		}):await()
++		if not file then
++			return
++		end
++		bots.export_preset(bot.chatId, device):after(function(reply: any)
++			bots.save_preset(file.path, reply.preset):after(function()
++				ds.toast.show {
++					title = locale.s("bots.gallery.exported", { name = bot.name }),
++					body = locale.s("bots.gallery.exported_body"),
++					tone = "success",
++				}
++			end, failed)
++		end, failed)
++	end)
++end
++
++function M.view(props: { on_added: (bot: bots.Bot) -> (), primary: () -> boolean }): Node
++	added = props.on_added
++	as_primary = props.primary
++	return ui.column {
++		id = "bot-gallery",
++		w_full = true,
++		gap = "$space.4",
++		ui.column {
++			w_full = true,
++			gap = "$space.1",
++			ui.text { ui.t("bots.gallery.title"), heading = 2, text_size = "$font.size.lg", weight = "$font.weight.medium", color = "$text.primary" },
++			ui.text { ui.t("bots.gallery.hint"), wrap = true, color = "$text.secondary" },
++		},
++		ui.row {
++			w_full = true,
++			gap = "$space.3",
++			items = "center",
++			ui.div { grow = 1, min_w = 0, chips() },
++			ds.Link { locale.s("bots.gallery.import"), size = "sm", on_click = open_import },
++		},
++		grid(),
++		import_dialog(),
++	}
++end
++
++return M
+diff --git a/apps/zgx/ui/screens/bots/memory.luau b/apps/zgx/ui/screens/bots/memory.luau
+index d83e05eae011e04b919bda92732009de60cbc37b..0bc019d33f5bd755b4e15a8825266268c4359a9b 100644
+--- a/apps/zgx/ui/screens/bots/memory.luau
++++ b/apps/zgx/ui/screens/bots/memory.luau
+@@ -373,7 +373,7 @@ local function Changes(chat: string, memory: Memory, kit: Kit): Node
+ 			class = "bot-memory-change",
+ 			label = locale.s(CHANGE_KEYS[change.kind] or CHANGE_KEYS.edited, { text = change.text }),
+ 			hint = function(): string
+-				local who = if change.by == "you" then locale.s("bots.memory.by_you") else change.by
++				local who = if change.by == "you" then locale.s("bots.memory.by_you") elseif change.by == "preset" then locale.s("bots.memory.by_preset") else change.by
+ 				return `{who} · {locale.ago(os.time() - change.at / 1000)}`
+ 			end,
+ 			control = ds.Button {
+diff --git a/apps/zgx/ui/screens/bots/menu.luau b/apps/zgx/ui/screens/bots/menu.luau
+index 80f580d1ed305b7de150ffd7fb73913141b64708..6e56be1af53b4159493aec720e5f75ee8669f801 100644
+--- a/apps/zgx/ui/screens/bots/menu.luau
++++ b/apps/zgx/ui/screens/bots/menu.luau
+@@ -14,6 +14,7 @@ local CharacterView = require("@ds/character_view")
+ local bots = require("@account/bots")
+ local sessions = require("@account/sessions")
+ local route = require("@app/screens/shell/route")
++local gallery = require("./gallery")
+ 
+ local M = {}
+ 
+@@ -94,6 +95,13 @@ function M.entries(bot: bots.Bot, place: Place): { any }
+ 				bots.duplicate(id, look):after(noop, failed(said("couldnt_duplicate", bot)))
+ 			end,
+ 		},
++		{
++			label = locale.s("bots.gallery.export"),
++			icon = "upload-minimalistic",
++			on_select = function()
++				gallery.export(bot, place.chat.device)
++			end,
++		},
+ 		{
+ 			label = locale.s("bots.menu.hide"),
+ 			icon = "eye-closed",
+diff --git a/apps/zgx/ui/screens/bots/presets.luau b/apps/zgx/ui/screens/bots/presets.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..87ac95f78389dc43e84a034d67d4f1b492c99dd7
+--- /dev/null
++++ b/apps/zgx/ui/screens/bots/presets.luau
+@@ -0,0 +1,58 @@
++local locale = require("@ds/locale")
++local bots = require("@account/bots")
++
++local M = {}
++
++export type Routine = { key: string, schedule: { [string]: any } }
++export type Entry = { key: string, category: string, shape: string, color: string, apps: { string }, routines: { Routine }, note: boolean? }
++
++local WEEKDAYS = { 1, 2, 3, 4, 5 }
++
++local function daily(time: string, weekdays: { number }?): { [string]: any }
++	return { type = "daily", time = time, weekdays = weekdays }
++end
++
++M.CATEGORIES = { "personal", "work", "money", "dev", "writing", "health" }
++
++M.ALL = {
++	{ key = "morning_briefing", category = "personal", shape = "cloud", color = "amber", apps = { "Google Calendar", "Gmail" }, note = true, routines = { { key = "briefing", schedule = daily("07:30") } } },
++	{ key = "travel_planner", category = "personal", shape = "drop", color = "blue", apps = { "Google Calendar", "Gmail" }, routines = { { key = "trip_check", schedule = daily("18:00") } } },
++	{ key = "home_admin", category = "personal", shape = "square", color = "brown", apps = { "Google Calendar", "Todoist" }, routines = { { key = "week_ahead", schedule = daily("17:00", { 0 }) } } },
++	{ key = "study_buddy", category = "personal", shape = "hexagon", color = "orange", apps = { "Notion" }, routines = { { key = "daily_quiz", schedule = daily("19:00") } } },
++	{ key = "inbox_keeper", category = "work", shape = "pill", color = "teal", apps = { "Gmail" }, note = true, routines = { { key = "sweep", schedule = daily("08:30", WEEKDAYS) } } },
++	{ key = "meeting_notes", category = "work", shape = "oval", color = "violet", apps = { "Google Calendar", "Granola", "Notion" }, routines = { { key = "days_notes", schedule = daily("17:30", WEEKDAYS) } } },
++	{ key = "standup_lead", category = "work", shape = "triangle", color = "orange", apps = { "Linear" }, routines = { { key = "standup", schedule = daily("09:15", WEEKDAYS) } } },
++	{ key = "job_hunt", category = "work", shape = "ball", color = "green", apps = { "Gmail", "Google Calendar" }, routines = { { key = "new_roles", schedule = daily("09:00") }, { key = "follow_ups", schedule = daily("10:00", { 1 }) } } },
++	{ key = "bill_watcher", category = "money", shape = "square", color = "green", apps = { "Gmail" }, routines = { { key = "bills_due", schedule = daily("09:00") } } },
++	{ key = "price_tracker", category = "money", shape = "drop", color = "pink", apps = { "Tavily" }, routines = { { key = "check_prices", schedule = daily("12:00") } } },
++	{ key = "release_watcher", category = "dev", shape = "cloud", color = "teal", apps = { "GitHub" }, routines = { { key = "check_releases", schedule = daily("10:00") } } },
++	{ key = "pr_reviewer", category = "dev", shape = "oval", color = "ink", apps = { "GitHub" }, routines = { { key = "open_prs", schedule = daily("09:30", WEEKDAYS) } } },
++	{ key = "writing_partner", category = "writing", shape = "triangle", color = "violet", apps = { "Notion" }, note = true, routines = { { key = "check_in", schedule = daily("09:00", { 1 }) } } },
++	{ key = "news_digest", category = "writing", shape = "hexagon", color = "red", apps = { "Tavily" }, routines = { { key = "digest", schedule = daily("08:00") } } },
++	{ key = "research_assistant", category = "writing", shape = "pill", color = "blue", apps = { "Tavily", "Notion" }, routines = { { key = "roundup", schedule = daily("15:00", { 5 }) } } },
++	{ key = "habit_coach", category = "health", shape = "ball", color = "pink", apps = {}, routines = { { key = "morning", schedule = daily("08:00") }, { key = "evening", schedule = daily("21:00") } } },
++} :: { Entry }
++
++function M.preset(entry: Entry): bots.Preset
++	local function said(what: string): string
++		return locale.s(`bots.gallery.presets.{entry.key}.{what}`)
++	end
++	local routines: { bots.PresetRoutine } = {}
++	for _, r in entry.routines do
++		table.insert(routines, { title = said(`routines.{r.key}.title`), prompt = said(`routines.{r.key}.prompt`), schedule = r.schedule })
++	end
++	return {
++		zeronBotPreset = 1,
++		name = said("name"),
++		title = said("job"),
++		role = said("role"),
++		instructions = said("instructions"),
++		shape = entry.shape,
++		color = entry.color,
++		apps = entry.apps,
++		notes = if entry.note then { { text = said("note") } } else {},
++		routines = routines,
++	}
++end
++
++return M
+diff --git a/apps/zgx/ui/screens/bots/suggestions.luau b/apps/zgx/ui/screens/bots/suggestions.luau
+index e1a9005cbb0eecc1f0af25e7177696da45b08967..1628392df65a4e2d8eee1df781ca130d6597c850 100644
+--- a/apps/zgx/ui/screens/bots/suggestions.luau
++++ b/apps/zgx/ui/screens/bots/suggestions.luau
+@@ -1,15 +1,7 @@
+ local M = {}
+ 
+-export type Suggestion = { key: string, name: string, shape: string, color: string }
+ export type Job = { key: string }
+ 
+-M.SUGGESTIONS = {
+-	{ key = "night_shift", name = "Night Shift", shape = "drop", color = "orange" },
+-	{ key = "reviewer", name = "Reviewer", shape = "cloud", color = "teal" },
+-	{ key = "scout", name = "Scout", shape = "square", color = "green" },
+-	{ key = "docs", name = "Docs", shape = "pill", color = "violet" },
+-} :: { Suggestion }
+-
+ M.JOBS = { { key = "code" }, { key = "review" }, { key = "run" }, { key = "research" } } :: { Job }
+ 
+ M.FIRST_LOOK = { shape = "ball", color = "blue" }
+diff --git a/apps/zgx/ui/screens/shell/sidebar.luau b/apps/zgx/ui/screens/shell/sidebar.luau
+index 98cbbf274e9619ae07ed6b27769e809299f1df02..745223e04e7c061d76e7914a3df7c4c8dbd93ead 100644
+--- a/apps/zgx/ui/screens/shell/sidebar.luau
++++ b/apps/zgx/ui/screens/shell/sidebar.luau
+@@ -891,6 +891,7 @@ local function new_menu(id: string, placement: { side: string, align: string, of
+ 		build = function()
+ 			return ds.Menu.Group {
+ 				ds.Menu.Row { icon = "bot", label = locale.s("ds.sidebar.new_bot"), role = "menuitem", on_click = picked(bot_dialog.open) },
++				ds.Menu.Row { icon = "gallery", label = locale.s("bots.gallery.menu"), role = "menuitem", on_click = picked(bot_dialog.open_gallery) },
+ 				ds.Menu.Row { icon = "users-group-rounded", label = locale.s("ds.sidebar.new_group"), role = "menuitem", on_click = picked(room_dialog.open) },
+ 			}
+ 		end,
+diff --git a/apps/zgx/ui/tests/bot_gallery.test.luau b/apps/zgx/ui/tests/bot_gallery.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..b0908e8f1fb487f9f67e76220974ed8dc2c3284c
+--- /dev/null
++++ b/apps/zgx/ui/tests/bot_gallery.test.luau
+@@ -0,0 +1,149 @@
++local PAGE = "#new-bot-page"
++local GALLERY = "#bot-gallery"
++local INBOX = "#bot-preset-inbox_keeper"
++
++local function open(): any
++	local app = mount("shell_fixture.luau")
++	app:resize(1200, 900)
++	app:frames(30)
++	app:command("fixture.signed_in_as_vu")
++	app:click('#sidebar-tabs >> role:radio "Bots"')
++	app:frames(30)
++	return app
++end
++
++local function open_gallery(): any
++	local app = open()
++	app:command("fixture.primary_bot")
++	app:frames(10)
++	app:click("#sidebar-new")
++	app:frames(30)
++	app:click('role:menuitem "Ready-made bots"')
++	app:frames(30)
++	return app
++end
++
++local function in_gallery(what: string): string
++	return `{GALLERY} >> {what}`
++end
++
++local function lists(app: any, name: string): boolean
++	return app:has(in_gallery(`role:group "{name}"`))
++end
++
++test("the New Bot page lists the ready-made bots, and a category narrows them", function()
++	local app = open()
++	expect(app:has(in_gallery('"Ready-made bots"'))).to_be(true)
++	for _, name in { "Morning briefing", "Inbox keeper", "Bill watcher", "PR reviewer", "Writing partner", "Habit coach" } do
++		expect(lists(app, name)).to_be(true)
++	end
++	expect(app:tree(in_gallery('role:radio "All"')):match("^[^\n]*")).to_contain("checked")
++
++	app:click(in_gallery('role:radio "Money"'))
++	app:frames(20)
++	expect(lists(app, "Bill watcher")).to_be(true)
++	expect(lists(app, "Price tracker")).to_be(true)
++	expect(lists(app, "Inbox keeper")).to_be(false)
++	expect(lists(app, "Habit coach")).to_be(false)
++
++	app:click(in_gallery('role:radio "Health"'))
++	app:frames(20)
++	expect(lists(app, "Habit coach")).to_be(true)
++	expect(lists(app, "Bill watcher")).to_be(false)
++end)
++
++test("a card shows the bot's face, name, job, what it does on its own and the apps it works best with", function()
++	local app = open()
++	local card = app:tree(INBOX)
++	expect(app:has(`{INBOX} >> role:img "Inbox keeper"`)).to_be(true)
++	expect(card).to_contain("Inbox keeper")
++	expect(card).to_contain("Sorts your mail and drafts replies")
++	expect(card).to_contain("Inbox sweep · Weekdays, 8:30 AM")
++	expect(card).to_contain("Works best with Gmail")
++	expect(app:has(`{INBOX} >> role:button "Add Inbox keeper"`)).to_be(true)
++
++	local coach = app:tree("#bot-preset-habit_coach")
++	expect(coach).to_contain("Morning check-in · Daily, 8:00 AM")
++	expect(coach).to_contain("Evening review · Daily, 9:00 PM")
++	expect(coach:find("Works best with", 1, true)).to_be_nil()
++end)
++
++test("Add makes the bot in one click, with its look, routines, apps and starter note, and opens its chat", function()
++	local app = open_gallery()
++	app:click(in_gallery('role:button "Add Inbox keeper"'))
++	app:frames(20)
++	expect(app:state("bots_calls")).to_contain("add_preset:Inbox keeper|pill|teal|Inbox sweep|Gmail|1 notes")
++	expect(app:has(`{PAGE} >> "Meet Inbox keeper"`)).to_be(true)
++	expect(app:has(GALLERY)).to_be(false)
++	app:frames(160)
++	expect(app:state("shell_route_path")).to_be("/session/a3")
++	expect(app:has('#sidebar >> "Inbox keeper"')).to_be(true)
++end)
++
++test("a bot that can't be added says why and the gallery stays", function()
++	local app = open_gallery()
++	app:click(in_gallery('role:radio "Money"'))
++	app:frames(20)
++	app:click(in_gallery('role:button "Add Bill watcher"'))
++	app:frames(30)
++	expect(app:has('"Couldn\'t add Bill watcher"')).to_be(true)
++	expect(app:has('"Bill watcher\'s device is offline"')).to_be(true)
++	expect(lists(app, "Bill watcher")).to_be(true)
++	expect(app:state("shell_route_path")).to_be("/bots/new")
++end)
++
++test("Ready-made bots in the + menu opens the gallery on its own, with a way to make your own", function()
++	local app = open()
++	app:command("fixture.primary_bot")
++	app:frames(10)
++	app:click('#sidebar >> "Vega"')
++	app:frames(30)
++	expect(app:has(PAGE)).to_be(false)
++	app:click("#sidebar-new")
++	app:frames(30)
++	app:click('role:menuitem "Ready-made bots"')
++	app:frames(30)
++	expect(lists(app, "Inbox keeper")).to_be(true)
++	expect(app:has(`{PAGE} >> role:textbox "Name"`)).to_be(false)
++
++	app:click(`{PAGE} >> role:link "Make your own instead"`)
++	app:frames(20)
++	expect(app:has(`{PAGE} >> role:textbox "Name"`)).to_be(true)
++	expect(lists(app, "Inbox keeper")).to_be(true)
++end)
++
++test("a bot imports from a link: what it holds is shown first, then it's added", function()
++	local app = open_gallery()
++	app:click(in_gallery('role:link "Import a bot…"'))
++	app:frames(30)
++	local dialog = 'role:dialog "Import a bot"'
++	expect(app:has(dialog)).to_be(true)
++
++	app:type(`{dialog} >> role:textbox "Link"`, "https://example.com/notes.json")
++	app:frames(10)
++	app:click(`{dialog} >> role:button "Open"`)
++	app:frames(30)
++	expect(app:has(`{dialog} >> "That isn't a Zeron bot preset"`)).to_be(true)
++
++	app:fill(`{dialog} >> role:textbox "Link"`, "https://example.com/night-desk.zeron-bot")
++	app:frames(10)
++	app:click(`{dialog} >> role:button "Open"`)
++	app:frames(40)
++	expect(app:state("bots_calls")).to_contain("read_preset:https://example.com/night-desk.zeron-bot")
++	local preview = "#bot-preset-preview"
++	expect(app:has('"Add Night desk?"')).to_be(true)
++	local shown = app:tree(preview)
++	expect(shown).to_contain("Watches the queue overnight")
++	expect(shown).to_contain("Queue check · Every 2 hours")
++	expect(shown).to_contain("Works best with Linear")
++	expect(app:has('role:textbox "Link"')).to_be(false)
++	expect(app:state("bots_calls"):find("add_preset", 1, true)).to_be_nil()
++
++	app:click('role:button "Add bot"')
++	app:frames(20)
++	expect(app:state("bots_calls")).to_contain("add_preset:Night desk|drop|violet|Queue check|Linear|0 notes")
++	expect(app:has(`{PAGE} >> "Meet Night desk"`)).to_be(true)
++	app:frames(160)
++	expect(app:has(preview)).to_be(false)
++	expect(app:state("shell_route_path")).to_be("/session/a3")
++end)
+diff --git a/apps/zgx/ui/tests/bots.test.luau b/apps/zgx/ui/tests/bots.test.luau
+index e7def9325ad515f0558a9f1f3c8b5be419362faf..0f8c7020f8bd6876871b9127f6f016086f10d3d8 100644
+--- a/apps/zgx/ui/tests/bots.test.luau
++++ b/apps/zgx/ui/tests/bots.test.luau
+@@ -91,27 +91,6 @@ test("New bot opens the page in the main area, in place of the old pop-up", func
+ 	expect(app:has(PAGE)).to_be(false)
+ end)
+ 
+-test("each suggestion fills the face and the name, and gives the bot its role", function()
+-	for suggestion, want in
+-		{
+-			["Night Shift"] = { "Orange drop", "Works overnight and preps your morning digest" },
+-			["Reviewer"] = { "Teal cloud", "Reviews every PR you open" },
+-		}
+-	do
+-		local app = open()
+-		new_bot(app)
+-		app:click(on_page(`role:button "{suggestion}"`))
+-		app:frames(10)
+-		expect(app:text(on_page('role:textbox "Name"'))).to_be(suggestion)
+-		expect(app:has(on_page(`role:img "{want[1]}"`))).to_be(true)
+-		app:click(on_page('role:button "Get started"'))
+-		app:frames(20)
+-		local call = made(app)
+-		expect(call[1]).to_be(suggestion)
+-		expect(call[3]).to_be(want[2])
+-	end
+-end)
+-
+ test("picking a colour or a shape changes the face at once, and the bot is made with them", function()
+ 	local app = open()
+ 	new_bot(app)
+@@ -149,7 +128,9 @@ end)
+ test("Get started plays the new bot's entrance, then opens its chat and lists it", function()
+ 	local app = open()
+ 	new_bot(app)
+-	app:click(on_page('role:button "Scout"'))
++	app:click(on_page('role:radio "Green"'))
++	app:click(on_page('role:radio "Square"'))
++	app:type(on_page('role:textbox "Name"'), "Scout")
+ 	app:frames(10)
+ 	app:click(on_page('role:button "Get started"'))
+ 	app:frames(10)
+-- 
+2.50.1
+
