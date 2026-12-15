@@ -1,0 +1,711 @@
+From 4c4a2a6bc4b980c133bf8838f82fe43c91706261 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Mon, 14 Dec 2026 20:29:39 +0000
+Subject: [PATCH] Bots: a bot chat's bubbles group by sender across turns and
+ hidden rows (0141)
+
+One pure function (ds/bubble_group places) decides each slot's place in its
+group (alone, first, middle, last) and its gap; hidden rows (a helper's wake,
+tool rows, an empty worker card) neither join nor break a run. Corners tighten
+to 6 only where two bubbles of a group touch, on the sender's side.
+---
+ apps/zgx/src/bot_bubble_tests.rs         |  38 ++---
+ apps/zgx/ui/chat_fixture.luau            |  43 +++++
+ apps/zgx/ui/ds/bot_chat.luau             |   3 -
+ apps/zgx/ui/ds/bubble_group.luau         |  66 ++++++++
+ apps/zgx/ui/ds/transcript.luau           | 200 ++++++++++++++++-------
+ apps/zgx/ui/ds/user_message.luau         |  29 ++--
+ apps/zgx/ui/tests/bubble_group.test.luau |  85 ++++++++++
+ 7 files changed, 365 insertions(+), 99 deletions(-)
+ create mode 100644 apps/zgx/ui/ds/bubble_group.luau
+ create mode 100644 apps/zgx/ui/tests/bubble_group.test.luau
+
+diff --git a/apps/zgx/src/bot_bubble_tests.rs b/apps/zgx/src/bot_bubble_tests.rs
+index 8f1cb3267cee9fd3c3d27baf1f36080ae7283aa3..29aa5b05850df183e4ceda30d6e24c48336b24ed 100644
+--- a/apps/zgx/src/bot_bubble_tests.rs
++++ b/apps/zgx/src/bot_bubble_tests.rs
+@@ -115,27 +115,27 @@ fn a_reply_being_written_keeps_its_bubbles_close() {
+ }
+ 
+ #[test]
+-fn only_the_last_bubble_of_a_group_has_a_tight_corner_on_its_sender_s_side() {
+-    let mut app = bot_chat(1200., &["bot_look"]);
+-    let round = [18.; 4];
+-    let bot_tail = [18., 18., 18., 6.];
+-    let owner_tail = [18., 18., 6., 18.];
+-    for (n, want, what) in [
+-        (1, round, "the bot's first bubble of three"),
+-        (2, round, "the bot's middle bubble"),
+-        (3, bot_tail, "the bot's last bubble before the file tile"),
+-        (4, bot_tail, "the bot's bubble alone after the tile"),
+-        (5, bot_tail, "the bot's single-bubble reply"),
+-    ] {
+-        assert_eq!(corners(&mut app, &format!("{BOT}[{n}]")), want, "{what}");
+-    }
+-    for (n, want, what) in [
+-        (1, owner_tail, "the owner's prompt alone"),
+-        (2, round, "the owner's first of two prompts in a row"),
+-        (3, owner_tail, "the owner's second of two"),
++fn a_group_s_bubbles_tighten_only_the_corners_where_they_touch_on_the_sender_s_side() {
++    let mut app = bot_chat(1200., &["bot_grouping"]);
++    app.ui.scene.borrow_mut().resize(1200., 2400.);
++    app.frames(60);
++    let bot = |n: usize| format!("{BOT}[{n}]");
++    let owner = |n: usize| format!("{OWNER}[{n}]");
++    for (target, want, what) in [
++        (bot(1), [18., 18., 18., 6.], "the bot's first bubble, before the helper's hidden rows"),
++        (bot(2), [6., 18., 18., 6.], "its middle bubble, from the next turn"),
++        (bot(3), [6., 18., 18., 18.], "its last bubble"),
++        (owner(2), [18., 18., 6., 18.], "the owner's first of two"),
++        (owner(3), [18., 6., 18., 18.], "the owner's second of two"),
++        (bot(4), [18.; 4], "the bot's bubble alone after the 15 minute gap"),
+     ] {
+-        assert_eq!(corners(&mut app, &format!("{OWNER}[{n}]")), want, "{what}");
++        assert_eq!(corners(&mut app, &target), want, "{what}");
+     }
++    assert_eq!(gap(&mut app, &bot(2), &bot(3)), 4., "the bot's group: its second and third bubbles");
++    let past_chips = gap(&mut app, "#transcript >> .bot-reactions", &bot(2));
++    assert!(past_chips < 16., "the first bubble's reactions keep the group: {past_chips} to the second bubble");
++    assert_eq!(gap(&mut app, &owner(2), &owner(3)), 4., "the owner's group of two");
++    assert_eq!(gap(&mut app, &bot(3), &owner(2)), 16., "the bot's group and the owner's after it");
+ }
+ 
+ #[test]
+diff --git a/apps/zgx/ui/chat_fixture.luau b/apps/zgx/ui/chat_fixture.luau
+index 8cee184dc5e8d07cec22d1a19b7646bb78ff09db..bae989408e0eabb81aad2ab5b0b8c01fc03a90f9 100644
+--- a/apps/zgx/ui/chat_fixture.luau
++++ b/apps/zgx/ui/chat_fixture.luau
+@@ -3257,6 +3257,49 @@ ui.command {
+ 		})
+ 	end,
+ }
++ui.command {
++	id = "bot_grouping",
++	title = "Atlas's chat with every way its bubbles group: across turns, over hidden rows, a 15 minute gap, an event line, a card, a new day and the unread line",
++	run = function()
++		local bots = require("@account/bots") :: any
++		bots.now:set({ { chatId = "s1", name = "Atlas", role = "", createdAt = 1, color = "violet" } })
++		local d = os.date("*t") :: any
++		local t = os.time({ year = d.year, month = d.month, day = d.day - 1, hour = 21, min = 0 })
++		local today = os.time() - 20 * 60
++		local read = { id = "gr-x1", kind = "read", verb = "Read", target = "clip.mp4", started_at_ms = 1, ended_at_ms = 2 }
++		local function said(id: string, at: number, blocks: { any }): any
++			return { id = id, role = "assistant", model = "Opus", text = "", started = at, copy = blocks[1].text, blocks = blocks }
++		end
++		publish("s1", { read_at = today + 10, reactions = { ["gr-a1"] = { { emoji = "👀", by = "you" } } } })
++		store.messages:set({
++			{ id = "gr-q1", role = "user", text = "Who's the woman at 0:40 in this video?", copy = "Who's the woman at 0:40 in this video?", sent = t },
++			said("gr-a1", t + 5, {
++				{ id = "gr-t1", kind = "text", text = "Thanks, I've passed that video to the helper to look at." },
++				{ id = "g:gr-1", kind = "tools", summary = "Read the clip", live = false, tools = { read } },
++				{ id = "d:gr-h", kind = "delegated", live = false, tasks = { { title = "Who is in the clip", chat = "gr-helper", pending = false } } },
++			}),
++			{ id = "gr-w", role = "wake", text = "" },
++			said("gr-a2", t + 8 * 60, {
++				{ id = "gr-t2", kind = "text", text = "Lauren is Lauren Tan, the design lead who ran the keynote." },
++				{ id = "gr-t3", kind = "text", text = "She comes back on stage at 3:12." },
++			}),
++			{ id = "gr-q2", role = "user", text = "Thanks!", copy = "Thanks!", sent = t + 9 * 60 },
++			{ id = "gr-q3", role = "user", text = "Can you cut her part into a clip?", copy = "Can you cut her part into a clip?", sent = t + 9 * 60 + 5 },
++			said("gr-a3", t + 30 * 60, { { id = "gr-t4", kind = "text", text = "Done: the clip runs 40 seconds." } }),
++			said("gr-a4", t + 31 * 60, {
++				{ id = "d:gr-m", kind = "delegated", what = "message", live = false, tasks = { { title = "Lint", chat = "lint1", pending = false } } },
++				{ id = "gr-t5", kind = "text", text = "Lint says the captions are fine." },
++			}),
++			said("gr-a5", t + 32 * 60, {
++				{ id = "gr-t6", kind = "text", text = "Here's the cut." },
++				{ id = "gr-f", kind = "bot_file", path = "out/lauren.mp4", name = "lauren.mp4", bytes = 4194304 },
++				{ id = "gr-t7", kind = "text", text = "That's everything for tonight." },
++			}),
++			said("gr-a6", today, { { id = "gr-t8", kind = "text", text = "Morning! The keynote's full video is up now." } }),
++			said("gr-a7", today + 60, { { id = "gr-t9", kind = "text", text = "Want me to cut the Q&A as well?" } }),
++		})
++	end,
++}
+ ui.command {
+ 	id = "bot_reply_settles",
+ 	title = "Atlas's reply is written",
+diff --git a/apps/zgx/ui/ds/bot_chat.luau b/apps/zgx/ui/ds/bot_chat.luau
+index 107b34539a852df90d935d2c6164c8d39d032934..bf4652ce5acaf880646e80f7df718e3d1a11a10a 100644
+--- a/apps/zgx/ui/ds/bot_chat.luau
++++ b/apps/zgx/ui/ds/bot_chat.luau
+@@ -173,9 +173,6 @@ function M.day_line(at: number, now: number): string
+ 	return locale.s("ds.bot_chat.on_date", { date = locale.month_day(at), time = time })
+ end
+ 
+-M.DAY_GAP = 15 * 60
+-M.GAP = 4
+-M.GROUP_GAP = 16
+ M.TIMES_SLIDE = 82
+ M.FOLD = 160
+ 
+diff --git a/apps/zgx/ui/ds/bubble_group.luau b/apps/zgx/ui/ds/bubble_group.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..129c8e93fdac9be5a0671caaee7d4161f424009f
+--- /dev/null
++++ b/apps/zgx/ui/ds/bubble_group.luau
+@@ -0,0 +1,66 @@
++local M = {}
++
++M.DAY_GAP = 15 * 60
++M.GAP = 4
++M.GROUP_GAP = 16
++
++export type Side = "bot" | "you"
++export type Slot = {
++	key: string,
++	side: Side?,
++	hidden: boolean?,
++	at: number?,
++	divider: boolean?,
++}
++export type Position = "alone" | "first" | "middle" | "last"
++export type Place = { gap: number, stamp: boolean, position: Position? }
++export type Corner = "tl" | "tr" | "bl" | "br"
++
++function M.stamped(before: number?, at: number): boolean
++	if before == nil then
++		return true
++	end
++	local day = os.date("%Y-%m-%d", math.floor(before)) ~= os.date("%Y-%m-%d", math.floor(at))
++	return day or at - before >= M.DAY_GAP
++end
++
++function M.places(slots: { Slot }): { [string]: Place }
++	local out: { [string]: Place } = {}
++	local before: number? = nil
++	local prev: Slot? = nil
++	local prev_place: Place? = nil
++	for _, s in slots do
++		local at = s.at
++		local stamp = at ~= nil and M.stamped(before, at)
++		before = at or before
++		if s.hidden then
++			out[s.key] = { gap = 0, stamp = false }
++			continue
++		end
++		local joined = prev ~= nil and s.side ~= nil and prev.side == s.side and not stamp and not s.divider
++		local place: Place = {
++			gap = if prev == nil then 0 elseif joined then M.GAP else M.GROUP_GAP,
++			stamp = stamp,
++			position = if s.side == nil then nil elseif joined then "last" else "alone",
++		}
++		if joined and prev_place then
++			prev_place.position = if prev_place.position == "last" then "middle" else "first"
++		end
++		out[s.key] = place
++		prev, prev_place = s, place
++	end
++	return out
++end
++
++function M.tight(position: Position?, side: Side, corner: Corner): boolean
++	local inner = if side == "bot" then corner == "tl" or corner == "bl" else corner == "tr" or corner == "br"
++	if not inner then
++		return false
++	end
++	if corner == "tl" or corner == "tr" then
++		return position == "middle" or position == "last"
++	end
++	return position == "first" or position == "middle"
++end
++
++return M
+diff --git a/apps/zgx/ui/ds/transcript.luau b/apps/zgx/ui/ds/transcript.luau
+index 6e1382ee1c2a491dcb97c1f1229aa286ee271fb5..8e87cfb2e84da553aedf167ae936825ccd277b33 100644
+--- a/apps/zgx/ui/ds/transcript.luau
++++ b/apps/zgx/ui/ds/transcript.luau
+@@ -54,6 +54,7 @@ local Activity = require("@self/activity")
+ local Delegation = require("@self/delegation")
+ local WorkerCards = require("@self/worker_cards")
+ local BotChat = require("@self/bot_chat")
++local BubbleGroup = require("@self/bubble_group")
+ local tree_line = require("@self/tree_line")
+ local status = require("@self/status")
+ local Working = require("@self/working")
+@@ -850,19 +851,18 @@ local function says_in_bubble(b: Block?): boolean
+ 	return b ~= nil and b.kind == "text" and not BotChat.emoji_only(b.text or "")
+ end
+ 
+-local function placing_of(blocks: { Block }): Placing
+-	local out: Placing = {}
+-	for i, b in blocks do
+-		local here, after = says_in_bubble(b), blocks[i + 1]
+-		out[b.id] = {
+-			gap = if i == 1 then 0 elseif here and says_in_bubble(blocks[i - 1]) then BotChat.GAP else BotChat.GROUP_GAP,
+-			ends = not says_in_bubble(after),
+-			last = after == nil,
+-		}
++local function block_slots(id: string, blocks: { Block }): { BubbleGroup.Slot }
++	local out: { BubbleGroup.Slot } = {}
++	for _, b in blocks do
++		table.insert(out, { key = `{id}:{b.id}`, side = if says_in_bubble(b) then "bot" else nil })
+ 	end
+ 	return out
+ end
+ 
++local function placing_of(id: string, blocks: { Block }): Placing
++	return BubbleGroup.places(block_slots(id, blocks))
++end
++
+ local ACTIONS_TOP_PAST = 120
+ local ARRIVE = { opacity = { 0, 1 }, y = { 7, 0 }, duration = 180, ease = "out(3)" }
+ local ARRIVE_STAGGER = 50
+@@ -882,8 +882,10 @@ local TIMES_BACK = 435
+ local function bubble(body: Node, beside: Node?, over: State<boolean>?, shape: Shape): Node
+ 	local round = ui.theme.get("zeron.bot.chat.radius") :: number
+ 	local tight = ui.theme.get("zeron.bot.chat.tail") :: number
+-	local function rounded(): number
+-		return round
++	local function rounded(corner: BubbleGroup.Corner): () -> number
++		return function(): number
++			return if BubbleGroup.tight(shape.position(), "bot", corner) then tight else round
++		end
+ 	end
+ 	local function said(): Node
+ 		local box = ui.ref()
+@@ -905,14 +907,10 @@ local function bubble(body: Node, beside: Node?, over: State<boolean>?, shape: S
+ 				min_w = 0,
+ 				px = if shape.bare then 0 else "$space.4",
+ 				py = if shape.bare then 0 else "$space.3",
+-				-- (zgx drops a node's fixed corners once one of them is a
+-				-- function, so all four are.)
+-				rounded_tl = rounded,
+-				rounded_tr = rounded,
+-				rounded_br = rounded,
+-				rounded_bl = function(): number
+-					return if shape.tail() then tight else round
+-				end,
++				rounded_tl = rounded("tl"),
++				rounded_tr = rounded("tr"),
++				rounded_br = rounded("br"),
++				rounded_bl = rounded("bl"),
+ 				bg = if shape.bare then nil else "$zeron.bot.chat.wash",
+ 				body,
+ 			},
+@@ -1284,9 +1282,9 @@ local function track(id: string): (block: Ref) -> () -> ()
+ end
+ 
+ type Part = { key: string, text: () -> string, hovered: () -> boolean }
+-type Bubbles = { max_w: () -> any, joins_next: () -> boolean, arriving: (key: string) -> boolean, last: () -> boolean }
+-type Shape = { tail: () -> boolean, max_w: () -> any, arriving: boolean, bare: boolean? }
+-type Placing = { [string]: { gap: number, ends: boolean, last: boolean } }
++type Placing = { [string]: BubbleGroup.Place }
++type Bubbles = { max_w: () -> any, places: () -> Placing, arriving: (key: string) -> boolean, last: () -> boolean }
++type Shape = { position: () -> BubbleGroup.Position?, max_w: () -> any, arriving: boolean, bare: boolean? }
+ 
+ -- Where a reply's words are windowed: the transcript's list and its scroll
+ -- (Markdown's `window`), so a long reply builds only what's near the view.
+@@ -1755,9 +1753,9 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message,
+ 		if view and view.bot then
+ 			local bubbles = view.bubbles
+ 			local shape: Shape = {
+-				tail = function(): boolean
+-					local p = if placing then placing()[b.id] else nil
+-					return p == nil or (p.ends and not (p.last and bubbles ~= nil and bubbles.joins_next()))
++				position = function(): BubbleGroup.Position?
++					local p = if placing then placing()[`{m.id}:{b.id}`] else nil
++					return p and p.position
+ 				end,
+ 				max_w = if bubbles then bubbles.max_w else function(): any
+ 					return "80%"
+@@ -1798,7 +1796,7 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message,
+ 			w_full = true,
+ 			min_w = 0,
+ 			pt = function(): number
+-				local p = placing()[b.id]
++				local p = placing()[`{m.id}:{b.id}`]
+ 				return ui.raw(if p then p.gap else 0, "a bot's bubbles: close within a group, apart between groups")
+ 			end,
+ 			block(b, brow, placing),
+@@ -1824,13 +1822,9 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message,
+ 	local bot = view ~= nil and view.bot ~= nil
+ 	if not view or (not aside and #(m.blocks or {}) <= LONG_REPLY and not m.streaming) then
+ 		local listed = ui.computed(list)
+-		local placing = if bot
+-			then ui.computed(function(): Placing
+-				return placing_of(listed:get())
+-			end)
+-			else nil
++		local bubbles = if view then view.bubbles else nil
+ 		local function placed_now(): Placing
+-			return if placing then placing:get() else {}
++			return if bubbles then bubbles.places() else {}
+ 		end
+ 		local listing = ui.each(listed, function(b: Block, _i: number, brow: State<Block>): Node
+ 			return placed(b, brow, placed_now)
+@@ -1838,11 +1832,7 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message,
+ 		return if bot then ui.column { w_full = true, min_w = 0, gap = 0, listing } else listing
+ 	end
+ 	local w = view :: View
+-	local flat = if bot and not aside
+-		then ui.computed(function(): Placing
+-			return placing_of(list())
+-		end)
+-		else nil
++	local flat = if bot and not aside then w.bubbles else nil
+ 	-- Its runs. Where one ends is said by its blocks' ids alone (a block
+ 	-- whose id falls on RUN starts a run; none runs past RUN_MOST), so blocks
+ 	-- coming before or after (the engine's opening tail, then the whole reply;
+@@ -2014,11 +2004,11 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message,
+ 			end)
+ 			local own = if bot and aside
+ 				then ui.computed(function(): Placing
+-					return placing_of(listed:get())
++					return placing_of(m.id, listed:get())
+ 				end)
+ 				else nil
+ 			local function placing(): Placing
+-				return if flat then flat:get() elseif own then own:get() else {}
++				return if flat then flat.places() elseif own then own:get() else {}
+ 			end
+ 			local listing = ui.each(listed, function(b: Block, _j: number, brow: State<Block>): Node
+ 				return placed(b, brow, placing)
+@@ -2096,7 +2086,7 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message,
+ 	return ui.column {
+ 		w_full = true,
+ 		min_w = 0,
+-		gap = if aside then ui.raw(BotChat.GROUP_GAP, "a bot's reply set aside: its runs apart as groups") else 0,
++		gap = if aside then ui.raw(BubbleGroup.GROUP_GAP, "a bot's reply set aside: its runs apart as groups") else 0,
+ 		listing,
+ 	}
+ end
+@@ -2241,8 +2231,9 @@ local function reply(
+ 			end, function(): Node
+ 				local bubbles = view and view.bubbles
+ 				return bubble(said(), if view and view.actions then view.actions() else nil, nil, {
+-					tail = function(): boolean
+-						return not (bubbles and bubbles.joins_next())
++					position = function(): BubbleGroup.Position?
++						local p = if bubbles then bubbles.places()[m.id] else nil
++						return p and p.position
+ 					end,
+ 					max_w = if bubbles then bubbles.max_w else function(): any
+ 						return "80%"
+@@ -3848,8 +3839,7 @@ local function Transcript(props: Props): Node
+ 			local p = messages:at(i)
+ 			local before = p and (p.sent or p.started)
+ 			if before then
+-				local same_day = os.date("%Y-%m-%d", math.floor(before)) == os.date("%Y-%m-%d", math.floor(at))
+-				return if same_day and at - before < BotChat.DAY_GAP then nil else BotChat.day_line(at, os.time())
++				return if BubbleGroup.stamped(before, at) then BotChat.day_line(at, os.time()) else nil
+ 			end
+ 		end
+ 		return BotChat.day_line(at, os.time())
+@@ -3867,34 +3857,110 @@ local function Transcript(props: Props): Node
+ 			}
+ 		end, { w_full = true })
+ 	end
+-	local function edge(m: Message, top: boolean): string?
++	local function draws_nothing(b: Block): boolean
++		if b.kind ~= "delegated" or b.what == "message" or not props.workers then
++			return false
++		end
++		local shown = props.workers(handed_chats(b))
++		return shown ~= nil and #shown == 0
++	end
++	local function slots_of(m: Message): { BubbleGroup.Slot }
++		local at = m.sent or m.started
++		local divided = divider:get() == m.id
++		local function one(side: BubbleGroup.Side?): { BubbleGroup.Slot }
++			return { { key = m.id, side = side, at = at, divider = divided } }
++		end
++		if m.role == "wake" then
++			return { { key = m.id, hidden = true, at = at } }
++		end
+ 		if m.role == "user" then
+ 			local plain = not (m.sender or m.forward or m.bots or m.text == "" or BotChat.emoji_only(m.text)) and #(m.attachments or {}) == 0
+-			return if plain and not (top and m.reply) then "owner" else nil
++			if not plain then
++				return one(nil)
++			end
++			return if m.reply then { { key = `{m.id}:quote`, at = at, divider = divided }, { key = m.id, side = "you" } } else one("you")
+ 		end
+-		if m.role ~= "assistant" or (not top and (m.streaming or m.changes)) then
+-			return nil
++		if m.role ~= "assistant" or m.runs ~= nil then
++			return one(nil)
+ 		end
+ 		if m.blocks == nil then
+-			return if m.runs == nil and m.text ~= "" then "bot" else nil
++			return if m.text ~= "" then one("bot") elseif m.streaming or divided then one(nil) else { { key = m.id, hidden = true, at = at } }
+ 		end
+ 		local said = said_only(m.blocks)
+-		return if says_in_bubble(said[if top then 1 else #said]) then "bot" else nil
++		local out = block_slots(m.id, said)
++		for i, b in said do
++			out[i].hidden = draws_nothing(b)
++		end
++		if m.streaming or m.changes then
++			table.insert(out, { key = `{m.id}:foot` })
++		end
++		if not out[1] then
++			return if divided then one(nil) else { { key = m.id, hidden = true, at = at } }
++		end
++		out[1].at, out[1].divider = at, divided
++		if divided then
++			out[1].hidden = false
++		end
++		return out
+ 	end
+-	local function joins(index: number): boolean
+-		local m, prev = messages:at(index), messages:at(index - 1)
+-		if not m or not prev or not bot_now() or day_line(index, m) or divider:get() == m.id then
+-			return false
++	local function shows(slots: { BubbleGroup.Slot }): boolean
++		for _, slot in slots do
++			if not slot.hidden then
++				return true
++			end
+ 		end
+-		local above = edge(prev, false)
+-		return above ~= nil and above == edge(m, true)
++		return false
++	end
++	local function places_at(index: number): Placing
++		if not bot_now() then
++			return {}
++		end
++		local function row_slots(i: number): { BubbleGroup.Slot }
++			local m = messages:at(i)
++			return if m then slots_of(m) else {}
++		end
++		local lo, seen, dated = index, false, false
++		while lo > 1 and not (seen and dated) do
++			lo -= 1
++			local slots = row_slots(lo)
++			seen = seen or shows(slots)
++			dated = dated or (slots[1] ~= nil and slots[1].at ~= nil)
++		end
++		local hi = index
++		while hi < count:get() do
++			hi += 1
++			if shows(row_slots(hi)) then
++				break
++			end
++		end
++		local all: { BubbleGroup.Slot } = {}
++		for i = lo, hi do
++			for _, slot in row_slots(i) do
++				table.insert(all, slot)
++			end
++		end
++		return BubbleGroup.places(all)
++	end
++	local function first_shown(m: Message): BubbleGroup.Slot?
++		for _, slot in slots_of(m) do
++			if not slot.hidden then
++				return slot
++			end
++		end
++		return nil
++	end
++	local function joins(index: number): boolean
++		local m = messages:at(index)
++		local first = m and first_shown(m)
++		local p = first and places_at(index)[first.key]
++		return p ~= nil and p.gap == BubbleGroup.GAP
+ 	end
+ 	local function top_gap(m: Message, index: number): number
+-		if m.role == "wake" then
++		if m.role == "wake" or (bot_now() and not first_shown(m)) then
+ 			return 0
+ 		end
+ 		if joins(index) then
+-			return BotChat.GAP
++			return BubbleGroup.GAP
+ 		end
+ 		if m.role == "user" and index > 1 then
+ 			local prev = messages:at(index - 1)
+@@ -4074,12 +4140,21 @@ local function Transcript(props: Props): Node
+ 		local function pt(): number
+ 			return top_gap(m, index:get())
+ 		end
++		local grouped = ui.computed(function(): Placing
++			local all = places_at(index:get())
++			local first = first_shown(state:get())
++			local top = first and all[first.key]
++			if top then
++				all[first.key] = { gap = 0, stamp = top.stamp, position = top.position }
++			end
++			return all
++		end)
+ 		local bubbles: Bubbles = {
+ 			max_w = function(): any
+ 				return BotChat.bubble_max_w(inner.width or 0)
+ 			end,
+-			joins_next = function(): boolean
+-				return joins(index:get() + 1)
++			places = function(): Placing
++				return grouped:get()
+ 			end,
+ 			last = function(): boolean
+ 				return index:get() == count:get()
+@@ -4148,8 +4223,9 @@ local function Transcript(props: Props): Node
+ 						end,
+ 						bubble = if talk
+ 							then {
+-								tail = function(): boolean
+-									return not joins(index:get() + 1)
++								position = function(): BubbleGroup.Position?
++									local p = grouped:get()[m.id]
++									return p and p.position
+ 								end,
+ 								max_w = bubbles.max_w,
+ 								bare = BotChat.emoji_only(m.text),
+diff --git a/apps/zgx/ui/ds/user_message.luau b/apps/zgx/ui/ds/user_message.luau
+index ac5725e065e1e616fe615bd25f9ea911f1693b43..433ac1c219eb3ae2ad7a6dd33393a1efb7e39fc0 100644
+--- a/apps/zgx/ui/ds/user_message.luau
++++ b/apps/zgx/ui/ds/user_message.luau
+@@ -17,6 +17,7 @@
+ --
+ -- `UserMessage { id = "…", text = "…" }`.
+ 
++local BubbleGroup = require("@self/bubble_group")
+ local Icon = require("@self/icon")
+ local Mark = require("@self/mark")
+ local Lightbox = require("@self/lightbox")
+@@ -56,7 +57,7 @@ export type Props = {
+ 	find: any?,
+ 	beside: Node?,
+ 	tint: (() -> string?)?,
+-	bubble: { tail: () -> boolean, max_w: () -> any, bare: boolean }?,
++	bubble: { position: () -> BubbleGroup.Position?, max_w: () -> any, bare: boolean }?,
+ 	fold: number?,
+ }
+ 
+@@ -334,11 +335,15 @@ return ui.component(function(props: Props): Node
+ 	local bare = shape ~= nil and shape.bare
+ 	local round = ui.theme.get("zeron.bot.chat.radius") :: number
+ 	local tight = ui.theme.get("zeron.bot.chat.tail") :: number
+-	local rounded = if shape
+-		then function(): number
+-			return round
++	local function rounded(corner: BubbleGroup.Corner): (() -> number)?
++		local placed = shape
++		if not placed then
++			return nil
+ 		end
+-		else nil
++		return function(): number
++			return if BubbleGroup.tight(placed.position(), "you", corner) then tight else round
++		end
++	end
+ 	local words = if props.text == "" then nil else ui.column {
+ 		class = if bare then "user-emoji" else "user-bubble",
+ 		min_w = 0,
+@@ -346,16 +351,10 @@ return ui.component(function(props: Props): Node
+ 		px = if bare then 0 else "$space.4",
+ 		py = if bare then 0 else "$zeron.space.snug",
+ 		rounded = if shape then nil else "$zeron.prose.bubble.radius",
+-		-- (zgx drops a node's fixed corners once one of them is a function,
+-		-- so all four are.)
+-		rounded_tl = rounded,
+-		rounded_tr = rounded,
+-		rounded_bl = rounded,
+-		rounded_br = if shape
+-			then function(): number
+-				return if shape.tail() then tight else round
+-			end
+-			else nil,
++		rounded_tl = rounded("tl"),
++		rounded_tr = rounded("tr"),
++		rounded_bl = rounded("bl"),
++		rounded_br = rounded("br"),
+ 		bg = function(): string
+ 			local hue = tint()
+ 			return if bare then "#00000000" elseif hue then `$zeron.bot.bubble.{hue}.bg` else "$zeron.prose.bubble.bg"
+diff --git a/apps/zgx/ui/tests/bubble_group.test.luau b/apps/zgx/ui/tests/bubble_group.test.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..07a839dcf40b25c16fbf988ef7469d3b1fb3a9e7
+--- /dev/null
++++ b/apps/zgx/ui/tests/bubble_group.test.luau
+@@ -0,0 +1,85 @@
++local BubbleGroup = require("@ds/bubble_group")
++
++local T = os.time({ year = 2026, month = 12, day = 14, hour = 21, min = 0 })
++
++local function bot(key: string, at: number?): BubbleGroup.Slot
++	return { key = key, side = "bot", at = at }
++end
++local function you(key: string, at: number?): BubbleGroup.Slot
++	return { key = key, side = "you", at = at }
++end
++
++local function placed(slots: { BubbleGroup.Slot }): string
++	local places = BubbleGroup.places(slots)
++	local out = {}
++	for _, s in slots do
++		local p = places[s.key]
++		table.insert(out, `{s.key} {p.position or "-"} {p.gap}{if p.stamp then " stamp" else ""}`)
++	end
++	return table.concat(out, ", ")
++end
++
++test("alternating senders each stand alone, a group's gap apart", function()
++	expect(placed { you("q1", T), bot("a1", T + 5), you("q2", T + 60), bot("a2", T + 65) })
++		.to_be("q1 alone 0 stamp, a1 alone 16, q2 alone 16, a2 alone 16")
++end)
++
++test("bot bubbles from separate turns join into one group", function()
++	expect(placed { you("q", T), bot("a1:t1", T + 5), bot("a2:t1", T + 300), bot("a2:t2") })
++		.to_be("q alone 0 stamp, a1:t1 first 16, a2:t1 middle 4, a2:t2 last 4")
++end)
++
++test("a hidden row between two bot bubbles neither joins nor breaks them", function()
++	expect(placed { bot("a1:t1", T), { key = "a1:tools", hidden = true }, { key = "wake", hidden = true }, bot("a2:t1", T + 300) })
++		.to_be("a1:t1 first 0 stamp, a1:tools - 0, wake - 0, a2:t1 last 4")
++end)
++
++test("a gap of 15 minutes stamps the time and starts a new group; just under it doesn't", function()
++	expect(placed { bot("a1", T), bot("a2", T + 15 * 60 - 1), bot("a3", T + 30 * 60 - 1) })
++		.to_be("a1 first 0 stamp, a2 last 4, a3 alone 16 stamp")
++end)
++
++test("a new day stamps the time and starts a new group, however close", function()
++	local late = os.time({ year = 2026, month = 12, day = 14, hour = 23, min = 58 })
++	expect(placed { bot("a1", late), bot("a2", late + 4 * 60) }).to_be("a1 alone 0 stamp, a2 alone 16 stamp")
++end)
++
++test("a visible row of no sender, an event line or a card, breaks the group", function()
++	for _, what in { "messaged-line", "file-card" } do
++		expect(placed { bot("a1:t1", T), { key = what }, bot("a1:t2") }).to_be(`a1:t1 alone 0 stamp, {what} - 16, a1:t2 alone 16`)
++	end
++end)
++
++test("the unread line breaks the group above the bubble it sits over", function()
++	expect(placed { bot("a1", T), { key = "a2", side = "bot", at = T + 60, divider = true }, bot("a3", T + 120) })
++		.to_be("a1 alone 0 stamp, a2 first 16, a3 last 4")
++end)
++
++test("your own consecutive messages form a group", function()
++	expect(placed { bot("a", T), you("q1", T + 60), you("q2", T + 65), bot("b", T + 70) })
++		.to_be("a alone 0 stamp, q1 first 16, q2 last 4, b alone 16")
++end)
++
++local function corners(position: BubbleGroup.Position?, side: BubbleGroup.Side): string
++	local out = {}
++	for _, c in { "tl", "tr", "br", "bl" } :: { BubbleGroup.Corner } do
++		table.insert(out, if BubbleGroup.tight(position, side, c) then "6" else "18")
++	end
++	return table.concat(out, " ")
++end
++
++test("only the corners where a group's bubbles touch tighten, on the sender's side", function()
++	local want = {
++		{ "alone", "bot", "18 18 18 18" },
++		{ "first", "bot", "18 18 18 6" },
++		{ "middle", "bot", "6 18 18 6" },
++		{ "last", "bot", "6 18 18 18" },
++		{ "alone", "you", "18 18 18 18" },
++		{ "first", "you", "18 18 6 18" },
++		{ "middle", "you", "18 6 6 18" },
++		{ "last", "you", "18 6 18 18" },
++	}
++	for _, w in want do
++		expect(`{w[1]} {w[2]}: {corners(w[1] :: any, w[2] :: any)}`).to_be(`{w[1]} {w[2]}: {w[3]}`)
++	end
++end)
+-- 
+2.50.1
+
