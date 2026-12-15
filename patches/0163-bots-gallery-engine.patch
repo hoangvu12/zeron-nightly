@@ -1,0 +1,763 @@
+From adfd402424b82a01386d845dc3db126b4be3d6a4 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Tue, 15 Dec 2026 16:39:23 +0000
+Subject: [PATCH] Bots: ready-made bots in the engine: a preset adds a bot with
+ its instructions, starter notes and routines off; export a bot as a preset,
+ import one from a file or a link (0163)
+
+---
+ crates/engine/src/bots.rs          |   6 +-
+ crates/engine/src/rpc.rs           |   8 +-
+ crates/engine/src/rpc/presets.rs   | 325 +++++++++++++++++++++++++++++
+ crates/engine/src/rpc/team.rs      |   6 +-
+ crates/engine/tests/bot_presets.rs | 289 +++++++++++++++++++++++++
+ crates/rpc/src/lib.rs              |  11 +
+ 6 files changed, 638 insertions(+), 7 deletions(-)
+ create mode 100644 crates/engine/src/rpc/presets.rs
+ create mode 100644 crates/engine/tests/bot_presets.rs
+
+diff --git a/crates/engine/src/bots.rs b/crates/engine/src/bots.rs
+index 22a257205af4581f1321f944bbf89eae5736fb30..230e0f5481185860b4f5e916d1d9ed30d6b5bc7a 100644
+--- a/crates/engine/src/bots.rs
++++ b/crates/engine/src/bots.rs
+@@ -505,12 +505,12 @@ fn work_in(workspace: &WorkspaceHost, chat_id: &str, space_id: Option<&str>) ->
+     Ok(())
+ }
+ 
+-pub(crate) fn hello_prompt(set_up_by: Option<&str>) -> String {
++pub(crate) fn hello_prompt(set_up_by: Option<&str>, came_with: &str) -> String {
+     use zeron_proto::delegation::{WakeKind, WakeNotice, wake_message};
+     let by = set_up_by.map(|name| format!(" {name} set you up: say so.")).unwrap_or_default();
+     let body = format!(
+-        "You were just created and the person hasn't written yet.{by} Introduce yourself in one or two short \
+-         messages, based on your name, role and instructions: say what you'll handle, and end with one short \
++        "You were just created and the person hasn't written yet.{by}{came_with} Introduce yourself in one or two \
++         short messages, based on your name, role and instructions: say what you'll handle, and end with one short \
+          question about what to start on. Don't call tools."
+     );
+     wake_message(&WakeNotice { kind: WakeKind::Report, tasks: Vec::new(), open: 0 }, &body)
+diff --git a/crates/engine/src/rpc.rs b/crates/engine/src/rpc.rs
+index a78ab9cd55b0d5c7def0efd86376c858ca525588..b871a831770efb0f2ff17fcb3fa8ef634088fc21 100644
+--- a/crates/engine/src/rpc.rs
++++ b/crates/engine/src/rpc.rs
+@@ -67,6 +67,7 @@ mod prediction_context;
+ mod predictions;
+ mod device_stats;
+ mod remote_plugins;
++mod presets;
+ mod team;
+ mod voice_chat;
+ mod voice_remote;
+@@ -3243,6 +3244,8 @@ fn forwardable(method: &str) -> bool {
+             | methods::BOT_LIBRARY
+             | methods::CHECK_PULL_REQUEST
+             | methods::DUPLICATE_BOT
++            | methods::ADD_BOT_PRESET
++            | methods::EXPORT_BOT_PRESET
+     )
+ }
+ 
+@@ -4155,6 +4158,9 @@ impl RpcService for EngineRpc {
+             let reply = crate::bot_messages::call(&self.workspace, &self.sessions, &self.doc_host, method, params).map_err(RpcError::Failed)?;
+             return Ok(RpcReply::Value(reply));
+         }
++        if presets::handles(method) {
++            return Box::pin(self.bot_preset(method, params)).await.map(RpcReply::Value).map_err(RpcError::Failed);
++        }
+         if method == methods::DUPLICATE_BOT {
+             let routines = self.scheduler.as_ref().map(|scheduler| &scheduler.store);
+             let reply = crate::bots::duplicate(&self.workspace, routines, self.cards.as_ref(), params)
+@@ -4169,7 +4175,7 @@ impl RpcService for EngineRpc {
+             if method == methods::CREATE_BOT
+                 && let Some(chat_id) = reply["bot"]["chatId"].as_str()
+             {
+-                self.say_hello(chat_id, None);
++                self.say_hello(chat_id, None, "");
+             }
+             return Ok(RpcReply::Value(reply));
+         }
+diff --git a/crates/engine/src/rpc/presets.rs b/crates/engine/src/rpc/presets.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..753532c8d465e5d1f63d5e6adacfb0861fdd61c0
+--- /dev/null
++++ b/crates/engine/src/rpc/presets.rs
+@@ -0,0 +1,325 @@
++use std::time::Duration;
++
++use serde::{Deserialize, Serialize};
++use serde_json::{Value, json};
++use zeron_doc::{AppAccess, Bot, BotEdit};
++use zeron_proto::scheduled::{Schedule, Target};
++use zeron_rpc::methods;
++
++use super::EngineRpc;
++use crate::scheduled::{Upsert, parse_schedule};
++
++const FORMAT: u32 = 1;
++const STARTER_NOTE_BY: &str = "preset";
++const MAX_FILE_BYTES: usize = 256 * 1024;
++const MAX_ROLE_CHARS: usize = 2000;
++const MAX_NOTE_CHARS: usize = 2000;
++const MAX_NOTES: usize = 24;
++const MAX_ROUTINES: usize = 12;
++const MAX_APPS: usize = 12;
++const LINK_PATIENCE: Duration = Duration::from_secs(15);
++const NOT_A_PRESET: &str = "That isn't a Zeron bot preset";
++
++pub(super) fn handles(method: &str) -> bool {
++    matches!(
++        method,
++        methods::ADD_BOT_PRESET | methods::EXPORT_BOT_PRESET | methods::READ_BOT_PRESET | methods::SAVE_BOT_PRESET
++    )
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++struct Preset {
++    zeron_bot_preset: u32,
++    name: String,
++    #[serde(default, skip_serializing_if = "String::is_empty")]
++    title: String,
++    #[serde(default, skip_serializing_if = "String::is_empty")]
++    role: String,
++    #[serde(default, skip_serializing_if = "String::is_empty")]
++    instructions: String,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    shape: Option<String>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    color: Option<String>,
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    apps: Vec<String>,
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    notes: Vec<StarterNote>,
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    routines: Vec<Routine>,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++struct StarterNote {
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    topic: Option<String>,
++    text: String,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++struct Routine {
++    #[serde(default, skip_serializing_if = "String::is_empty")]
++    title: String,
++    prompt: String,
++    schedule: Value,
++}
++
++#[derive(Deserialize)]
++struct Add {
++    preset: Value,
++    #[serde(default)]
++    primary: bool,
++}
++
++#[derive(Deserialize)]
++#[serde(rename_all = "camelCase")]
++struct Export {
++    chat_id: String,
++}
++
++#[derive(Deserialize)]
++struct Read {
++    path: Option<String>,
++    url: Option<String>,
++}
++
++#[derive(Deserialize)]
++struct Save {
++    path: String,
++    preset: Value,
++}
++
++fn parsed<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, String> {
++    serde_json::from_value(params).map_err(|e| e.to_string())
++}
++
++fn runs_on_a_clock(schedule: &Schedule) -> bool {
++    matches!(schedule, Schedule::Every { .. } | Schedule::Daily { .. } | Schedule::Cron { .. })
++}
++
++fn checked(given: Value) -> Result<Preset, String> {
++    let mut preset: Preset = serde_json::from_value(given).map_err(|_| NOT_A_PRESET.to_owned())?;
++    if preset.zeron_bot_preset > FORMAT {
++        return Err("That preset was made by a newer Zeron. Update Zeron to add it".into());
++    }
++    if preset.zeron_bot_preset != FORMAT {
++        return Err(NOT_A_PRESET.into());
++    }
++    preset.name = crate::bots::checked_name(&preset.name)?.to_owned();
++    preset.title = crate::bots::checked_title(&preset.title)?.to_owned();
++    preset.instructions = crate::bots::checked_instructions(&preset.instructions)?.to_owned();
++    preset.role = preset.role.trim().to_owned();
++    if preset.role.chars().count() > MAX_ROLE_CHARS {
++        return Err(format!("A preset's role is at most {MAX_ROLE_CHARS} characters"));
++    }
++    if preset.notes.len() > MAX_NOTES || preset.routines.len() > MAX_ROUTINES || preset.apps.len() > MAX_APPS {
++        return Err(format!(
++            "A preset holds at most {MAX_NOTES} notes, {MAX_ROUTINES} routines and {MAX_APPS} apps"
++        ));
++    }
++    for note in &mut preset.notes {
++        note.text = note.text.trim().to_owned();
++        if note.text.is_empty() || note.text.chars().count() > MAX_NOTE_CHARS {
++            return Err(format!("A preset's note is 1 to {MAX_NOTE_CHARS} characters"));
++        }
++    }
++    let now = crate::now_ms();
++    for routine in &mut preset.routines {
++        routine.prompt = routine.prompt.trim().to_owned();
++        if routine.prompt.is_empty() {
++            return Err("A preset's routine needs a prompt".into());
++        }
++        if !runs_on_a_clock(&parse_schedule(&routine.schedule, now)?) {
++            return Err("A preset's routine runs on a clock: every, daily or cron".into());
++        }
++    }
++    preset.apps = preset.apps.iter().map(|app| app.trim().to_owned()).filter(|app| !app.is_empty()).collect();
++    Ok(preset)
++}
++
++fn listed(names: &[String]) -> String {
++    names.join(", ")
++}
++
++fn came_with(preset: &Preset, carded: &[String]) -> String {
++    let mut text = String::new();
++    if !preset.routines.is_empty() {
++        let titles: Vec<String> = preset.routines.iter().map(|r| r.title.clone()).filter(|t| !t.is_empty()).collect();
++        text.push_str(&format!(
++            " You came with routines that are switched off ({}): say what they'd do, and that the person switches \
++             on the ones they want under Routines in your panel.",
++            listed(&titles)
++        ));
++    }
++    if !preset.apps.is_empty() {
++        text.push_str(&format!(
++            " You work best with {}: say which to connect and what you'd use each for.",
++            listed(&preset.apps)
++        ));
++    }
++    if !carded.is_empty() {
++        text.push_str(&format!(" A Connect card for {} is already in this chat.", listed(carded)));
++    }
++    text
++}
++
++async fn fetched(url: &str) -> Result<Vec<u8>, String> {
++    let link = url.trim();
++    if !(link.starts_with("https://") || link.starts_with("http://")) {
++        return Err("A preset link starts with https://".into());
++    }
++    let couldnt = |_| "That link didn't answer with a preset".to_owned();
++    let client = reqwest::Client::builder().timeout(LINK_PATIENCE).build().map_err(|e| e.to_string())?;
++    let mut reply = client.get(link).send().await.map_err(couldnt)?.error_for_status().map_err(couldnt)?;
++    let mut bytes = Vec::new();
++    while let Some(chunk) = reply.chunk().await.map_err(couldnt)? {
++        bytes.extend_from_slice(&chunk);
++        if bytes.len() > MAX_FILE_BYTES {
++            return Err("That preset is too big".into());
++        }
++    }
++    Ok(bytes)
++}
++
++fn on_disk(path: &str) -> Result<Vec<u8>, String> {
++    let size = std::fs::metadata(path).map_err(|_| "That file can't be read".to_owned())?.len();
++    if size > MAX_FILE_BYTES as u64 {
++        return Err("That preset is too big".into());
++    }
++    std::fs::read(path).map_err(|_| "That file can't be read".to_owned())
++}
++
++impl EngineRpc {
++    pub(super) async fn bot_preset(&self, method: &str, params: Value) -> Result<Value, String> {
++        match method {
++            methods::ADD_BOT_PRESET => self.add_bot_preset(parsed(params)?).await,
++            methods::EXPORT_BOT_PRESET => {
++                let export: Export = parsed(params)?;
++                Ok(json!({ "preset": self.bot_as_preset(&export.chat_id).await? }))
++            }
++            methods::READ_BOT_PRESET => {
++                let read: Read = parsed(params)?;
++                let bytes = match (&read.path, &read.url) {
++                    (Some(path), _) => on_disk(path)?,
++                    (None, Some(url)) => fetched(url).await?,
++                    (None, None) => return Err("Which preset?".into()),
++                };
++                let given = serde_json::from_slice(&bytes).map_err(|_| NOT_A_PRESET.to_owned())?;
++                Ok(json!({ "preset": checked(given)? }))
++            }
++            _ => {
++                let save: Save = parsed(params)?;
++                let preset = checked(save.preset)?;
++                let text = serde_json::to_string_pretty(&preset).map_err(|e| e.to_string())?;
++                std::fs::write(&save.path, text + "\n").map_err(|e| format!("The preset wasn't saved: {e}"))?;
++                Ok(json!({}))
++            }
++        }
++    }
++
++    async fn add_bot_preset(&self, add: Add) -> Result<Value, String> {
++        let preset = checked(add.preset)?;
++        let about_me = self.bot_memory.as_ref().map(|memory| memory.about_me_home());
++        let bot = crate::bots::create(
++            &self.workspace,
++            crate::bots::NewBot {
++                name: &preset.name,
++                role: &preset.role,
++                title: &preset.title,
++                shape: preset.shape.clone(),
++                color: preset.color.clone(),
++                device_id: Some(self.workspace.device_id().to_owned()),
++                config: None,
++                cwd: None,
++                primary: add.primary,
++            },
++        )?;
++        let chat_id = bot.chat_id;
++        self.workspace
++            .edit_bot(&chat_id, &BotEdit { instructions: Some(&preset.instructions), ..Default::default() })?;
++        self.keep_about_me_with_primary(about_me).await;
++        if let Some(scheduler) = &self.scheduler {
++            for routine in &preset.routines {
++                scheduler.upsert(Upsert {
++                    title: Some(routine.title.clone()),
++                    prompt: Some(routine.prompt.clone()),
++                    schedule: Some(routine.schedule.clone()),
++                    target: Some(Target::Chat { chat_id: chat_id.clone() }),
++                    enabled: Some(false),
++                    ..Default::default()
++                })?;
++            }
++        }
++        if let Some(memory) = &self.bot_memory {
++            for note in &preset.notes {
++                let params = json!({ "chatId": chat_id, "text": note.text, "topic": note.topic, "by": STARTER_NOTE_BY });
++                memory.call(methods::ADD_BOT_NOTE, params).await?;
++            }
++        }
++        let mut carded = Vec::new();
++        if let Some(cards) = &self.cards {
++            for app in &preset.apps {
++                let raise = json!({ "chatId": chat_id, "kind": "connect", "app": app });
++                if cards.call(methods::RAISE_CARD, raise).is_ok_and(|raised| raised["card_id"].is_string()) {
++                    carded.push(app.clone());
++                }
++            }
++        }
++        self.say_hello(&chat_id, None, &came_with(&preset, &carded));
++        Ok(json!({ "bot": self.workspace.bot(&chat_id) }))
++    }
++
++    async fn bot_as_preset(&self, chat_id: &str) -> Result<Preset, String> {
++        let bot = self.workspace.bot(chat_id).ok_or("No such bot")?;
++        let routines = match &self.scheduler {
++            Some(scheduler) => scheduler
++                .store
++                .tasks()
++                .into_iter()
++                .filter(|task| task.bound_chat() == Some(chat_id) && runs_on_a_clock(&task.schedule))
++                .map(|task| Routine { title: task.title, prompt: task.prompt, schedule: json!(task.schedule) })
++                .collect(),
++            None => Vec::new(),
++        };
++        let notes = match &self.bot_memory {
++            Some(memory) => {
++                let kept = memory.call(methods::BOT_MEMORY, json!({ "chatId": chat_id })).await?;
++                let starters = kept["notes"].as_array().into_iter().flatten().filter(|note| note["by"] == STARTER_NOTE_BY);
++                starters
++                    .map(|note| StarterNote {
++                        topic: note["topic"].as_str().map(str::to_owned),
++                        text: note["text"].as_str().unwrap_or_default().to_owned(),
++                    })
++                    .collect()
++            }
++            None => Vec::new(),
++        };
++        Ok(Preset {
++            zeron_bot_preset: FORMAT,
++            apps: self.app_names(&bot),
++            name: bot.name,
++            title: bot.title,
++            role: bot.role,
++            instructions: bot.instructions,
++            shape: bot.shape,
++            color: bot.color,
++            notes,
++            routines,
++        })
++    }
++
++    fn app_names(&self, bot: &Bot) -> Vec<String> {
++        let Some(servers) = &self.mcp_servers else { return Vec::new() };
++        let snapshot = servers.snapshot();
++        let chosen = bot.apps.apps.iter().filter(|(_, grant)| grant.access != AppAccess::Off);
++        chosen
++            .filter_map(|(app, _)| {
++                let preset = snapshot.presets.iter().find(|p| p.id == *app).map(|p| p.name.clone());
++                preset.or_else(|| {
++                    snapshot.servers.iter().find(|s| crate::app_grants::app_of(s) == app).map(|s| s.name.clone())
++                })
++            })
++            .collect()
++    }
++}
+diff --git a/crates/engine/src/rpc/team.rs b/crates/engine/src/rpc/team.rs
+index b9b61c7113f10c5284ef9e20f40f26da26bdcf14..d14ab316c909df8914e76c573347dfc627c6b74e 100644
+--- a/crates/engine/src/rpc/team.rs
++++ b/crates/engine/src/rpc/team.rs
+@@ -79,11 +79,11 @@ impl EngineRpc {
+         }
+     }
+ 
+-    pub(super) fn say_hello(&self, chat_id: &str, set_up_by: Option<&str>) {
++    pub(super) fn say_hello(&self, chat_id: &str, set_up_by: Option<&str>, came_with: &str) {
+         if self.workspace.bot(chat_id).is_none_or(|bot| bot.role.is_empty()) {
+             return;
+         }
+-        let text = crate::bots::hello_prompt(set_up_by);
++        let text = crate::bots::hello_prompt(set_up_by, came_with);
+         let doc_host = self.doc_host.clone();
+         let chat_id = chat_id.to_owned();
+         tokio::spawn(async move {
+@@ -96,7 +96,7 @@ impl EngineRpc {
+     fn say_hello_from_team(&self, steps: &[team::Step], by: &str) {
+         for step in steps.iter().filter(|s| s.before.is_none()) {
+             if let Some(id) = &step.chat_id {
+-                self.say_hello(id, Some(by));
++                self.say_hello(id, Some(by), "");
+             }
+         }
+     }
+diff --git a/crates/engine/tests/bot_presets.rs b/crates/engine/tests/bot_presets.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e2ddbb31a8c46ddbd091bea4fbe0e8a5f16d75ac
+--- /dev/null
++++ b/crates/engine/tests/bot_presets.rs
+@@ -0,0 +1,289 @@
++use std::path::Path;
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use async_trait::async_trait;
++use futures::StreamExt;
++use futures::stream::BoxStream;
++use serde_json::{Value, json};
++use tokio::io::{AsyncReadExt, AsyncWriteExt};
++use tokio::sync::mpsc;
++
++use zeron_engine::{EngineCore, HarnessRegistry};
++use zeron_harness::{Harness, HarnessError, RunControls};
++use zeron_proto::{AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SteeringMode};
++use zeron_rpc::methods;
++
++type Prompts = Arc<Mutex<Vec<String>>>;
++
++struct Recorder(Prompts);
++
++#[async_trait]
++impl Harness for Recorder {
++    fn id(&self) -> HarnessId {
++        HarnessId::Mock
++    }
++    fn display_name(&self) -> &str {
++        "Recorder"
++    }
++    fn supports_steering(&self) -> bool {
++        false
++    }
++    fn steering_mode(&self) -> SteeringMode {
++        SteeringMode::TurnBoundary
++    }
++    fn reasoning_levels(&self) -> &[ReasoningLevel] {
++        &[]
++    }
++    fn deterministic_turn_end(&self) -> bool {
++        true
++    }
++    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
++        Ok(vec![])
++    }
++    async fn run(
++        &self,
++        request: RunRequest,
++        _controls: RunControls,
++    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
++        self.0.lock().unwrap().push(request.prompt.clone());
++        let (tx, rx) = mpsc::channel(8);
++        tokio::spawn(async move {
++            let _ = tx
++                .send(Ok(AgentEvent::SessionStarted {
++                    harness: HarnessId::Mock,
++                    model: "recorder".into(),
++                    tools: vec![],
++                    cwd: request.cwd.clone(),
++                    session_id: "provider-session".into(),
++                    assistant_message_id: "a0".into(),
++                }))
++                .await;
++            let _ = tx
++                .send(Ok(AgentEvent::Done {
++                    status: DoneStatus::Completed,
++                    result: None,
++                    error: None,
++                    session_id: Some("provider-session".into()),
++                }))
++                .await;
++        });
++        Ok(futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|e| (e, rx)) }).boxed())
++    }
++}
++
++struct Rig {
++    core: EngineCore,
++    prompts: Prompts,
++}
++
++impl Rig {
++    fn new(dir: &Path) -> Self {
++        let prompts = Prompts::default();
++        let registry = HarnessRegistry::new();
++        registry.register(Arc::new(Recorder(prompts.clone())));
++        let core = EngineCore::assemble(dir, Arc::new(registry), HarnessId::Mock, None).unwrap();
++        core.sessions.set_no_ipc_port();
++        Self { core, prompts }
++    }
++
++    async fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
++        zeron_rpc::memory_client(self.core.rpc_service()).call(method, params).await.map_err(|e| e.to_string())
++    }
++
++    async fn add(&self, preset: &Value) -> Value {
++        self.rpc(methods::ADD_BOT_PRESET, json!({ "preset": preset })).await.unwrap()["bot"].clone()
++    }
++
++    async fn exported(&self, chat: &str) -> Value {
++        self.rpc(methods::EXPORT_BOT_PRESET, json!({ "chatId": chat })).await.unwrap()["preset"].clone()
++    }
++
++    async fn routines_of(&self, chat: &str) -> Vec<Value> {
++        let listing = self.rpc(methods::LIST_SCHEDULED_TASKS, json!({ "chatId": chat })).await.unwrap();
++        listing["tasks"].as_array().unwrap().clone()
++    }
++
++    async fn notes_of(&self, chat: &str) -> Vec<Value> {
++        let memory = self.rpc(methods::BOT_MEMORY, json!({ "chatId": chat })).await.unwrap();
++        memory["notes"].as_array().unwrap().clone()
++    }
++
++    async fn bots(&self) -> Vec<Value> {
++        self.rpc(methods::LIST_BOTS, json!({})).await.unwrap()["bots"].as_array().unwrap().clone()
++    }
++
++    async fn hello(&self) -> String {
++        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
++        loop {
++            if let Some(hello) = self.prompts.lock().unwrap().iter().find(|p| p.contains("You were just created")) {
++                return hello.clone();
++            }
++            assert!(tokio::time::Instant::now() < deadline, "the new bot never said hello");
++            tokio::time::sleep(Duration::from_millis(30)).await;
++        }
++    }
++}
++
++fn briefing() -> Value {
++    json!({
++        "zeronBotPreset": 1,
++        "name": "Morning briefing",
++        "title": "Your day, before it starts",
++        "role": "Brief me each morning on my calendar, inbox and the weather.",
++        "instructions": "Lead with what needs me today.\nKeep it under ten lines.",
++        "shape": "cloud",
++        "color": "amber",
++        "apps": ["Linear", "Nowhere Mail"],
++        "notes": [{ "topic": "style", "text": "Briefings read best as short bullet points." }],
++        "routines": [
++            { "title": "Morning briefing", "prompt": "Write today's briefing.", "schedule": { "type": "daily", "time": "07:30", "weekdays": [1, 2, 3, 4, 5] } },
++            { "title": "Inbox sweep", "prompt": "Look for mail that needs an answer.", "schedule": { "type": "every", "minutes": 120 } },
++        ],
++        "model": "steady-9",
++        "approval": "trusted",
++        "sendAllowance": 50,
++        "accounts": ["me@example.com"],
++    })
++}
++
++async fn serving(body: String) -> String {
++    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let url = format!("http://{}/briefing.zeron-bot", listener.local_addr().unwrap());
++    tokio::spawn(async move {
++        while let Ok((mut socket, _)) = listener.accept().await {
++            let mut asked = [0u8; 2048];
++            let _ = socket.read(&mut asked).await;
++            let reply = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
++            let _ = socket.write_all(reply.as_bytes()).await;
++            let _ = socket.shutdown().await;
++        }
++    });
++    url
++}
++
++#[tokio::test]
++async fn adding_a_preset_makes_the_bot_with_its_instructions_and_its_routines_off() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++
++    let bot = rig.add(&briefing()).await;
++    let chat = bot["chatId"].as_str().unwrap().to_owned();
++    assert_eq!(
++        (&bot["name"], &bot["title"], &bot["shape"], &bot["color"]),
++        (&json!("Morning briefing"), &json!("Your day, before it starts"), &json!("cloud"), &json!("amber")),
++        "{bot}"
++    );
++    assert_eq!(bot["role"], "Brief me each morning on my calendar, inbox and the weather.");
++    assert_eq!(bot["instructions"], "Lead with what needs me today.\nKeep it under ten lines.");
++    assert_eq!(rig.bots().await.len(), 1);
++
++    let routines = rig.routines_of(&chat).await;
++    let titles: Vec<&str> = routines.iter().map(|r| r["title"].as_str().unwrap()).collect();
++    assert_eq!(titles, ["Morning briefing", "Inbox sweep"]);
++    for routine in &routines {
++        assert_eq!(routine["enabled"], false, "{routine}");
++        assert!(routine["nextRunAt"].is_null(), "an off routine has no next run: {routine}");
++        assert_eq!(routine["target"], json!({ "kind": "chat", "chatId": chat }));
++    }
++    assert_eq!(routines[0]["schedule"], json!({ "type": "daily", "time": "07:30", "weekdays": [1, 2, 3, 4, 5] }));
++
++    let notes = rig.notes_of(&chat).await;
++    assert_eq!(notes.len(), 1, "{notes:?}");
++    assert_eq!((&notes[0]["topic"], &notes[0]["text"]), (&json!("style"), &json!("Briefings read best as short bullet points.")));
++
++    let hello = rig.hello().await;
++    assert!(hello.contains("Morning briefing, Inbox sweep"), "the hello names its routines: {hello}");
++    assert!(hello.contains("switched off"), "{hello}");
++    assert!(hello.contains("You work best with Linear, Nowhere Mail"), "the hello names its apps: {hello}");
++
++    let cards = rig.rpc(methods::LIST_CARDS, json!({ "chatId": chat })).await.unwrap()["cards"].as_array().unwrap().clone();
++    let asked: Vec<(&Value, &Value)> = cards.iter().map(|c| (&c["kind"], &c["app"])).collect();
++    assert_eq!(asked, [(&json!("connect"), &json!("linear"))], "a Connect card for the app Zeron can connect: {cards:?}");
++    assert!(hello.contains("A Connect card for Linear is already in this chat"), "{hello}");
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn a_preset_never_sets_the_model_the_approval_level_or_an_account() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let plain = rig.rpc(methods::CREATE_BOT, json!({ "name": "Plain", "role": "Help out." })).await.unwrap()["bot"].clone();
++
++    let bot = rig.add(&briefing()).await;
++    let chat = bot["chatId"].as_str().unwrap();
++    assert_eq!((&bot["approval"], &bot["sendAllowance"]), (&plain["approval"], &plain["sendAllowance"]), "{bot}");
++    assert_eq!(bot["apps"], plain["apps"], "no app is granted or connected: {bot}");
++    let config = |id: &str| rig.core.workspace.chat(id).unwrap().unwrap().config;
++    assert_eq!(config(chat), config(plain["chatId"].as_str().unwrap()), "the model a new bot starts on");
++    for routine in rig.routines_of(chat).await {
++        assert!(routine["model"].is_null() && routine["access"].is_null(), "{routine}");
++    }
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn an_exported_bot_imports_as_the_same_bot_from_a_file_or_a_link() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let first = rig.add(&briefing()).await;
++    let first = first["chatId"].as_str().unwrap();
++    rig.rpc(methods::ADD_BOT_NOTE, json!({ "chatId": first, "text": "My flight lands at 6 on Friday." })).await.unwrap();
++    let hooked = json!({ "prompt": "Handle the alert.", "schedule": { "type": "webhook" }, "target": { "kind": "chat", "chatId": first } });
++    rig.rpc(methods::UPSERT_SCHEDULED_TASK, hooked).await.unwrap();
++
++    let preset = rig.exported(first).await;
++    let mut want = briefing();
++    for never in ["model", "approval", "sendAllowance", "accounts", "apps"] {
++        want.as_object_mut().unwrap().remove(never);
++    }
++    assert_eq!(preset, want, "what the preset gave it, and nothing learned or secret since");
++
++    let file = dir.path().join("briefing.zeron-bot");
++    let path = file.display().to_string();
++    rig.rpc(methods::SAVE_BOT_PRESET, json!({ "path": path, "preset": preset })).await.unwrap();
++    let text = std::fs::read_to_string(&file).unwrap();
++    assert!(!text.contains("flight") && !text.contains("Handle the alert"), "{text}");
++
++    let from_file = rig.rpc(methods::READ_BOT_PRESET, json!({ "path": path })).await.unwrap()["preset"].clone();
++    assert_eq!(from_file, preset);
++    let from_link = rig.rpc(methods::READ_BOT_PRESET, json!({ "url": serving(text).await })).await.unwrap()["preset"].clone();
++    assert_eq!(from_link, preset);
++
++    let second = rig.add(&from_file).await;
++    let second = second["chatId"].as_str().unwrap();
++    assert_ne!(second, first);
++    assert_eq!(rig.exported(second).await, preset, "the import exports as the same preset");
++    for routine in rig.routines_of(second).await {
++        assert_eq!(routine["enabled"], false, "{routine}");
++    }
++    rig.core.sessions.shutdown().await;
++}
++
++#[tokio::test]
++async fn a_file_that_isn_t_a_preset_is_refused_and_makes_no_bot() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let file = dir.path().join("notes.json");
++    std::fs::write(&file, r#"{ "name": "Just some JSON" }"#).unwrap();
++    let refused = rig.rpc(methods::READ_BOT_PRESET, json!({ "path": file.display().to_string() })).await.unwrap_err();
++    assert!(refused.contains("isn't a Zeron bot preset"), "{refused}");
++
++    let mut newer = briefing();
++    newer["zeronBotPreset"] = json!(2);
++    let refused = rig.rpc(methods::ADD_BOT_PRESET, json!({ "preset": newer })).await.unwrap_err();
++    assert!(refused.contains("newer Zeron"), "{refused}");
++
++    let mut hooked = briefing();
++    hooked["routines"][1]["schedule"] = json!({ "type": "webhook" });
++    let refused = rig.rpc(methods::ADD_BOT_PRESET, json!({ "preset": hooked })).await.unwrap_err();
++    assert!(refused.contains("runs on a clock"), "{refused}");
++
++    let mut nameless = briefing();
++    nameless["name"] = json!("  ");
++    let refused = rig.rpc(methods::ADD_BOT_PRESET, json!({ "preset": nameless })).await.unwrap_err();
++    assert!(refused.contains("needs a name"), "{refused}");
++
++    assert!(rig.bots().await.is_empty(), "a refused preset leaves nothing behind");
++    rig.core.sessions.shutdown().await;
++}
+diff --git a/crates/rpc/src/lib.rs b/crates/rpc/src/lib.rs
+index b5a8267632abd723b51c1d44074d8d6aed9492ba..80834d4f136a3dedeaedfd0019084975c0d935fc 100644
+--- a/crates/rpc/src/lib.rs
++++ b/crates/rpc/src/lib.rs
+@@ -349,6 +349,15 @@ pub mod methods {
+     pub const LIST_ROOMS: &str = "ListRooms";
+     pub const DUPLICATE_BOT: &str = "DuplicateBot";
+     pub const DELETE_BOT: &str = "DeleteBot";
++    /// `{preset, primary?}` → `{bot}`: a ready-made bot made on the device that answers, with the preset's
++    /// instructions, starter notes and routines (off). A preset never sets a model, an approval level or an account.
++    pub const ADD_BOT_PRESET: &str = "AddBotPreset";
++    /// `{chatId}` → `{preset}`: the bot as a preset, from its host.
++    pub const EXPORT_BOT_PRESET: &str = "ExportBotPreset";
++    /// `{path}` or `{url}` → `{preset}`, checked.
++    pub const READ_BOT_PRESET: &str = "ReadBotPreset";
++    /// `{path, preset}`: the preset written to a file on this device.
++    pub const SAVE_BOT_PRESET: &str = "SaveBotPreset";
+     /// A bot's notes, journal and memory switch, `{chatId}` → `{on, notes, core: {chars, cap}, changes}`, answered
+     /// by its home device. The note calls below take `{chatId}` or `{aboutMe: true}` and are answered there too.
+     pub const BOT_MEMORY: &str = "BotMemory";
+@@ -946,6 +955,8 @@ pub fn local_only(method: &str) -> bool {
+             // This device's links to the others, warmed for its own app.
+             | methods::WARM_DEVICE_LINK
+             | methods::QUIT_CHECK
++            | methods::READ_BOT_PRESET
++            | methods::SAVE_BOT_PRESET
+             | methods::APP_QUITTING
+             // An API key typed into this device's app: stored here alone.
+             | methods::ADD_AGENT_API_KEY
+-- 
+2.50.1
+
