@@ -1,0 +1,157 @@
+From df16a43f9c8f2d7f2fe7e6d3f4a5e63796632acb Mon Sep 17 00:00:00 2001
+From: zeron-nightly <zeron-nightly@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 20:17:13 +0000
+Subject: [PATCH] Bots: the working line's shimmer is one soft band drawn by a
+ layer shader
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The step under a bot's face was a 48 px window of primary text sliding over
+tertiary text, ticked from Luau every 33 ms: hard edges cut letters, and the
+two stacked text layers fringed under ClearType. It is now one tertiary text
+node composited through a layer shader that lifts it toward the secondary
+tone under a cos² band, moved by the engine's layer clock. Text in a layer is
+drawn with grey antialiasing, so no colour fringes. Reduced motion shows the
+plain text with no layer.
+---
+ apps/zgx/ui/ds/bot_chat.luau         | 66 ++++++++++++++--------------
+ apps/zgx/ui/tests/bot_chat.test.luau | 32 ++++++++++++++
+ 2 files changed, 65 insertions(+), 33 deletions(-)
+
+diff --git a/apps/zgx/ui/ds/bot_chat.luau b/apps/zgx/ui/ds/bot_chat.luau
+index 107b34539a852df90d935d2c6164c8d39d032934..0fcfc951012f6bc06d8dc920b23477acdbb34262 100644
+--- a/apps/zgx/ui/ds/bot_chat.luau
++++ b/apps/zgx/ui/ds/bot_chat.luau
+@@ -4,6 +4,7 @@ local CharacterView = require("@self/character_view")
+ local Icon = require("@self/icon")
+ local Mark = require("@self/mark")
+ local locale = require("@self/locale")
++local motion = require("@self/motion")
+ 
+ export type Bot = { name: string, look: Character.Look }
+ export type Changes = {
+@@ -76,45 +77,44 @@ local function face(look: () -> Character.Look, seed: string, size: number, stat
+ 	}
+ end
+ 
+-local FACE, BAND, SWEEP = 42, 48, 1.6
++local FACE = 42
++
++local SHEEN = ui.layer_shader([[
++fn layer(input:LayerInput)->vec4<f32> {
++ let base=input.params[0];
++ let peak=input.params[1];
++ let reach=input.params[2].x;
++ let sweep=input.params[2].y;
++ let period=sweep+input.params[2].z;
++ let into=clamp((input.time%period)/sweep,0.,1.);
++ let centre=mix(-reach,input.size.x+reach,.5-.5*cos(into*3.14159265));
++ let off=clamp((input.p.x-centre)/reach,-1.,1.);
++ let lift=pow(cos(off*1.57079633),2.);
++ let ink=clamp(input.color.a/max(base.a,.001),0.,1.);
++ let tone=mix(base,peak,lift);
++ return vec4(tone.rgb,ink*tone.a);
++}
++]], { fps = 60 })
++
++local SHEEN_REACH, SHEEN_PASS, SHEEN_REST = 40, 1.8, 0.7
+ 
+ local function shimmer(text: () -> string): Node
+-	local words = ui.ref()
+-	local at = ui.use_state(0)
+-	local began = ui.now()
+-	ui.every(33, function()
+-		local w = words.width or 0
+-		local u = ((ui.now() - began) / 1000 % SWEEP) / SWEEP
+-		at:set(-BAND + u * (w + 2 * BAND))
+-	end)
+-	local style = { text, literal = true, truncate = true, min_w = 0, text_size = "$font.size.md" }
+-	local base = table.clone(style)
+-	base.ref = words
+-	base.color = "$text.tertiary"
+-	local lit = table.clone(style)
+-	lit.absolute = true
+-	lit.top = 0
+-	lit.left = function(): number
+-		return -at:get()
++	local function words(): Node
++		return ui.text { text, literal = true, truncate = true, min_w = 0, text_size = "$font.size.md", color = "$text.tertiary" }
+ 	end
+-	lit.color = "$text.primary"
+ 	return ui.div {
+ 		class = "bot-working-step",
+-		relative = true,
+ 		min_w = 0,
+-		ui.text(base),
+-		ui.div {
+-			absolute = true,
+-			top = 0,
+-			bottom = 0,
+-			left = function(): number
+-				return at:get()
+-			end,
+-			w = BAND,
+-			overflow = "hidden",
+-			aria_hidden = true,
+-			ui.text(lit),
+-		},
++		ui.show(motion.reduced, words, function(): Node
++			return ui.div {
++				class = "bot-working-sheen",
++				min_w = 0,
++				layer_shader = SHEEN,
++				layer_clock = true,
++				layer_params = { "$text.tertiary", "$text.secondary", { SHEEN_REACH, SHEEN_PASS, SHEEN_REST, 0 }, { 0, 0, 0, 0 } },
++				words(),
++			}
++		end),
+ 	}
+ end
+ 
+diff --git a/apps/zgx/ui/tests/bot_chat.test.luau b/apps/zgx/ui/tests/bot_chat.test.luau
+index 47a760bdbea6cadcc83ff512bd8cf6027459d124..0d525867b3ebcc7ff4fca425c17b1258339a8e0a 100644
+--- a/apps/zgx/ui/tests/bot_chat.test.luau
++++ b/apps/zgx/ui/tests/bot_chat.test.luau
+@@ -38,6 +38,38 @@ test("hovering the bot's face shows the step its session publishes, as that step
+ 	expect(app:has(".bot-working-step")).to_be(false)
+ end)
+ 
++local function times(haystack: string, needle: string): number
++	local n, from = 0, 1
++	while true do
++		local at = string.find(haystack, needle, from, true)
++		if not at then
++			return n
++		end
++		n += 1
++		from = at + #needle
++	end
++end
++
++test("the step under the bot's face shimmers once over its words, and is plain words with motion reduced", function()
++	local app = chat("bot_turn")
++	app:hover(".bot-face")
++	app:frames(20)
++	expect(app:has(".bot-working-sheen")).to_be(true)
++	expect(times(app:tree(".bot-working-step"), "Running the tests")).to_be(1)
++	expect(app:tree(".bot-working-face")).to_contain("Atlas is working")
++
++	app:set_state("motion_reduce", true)
++	app:frames(5)
++	expect(app:has(".bot-working-sheen")).to_be(false)
++	expect(times(app:tree(".bot-working-step"), "Running the tests")).to_be(1)
++	expect(app:tree(".bot-working-face")).to_contain("Atlas is working")
++
++	app:command("bot_step_read")
++	app:frames(5)
++	expect(times(app:tree(".bot-working-step"), "Reading session.ts")).to_be(1)
++	expect(app:has(".bot-working-sheen")).to_be(false)
++end)
++
+ test("a bot's composer says Message Atlas and has no line under it", function()
+ 	local app = chat("bot_turn")
+ 	expect(app:tree()).to_contain("Message Atlas")
+-- 
+2.50.1
+
