@@ -1,0 +1,847 @@
+From 01d223056e14c797654ddb10bf67578762faaf7d Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Tue, 15 Dec 2026 11:29:39 +0000
+Subject: [PATCH] nightly: bots UI: Waiting for teammates, one line per
+ exchange with a teammate that opens inline, Add a team rundown (0160)
+
+---
+ apps/zgx/ui/account/bots.luau            |  16 +++
+ apps/zgx/ui/bots_stub.luau               |  47 +++++++
+ apps/zgx/ui/ds/bot_chat.luau             |   8 ++
+ apps/zgx/ui/ds/bubble_group.luau         |   3 +-
+ apps/zgx/ui/ds/locale_en.luau            |   3 +
+ apps/zgx/ui/ds/transcript.luau           | 169 ++++++++++++++++++-----
+ apps/zgx/ui/locales/en.json              |  15 +-
+ apps/zgx/ui/locales/zh-Hans.json         |  15 +-
+ apps/zgx/ui/screens/bots/activity.luau   |   5 +
+ apps/zgx/ui/screens/bots/panel.luau      |  10 ++
+ apps/zgx/ui/screens/bots/routine.luau    |  12 +-
+ apps/zgx/ui/screens/shell/sidebar.luau   |   6 +-
+ apps/zgx/ui/shell_fixture.luau           |  19 +++
+ apps/zgx/ui/tests/bot_activity.test.luau |   8 ++
+ apps/zgx/ui/tests/bot_chat.test.luau     |   4 +-
+ apps/zgx/ui/tests/bot_routine.test.luau  |  19 +++
+ apps/zgx/ui/tests/bot_thread.test.luau   |  54 +++++++-
+ apps/zgx/ui/tests/bots_sidebar.test.luau |  12 ++
+ apps/zgx/ui/tests/talk.test.luau         |   4 +-
+ 19 files changed, 371 insertions(+), 58 deletions(-)
+
+diff --git a/apps/zgx/ui/account/bots.luau b/apps/zgx/ui/account/bots.luau
+index 7266dbbfca22ea3e8d7fca89ba095b89bd214b86..b9639b8f591b2e9685431ad4415ce66f00fdd113 100644
+--- a/apps/zgx/ui/account/bots.luau
++++ b/apps/zgx/ui/account/bots.luau
+@@ -5,6 +5,8 @@
+ --   bots.now:get()                     { Bot }, oldest first
+ --   bots.sections:get()                { Section }, in their order
+ --   bots.ids()                         { [chatId] = true }
++--   bots.waits_on_teammates(chat)      a waiting chat (sessions.Chat) waits on
++--                                      other bots only
+ --   bots.refresh()                     read them again
+ --   bots.watch()                       keep reading them while the app runs
+ --   bots.primary()                     the primary Bot, if one is chosen
+@@ -213,6 +215,20 @@ function M.ids(): { [string]: boolean }
+ 	return out
+ end
+ 
++function M.waits_on_teammates(chat: { status: string?, waiting: { { kind: string, chat: string? } }? }): boolean
++	local on = chat.waiting
++	if chat.status ~= "waiting" or not on or #on == 0 then
++		return false
++	end
++	local ids = M.ids()
++	for _, w in on do
++		if w.kind ~= "chat" or not ids[w.chat or ""] then
++			return false
++		end
++	end
++	return true
++end
++
+ local function refreshed(call: any): any
+ 	call:after(M.refresh, function() end)
+ 	return call
+diff --git a/apps/zgx/ui/bots_stub.luau b/apps/zgx/ui/bots_stub.luau
+index 583c28814ce4155566e03739e3c0999381a4a22b..0c86cd21a3c317e798a0077708888e96717bd44a 100644
+--- a/apps/zgx/ui/bots_stub.luau
++++ b/apps/zgx/ui/bots_stub.luau
+@@ -239,6 +239,13 @@ ui.command {
+ 	end,
+ }
+ 
++ui.command {
++	id = "fixture.bots_teammate",
++	run = function()
++		add("l1", "Lint", "Review style.")
++	end,
++}
++
+ for _, colour in require("@ds/character").COLORS do
+ 	ui.command {
+ 		id = `fixture.bots_{colour}`,
+@@ -321,6 +328,46 @@ ui.command {
+ 	end,
+ }
+ 
++local KAI_REPORT = "WhatsApp: two new messages. Mai asks if Friday still works for the demo, and the courier says the parcel comes Thursday between 9 and 12. "
++	.. string.rep("Nothing else came in since this morning. ", 40)
++	.. "That's everything."
++
++local function lead_exchange(said_up_front: string?)
++	add("s1", "Ame", "Chief of staff.")
++	add("k2", "Kai", "Messages.")
++	local store = require("@app/screens/chat/store") :: any
++	local asked = { id = "b:m1", kind = "bots", bots = { { dir = "to", name = "Kai", chat = "k2", n = 1, said = { { dir = "to", text = "Check WhatsApp and tell me what's new." } } } } }
++	for _, m in {
++		{ id = "p1", role = "user", text = "Anything new on WhatsApp?" },
++		{ id = "w0", role = "wake", text = "", bots = { { dir = "replied", name = "Fix the parser", chat = "x9", n = 1, said = { { dir = "replied", text = "Parser fixed." } } } } },
++		{
++			id = "r1",
++			role = "assistant",
++			text = said_up_front or "",
++			model = "Opus",
++			blocks = if said_up_front then { asked, { id = "t1", kind = "text", text = said_up_front } } else { asked },
++		},
++		{ id = "w1", role = "wake", text = "", bots = { { dir = "replied", name = "Kai", chat = "k2", n = 1, said = { { dir = "replied", text = KAI_REPORT } } } } },
++		{ id = "r2", role = "assistant", text = "Mai asks about Friday's demo, and the parcel comes Thursday morning.", model = "Opus" },
++	} do
++		store.messages:push(m)
++	end
++end
++
++ui.command {
++	id = "fixture.lead_asks_kai",
++	run = function()
++		lead_exchange("Asking Kai, back in a minute.")
++	end,
++}
++
++ui.command {
++	id = "fixture.lead_asks_kai_quietly",
++	run = function()
++		lead_exchange(nil)
++	end,
++}
++
+ ui.command {
+ 	id = "fixture.bot_talk",
+ 	run = function()
+diff --git a/apps/zgx/ui/ds/bot_chat.luau b/apps/zgx/ui/ds/bot_chat.luau
+index ab53ddf5ec8e150bd7cd5298fab37efc455b46f6..2d3433b8aacec0bb3ecad40e7c89db790bc219c6 100644
+--- a/apps/zgx/ui/ds/bot_chat.luau
++++ b/apps/zgx/ui/ds/bot_chat.luau
+@@ -465,6 +465,14 @@ function M.Speaker(who: Who): Node
+ 	}
+ end
+ 
++function M.Toggle(text: string, open: boolean, on_click: () -> ()): Node
++	return Pill {
++		label = text,
++		parts = { name_text(text), Icon { name = if open then "alt-arrow-up" else "alt-arrow-down", size = 12 } },
++		on_click = on_click,
++	}
++end
++
+ function M.EventWords(text: string | () -> string): Node
+ 	return ui.text { text, literal = true, shrink = 0, color = "$text.secondary" }
+ end
+diff --git a/apps/zgx/ui/ds/bubble_group.luau b/apps/zgx/ui/ds/bubble_group.luau
+index 9b69c9d60abf8d3caf4dc9d8da926515324267aa..d1d8b5736a93b1424c2e513304f7f304d0b739d5 100644
+--- a/apps/zgx/ui/ds/bubble_group.luau
++++ b/apps/zgx/ui/ds/bubble_group.luau
+@@ -8,7 +8,8 @@ M.CARD_GAP = 12
+ 
+ export type Side = "bot" | "you"
+ export type Peer = { chat: string, name: string? }
+-export type Talk = { from: boolean, peers: { Peer } }
++export type TalkSaid = { dir: "to" | "from" | "replied", name: string, text: string }
++export type Talk = { to: boolean, from: boolean, replied: boolean, n: number, peers: { Peer }, said: { TalkSaid } }
+ export type Slot = {
+ 	key: string,
+ 	side: Side?,
+diff --git a/apps/zgx/ui/ds/locale_en.luau b/apps/zgx/ui/ds/locale_en.luau
+index b8a7038f9581d7b920b3f6ab357f5c54c640d8af..c568c6219edb156f6860e949f5bee985f26a5187 100644
+--- a/apps/zgx/ui/ds/locale_en.luau
++++ b/apps/zgx/ui/ds/locale_en.luau
+@@ -618,6 +618,9 @@ return {
+ 	["ds.transcript.switched"] = "Switched from {from} to {to}",
+ 	["ds.transcript.message_from"] = "Message from",
+ 	["ds.transcript.messaged"] = "Messaged",
++	["ds.transcript.replied"] = "replied",
++	["ds.transcript.n_messages_with"] = "{n} messages with",
++	["ds.transcript.to_peer"] = "To {name}",
+ 	["ds.transcript.and"] = "and",
+ 	["ds.transcript.exchange_bots"] = "Bots in this exchange",
+ 	["ds.transcript.n_bots"] = "{n} bots",
+diff --git a/apps/zgx/ui/ds/transcript.luau b/apps/zgx/ui/ds/transcript.luau
+index 223f4c5e4b6688ce440e8bd5fc4099bcb51a2854..c8a1302ee702e23dba8d5107731835dd9f664e87 100644
+--- a/apps/zgx/ui/ds/transcript.luau
++++ b/apps/zgx/ui/ds/transcript.luau
+@@ -351,7 +351,7 @@ export type Block = {
+ }
+ -- Messages with one bot, one after another: `n` of them, to it, from it or
+ -- both ways, by its name, and its chat once known.
+-export type BotLine = { dir: "to" | "from" | "both", name: string, chat: string?, n: number }
++export type BotLine = { dir: "to" | "from" | "replied" | "both", name: string, chat: string?, n: number, said: { { dir: "to" | "from" | "replied", text: string } }? }
+ -- A chat work was handed to: what it was called, its chat once there is one,
+ -- its agent, and whether the call is still out, or refused.
+ export type Handed = { title: string?, chat: string?, agent: Mark.Name?, pending: boolean?, failed: boolean? }
+@@ -789,13 +789,18 @@ type TalkOpen = {
+ type Said = { from: boolean, whos: { BotChat.Who } }
+ 
+ local function lines_talk(lines: { BotLine }): BubbleGroup.Talk
+-	local peers: { BubbleGroup.Peer } = {}
+-	local from = #lines > 0
++	local talk: BubbleGroup.Talk = { to = #lines > 0, from = #lines > 0, replied = #lines > 0, n = 0, peers = {}, said = {} }
+ 	for _, l in lines do
+-		table.insert(peers, { chat = l.chat or "", name = l.name })
+-		from = from and l.dir == "from"
++		table.insert(talk.peers, { chat = l.chat or "", name = l.name })
++		talk.to = talk.to and l.dir == "to"
++		talk.from = talk.from and l.dir ~= "to" and l.dir ~= "both"
++		talk.replied = talk.replied and l.dir == "replied"
++		talk.n += l.n
++		for _, said in l.said or {} do
++			table.insert(talk.said, { dir = said.dir, name = l.name, text = said.text })
++		end
+ 	end
+-	return { from = from, peers = peers }
++	return talk
+ end
+ 
+ local function block_talk(b: Block): BubbleGroup.Talk?
+@@ -809,41 +814,95 @@ local function block_talk(b: Block): BubbleGroup.Talk?
+ 	for _, t in b.tasks or {} do
+ 		table.insert(peers, { chat = t.chat or "", name = t.title })
+ 	end
+-	return { from = false, peers = peers }
++	return { to = true, from = false, replied = false, n = #peers, peers = peers, said = {} }
+ end
+ 
+ local function message_talk(m: Message): BubbleGroup.Talk?
+-	if m.role == "bot" then
++	if m.role == "bot" or m.role == "wake" then
+ 		return lines_talk(m.bots or {})
+ 	end
+ 	local sender = m.sender
+ 	if m.role == "user" and sender then
+-		return { from = true, peers = { { chat = sender.chat, name = sender.title } } }
++		return { to = false, from = true, replied = false, n = 1, peers = { { chat = sender.chat, name = sender.title } }, said = { { dir = "from", name = sender.title, text = m.text } } }
+ 	end
+ 	return nil
+ end
+ 
+-local function talk_line(own: () -> BubbleGroup.Talk?, place: PlaceOf?, o: TalkOpen): Node
+-	local function said(): Said?
+-		local p = if place then place() else nil
++local function teammates_replied(m: Message, speaker: Speaker): boolean
++	local lines = m.bots or {}
++	for _, l in lines do
++		if not (speaker and (speaker(l.chat or "") or speaker(l.name))) then
++			return false
++		end
++	end
++	return #lines > 0
++end
++
++local function said_bubble(said: BubbleGroup.TalkSaid): Node
++	local mine = said.dir == "to"
++	return ui.column {
++		class = "talk-said",
++		w_full = true,
++		gap = "$space.1",
++		items = if mine then "end" else "start",
++		ui.text {
++			if mine then locale.s("ds.transcript.to_peer", { name = said.name }) else said.name,
++			literal = true,
++			text_size = "$font.size.sm",
++			color = "$text.tertiary",
++		},
++		ui.div {
++			max_w = "80%",
++			px = "$space.3",
++			py = "$space.2",
++			rounded = "$radius.lg",
++			bg = "$zeron.prose.bubble.bg",
++			ui.text { said.text, literal = true, wrap = true, selectable = true, text_size = "$font.size.md", line_height = "$font.line.md" },
++		},
++	}
++end
++
++type Exchange = { to: boolean, from: boolean, replied: boolean, n: number, whos: { BotChat.Who }, said: { BubbleGroup.TalkSaid } }
++
++local function talk_words(e: Exchange): string
++	if e.to then
++		return locale.s("ds.transcript.messaged")
++	elseif e.n > 1 then
++		return locale.s("ds.transcript.n_messages_with", { n = e.n })
++	end
++	return locale.s(if e.replied then "ds.transcript.replied" else "ds.transcript.message_from")
++end
++
++local TalkLine = ui.component(function(props: { own: () -> BubbleGroup.Talk?, place: PlaceOf?, open: TalkOpen }): Node
++	local o = props.open
++	local expanded = ui.use_state(false)
++	local function exchange(): Exchange?
++		local p = if props.place then props.place() else nil
+ 		if p and p.folded then
+ 			return nil
+ 		end
+-		local mine = own()
++		local mine = props.own()
+ 		local talks = if p and p.run then p.run elseif mine then { mine } else {}
+-		local from, seen, whos = true, {}, {}
++		local e: Exchange = { to = true, from = true, replied = true, n = 0, whos = {}, said = {} }
++		local seen = {}
+ 		for _, t in talks do
+-			from = from and t.from
++			e.to = e.to and t.to
++			e.from = e.from and t.from
++			e.replied = e.replied and t.replied
++			e.n += t.n
++			for _, said in t.said do
++				table.insert(e.said, said)
++			end
+ 			for _, peer in t.peers do
+ 				local w = who_of(peer.chat, peer.name, o.speaker, o.chat_of)
+ 				local key = if w.id ~= "" then w.id else w.name
+ 				if not seen[key] then
+ 					seen[key] = true
+-					table.insert(whos, w)
++					table.insert(e.whos, w)
+ 				end
+ 			end
+ 		end
+-		return if #whos > 0 then { from = from, whos = whos } else nil
++		return if #e.whos > 0 then e else nil
+ 	end
+ 	local function opener(w: BotChat.Who): (() -> ())?
+ 		local open_thread, open_chat = o.open_thread, o.open_chat
+@@ -856,33 +915,25 @@ local function talk_line(own: () -> BubbleGroup.Talk?, place: PlaceOf?, o: TalkO
+ 			open_chat(w.id, w.name)
+ 		end else nil
+ 	end
+-	return ui.presence(function(): string
+-		local s = said()
+-		if not s then
+-			return ""
+-		end
+-		local keys = { if s.from then "from" else "to" }
+-		for _, w in s.whos do
+-			local look = w.look
+-			table.insert(keys, `{w.id}|{w.name}|{w.mark or ""}|{if look then `{look.shape}:{look.color}` else ""}`)
+-		end
+-		return table.concat(keys, ",")
+-	end, function(key: string): Node
+-		local s = said()
+-		if key == "" or not s then
+-			return ui.div {}
+-		end
+-		local parts = { BotChat.EventWords(locale.s(if s.from then "ds.transcript.message_from" else "ds.transcript.messaged")) }
+-		local whos = s.whos
++	local function line(e: Exchange): Node
++		local words = talk_words(e)
++		local toggle = if #e.said > 0
++			then BotChat.Toggle(words, expanded:peek(), function()
++				expanded:set(not expanded:peek())
++			end)
++			else BotChat.EventWords(words)
++		local parts: { Node } = {}
++		local chips: { Node } = {}
++		local whos = e.whos
+ 		if #whos <= 2 then
+ 			for i, w in whos do
+ 				if i > 1 then
+-					table.insert(parts, BotChat.EventJoin(locale.s("ds.transcript.and")))
++					table.insert(chips, BotChat.EventJoin(locale.s("ds.transcript.and")))
+ 				end
+-				table.insert(parts, BotChat.Chip(w, opener(w)))
++				table.insert(chips, BotChat.Chip(w, opener(w)))
+ 			end
+ 		else
+-			table.insert(parts, BotChat.Stack {
++			table.insert(chips, BotChat.Stack {
+ 				whos = whos,
+ 				label = locale.s("ds.transcript.n_bots", { n = #whos }),
+ 				heading = locale.s("ds.transcript.exchange_bots"),
+@@ -894,8 +945,44 @@ local function talk_line(own: () -> BubbleGroup.Talk?, place: PlaceOf?, o: TalkO
+ 				end,
+ 			})
+ 		end
++		if e.replied and e.n == 1 then
++			table.move(chips, 1, #chips, 1, parts)
++			table.insert(parts, toggle)
++		else
++			table.insert(parts, toggle)
++			table.move(chips, 1, #chips, #parts + 1, parts)
++		end
+ 		return BotChat.Event { parts = parts, class = "bot-talk" }
++	end
++	return ui.presence(function(): string
++		local e = exchange()
++		if not e then
++			return ""
++		end
++		local keys = { talk_words(e), tostring(expanded:get()) }
++		for _, w in e.whos do
++			local look = w.look
++			table.insert(keys, `{w.id}|{w.name}|{w.mark or ""}|{if look then `{look.shape}:{look.color}` else ""}`)
++		end
++		return table.concat(keys, ",")
++	end, function(key: string): Node
++		local e = exchange()
++		if key == "" or not e then
++			return ui.div {}
++		end
++		if not expanded:peek() then
++			return line(e)
++		end
++		local rows: { Node } = { line(e) }
++		for _, said in e.said do
++			table.insert(rows, said_bubble(said))
++		end
++		return ui.column { class = "talk-exchange", w_full = true, gap = "$space.2", table.unpack(rows) }
+ 	end, { w_full = true })
++end)
++
++local function talk_line(own: () -> BubbleGroup.Talk?, place: PlaceOf?, o: TalkOpen): Node
++	return TalkLine { own = own, place = place, open = o }
+ end
+ 
+ local function props_open(props: Props): TalkOpen
+@@ -3987,6 +4074,9 @@ local function Transcript(props: Props): Node
+ 			return { { key = m.id, side = side, at = at, divider = divided } }
+ 		end
+ 		if m.role == "wake" then
++			if teammates_replied(m, props.speaker) then
++				return { { key = m.id, at = at, event = true, talk = message_talk(m) } }
++			end
+ 			return { { key = m.id, hidden = true, at = at } }
+ 		end
+ 		if m.role == "bot" or (m.role == "user" and m.sender) then
+@@ -4486,6 +4576,9 @@ local function Transcript(props: Props): Node
+ 					elseif m.role == "wake" then ui.column {
+ 						w_full = true,
+ 						provide = { message = m.id },
++						if teammates_replied(m, props.speaker) then talk_line(function(): BubbleGroup.Talk?
++							return message_talk(m)
++						end, placed_here, props_open(props)) else nil,
+ 						waiting_line(state, nil, props.turn_state),
+ 					}
+ 					elseif m.role == "bot" then ui.column {
+diff --git a/apps/zgx/ui/locales/en.json b/apps/zgx/ui/locales/en.json
+index 713830e9072a8b91ff27717f2b341c171a12a912..71c7a1dab734379905b73d19b9a4b9d98a5fccbe 100644
+--- a/apps/zgx/ui/locales/en.json
++++ b/apps/zgx/ui/locales/en.json
+@@ -859,7 +859,10 @@
+       "queued": "Queued · waiting for {bot} ({position} of {of})",
+       "auto_approved": "Ran without asking: {action}",
+       "auto_approved_trusted": "Trusted: changes run without asking",
+-      "auto_approved_allowance": "Within today's sending allowance, {n} left"
++      "auto_approved_allowance": "Within today's sending allowance, {n} left",
++      "replied": "replied",
++      "n_messages_with": "{n} messages with",
++      "to_peer": "To {name}"
+     },
+     "bot_chat": {
+       "working_face": "{bot} is working",
+@@ -4718,7 +4721,8 @@
+       "opened_pr": "Opened PR #{n}",
+       "passed": "passed",
+       "failed": "failed",
+-      "n_failed": "{n} failed"
++      "n_failed": "{n} failed",
++      "waiting_for_teammates": "Waiting for teammates"
+     },
+     "memory": {
+       "couldnt_read": "Couldn't read the bot's memory",
+@@ -4824,7 +4828,8 @@
+       "copy_markdown": "Copy chat as Markdown",
+       "copied": "Chat copied",
+       "instructions": "Instructions",
+-      "remembers": "What it remembers"
++      "remembers": "What it remembers",
++      "add_team_rundown": "Add a team rundown"
+     },
+     "first_bot": "Create your first bot",
+     "setup": {
+@@ -4874,7 +4879,9 @@
+       "testing": "Testing…",
+       "test_mark": "Test",
+       "save_and_test": "Save and test",
+-      "couldnt_test": "Couldn't test the routine"
++      "couldnt_test": "Couldn't test the routine",
++      "team_rundown": "Team rundown",
++      "team_rundown_prompt": "Read what the other bots did with team_activity, then post one short rundown here. Start with anything blocked or waiting on me, and the question it needs answered. Then a line or two per bot on what it got done. Leave out bots with nothing new; if nobody did anything, say so in one line."
+     },
+     "menu": {
+       "move_to_section": "Move to section",
+diff --git a/apps/zgx/ui/locales/zh-Hans.json b/apps/zgx/ui/locales/zh-Hans.json
+index 9622e1c54b45c503cf55d7c6db1b44fdf9aff754..2ecc867281f49ebeb888e0e4c4b8878579607f06 100644
+--- a/apps/zgx/ui/locales/zh-Hans.json
++++ b/apps/zgx/ui/locales/zh-Hans.json
+@@ -859,7 +859,10 @@
+       "queued": "排队中 · 等待 {bot}（第 {position} 个，共 {of} 个）",
+       "auto_approved": "未询问即执行：{action}",
+       "auto_approved_trusted": "信任：更改无需询问",
+-      "auto_approved_allowance": "在今天的发送额度内，还剩 {n} 次"
++      "auto_approved_allowance": "在今天的发送额度内，还剩 {n} 次",
++      "replied": "已回复",
++      "n_messages_with": "{n} 条消息，来往于",
++      "to_peer": "发给 {name}"
+     },
+     "bot_chat": {
+       "working_face": "{bot} 正在工作",
+@@ -4718,7 +4721,8 @@
+       "opened_pr": "已创建 PR #{n}",
+       "passed": "通过",
+       "failed": "失败",
+-      "n_failed": "{n} 个失败"
++      "n_failed": "{n} 个失败",
++      "waiting_for_teammates": "等待队友"
+     },
+     "memory": {
+       "couldnt_read": "无法读取机器人的记忆",
+@@ -4824,7 +4828,8 @@
+       "copy_markdown": "将聊天复制为 Markdown",
+       "copied": "已复制聊天",
+       "instructions": "指令",
+-      "remembers": "它记住的内容"
++      "remembers": "它记住的内容",
++      "add_team_rundown": "添加团队简报"
+     },
+     "first_bot": "创建你的第一个机器人",
+     "setup": {
+@@ -4874,7 +4879,9 @@
+       "testing": "测试中…",
+       "test_mark": "测试",
+       "save_and_test": "保存并测试",
+-      "couldnt_test": "无法测试该例程"
++      "couldnt_test": "无法测试该例程",
++      "team_rundown": "团队简报",
++      "team_rundown_prompt": "用 team_activity 查看其他机器人做了什么，然后在这里发一条简短的简报。先写受阻或在等我的事，以及需要我回答的问题。再用一两行写每个机器人完成了什么。没有新进展的机器人不用写；如果大家都没做什么，就用一行说明。"
+     },
+     "menu": {
+       "move_to_section": "移到分组",
+diff --git a/apps/zgx/ui/screens/bots/activity.luau b/apps/zgx/ui/screens/bots/activity.luau
+index 67219aeaa671821269e723953336102793427d16..8c3868b88dd259bc8e6b9032e372ce14c2283852 100644
+--- a/apps/zgx/ui/screens/bots/activity.luau
++++ b/apps/zgx/ui/screens/bots/activity.luau
+@@ -10,6 +10,7 @@ local sessions = require("@account/sessions")
+ local store = require("@app/screens/chat/store")
+ local shared = require("@app/screens/chat/shared")
+ local speaker = require("@app/screens/bots/speaker")
++local bots = require("@account/bots")
+ local bot_workers = require("@app/screens/bots/workers")
+ 
+ local M = {}
+@@ -221,6 +222,10 @@ local function Now(chat: string, clock: () -> number): Node
+ 			local r = row()
+ 			return BotChat.step_of(if r and r.step then { r.step.tool } else nil)
+ 		end
++		local r = row()
++		if r and bots.waits_on_teammates(r) then
++			return locale.s("bots.activity.waiting_for_teammates")
++		end
+ 		local waiting = WAITING[state()]
+ 		return locale.s(waiting or "bots.activity.idle")
+ 	end
+diff --git a/apps/zgx/ui/screens/bots/panel.luau b/apps/zgx/ui/screens/bots/panel.luau
+index c72b7d25c4611142f2b759a3f9f904ab8aad7986..8b49ab59b0582f7f135bacf8348e39e4fd321718 100644
+--- a/apps/zgx/ui/screens/bots/panel.luau
++++ b/apps/zgx/ui/screens/bots/panel.luau
+@@ -1208,6 +1208,16 @@ local function Routines(chat_id: string): Node
+ 				routine.new(chat_id)
+ 			end,
+ 		},
++		ui.show(function(): boolean
++			return #bots.now:get() > 1
++		end, Row {
++			label = ui.t("bots.panel.add_team_rundown"),
++			name = locale.s("bots.panel.add_team_rundown"),
++			control = Icon { name = "plus", size = 14, color = "$text.tertiary" },
++			on_click = function()
++				routine.new(chat_id, { title = locale.s("bots.routine.team_rundown"), prompt = locale.s("bots.routine.team_rundown_prompt") })
++			end,
++		}),
+ 	})
+ end
+ 
+diff --git a/apps/zgx/ui/screens/bots/routine.luau b/apps/zgx/ui/screens/bots/routine.luau
+index 0b3a34cdb1be389bbe00cfca3dbdab4fcd47c4c0..026b3da7b0a8ad068f7f37ecfe53fb49ef3c43db 100644
+--- a/apps/zgx/ui/screens/bots/routine.luau
++++ b/apps/zgx/ui/screens/bots/routine.luau
+@@ -28,7 +28,8 @@ local function open_panel()
+ 	end
+ end
+ 
+-type Open = { chat: string, device: string?, id: string?, editing: boolean, run: string? }
++type Preset = { title: string, prompt: string }
++type Open = { chat: string, device: string?, id: string?, editing: boolean, run: string?, preset: Preset? }
+ local open = ui.state("bot_routine", nil :: Open?)
+ 
+ function M.show(task: scheduled.Task, run: string?)
+@@ -38,8 +39,8 @@ function M.show(task: scheduled.Task, run: string?)
+ 	open_panel()
+ end
+ 
+-function M.new(chat: string)
+-	open:set { chat = chat, editing = true }
++function M.new(chat: string, preset: Preset?)
++	open:set { chat = chat, editing = true, preset = preset }
+ 	Activity.show_tab(chat, "details")
+ 	open_panel()
+ end
+@@ -541,8 +542,9 @@ local Editor = ui.component(function(props: { open: Open }): Node
+ 	local task = task_of(o)
+ 	local device = if task then task.deviceId else (sessions.chat(o.chat) :: sessions.Chat).device
+ 	local offset = if task then task.offset else when.local_offset_minutes()
+-	local name = ui.use_state(if task then task.title else "")
+-	local prompt = ui.use_state(if task then task.prompt else "")
++	local preset = o.preset
++	local name = ui.use_state(if task then task.title elseif preset then preset.title else "")
++	local prompt = ui.use_state(if task then task.prompt elseif preset then preset.prompt else "")
+ 	local kind = ui.use_state(kind_of(task))
+ 	local on_clock = task and task.schedule.type ~= "chatEvent" and task.schedule.type ~= "webhook"
+ 	local clock = if on_clock then (task :: scheduled.Task).schedule else nil
+diff --git a/apps/zgx/ui/screens/shell/sidebar.luau b/apps/zgx/ui/screens/shell/sidebar.luau
+index 565c991564ecf80e7a4ef10d357c50832ce22a72..98cbbf274e9619ae07ed6b27769e809299f1df02 100644
+--- a/apps/zgx/ui/screens/shell/sidebar.luau
++++ b/apps/zgx/ui/screens/shell/sidebar.luau
+@@ -623,7 +623,11 @@ local function row_of(c: sessions.Chat, title: string?, star: string?, asked: {
+ 		character = character,
+ 		waiting = waiting,
+ 		pill = pill,
+-		preview = if not character then nil elseif status == "working" then said_status(c) or bot_preview(last_prompt, c.preview) else bot_preview(c.preview, last_prompt),
++		preview = if not character
++			then nil
++			elseif status == "working" then said_status(c) or bot_preview(last_prompt, c.preview)
++			elseif status == "waiting" and bots.waits_on_teammates(c) then locale.s("bots.activity.waiting_for_teammates")
++			else bot_preview(c.preview, last_prompt),
+ 	}) :: any
+ end
+ 
+diff --git a/apps/zgx/ui/shell_fixture.luau b/apps/zgx/ui/shell_fixture.luau
+index 91431dec58ebc7176d63cc959ce63cc35d1a646e..2e0914ee39cac80b82f70dc8d0498148e1ac8573 100644
+--- a/apps/zgx/ui/shell_fixture.luau
++++ b/apps/zgx/ui/shell_fixture.luau
+@@ -1842,6 +1842,13 @@ end }
+ ui.command { id = "fixture.bot_activity_done", title = "Fixture: Scout is done", menu = "Fixture", run = function()
+ 	bot_at_work(false)
+ end }
++ui.command { id = "fixture.bot_activity_teammates", title = "Fixture: Scout waits for Lint", menu = "Fixture", run = function()
++	bot_at_work(false)
++	local scout = find("b2")
++	scout.status = "waiting"
++	scout.waiting = { { id = "t1", kind = "chat", label = "Lint", chat = "l1" } }
++	publish()
++end }
+ local BUBBLE_PROMPT = "Pin `patches-v3.toml` to upstream [v0.4.2](https://github.com/acme/app/releases/tag/v0.4.2), then open a PR.\n\n> Keep the nightly green."
+ local function bubble_chat(id: string)
+ 	fixture_chats:set_key(id, {
+@@ -1995,6 +2002,18 @@ ui.command { id = "fixture.bot_status", title = "Fixture: Relay says its status"
+ 	end
+ 	publish()
+ end }
++ui.command { id = "fixture.bot_waits_on_teammates", title = "Fixture: Docs waits for Scout and Lint, Ame for a chat", menu = "Fixture", run = function()
++	for _, c in model.chats do
++		if c.id == "c7" then
++			c.status = "waiting"
++			c.waiting = { { id = "t1", kind = "chat", label = "Scout", chat = "c2" }, { id = "t2", kind = "chat", label = "Lint", chat = "c3" } }
++		elseif c.id == "c5" then
++			c.status = "waiting"
++			c.waiting = { { id = "t3", kind = "chat", label = "Fix the parser", chat = "k1" } }
++		end
++	end
++	publish()
++end }
+ ui.command { id = "fixture.bot_sidebar_answered", title = "Fixture: Patchy's approval answered", menu = "Fixture", run = function()
+ 	local cards = require("@account/cards") :: any
+ 	cards.now:set({
+diff --git a/apps/zgx/ui/tests/bot_activity.test.luau b/apps/zgx/ui/tests/bot_activity.test.luau
+index 647ba8d6483010d0bc513fc34b6e95cab3edfd04..3853b5de8b09b230f5b721bf2df308ca1682b9f6 100644
+--- a/apps/zgx/ui/tests/bot_activity.test.luau
++++ b/apps/zgx/ui/tests/bot_activity.test.luau
+@@ -67,6 +67,14 @@ test("Activity: an idle bot's Now card says Idle and when its last turn was, wit
+ 	expect(app:count("#activity-now >> .activity-todo")).to_be(0)
+ end)
+ 
++test("Activity: a bot that handed its work to teammates says Waiting for teammates, not that it waits on its chats", function()
++	local app = scout("fixture.bot_activity_teammates")
++	open_panel(app)
++	local now = app:tree("#activity-now")
++	expect(now).to_contain("Waiting for teammates")
++	expect(now).never.to_contain("Waiting on its chats")
++end)
++
+ test("Activity: recent activity lists the latest steps with how long ago, and Show all opens the rest", function()
+ 	local app = scout("fixture.bot_activity")
+ 	open_panel(app)
+diff --git a/apps/zgx/ui/tests/bot_chat.test.luau b/apps/zgx/ui/tests/bot_chat.test.luau
+index 441317a874cdd429844edc01a2882b764c19f34e..c5f2cdf6ffd8949247d4f659f9159efacae079d4 100644
+--- a/apps/zgx/ui/tests/bot_chat.test.luau
++++ b/apps/zgx/ui/tests/bot_chat.test.luau
+@@ -209,13 +209,13 @@ test("a bot's reply shows no bubble until it has words, only its face", function
+ 	expect(app:tree(".bot-bubble")).to_contain("Checking logout now.")
+ end)
+ 
+-test("a finished bot turn drops its working face, folds its messages with Lint into one line that opens their thread, and ends on its changes card", function()
++test("a finished bot turn drops its working face, folds its messages with Lint into one line that counts them and opens their thread, and ends on its changes card", function()
+ 	local app = chat("bot_turn")
+ 	app:command("bot_turn_done")
+ 	app:frames(60)
+ 	expect(app:has(".bot-working-face")).to_be(false)
+ 	expect(app:count(".bot-talk")).to_be(1)
+-	expect(app:tree(".bot-talk")).to_contain('"Messaged"')
++	expect(app:tree(".bot-talk")).to_contain('"2 messages with"')
+ 	expect(app:tree(".bot-talk")).to_contain('"Lint"')
+ 	expect(app:tree("#transcript")).never.to_contain("Message from")
+ 	expect(app:tree("#transcript")).never.to_contain("Approved, one naming nit.")
+diff --git a/apps/zgx/ui/tests/bot_routine.test.luau b/apps/zgx/ui/tests/bot_routine.test.luau
+index bb7c42feccee0977688137834cdb7cb2e842ea9b..e752e01eb6c764f73e0a4ee6de50c6f31e0417e9 100644
+--- a/apps/zgx/ui/tests/bot_routine.test.luau
++++ b/apps/zgx/ui/tests/bot_routine.test.luau
+@@ -38,6 +38,8 @@ local function close_where(app: any)
+ end
+ 
+ local function save(app: any)
++	app:scroll(EDITOR, 2000)
++	app:frames(20)
+ 	app:click(`{EDITOR} >> role:button "Save"`)
+ 	app:frames(40)
+ end
+@@ -192,6 +194,23 @@ test("bot routine: New routine makes a script-watch routine for the bot", functi
+ 	expect(app:has('#bot-routines >> role:button "Deploy watch"')).to_be(true)
+ end)
+ 
++test("bot routine: Add a team rundown opens a weekday-morning routine that reads team_activity, blockers and questions first", function()
++	local app = open_scout()
++	expect(app:has('#bot-routines >> role:button "Add a team rundown"')).to_be(false)
++	app:command("fixture.bots_teammate")
++	app:frames(20)
++	app:click('#bot-routines >> role:button "Add a team rundown"')
++	app:frames(30)
++	expect(app:tree(`{EDITOR} >> role:textbox "Name"`)).to_contain("Team rundown")
++	local instruction = app:text(`{EDITOR} >> role:textbox "Instruction"`) or ""
++	expect(instruction).to_contain("team_activity")
++	expect(instruction).to_contain("Start with anything blocked or waiting on me")
++	save(app)
++	local said = calls(app)
++	expect(said).to_contain("save:new:Team rundown")
++	expect(said).to_contain("schedule:daily:09:00:1-2-3-4-5")
++end)
++
+ test("bot routine: New routine on a chat event saves the events, chats and projects picked", function()
+ 	local app = open_scout()
+ 	app:click('#bot-routines >> role:button "New routine"')
+diff --git a/apps/zgx/ui/tests/bot_thread.test.luau b/apps/zgx/ui/tests/bot_thread.test.luau
+index ed34e63b3ef25c1975d558c4192a7ed9f9f1e533..ef268be62ba86262871183c55c9f78a1cd13e85d 100644
+--- a/apps/zgx/ui/tests/bot_thread.test.luau
++++ b/apps/zgx/ui/tests/bot_thread.test.luau
+@@ -26,7 +26,7 @@ end
+ test("a bot's chat shows its messages with other bots as lines, in order, never as bubbles", function()
+ 	local app = open()
+ 	local tree = app:tree("#transcript")
+-	local messaged = string.find(tree, 'text "Messaged"', 1, true)
++	local messaged = string.find(tree, 'text "4 messages with"', 1, true)
+ 	local lint = string.find(tree, 'text "Lint"', 1, true)
+ 	local scout = string.find(tree, 'button "Scout"', 1, true)
+ 	local said = string.find(tree, 'text "Lint reviews PR #63', 1, true)
+@@ -59,3 +59,55 @@ test("a line opens the two bots' thread, view only, both sides in order", functi
+ 	app:frames(60)
+ 	expect(app:state("shell_route_path")).to_be("/session/b2")
+ end)
++
++local function lead(fixture: string): any
++	local app = mount("chat_fixture.luau")
++	app:resize(1200, 900)
++	app:frames(30)
++	app:command("go_s1")
++	app:frames(30)
++	app:command(fixture)
++	app:frames(30)
++	return app
++end
++
++local REPORT_END = "since this morning. That's everything."
++
++test("in the lead's chat its message to a teammate and the teammate's reply are a line each, and a click opens the words under it", function()
++	local app = lead("fixture.lead_asks_kai")
++	local tree = app:tree("#transcript")
++	local messaged = string.find(tree, 'button "Messaged"', 1, true)
++	local said = string.find(tree, 'text "Asking Kai, back in a minute."', 1, true)
++	local replied = string.find(tree, 'button "replied"', 1, true)
++	local answer = string.find(tree, "Mai asks about Friday's demo", 1, true)
++	expect(messaged ~= nil and said ~= nil and replied ~= nil and answer ~= nil).to_be(true)
++	expect((messaged :: number) < (said :: number) and (said :: number) < (replied :: number) and (replied :: number) < (answer :: number)).to_be(true)
++	expect(app:count(".bot-talk")).to_be(2)
++	expect(tree).never.to_contain("WhatsApp: two new messages")
++	expect(tree).never.to_contain("Fix the parser")
++	app:click('#transcript >> role:button "replied"')
++	app:frames(30)
++	local report = app:text('#transcript >> .talk-said >> ~"WhatsApp: two new messages"') or ""
++	expect(string.sub(report, -#REPORT_END)).to_be(REPORT_END)
++	app:click('#transcript >> role:button "Messaged"')
++	app:frames(30)
++	expect(app:tree("#transcript")).to_contain("To Kai")
++	expect(app:tree("#transcript")).to_contain("Check WhatsApp and tell me what's new.")
++	app:click('#transcript >> role:button "replied"')
++	app:frames(30)
++	expect(app:count(".talk-said")).to_be(1)
++	expect(app:tree("#transcript")).never.to_contain('text "WhatsApp: two new messages')
++end)
++
++test("when the lead says nothing between, its message and the reply fold into one line that counts them", function()
++	local app = lead("fixture.lead_asks_kai_quietly")
++	expect(app:count(".bot-talk")).to_be(1)
++	local tree = app:tree("#transcript")
++	expect(tree).to_contain('"2 messages with"')
++	expect(tree).never.to_contain('"replied"')
++	app:click('#transcript >> role:button "2 messages with"')
++	app:frames(30)
++	local open = app:tree("#transcript")
++	local asked, report = string.find(open, "Check WhatsApp and tell me", 1, true), string.find(open, "WhatsApp: two new messages", 1, true)
++	expect(asked ~= nil and report ~= nil and (asked :: number) < (report :: number)).to_be(true)
++end)
+diff --git a/apps/zgx/ui/tests/bots_sidebar.test.luau b/apps/zgx/ui/tests/bots_sidebar.test.luau
+index 5105c86ff813aedde6d946d782b6cfe4783ee26e..aa7c8c8cb27155d91de0973573732dc5a33b7eec 100644
+--- a/apps/zgx/ui/tests/bots_sidebar.test.luau
++++ b/apps/zgx/ui/tests/bots_sidebar.test.luau
+@@ -146,6 +146,18 @@ test("a bot waiting on you reads Waiting for you in orange with an orange dot; u
+ 	expect(app:has(`{row("Docs")} >> role:img "Waiting for you"`)).to_be(false)
+ end)
+ 
++test("a bot whose teammates are on its work reads Waiting for teammates, not Waiting for you", function()
++	local app = open()
++	side(app, "Bots")
++	app:command("fixture.bot_waits_on_teammates")
++	app:frames(30)
++	local docs = shown(app:tree(row("Docs")))
++	expect(at(docs, "Waiting for teammates") ~= nil).to_be(true)
++	expect(docs).never.to_contain("Waiting for you")
++	expect(app:has(`{row("Docs")} >> role:img "Waiting for you"`)).to_be(false)
++	expect(at(shown(app:tree(row("Ame"))), "Waiting for teammates")).to_be_nil()
++end)
++
+ test("a working bot has a green dot on its face and reads what you last told it", function()
+ 	local app = open()
+ 	side(app, "Bots")
+diff --git a/apps/zgx/ui/tests/talk.test.luau b/apps/zgx/ui/tests/talk.test.luau
+index 1b4c9e8b855bcb9b8f8d952b71d0ea83ee6275c5..44aa76f1125b568975de41c73652353ad628b2ff 100644
+--- a/apps/zgx/ui/tests/talk.test.luau
++++ b/apps/zgx/ui/tests/talk.test.luau
+@@ -129,10 +129,10 @@ test("a sent reply carries a pill quoting the message in plain text over its bub
+ 	expect(asked ~= nil and quotes[1] < (asked :: number)).to_be(true)
+ end)
+ 
+-test("the Messaged line and the Message from that answers it fold into one line, close under the bot's words", function()
++test("the Messaged line and the Message from that answers it fold into one line that counts them, close under the bot's words", function()
+ 	local app = chat("bot_turn", "bot_turn_done")
+ 	local tree = app:tree("#transcript")
+-	local said, messaged = y_in(tree, BOT_SAID), y_in(tree, '"Messaged"')
++	local said, messaged = y_in(tree, BOT_SAID), y_in(tree, '"2 messages with"')
+ 	expect(said ~= nil and messaged ~= nil).to_be(true)
+ 	expect((messaged :: number) > (said :: number) and (messaged :: number) - (said :: number) <= 80).to_be(true)
+ 	expect(app:count(".bot-talk")).to_be(1)
+-- 
+2.50.1
+
