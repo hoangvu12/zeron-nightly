@@ -1,0 +1,220 @@
+From fc6beb6c7af8cdd19e6e0a1591cf0dcf4435b9d8 Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Mon, 14 Dec 2026 14:21:08 +0000
+Subject: [PATCH] Bots: the memory card's create sends a named request
+
+---
+ apps/zgx/src/bots.rs                      | 52 ++++++++++++++++++++++-
+ apps/zgx/ui/account/bots.luau             |  2 +-
+ apps/zgx/ui/bot_memory_setup_fixture.luau | 27 ++++++++++++
+ crates/engine/src/bot_memory.rs           |  5 +++
+ crates/engine/tests/bot_memory.rs         |  2 +-
+ crates/engine/tests/bot_settings.rs       |  4 +-
+ crates/engine/tests/bot_setup.rs          |  8 +++-
+ 7 files changed, 92 insertions(+), 8 deletions(-)
+ create mode 100644 apps/zgx/ui/bot_memory_setup_fixture.luau
+
+diff --git a/apps/zgx/src/bots.rs b/apps/zgx/src/bots.rs
+index 95ccb1a61fbe3027479ffbebfbbef9c639b53583..9278ff6053de6e6b2e6220f24cf947d62d82ce49 100644
+--- a/apps/zgx/src/bots.rs
++++ b/apps/zgx/src/bots.rs
+@@ -25,8 +25,9 @@
+ //!   bots.memory_file { chatId, path, targetDeviceId? }  `{ path, content }`
+ //!   bots.library { chatId, dayStart, targetDeviceId? }
+ //!                                           `{ groups }`: the files and pages the bot handed over
+-//!   bots.set_up_memory { remote?, notNow? } `{ memory }`, the owner's approval of the
+-//!                                           memory repo (no remote: create it on GitHub);
++//!   bots.set_up_memory { create } | { remote } | { notNow }
++//!                                           `{ memory }`, the owner's approval of the
++//!                                           memory repo (create: make it on GitHub);
+ //!                                           `{ problem: { reason, hint? } }` when it failed;
+ //!                                           notNow: memory stays off and isn't asked again
+ //!   bots.set_defaults { harness?, model?, reasoning?, deviceId?, spaceId? }
+@@ -124,8 +125,55 @@ pub fn install(host: &ScriptHost) {
+ 
+ #[cfg(test)]
+ mod tests {
++    use std::cell::RefCell;
++    use std::rc::Rc;
++
++    use zgx_script::testing::TestApp;
++
+     use super::*;
+ 
++    #[test]
++    fn the_memory_card_s_create_try_again_and_existing_repo_each_send_the_engine_a_named_request() {
++        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui/bot_memory_setup_fixture.luau");
++        let mut app = TestApp::new(|runtime| ScriptHost::new(runtime, path));
++        app.ui.scene.borrow_mut().resize(900., 700.);
++        let sent: Rc<RefCell<Vec<Json>>> = Rc::default();
++        let heard = sent.clone();
++        app.host.async_action("bots.set_up_memory", move |arg| {
++            let request = value_json(&arg);
++            heard.borrow_mut().push(request.clone());
++            let reply = match request.get("remote") {
++                Some(remote) => json!({ "memory": remote }),
++                None => json!({ "memory": null, "problem": { "reason": "The GitHub CLI isn't signed in on this device", "hint": "Run: gh auth login" } }),
++            };
++            async move { Ok(json_value(&reply)) }
++        });
++        app.host.async_action("bots.list", |_| async {
++            Ok(json_value(&json!({ "bots": [{ "chatId": "nova", "name": "Nova", "role": "Code in my projects", "title": "",
++                "createdAt": 1, "notifications": true, "memoryFolder": "nova", "setup": "done",
++                "setupAnswer": "Code in my projects", "memoryAsk": true }], "sections": [], "memory": null,
++                "memoryDeclined": false, "memoryStatus": { "state": "off" }, "defaults": {} })))
++        });
++        app.frames(30);
++
++        app.click("role:button \"Create private repo\"");
++        assert!(app.wait_until(|app| app.texts().concat().contains("The GitHub CLI isn't signed in on this device")));
++        app.click("role:button \"Try again\"");
++        assert!(app.wait_until(|_| sent.borrow().len() == 2));
++        assert!(app.wait_until(|app| app.texts().iter().any(|t| t == "Try again")));
++        app.click("role:button \"Use existing repo\"");
++        app.frames(20);
++        app.type_text("role:textbox \"Repo URL\"", "git@github.com:ada/notes.git");
++        app.click("role:button \"Connect\"");
++        assert!(app.wait_until(|_| sent.borrow().len() == 3));
++
++        assert_eq!(
++            *sent.borrow(),
++            [json!({ "create": true }), json!({ "create": true }), json!({ "remote": "git@github.com:ada/notes.git" })]
++        );
++        assert_eq!(app.error(), None);
++    }
++
+     #[test]
+     fn a_bot_s_workers_carry_their_step_result_and_times() {
+         let tasks = json!([
+diff --git a/apps/zgx/ui/account/bots.luau b/apps/zgx/ui/account/bots.luau
+index d75a3dbf33792e85604b53b31a324402e8106807..56099cee2de77928bec862749027c7e2ca1f85f1 100644
+--- a/apps/zgx/ui/account/bots.luau
++++ b/apps/zgx/ui/account/bots.luau
+@@ -206,7 +206,7 @@ end
+ 
+ function M.set_up_memory(remote: string): any
+ 	M.memory_status:set({ state = "creating" })
+-	local call = ui.call("bots.set_up_memory", if remote ~= "" then { remote = remote } else {})
++	local call = ui.call("bots.set_up_memory", if remote ~= "" then { remote = remote } else { create = true })
+ 	call:after(M.refresh, M.refresh)
+ 	return call
+ end
+diff --git a/apps/zgx/ui/bot_memory_setup_fixture.luau b/apps/zgx/ui/bot_memory_setup_fixture.luau
+new file mode 100644
+index 0000000000000000000000000000000000000000..c625d227de5d1a8a55227b955336b4d70cad3234
+--- /dev/null
++++ b/apps/zgx/ui/bot_memory_setup_fixture.luau
+@@ -0,0 +1,27 @@
++ui.theme.strict("warn")
++local ds = require("@ds")
++ds.setup()
++local bots = require("@account/bots")
++local setup = require("@screens/bots/setup")
++
++bots.listed:set(true)
++bots.now:set({
++	{
++		chatId = "nova",
++		name = "Nova",
++		role = "Code in my projects",
++		title = "",
++		createdAt = 1,
++		notifications = true,
++		memoryFolder = "nova",
++		setup = "done",
++		setupAnswer = "Code in my projects",
++		memoryAsk = true,
++	},
++})
++
++return setup.Thread {
++	chat = function(): string?
++		return "nova"
++	end,
++}
+diff --git a/crates/engine/src/bot_memory.rs b/crates/engine/src/bot_memory.rs
+index 4689aa6b059af714bca91b29f437bd48eb930a14..0dc0106e98536a705dc51fc8f2fcb8003f4c88f8 100644
+--- a/crates/engine/src/bot_memory.rs
++++ b/crates/engine/src/bot_memory.rs
+@@ -23,6 +23,8 @@ Each folder's MEMORY.md is an index of one-line entries (`[source: ...; added: Y
+ struct SetUp {
+     remote: Option<String>,
+     #[serde(default)]
++    create: bool,
++    #[serde(default)]
+     not_now: bool,
+ }
+ 
+@@ -91,6 +93,9 @@ pub async fn set_up(
+ ) -> Result<Value, String> {
+     let set_up: SetUp = serde_json::from_value(params).map_err(|e| e.to_string())?;
+     let given = set_up.remote.map(|r| r.trim().to_owned()).filter(|r| !r.is_empty());
++    if given.is_none() && !set_up.create && !set_up.not_now {
++        return Err("Say which: create the repo, connect a remote, or not now".into());
++    }
+     if let (None, Some(remote)) = (&given, workspace.bot_memory_remote()) {
+         return Err(format!("Bot memory is already set up at {remote}"));
+     }
+diff --git a/crates/engine/tests/bot_memory.rs b/crates/engine/tests/bot_memory.rs
+index 48e7980a3c7925abf6cbd08542724fa7b732d1a3..e46f6383820fccb15a0b0b68bc66326e939d7b4a 100644
+--- a/crates/engine/tests/bot_memory.rs
++++ b/crates/engine/tests/bot_memory.rs
+@@ -242,7 +242,7 @@ async fn nothing_is_created_on_github_until_the_owner_approves_the_memory_repo()
+     assert!(!gh_calls().contains("repo create"), "{}", gh_calls());
+     assert_eq!(rig.rpc(methods::LIST_BOTS, json!({})).await.unwrap()["memory"], Value::Null);
+ 
+-    let approved = rig.rpc(methods::SET_UP_BOT_MEMORY, json!({})).await.unwrap();
++    let approved = rig.rpc(methods::SET_UP_BOT_MEMORY, json!({ "create": true })).await.unwrap();
+     assert!(gh_calls().contains("repo create zeron-bot-memory --private"), "{}", gh_calls());
+     let remote = approved["memory"].as_str().unwrap().to_owned();
+     assert!(remote.ends_with("zeron-bot-memory.git"), "{remote}");
+diff --git a/crates/engine/tests/bot_settings.rs b/crates/engine/tests/bot_settings.rs
+index d585853f98392a0cf50d59bd77fa938761ea7ceb..9a2dba50536d12539be66ace3c6b4f59edb5c507 100644
+--- a/crates/engine/tests/bot_settings.rs
++++ b/crates/engine/tests/bot_settings.rs
+@@ -193,7 +193,7 @@ async fn the_memory_repo_goes_from_off_through_creating_and_a_problem_to_connect
+     std::fs::write(root.join("signed-out"), "").unwrap();
+     let first = tokio::spawn({
+         let rig = rig.clone();
+-        async move { rig.rpc(methods::SET_UP_BOT_MEMORY, json!({})).await }
++        async move { rig.rpc(methods::SET_UP_BOT_MEMORY, json!({ "create": true })).await }
+     });
+     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+     while rig.memory_status().await["state"] != "creating" {
+@@ -210,7 +210,7 @@ async fn the_memory_repo_goes_from_off_through_creating_and_a_problem_to_connect
+     assert_eq!(problem["hint"], "Run: gh auth login", "{problem}");
+ 
+     std::fs::remove_file(root.join("signed-out")).unwrap();
+-    let made = rig.rpc(methods::SET_UP_BOT_MEMORY, json!({})).await.unwrap();
++    let made = rig.rpc(methods::SET_UP_BOT_MEMORY, json!({ "create": true })).await.unwrap();
+     let created = made["memory"].as_str().unwrap().to_owned();
+     let connected = rig.memory_status().await;
+     assert_eq!(connected["state"], "connected", "{connected}");
+diff --git a/crates/engine/tests/bot_setup.rs b/crates/engine/tests/bot_setup.rs
+index 00f3444a93a107a1e392c4c244a6d2046044e4d1..7786fc1b20c658268e2eb57ab2ac7853c3ed958b 100644
+--- a/crates/engine/tests/bot_setup.rs
++++ b/crates/engine/tests/bot_setup.rs
+@@ -284,14 +284,18 @@ async fn the_memory_card_creates_the_repo_after_a_problem_it_explains() {
+     rig.answer(&nova, "Code in my projects").await.unwrap();
+     assert_eq!(rig.listed(&nova).await["memoryAsk"], true, "no memory yet: the setup ends with the memory card");
+ 
++    let unsaid = rig.rpc(methods::SET_UP_BOT_MEMORY, json!({})).await.unwrap_err();
++    assert!(unsaid.contains("create the repo, connect a remote, or not now"), "{unsaid}");
++    assert_eq!(rig.rpc(methods::LIST_BOTS, json!({})).await.unwrap()["memory"], Value::Null);
++
+     gh.signed_in(false);
+-    let failed = rig.rpc(methods::SET_UP_BOT_MEMORY, json!({})).await.unwrap();
++    let failed = rig.rpc(methods::SET_UP_BOT_MEMORY, json!({ "create": true })).await.unwrap();
+     assert_eq!(failed["problem"]["reason"], "The GitHub CLI isn't signed in on this device");
+     assert_eq!(failed["problem"]["hint"], "Run: gh auth login");
+     assert_eq!(rig.rpc(methods::LIST_BOTS, json!({})).await.unwrap()["memory"], Value::Null);
+ 
+     gh.signed_in(true);
+-    let created = rig.rpc(methods::SET_UP_BOT_MEMORY, json!({})).await.unwrap();
++    let created = rig.rpc(methods::SET_UP_BOT_MEMORY, json!({ "create": true })).await.unwrap();
+     let remote = created["memory"].as_str().unwrap().to_owned();
+     assert!(remote.ends_with("zeron-bot-memory.git"), "{created}");
+     assert_eq!(created["problem"], Value::Null);
+-- 
+2.50.1
+
