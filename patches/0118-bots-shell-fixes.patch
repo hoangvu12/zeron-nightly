@@ -1,4 +1,4 @@
-From 7a4d32736256736f377e82be525cf10c3203467b Mon Sep 17 00:00:00 2001
+From f2d839d71ac9ff6fdaaf58729ff53ee8c52c5e48 Mon Sep 17 00:00:00 2001
 From: hoangvu12 <hggaming91@gmail.com>
 Date: Mon, 14 Dec 2026 14:26:56 +0000
 Subject: [PATCH] zgx: bots shell fixes: New Bot a route of its own, one
@@ -8,33 +8,33 @@ Subject: [PATCH] zgx: bots shell fixes: New Bot a route of its own, one
 ---
  apps/zgx/ui/chat_fixture.luau                 |  13 ++
  apps/zgx/ui/ds/character.luau                 |  21 ++--
- apps/zgx/ui/ds/character_view.luau            |  15 +--
+ apps/zgx/ui/ds/character_view.luau            |  16 +--
  apps/zgx/ui/ds/sidebar.luau                   |  42 +------
  apps/zgx/ui/screens/bots/dialog.luau          |  25 +---
  apps/zgx/ui/screens/shell/page.luau           |   7 +-
  apps/zgx/ui/screens/shell/route.luau          |  15 ++-
  apps/zgx/ui/screens/shell/session_tabs.luau   |   7 ++
  apps/zgx/ui/screens/shell/sidebar.luau        |  71 +++++++----
- apps/zgx/ui/templates/zeron-v2/.base.json     |   4 +-
+ apps/zgx/ui/templates/zeron-v2/.base.json     |   2 +-
  .../zgx/ui/templates/zeron-v2/ds/sidebar.luau |  42 +------
  .../zeron-v2/screens/shell/page.luau          |   7 +-
  apps/zgx/ui/tests/bot_chat.test.luau          |   6 +
  .../ui/tests/bot_pages_over_chat.test.luau    |  68 +++++++++++
- apps/zgx/ui/tests/character.test.luau         |  38 ++++--
+ apps/zgx/ui/tests/character.test.luau         |  40 +++++--
  apps/zgx/ui/tests/session_tabs.test.luau      |   2 +-
  apps/zgx/ui/tests/shell_in_place.test.luau    |  24 ++--
  .../zgx/ui/tests/shell_route_motion.test.luau |   2 +-
  apps/zgx/ui/tests/sidebar_switcher.test.luau  | 111 ++++++++++++++++++
- 19 files changed, 343 insertions(+), 177 deletions(-)
+ 19 files changed, 344 insertions(+), 177 deletions(-)
  create mode 100644 apps/zgx/ui/tests/bot_pages_over_chat.test.luau
  create mode 100644 apps/zgx/ui/tests/sidebar_switcher.test.luau
 
 diff --git a/apps/zgx/ui/chat_fixture.luau b/apps/zgx/ui/chat_fixture.luau
-index c306c2e0cf03006eab4f20fb587db22d881c3b88..66a544f53cc8b8de81a821b6a00dd9cdb4f909d7 100644
+index 92c97645c95a9a96ab23d96134def898f9caebd9..6f652a6c60c414fbabf28e278a2168b64a0b5c05 100644
 --- a/apps/zgx/ui/chat_fixture.luau
 +++ b/apps/zgx/ui/chat_fixture.luau
-@@ -3025,6 +3025,19 @@ ui.command {
- 		})
+@@ -3097,6 +3097,19 @@ ui.command {
+ 		end
  	end,
  }
 +ui.command {
@@ -54,28 +54,28 @@ index c306c2e0cf03006eab4f20fb587db22d881c3b88..66a544f53cc8b8de81a821b6a00dd9cd
  	id = "bot_reply_words",
  	title = "Atlas's reply gets its first words",
 diff --git a/apps/zgx/ui/ds/character.luau b/apps/zgx/ui/ds/character.luau
-index e786bdf7eedfa8d7c29afe515978ae53d03e9257..8d12d78b501b2487a7e20e645fd65c13c5aab56c 100644
+index 9c82b3a87d63a2bcf429c0ef63a86350f2971031..c66e2131df77ac1c914a9ffb99e2587ae68e057a 100644
 --- a/apps/zgx/ui/ds/character.luau
 +++ b/apps/zgx/ui/ds/character.luau
-@@ -715,6 +715,7 @@ function M.still(state: State, seed: number, t: number, since: number?): Frame
- 	return { pose = pose, face = face, lid = lid, u = t, hide_body = false, k = 1, speed = speed }
+@@ -771,6 +771,7 @@ local function apply_poke(f: Frame, name: string, arg: number?, v: number)
+ 	end
  end
  
 +local DOT_HOLD = 0.4
- local DOT, SHRINK, STREAK_EVERY, STREAK_LEN, STREAK_SHIFT_PER_SEED = 0.28, 0.3, 6, 1.1, 1.7
- local STREAK_ARC, STREAK_SEGMENTS = 1.7, 8
- local STREAK_OF: { [string]: string } = {
-@@ -730,16 +731,22 @@ local STREAK_OF: { [string]: string } = {
+ -- `f` with `trigger` laid over it, `v` seconds after it fired (for hover,
+ -- since the pointer came in; it holds while hovered).
+ function M.triggered(f: Frame, trigger: Trigger, v: number): Frame
+@@ -821,16 +822,22 @@ local STREAK_OF: { [string]: string } = {
  }
  
  -- The face under a bot's last message while it works, at `t` seconds: its
---- working pose while a step runs (`busy`), a dot between steps, a streak
+--- working motion while a step runs (`busy`), a dot between steps, a streak
 --- sweeping round it now and then. `since`: when `busy` last changed.
 -function M.working(seed: number, t: number, busy: boolean, since: number?): Frame
 +-- working pose, a dip to a dot and back as a step ends (`ended`: when the
 +-- last one did, nil before any), a streak sweeping round it now and then.
 +function M.working(seed: number, t: number, ended: number?): Frame
- 	local pose, face = rest_of("working")
+ 	local f = contained(M.frame("working", seed, t, nil))
 -	local v = if since then max(0, t - since) else math.huge
 -	local k = EASE.io(min(1, v / SHRINK))
 -	local grown = if busy then k else 1 - k
@@ -88,29 +88,32 @@ index e786bdf7eedfa8d7c29afe515978ae53d03e9257..8d12d78b501b2487a7e20e645fd65c13
 +	elseif v < 2 * SHRINK + DOT_HOLD then
 +		grown = EASE.io((v - SHRINK - DOT_HOLD) / SHRINK)
 +	end
- 	pose.scale = DOT + (1 - DOT) * grown
+ 	f.pose.scale *= WORKING_BODY * (DOT + (1 - DOT) * grown)
  	local phase = (t + seed * STREAK_SHIFT_PER_SEED) % STREAK_EVERY
 -	local whole = busy and grown >= 1
 +	local whole = grown >= 1
- 	return {
- 		pose = pose,
- 		face = face,
+ 	f.u = phase / STREAK_LEN
+ 	f.overlay = if whole and phase < STREAK_LEN then "streak" else nil
+ 	return f
 diff --git a/apps/zgx/ui/ds/character_view.luau b/apps/zgx/ui/ds/character_view.luau
-index c932849936461cc90406ef01fbddd926f09e4b21..52383dc899360bb356e4304f962e2b22f8caa5ff 100644
+index 93783360ec0855ac873114b13b69fb1f12460949..e196df316cbb2318ad0bd78147b721cd387dddcc 100644
 --- a/apps/zgx/ui/ds/character_view.luau
 +++ b/apps/zgx/ui/ds/character_view.luau
-@@ -8,7 +8,8 @@
- --                                               reacts once as its state changes
+@@ -12,8 +12,10 @@
+ --                                               `alive` (a bot's header):
+ --                                               always moving, in its box
  --   CharacterView.Working { look, busy, size }  under a bot's last message as
- --                                               it works: its working pose, a
----                                               dot between steps, a streak
+---                                               it works: its working motion,
+---                                               a dot between steps, a streak
++--                                               it works: its working pose, a
 +--                                               dip to a dot as a step ends
 +--                                               (`busy` going false), a streak
- --
- -- `look` and `state` are functions, followed. `size` is the face's box in
- -- points; a live face draws in a larger box centred on it (Character.box),
-@@ -182,8 +183,8 @@ M.Working = ui.component(function(props: WorkingProps): Node
- 	local tick = frame_clock(function(): boolean
++--                                               sweeping round it now and then
+ --   CharacterView.poke(seed, trigger)           a one-shot move on every face
+ --                                               of that seed (a reaction's
+ --                                               cheer, an error's shake)
+@@ -274,8 +276,8 @@ M.Working = ui.component(function(props: WorkingProps): Node
+ 	local tick = frame_clock(MOTION.fps.still, function(): boolean
  		return not reduced_motion()
  	end)
 -	local since: number? = nil
@@ -120,7 +123,7 @@ index c932849936461cc90406ef01fbddd926f09e4b21..52383dc899360bb356e4304f962e2b22
  	return ui.canvas {
  		w = size,
  		h = size,
-@@ -192,13 +193,13 @@ M.Working = ui.component(function(props: WorkingProps): Node
+@@ -284,11 +286,11 @@ M.Working = ui.component(function(props: WorkingProps): Node
  			tick:get()
  			local t = seconds()
  			local busy = props.busy()
@@ -130,16 +133,13 @@ index c932849936461cc90406ef01fbddd926f09e4b21..52383dc899360bb356e4304f962e2b22
 +				ended = t
  			end
  			last = busy
- 			local f = if reduced_motion()
--				then Character.working(seed, Character.eyes_open_at(seed), busy, nil)
--				else Character.working(seed, t, busy, since)
-+				then Character.working(seed, Character.eyes_open_at(seed), nil)
-+				else Character.working(seed, t, ended)
+-			local f = if reduced_motion() then Character.working(seed, 0, busy, nil) else Character.working(seed, t, busy, since)
++			local f = if reduced_motion() then Character.working(seed, 0, nil) else Character.working(seed, t, ended)
  			Character.paint_into(c, Character.marks(props.look(), f, size, "still"))
  		end,
  	}
 diff --git a/apps/zgx/ui/ds/sidebar.luau b/apps/zgx/ui/ds/sidebar.luau
-index 10c7d54e409cb1fcc51d4bc863707295cd90bc53..8b656e2a90d1dea59691ac0344e5b80f3a3a3bc9 100644
+index 59e992eda8ad636fe1a913370532f2be39b5019f..393621e5bb7da2e56825816ac4de22d188fe25fc 100644
 --- a/apps/zgx/ui/ds/sidebar.luau
 +++ b/apps/zgx/ui/ds/sidebar.luau
 @@ -244,10 +244,6 @@ export type Props = {
@@ -153,7 +153,7 @@ index 10c7d54e409cb1fcc51d4bc863707295cd90bc53..8b656e2a90d1dea59691ac0344e5b80f
  	-- Settings, its button beside you: a toggle (open, it closes them), on
  	-- while they're open.
  	on_settings: (() -> ())?,
-@@ -4930,8 +4926,9 @@ fn layer(input:LayerInput)->vec4<f32> {
+@@ -5122,8 +5118,9 @@ fn layer(input:LayerInput)->vec4<f32> {
  				open:set(true)
  			end,
  			selected = function(): boolean
@@ -164,7 +164,7 @@ index 10c7d54e409cb1fcc51d4bc863707295cd90bc53..8b656e2a90d1dea59691ac0344e5b80f
  			lead = ui.presence(function(): string
  				local u = who()
  				return u.id or u.name
-@@ -4960,40 +4957,12 @@ fn layer(input:LayerInput)->vec4<f32> {
+@@ -5152,40 +5149,12 @@ fn layer(input:LayerInput)->vec4<f32> {
  		}
  	end
  
@@ -206,7 +206,7 @@ index 10c7d54e409cb1fcc51d4bc863707295cd90bc53..8b656e2a90d1dea59691ac0344e5b80f
  		if props.on_settings then
  			local on = ui.use_state(props.settings_open ~= nil and props.settings_open())
  			if props.settings_open then
-@@ -5030,11 +4999,6 @@ fn layer(input:LayerInput)->vec4<f32> {
+@@ -5222,11 +5191,6 @@ fn layer(input:LayerInput)->vec4<f32> {
  		else
  			foot = you
  		end
@@ -219,7 +219,7 @@ index 10c7d54e409cb1fcc51d4bc863707295cd90bc53..8b656e2a90d1dea59691ac0344e5b80f
  
  	-- The rail: an island of the menus' glass at the window's bottom left
 diff --git a/apps/zgx/ui/screens/bots/dialog.luau b/apps/zgx/ui/screens/bots/dialog.luau
-index 6622df7fae4972291a9b1642b24b3dd2224df7eb..89a3f881d477024eadfc8ba294f019d613197c5f 100644
+index 6bccb0c93eab7b04db454fc5d6bbf53460057132..c5a70840071f875658780b4a5259ca63188fea5c 100644
 --- a/apps/zgx/ui/screens/bots/dialog.luau
 +++ b/apps/zgx/ui/screens/bots/dialog.luau
 @@ -11,7 +11,6 @@ local M = {}
@@ -395,7 +395,7 @@ index 33d9337b4fd1c9fa2848a6b7a98bb4f3c2dd1730..ed102a390e6e0f5a3f248f8ace61030d
  				local bot = if id then bot_speaker.of(id) else nil
  				if bot then
 diff --git a/apps/zgx/ui/screens/shell/sidebar.luau b/apps/zgx/ui/screens/shell/sidebar.luau
-index d6090af2ac8ceefb6757037f742afe6952056720..93b3c88c5f0c4542e730348f389aa4a88192c842 100644
+index 5ab3e9a0d8026a6fdfb93f189fa29b641b78eaf4..5f5f4eb42753ca21890c7fc22bdfea343929637b 100644
 --- a/apps/zgx/ui/screens/shell/sidebar.luau
 +++ b/apps/zgx/ui/screens/shell/sidebar.luau
 @@ -15,6 +15,8 @@ local project_calls = require("@account/projects")
@@ -407,7 +407,7 @@ index d6090af2ac8ceefb6757037f742afe6952056720..93b3c88c5f0c4542e730348f389aa4a8
  local bot_dialog = require("@app/screens/bots/dialog")
  local cards = require("@account/cards")
  local bot_thread = require("@app/screens/bots/thread")
-@@ -723,17 +725,32 @@ local recent_marks = ui.computed(function(): { string }
+@@ -702,17 +704,32 @@ local bot_tiles = ui.computed(function(): { ds.Session }
  	return out
  end)
  
@@ -450,7 +450,7 @@ index d6090af2ac8ceefb6757037f742afe6952056720..93b3c88c5f0c4542e730348f389aa4a8
  	}
  end
  
-@@ -827,19 +844,25 @@ local function head(): Node
+@@ -780,19 +797,25 @@ local function head(): Node
  		gap = "$space.1",
  		tabs("sidebar-tabs", false),
  		ui.div { grow = 1 },
@@ -489,7 +489,7 @@ index d6090af2ac8ceefb6757037f742afe6952056720..93b3c88c5f0c4542e730348f389aa4a8
  		}),
  	}
  end
-@@ -2314,8 +2337,6 @@ M.Sidebar = ui.component(function(props: Props): Node
+@@ -2267,8 +2290,6 @@ M.Sidebar = ui.component(function(props: Props): Node
  		on_search = function()
  			view.palette:set(true)
  		end,
@@ -499,15 +499,10 @@ index d6090af2ac8ceefb6757037f742afe6952056720..93b3c88c5f0c4542e730348f389aa4a8
  		settings_open = M.account.settings_open,
  		menu = menu,
 diff --git a/apps/zgx/ui/templates/zeron-v2/.base.json b/apps/zgx/ui/templates/zeron-v2/.base.json
-index 3cf5191d7e8d48b1763c66de14186d535f4d0d04..8610bc3a4b4a27349459da6820f8a556feba3336 100644
+index ca24af87ddb455fa667a4d57d071b0f30db542cf..8ee6af62e9e306cb272101bb50a528b9647e1200 100644
 --- a/apps/zgx/ui/templates/zeron-v2/.base.json
 +++ b/apps/zgx/ui/templates/zeron-v2/.base.json
-@@ -1,10 +1,10 @@
- {
--  "ds/sidebar.luau": "552d02964f60ead1",
-+  "ds/sidebar.luau": "76afcd1cbb3ba939",
-   "ds/tokens.luau": "ea39bc72cc269655",
-   "screens/chat/composer.luau": "e05da9cb067defa5",
+@@ -5,6 +5,6 @@
    "screens/chat/lane_tab.luau": "d742331bf6416672",
    "screens/panel/init.luau": "3dd1c0b82cacd309",
    "screens/shell/init.luau": "a537b2952cca2cfb",
@@ -516,7 +511,7 @@ index 3cf5191d7e8d48b1763c66de14186d535f4d0d04..8610bc3a4b4a27349459da6820f8a556
    "screens/shell/view.luau": "95dec891b31add1d"
  }
 diff --git a/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau b/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau
-index 0560e28ef4968972fd850c36f50a9831321da5b3..35755e3c78282b4d9f103097e853318a126e20df 100644
+index 69a4c9d26373cf71ac6728df4864bcf8e3ca503b..242429f9041de287492dccd01637eafb8cccef99 100644
 --- a/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau
 +++ b/apps/zgx/ui/templates/zeron-v2/ds/sidebar.luau
 @@ -218,10 +218,6 @@ export type Props = {
@@ -530,7 +525,7 @@ index 0560e28ef4968972fd850c36f50a9831321da5b3..35755e3c78282b4d9f103097e853318a
  	-- Settings, its button beside you: a toggle (open, it closes them), on
  	-- while they're open.
  	on_settings: (() -> ())?,
-@@ -4881,8 +4877,9 @@ fn layer(input:LayerInput)->vec4<f32> {
+@@ -5073,8 +5069,9 @@ fn layer(input:LayerInput)->vec4<f32> {
  				open:set(true)
  			end,
  			selected = function(): boolean
@@ -541,7 +536,7 @@ index 0560e28ef4968972fd850c36f50a9831321da5b3..35755e3c78282b4d9f103097e853318a
  			lead = ui.presence(function(): string
  				local u = who()
  				return u.id or u.name
-@@ -4911,40 +4908,12 @@ fn layer(input:LayerInput)->vec4<f32> {
+@@ -5103,40 +5100,12 @@ fn layer(input:LayerInput)->vec4<f32> {
  		}
  	end
  
@@ -583,7 +578,7 @@ index 0560e28ef4968972fd850c36f50a9831321da5b3..35755e3c78282b4d9f103097e853318a
  		if props.on_settings then
  			local on = ui.use_state(props.settings_open ~= nil and props.settings_open())
  			if props.settings_open then
-@@ -4981,11 +4950,6 @@ fn layer(input:LayerInput)->vec4<f32> {
+@@ -5173,11 +5142,6 @@ fn layer(input:LayerInput)->vec4<f32> {
  		else
  			foot = you
  		end
@@ -615,10 +610,10 @@ index 6e927ef27746f48bde0b2039e920e14ceb26ab08..e729e9f088b5bff6accc2d9bf8e25ec6
  			return ui.div {}
  		end
 diff --git a/apps/zgx/ui/tests/bot_chat.test.luau b/apps/zgx/ui/tests/bot_chat.test.luau
-index 566af3fcc3517c6feef5a50285912ce30b5f4c15..2952ac21292412f7f49d5d43b2a9dcfc2f8a6afa 100644
+index 08625f649c0c4e133af73281a5162ba5d034057c..672c16aedba7a95020a619f686615ed2df322071 100644
 --- a/apps/zgx/ui/tests/bot_chat.test.luau
 +++ b/apps/zgx/ui/tests/bot_chat.test.luau
-@@ -79,6 +79,12 @@ test("a date line says today, yesterday, the weekday within a week, else the dat
+@@ -108,6 +108,12 @@ test("a date line says today, yesterday, the weekday within a week, else the dat
  	expect(transcript).never.to_contain("9:50 AM")
  end)
  
@@ -706,68 +701,68 @@ index 0000000000000000000000000000000000000000..72de8de89231fc23c886e09517c28315
 +	expect(app:tree(CHAT):match("^[^\n]*")).to_contain(" hidden")
 +end)
 diff --git a/apps/zgx/ui/tests/character.test.luau b/apps/zgx/ui/tests/character.test.luau
-index 0e102c9756c2bb167121b0031d0ea79caf4c5624..f4146ad78fc9a03f3b1f574126944eb931f8fc8b 100644
+index f2892b79e2276f4dc41e8f475020237a16957ff0..eadf9af94d7f0f9edcabe18519acdf224bf7a29d 100644
 --- a/apps/zgx/ui/tests/character.test.luau
 +++ b/apps/zgx/ui/tests/character.test.luau
-@@ -251,15 +251,15 @@ local function has_colour(marks: { any }, hue: string): boolean
+@@ -426,15 +426,15 @@ local function has_colour(marks: { any }, hue: string): boolean
  	return false
  end
  
--test("Character: the working face holds its pose, shrinks to a dot in its colour between steps, and a streak sweeps round it now and then", function()
-+test("Character: the working face holds its pose, dips to a dot in its colour as a step ends and grows back, and a streak sweeps round it now and then", function()
+-test("Character: the working face keeps working, shrinks to a dot in its colour between steps, and a streak sweeps round it now and then", function()
++test("Character: the working face keeps working, dips to a dot in its colour as a step ends and grows back, and a streak sweeps round it now and then", function()
  	local look = Character.look("seed", "ball", "violet")
 -	local function at(t: number, busy: boolean, since: number?): { any }
 -		return Character.marks(look, Character.working(5, t, busy, since), WORKING, "still")
 +	local function at(t: number, ended: number?): { any }
 +		return Character.marks(look, Character.working(5, t, ended), WORKING, "still")
  	end
--	local held = picture(at(103, true, nil))
-+	local held = picture(at(103, nil))
- 	local same, streaked, frames = 0, 0, 0
+ 	local streaked, frames = 0, 0
+ 	local seen: { [string]: boolean } = {}
  	for step = 0, 400 do
 -		local marks = at(100 + step * 0.05, true, nil)
 +		local marks = at(100 + step * 0.05, nil)
  		frames += 1
- 		if picture(marks) == held then
- 			same += 1
-@@ -271,13 +271,26 @@ test("Character: the working face holds its pose, shrinks to a dot in its colour
- 	expect(same > frames / 2).to_be(true)
+ 		seen[picture(marks)] = true
+ 		if has_colour(marks, "pink") then
+@@ -448,22 +448,36 @@ test("Character: the working face keeps working, shrinks to a dot in its colour
+ 	expect(distinct > 20).to_be(true)
  	expect(streaked > 0 and streaked < frames / 3).to_be(true)
  
 -	local dot = at(51, false, 50)
 +	local dot = at(50.5, 50)
- 	expect(extent(dot) < WORKING * 0.25).to_be(true)
- 	expect(has_colour(dot, "eyes")).to_be(false)
- 	expect(body_colours(dot)["$zeron.bot.violet"]).to_be(true)
+ 	expect(extent(dot) < WORKING * 0.3).to_be(true)
+ 	expect(body_of(dot, "violet") ~= nil).to_be(true)
 -	expect(extent(at(51, true, 50)) > WORKING * 0.6).to_be(true)
 -	local growing = extent(at(50.1, true, 50))
 -	expect(growing > extent(dot) and growing < extent(at(51, true, 50))).to_be(true)
++	local whole = extent(at(49, nil))
 +	local shrinking = extent(at(50.1, 50))
-+	expect(shrinking > extent(dot) and shrinking < extent(at(49, nil))).to_be(true)
++	expect(shrinking > extent(dot) and shrinking < whole).to_be(true)
 +	local growing = extent(at(50.85, 50))
-+	expect(growing > extent(dot) and growing < extent(at(49, nil))).to_be(true)
++	expect(growing > extent(dot) and growing < whole).to_be(true)
 +end)
 +
 +test("Character: the working face is whole before any step and soon after one ends, never left a dot while the bot thinks", function()
-+	local look = Character.look("seed", "wedge", "violet")
++	local look = Character.look("seed", "ball", "violet")
 +	for _, at in { 0, 50 } do
 +		local ended = if at > 0 then at else nil
 +		for _, t in { 51.5, 55, 120 } do
 +			local marks = Character.marks(look, Character.working(5, t, ended), WORKING, "still")
 +			expect(extent(marks) > WORKING * 0.6).to_be(true)
-+			expect(has_colour(marks, "eyes")).to_be(true)
 +		end
 +	end
  end)
  
  test("Character: the working face never clips its box, for any shape, at work, between steps or streaking", function()
-@@ -285,9 +298,10 @@ test("Character: the working face never clips its box, for any shape, at work, b
+ 	for _, shape in Character.SHAPES do
  		local look = Character.look("seed", shape, "teal")
- 		for step = 0, 280 do
- 			local t = 20 + step * 0.05
+-		for step = 0, 140 do
+-			local t = 20 + step * 0.1
 -			for _, busy in { true, false } do
 -				local bad = outside(Character.marks(look, Character.working(2, t, busy, 20), WORKING, "still"), WORKING)
 -				expect(if bad then `{shape} busy={busy} at {t}: {bad}` else nil).to_be_nil()
++		for step = 0, 280 do
++			local t = 20 + step * 0.05
 +			for _, at in { 0, 20 } do
 +				local ended = if at > 0 then at else nil
 +				local bad = outside(Character.marks(look, Character.working(2, t, ended), WORKING, "still"), WORKING)

@@ -1,0 +1,286 @@
+From 779f508080977e7002168cff8158ef0240dd5f7a Mon Sep 17 00:00:00 2001
+From: hoangvu12 <hggaming91@gmail.com>
+Date: Tue, 15 Dec 2026 03:41:16 +0000
+Subject: [PATCH] Bots: a bot made with a role skips the setup quiz and says
+ hello in a hidden first turn (0144)
+
+---
+ crates/engine/src/bots.rs         | 14 +++++++++++++-
+ crates/engine/src/rpc.rs          |  5 +++++
+ crates/engine/src/rpc/team.rs     | 26 ++++++++++++++++++++++++++
+ crates/engine/tests/bot_memory.rs | 12 +++++++++++-
+ crates/engine/tests/bot_setup.rs  | 31 ++++++++++++++++++++++++++++---
+ crates/engine/tests/bots.rs       |  9 +++++++--
+ crates/engine/tests/bots_move.rs  | 14 +++++++++++---
+ 7 files changed, 101 insertions(+), 10 deletions(-)
+
+diff --git a/crates/engine/src/bots.rs b/crates/engine/src/bots.rs
+index de2241ea716732ed950f0fb2f9a14ceb94ebb78f..e02d94797e1b4d0267dc606805d3becf20740563 100644
+--- a/crates/engine/src/bots.rs
++++ b/crates/engine/src/bots.rs
+@@ -304,7 +304,7 @@ pub(crate) fn create(workspace: &WorkspaceHost, new: NewBot) -> Result<Bot, Stri
+         unread: false,
+         memory_folder: crate::bot_memory::folder_for(name, &taken),
+         last_prompt: String::new(),
+-        setup: Some(BotSetup::Ask),
++        setup: new.role.trim().is_empty().then_some(BotSetup::Ask),
+         setup_answer: String::new(),
+         memory_ask: false,
+     };
+@@ -354,6 +354,7 @@ pub fn duplicate(
+         primary: false,
+         hidden: false,
+         unread: false,
++        setup: source.setup.filter(|setup| *setup != BotSetup::Ask || source.role.is_empty()),
+         ..source
+     };
+     workspace.create_bot(&bot)?;
+@@ -416,6 +417,17 @@ fn work_in(workspace: &WorkspaceHost, chat_id: &str, space_id: Option<&str>) ->
+     Ok(())
+ }
+ 
++pub(crate) fn hello_prompt(set_up_by: Option<&str>) -> String {
++    use zeron_proto::delegation::{WakeKind, WakeNotice, wake_message};
++    let by = set_up_by.map(|name| format!(" {name} set you up: say so.")).unwrap_or_default();
++    let body = format!(
++        "You were just created and the person hasn't written yet.{by} Introduce yourself in one or two short \
++         messages, based on your name, role and instructions: say what you'll handle, and end with one short \
++         question about what to start on. Don't call tools."
++    );
++    wake_message(&WakeNotice { kind: WakeKind::Report, tasks: Vec::new(), open: 0 }, &body)
++}
++
+ pub fn instructions(workspace: &WorkspaceHost, chat_id: &str) -> Option<String> {
+     let bot = workspace.bot(chat_id)?;
+     let mut text = format!(
+diff --git a/crates/engine/src/rpc.rs b/crates/engine/src/rpc.rs
+index ac2a51f49aa2477b1331f945b5d16100dc53b3a1..bd736cd8e47295c9b853ac43ebd95cec68f99b71 100644
+--- a/crates/engine/src/rpc.rs
++++ b/crates/engine/src/rpc.rs
+@@ -4104,6 +4104,11 @@ impl RpcService for EngineRpc {
+             if method == methods::LIST_BOTS {
+                 reply["memoryStatus"] = self.memory_set_up.describe(&self.workspace);
+             }
++            if method == methods::CREATE_BOT
++                && let Some(chat_id) = reply["bot"]["chatId"].as_str()
++            {
++                self.say_hello(chat_id, None);
++            }
+             return Ok(RpcReply::Value(reply));
+         }
+         if matches!(
+diff --git a/crates/engine/src/rpc/team.rs b/crates/engine/src/rpc/team.rs
+index 285300925e904934097c22c6d7bbceb21e21bd56..65e63b088ea6e36a16b5bade10e14ea76e2243dc 100644
+--- a/crates/engine/src/rpc/team.rs
++++ b/crates/engine/src/rpc/team.rs
+@@ -59,6 +59,28 @@ impl EngineRpc {
+         }
+     }
+ 
++    pub(super) fn say_hello(&self, chat_id: &str, set_up_by: Option<&str>) {
++        if self.workspace.bot(chat_id).is_none_or(|bot| bot.role.is_empty()) {
++            return;
++        }
++        let text = crate::bots::hello_prompt(set_up_by);
++        let doc_host = self.doc_host.clone();
++        let chat_id = chat_id.to_owned();
++        tokio::spawn(async move {
++            if let Err(err) = doc_host.deliver_wake(&chat_id, &format!("{chat_id}-hello"), &text).await {
++                tracing::warn!(chat = %chat_id, error = %err, "a new bot's hello didn't start");
++            }
++        });
++    }
++
++    fn say_hello_from_team(&self, steps: &[team::Step], by: &str) {
++        for step in steps.iter().filter(|s| s.before.is_none()) {
++            if let Some(id) = &step.chat_id {
++                self.say_hello(id, Some(by));
++            }
++        }
++    }
++
+     fn ceiling(&self, chat_id: &str) -> (SandboxLevel, AccessMode) {
+         let config = self.workspace.chat(chat_id).ok().flatten().and_then(|chat| chat.config);
+         config.map_or((SandboxLevel::WorkspaceWrite, AccessMode::FullAccess), |c| (c.sandbox, c.access))
+@@ -87,6 +109,7 @@ impl EngineRpc {
+             ));
+         }
+         let primary_before = team::apply(&self.workspace, &mut checked, self.ceiling(&caller.chat_id))?;
++        self.say_hello_from_team(&checked.steps, &caller.name);
+         let ask = Ask::Team { steps: checked.steps, sections: checked.sections };
+         let card = cards.add(&caller.chat_id, ask, CardState::Applied { primary_before, undone: Vec::new() });
+         Ok(reply(&card, "Applied. Tell the person what changed in one line."))
+@@ -151,6 +174,9 @@ impl EngineRpc {
+                 };
+                 match applied {
+                     Ok((ask, primary_before)) => {
++                        if let (Ask::Team { steps, .. }, Some(by)) = (&ask, self.workspace.bot(&card.chat_id)) {
++                            self.say_hello_from_team(steps, &by.name);
++                        }
+                         let state = CardState::Applied { primary_before, undone: Vec::new() };
+                         cards.settle(&card.id, Some(ask), state, true)?
+                     }
+diff --git a/crates/engine/tests/bot_memory.rs b/crates/engine/tests/bot_memory.rs
+index e46f6383820fccb15a0b0b68bc66326e939d7b4a..993e8a36ab51f500e3a04c8ffd89d0f4fd421b63 100644
+--- a/crates/engine/tests/bot_memory.rs
++++ b/crates/engine/tests/bot_memory.rs
+@@ -211,7 +211,17 @@ impl Rig {
+ 
+     async fn create_bot(&self, name: &str) -> Value {
+         let reply = self.rpc(methods::CREATE_BOT, json!({ "name": name, "role": "Keep notes." })).await.unwrap();
+-        reply["bot"].clone()
++        let chat = reply["bot"]["chatId"].as_str().unwrap().to_owned();
++        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
++        loop {
++            let greeted = self.ledger.turns.lock().unwrap().iter().any(|t| t.prompt.contains("Introduce yourself"));
++            let idle = self.core.sessions.session_status(&chat).is_some_and(|s| s.status == SessionStatus::Idle);
++            if greeted && idle {
++                return reply["bot"].clone();
++            }
++            assert!(tokio::time::Instant::now() < deadline, "the new bot never said hello");
++            tokio::time::sleep(Duration::from_millis(20)).await;
++        }
+     }
+ 
+     async fn turn(&self, chat: &str, prompt: &str) -> Turn {
+diff --git a/crates/engine/tests/bot_setup.rs b/crates/engine/tests/bot_setup.rs
+index 7786fc1b20c658268e2eb57ab2ac7853c3ed958b..bbc8b0af5e671b3eed5e18519a92150e2745ac48 100644
+--- a/crates/engine/tests/bot_setup.rs
++++ b/crates/engine/tests/bot_setup.rs
+@@ -147,10 +147,12 @@ fn bare_repo(dir: &Path) -> PathBuf {
+     remote
+ }
+ 
++#[cfg(unix)]
+ struct FakeGh {
+     root: PathBuf,
+ }
+ 
++#[cfg(unix)]
+ impl FakeGh {
+     fn install(dir: &Path) -> Self {
+         let root = dir.join("gh");
+@@ -236,10 +238,9 @@ impl Rig {
+ async fn a_new_bot_asks_its_setup_question_once_and_the_answer_becomes_its_role_and_title() {
+     let dir = tempfile::tempdir().unwrap();
+     let rig = Rig::new(dir.path());
+-    let made = rig.rpc(methods::CREATE_BOT, json!({ "name": "Nova", "role": "Works overnight" })).await.unwrap();
+-    let nova = made["bot"]["chatId"].as_str().unwrap().to_owned();
++    let nova = rig.create_bot("Nova").await;
+     let bot = rig.listed(&nova).await;
+-    assert_eq!((bot["setup"].as_str(), bot["role"].as_str(), bot["title"].as_str()), (Some("ask"), Some("Works overnight"), Some("")));
++    assert_eq!((bot["setup"].as_str(), bot["role"].as_str(), bot["title"].as_str()), (Some("ask"), Some(""), Some("")));
+ 
+     assert!(rig.answer(&nova, "  ").await.is_err(), "an empty answer is refused");
+     assert_eq!(rig.answer("not-a-bot", "Code").await.unwrap_err(), "No such bot");
+@@ -257,6 +258,29 @@ async fn a_new_bot_asks_its_setup_question_once_and_the_answer_becomes_its_role_
+     rig.core.sessions.shutdown().await;
+ }
+ 
++#[tokio::test]
++async fn a_bot_made_with_a_role_skips_the_setup_and_says_hello_in_a_hidden_first_turn() {
++    let dir = tempfile::tempdir().unwrap();
++    let rig = Rig::new(dir.path());
++    let made = rig.rpc(methods::CREATE_BOT, json!({ "name": "Kai", "role": "Personal assistant" })).await.unwrap();
++    let kai = made["bot"]["chatId"].as_str().unwrap().to_owned();
++    assert_eq!(rig.listed(&kai).await["setup"], Value::Null);
++    assert!(rig.answer(&kai, "Code in my projects").await.unwrap_err().contains("already been set up"));
++
++    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
++    let hello = loop {
++        if let Some(turn) = rig.ledger.turns.lock().unwrap().first().cloned() {
++            break turn;
++        }
++        assert!(tokio::time::Instant::now() < deadline, "the new bot never said hello");
++        tokio::time::sleep(Duration::from_millis(20)).await;
++    };
++    let (_, body) = zeron_proto::delegation::wake_notice(&hello.prompt).expect("the hello is a hidden wake, not the person's words");
++    assert!(body.contains("Introduce yourself"), "{body}");
++    assert!(hello.instructions.unwrap().contains("Personal assistant"));
++    rig.core.sessions.shutdown().await;
++}
++
+ #[tokio::test]
+ async fn a_setup_answer_keeps_a_title_already_given_and_is_no_title_when_too_long() {
+     let dir = tempfile::tempdir().unwrap();
+@@ -275,6 +299,7 @@ async fn a_setup_answer_keeps_a_title_already_given_and_is_no_title_when_too_lon
+     rig.core.sessions.shutdown().await;
+ }
+ 
++#[cfg(unix)]
+ #[tokio::test]
+ async fn the_memory_card_creates_the_repo_after_a_problem_it_explains() {
+     let dir = tempfile::tempdir().unwrap();
+diff --git a/crates/engine/tests/bots.rs b/crates/engine/tests/bots.rs
+index 668917e9883770f6908d7a3aaa924711794b1006..0aa8462ce63090590306e8120a491925c450c98d 100644
+--- a/crates/engine/tests/bots.rs
++++ b/crates/engine/tests/bots.rs
+@@ -167,7 +167,11 @@ impl Rig {
+ 
+     async fn create_bot(&self, name: &str, role: &str) -> String {
+         let reply = self.rpc(methods::CREATE_BOT, json!({ "name": name, "role": role })).await.unwrap();
+-        reply["bot"]["chatId"].as_str().unwrap().to_owned()
++        let chat = reply["bot"]["chatId"].as_str().unwrap().to_owned();
++        if !role.trim().is_empty() {
++            self.turn_seen(&chat, "Introduce yourself").await;
++        }
++        chat
+     }
+ 
+     async fn turn(&self, chat: &str, prompt: &str) -> Option<String> {
+@@ -247,6 +251,7 @@ async fn an_edited_role_reaches_the_next_turn_of_a_live_agent() {
+     let scout = rig.create_bot("Scout", "Watch the CI dashboard.").await;
+     let first = rig.turn(&scout, "anything red?").await.unwrap();
+     assert!(first.contains("Watch the CI dashboard."), "{first}");
++    let spawned = rig.ledger.spawns.load(Ordering::SeqCst);
+ 
+     rig.rpc(methods::EDIT_BOT, json!({ "chatId": scout, "role": "Review open pull requests." })).await.unwrap();
+     let next = rig.turn(&scout, "what now?").await.unwrap();
+@@ -255,7 +260,7 @@ async fn an_edited_role_reaches_the_next_turn_of_a_live_agent() {
+ 
+     let unchanged = rig.turn(&scout, "and then?").await.unwrap();
+     assert_eq!(unchanged, next);
+-    assert_eq!(rig.ledger.spawns.load(Ordering::SeqCst), 2, "only the edit replaced the agent");
++    assert_eq!(rig.ledger.spawns.load(Ordering::SeqCst), spawned + 1, "only the edit replaced the agent");
+     rig.core.sessions.shutdown().await;
+ }
+ 
+diff --git a/crates/engine/tests/bots_move.rs b/crates/engine/tests/bots_move.rs
+index 4d296a9e415166bd814314308d935d9fa0ce1128..643e4a935d619435d0bb2941f6011fb605fa3308 100644
+--- a/crates/engine/tests/bots_move.rs
++++ b/crates/engine/tests/bots_move.rs
+@@ -39,10 +39,16 @@ async fn a_bot_moved_to_another_device_keeps_its_chat_and_runs_its_next_turns_th
+         .await
+         .unwrap();
+     let atlas = created["bot"]["chatId"].as_str().unwrap().to_owned();
++    wait_until(Duration::from_secs(30), "Atlas says hello on A", || {
++        let said = replies(a, &atlas);
++        said.len() == 1 && said[0].ends_with(":part-5 ")
++    })
++    .await;
++    let hello = replies(a, &atlas).remove(0);
+ 
+     send(a, &atlas, "the codeword is heron", "msg-1").await;
+     wait_until(Duration::from_secs(30), "A answers the first turn", || {
+-        replies(a, &atlas) == [reply_to("the codeword is heron")]
++        replies(a, &atlas) == [hello.clone(), reply_to("the codeword is heron")]
+     })
+     .await;
+ 
+@@ -59,9 +65,11 @@ async fn a_bot_moved_to_another_device_keeps_its_chat_and_runs_its_next_turns_th
+     assert_eq!(second.device_id, engines.b_id, "the next turn ran on B");
+     let second = text_of(&second);
+     assert!(second.contains("the codeword is heron"), "B's agent was given the conversation so far: {second}");
+-    let first = entries(b, &atlas).into_iter().find(|e| e.role == MessageRole::Assistant).unwrap();
++    let first = entries(b, &atlas)
++        .into_iter()
++        .find(|e| e.role == MessageRole::Assistant && text_of(e) == reply_to("the codeword is heron"))
++        .unwrap();
+     assert_eq!(first.device_id, engines.a_id, "the first turn stays where it ran");
+-    assert_eq!(text_of(&first), reply_to("the codeword is heron"));
+ 
+     send(a, &atlas, "and after that?", "msg-3").await;
+     let third = text_of(&answer_on(b, &atlas, "and after that?").await);
+-- 
+2.50.1
+
